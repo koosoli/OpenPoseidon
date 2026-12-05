@@ -1,0 +1,6 @@
+{
+  "name": "OpenPoseidon Fab Ground",
+  "version": "0.4.0",
+  "defaultContentApi": "1",
+  "description": "Quixel Megascans cliff, moor, peat and road surfaces (Fab Standard License, see LICENSE-FAB.md: only as part of OpenPoseidon, no extraction). Opt-in: WGR_FAB_GROUND=1 (ground sets), WGR_ROAD_PBR=2 (roads). 0.2.0: the Whole World ground (EARTH-GROUND3) takes its Megascans moss, dry grass, pebbles and wet grass from earth_ground3_fab.bin (WGR_FAB_GROUND=0 keeps the CC0 sets). 0.3.0: the Whole World material-first ground (WGR_EARTH_MATERIAL_GROUND) also takes Megascans Uncut Grass, Rough Rock Wall, Asphalt, Forest Floor, Cobblestone, Rock Wall, Fresh Windswept Snow and Lichened Rock Wall (EG3G blob, 12 layers). 0.4.0: Ploughed Soil, Beach Sand, Icelandic Gravel (scree), and two new layers 16 Icelandic Glacier and 17 Snow Cliff (EG3G blob, 17 layers)."
+}

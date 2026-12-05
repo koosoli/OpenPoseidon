@@ -1,0 +1,6 @@
+{
+  "name": "OpenPoseidon Fab Trees",
+  "version": "0.1.0",
+  "defaultContentApi": "1",
+  "description": "The stock trees in the form of Quixel Megaplants trees (Fab Standard License, see LICENSE-FAB.md: only as part of OpenPoseidon, no extraction), with OpenPoseidon's own leaves and bark. Opt-in: OP_FAB_TREES=1."
+}

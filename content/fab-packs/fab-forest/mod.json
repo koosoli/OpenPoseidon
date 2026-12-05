@@ -1,0 +1,6 @@
+{
+  "name": "OpenPoseidon Fab Forest Ground",
+  "version": "0.1.0",
+  "defaultContentApi": "1",
+  "description": "Quixel Megascans moss, ledges and embankments (Fab Standard License, see LICENSE-FAB.md: only as part of OpenPoseidon, no extraction) on the forest floor. On by default; OP_FAB_FOREST=0 turns it off."
+}

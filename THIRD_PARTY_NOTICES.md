@@ -1460,3 +1460,11 @@ THE SOFTWARE.
 `thirdparty/onnxruntime/include/` holds the three unmodified C API headers of ONNX Runtime 1.31.0
 (https://github.com/microsoft/onnxruntime), MIT License, Copyright (c) Microsoft Corporation. The full
 licence text is in `thirdparty/onnxruntime/LICENSE`. The runtime DLL is not part of this repository.
+
+### Fab packs (`content/fab-packs/`)
+
+The compiled packs `@OP_FabForest`, `@OP_FabSnow`, `@OP_FabGround`, `@OP_FabBuildings` and `@OP_FabTrees` contain
+content licensed from Fab (https://www.fab.com) under the Fab Standard License and the Fab End User License Agreement
+(https://www.fab.com/eula). They are **not** covered by this project's GPL licence. Each pack's `LICENSE-FAB.md` lists
+the listings and sellers it uses and the terms: use only as part of Open Poseidon Engine, no extraction, conversion or
+reuse on their own.

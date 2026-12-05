@@ -1,0 +1,6 @@
+{
+  "name": "OpenPoseidon Fab Snow",
+  "version": "0.1.0",
+  "defaultContentApi": "1",
+  "description": "Quixel Megascans snow surfaces, snow-covered rocks and a snow bank (Fab Standard License, see LICENSE-FAB.md: only as part of OpenPoseidon, no extraction) for the snow cover (GROUND-PBR-SNOW, WGR_GROUND_PBR_SNOW=1) and the snow elements (WGR_SNOW_ELEMENTS=1). OP_FAB_SNOW=0 leaves the pack out (the CC0 snow set stays)."
+}

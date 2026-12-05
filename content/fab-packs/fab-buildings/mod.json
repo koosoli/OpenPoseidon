@@ -1,0 +1,6 @@
+{
+  "name": "OpenPoseidon Fab Buildings",
+  "version": "0.1.0",
+  "defaultContentApi": "1",
+  "description": "Quixel Megascans scans (Fab Standard License, see LICENSE-FAB.md: only as part of OpenPoseidon, no extraction) over retail building textures: brick pier, ruin brickwork, stone wall, planks and boards, concrete, plaster and corrugated metal, each with its normal map and parallax height. Loaded by default since 2026-11-24; WGR_TEX_UPGRADE_BUILDINGS_FAB=0 keeps the retail textures."
+}

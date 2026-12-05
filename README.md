@@ -359,7 +359,7 @@ the VBS1 Remastered fork of the Poseidon engine (editor, thermal imaging, snow m
 dust ruts, job system and render techniques), SmartImposter and SmartImposter-WebGPU
 (Whole World ground, cities, roads, impostors, canopy shading, lawn), Tidewater
 (ocean, whale and sea sounds), Grove Studio and Solstice (procedural trees), and the
-Jendersie and d'Eon cloud phase function. Models and textures from Poly Haven and
+Jendersie and d'Eon cloud phase function. Models and textures from Poly Haven, Fab and
 Sketchfab authors are credited in [CREDITS.md](CREDITS.md) and
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
