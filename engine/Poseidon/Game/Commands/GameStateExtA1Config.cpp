@@ -97,31 +97,28 @@ GameValue Child(GameValuePar parent, const char* name)
     return GameValue(RString(path.c_str()));
 }
 
+// one array item, at any depth: Arma 3 configs nest arrays inside nested arrays
+// (Orange's CfgOrange >> Variables >> BIS_barricade[] = {{type, {x,y,z}, {{dir},{up}}, {...}}, ...});
+// the conversion used to stop at the second level and turned the inner arrays into ""
+GameValue ArrayItemOf(const IParamArrayValue& item)
+{
+    if (item.IsArrayValue())
+    {
+        GameArrayType inner;
+        for (int k = 0; k < item.GetItemCount(); k++)
+            inner.Add(ArrayItemOf(*item.GetItem(k)));
+        return GameValue(inner);
+    }
+    if (item.IsFloatValue() || item.IsIntValue())
+        return GameValue((float)item);
+    return GameValue(RString(item.GetValue()));
+}
+
 GameValue ArrayOf(const ParamEntry& entry)
 {
     GameArrayType out;
     for (int i = 0; i < entry.GetSize(); i++)
-    {
-        const IParamArrayValue& item = entry[i];
-        if (item.IsArrayValue())
-        {
-            // nested arrays: rebuild from their items
-            GameArrayType inner;
-            for (int k = 0; k < item.GetItemCount(); k++)
-            {
-                const IParamArrayValue& sub = *item.GetItem(k);
-                if (sub.IsFloatValue() || sub.IsIntValue())
-                    inner.Add(GameValue((float)sub));
-                else
-                    inner.Add(GameValue(RString(sub.GetValue())));
-            }
-            out.Add(GameValue(inner));
-        }
-        else if (item.IsFloatValue() || item.IsIntValue())
-            out.Add(GameValue((float)item));
-        else
-            out.Add(GameValue(RString(item.GetValue())));
-    }
+        out.Add(ArrayItemOf(entry[i]));
     return GameValue(out);
 }
 } // namespace

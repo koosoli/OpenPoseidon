@@ -145,6 +145,8 @@ TEST_CASE("Smoke cell totals match the neighbour walk including self exclusion",
     CHECK(grid.SampleExcluding(0, 3, 0.7f) == 0.0f);
 }
 
+// The key is the distance to the camera (VBS1 Remastered 80cb199), not the view-axis depth: two
+// puffs at one range but different bearings must not swap as the camera turns.
 TEST_CASE("Cached smoke sort depths preserve the per-camera draw order", "[smoke][draw-order]")
 {
     std::vector<Poseidon::SmokeParticle> particles(4096);
@@ -161,7 +163,7 @@ TEST_CASE("Cached smoke sort depths preserve the per-camera draw order", "[smoke
         for (int i = 0; i < static_cast<int>(reference.size()); ++i)
             reference[i] = i;
         std::sort(reference.begin(), reference.end(), [&](int a, int b)
-                  { return (view * particles[a].position).Z() > (view * particles[b].position).Z(); });
+                  { return (view * particles[a].position).SquareSize() > (view * particles[b].position).SquareSize(); });
         Poseidon::BuildSmokeDrawOrder(particles, view, depths, order);
         REQUIRE(order == reference);
         REQUIRE(depths.size() == particles.size());

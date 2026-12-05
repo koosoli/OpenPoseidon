@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// Portions ported from SmartImposter (c) 2026 SamG-Coder, MIT; see THIRD_PARTY_NOTICES.md
 //
 // Whole-world trees near the camera, after Tidewater's vegetation (dgreenheck/tidewater, MIT,
 // (c) DRG Software Solutions LLC; see CREDITS.md and design notes
@@ -18,10 +19,19 @@
 // Here a tree switches between two detail levels and the coarse batch (EarthTreeMesh.hpp)
 // carries it beyond 180 m; the trees drawn here are collapsed out of that batch (Hide), so a
 // coarse crown never shows through a detailed one.
+//
+// EARTH-SNOW (WGR_EARTH_SNOW=1, after SmartImposter's snow-laden forks and bare broadleaves, MIT; see
+// THIRD_PARTY_NOTICES 1.11): where the climate has snow lying (EarthClimateSnow.hpp, the ground's numbers), tree by
+// tree by chance along the snowline, a conifer wears a snow-loaded spray atlas and a broadleaf stands bare.
 
 #include "EarthTreeDetail.hpp"
+#include "RendererOwnerCheck.hpp" // thread-role check on direct wgr_* calls
 #include "EngineWgpu.hpp"
 #include <Poseidon/Foundation/Framework/Log.hpp>
+#include <Poseidon/Core/Global.hpp>
+#include <Poseidon/World/Terrain/EarthClimateSnow.hpp>
+#include <Poseidon/World/Terrain/EarthFrame.hpp>
+#include <Poseidon/World/Terrain/EarthStreamingMode.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -134,7 +144,7 @@ void Card(Mesh& m, TV centre, TV t, TV b, float halfT, float halfB, TV centreA, 
 TV Bezier(TV a, TV c, TV b, float t) { return a * ((1 - t) * (1 - t)) + c * (2 * (1 - t) * t) + b * (t * t); }
 
 // Broadleaf (Vegetation.js broadleaf): trunk, limbs, lobes of leaf-cluster cards
-Mesh BuildBroadleaf(int variant, int lod)
+Mesh BuildBroadleaf(int variant, int lod, bool bare = false)
 {
     Rng rng(1000u + variant * 77u);
     Mesh m;
@@ -189,6 +199,23 @@ Mesh BuildBroadleaf(int variant, int lod)
             radii.push_back(0.016f - 0.010f * t);
         }
         Tube(m, pts, radii, lod == 0 ? 5 : 3, 0.2f, 0.9f);
+    }
+    if (bare)
+    {
+        // a broadleaf in winter: no leaves, the limbs end in a fan of thin twigs through the lobe
+        Rng twig(3000u + variant * 13u);
+        const int perLobe = lod == 0 ? 6 : 3;
+        for (const Lobe& l : lobes)
+            for (int k = 0; k < perLobe; ++k)
+            {
+                TV d = twig.Unit();
+                d.y = std::fabs(d.y) * 0.8f + 0.2f;
+                d = Norm(d);
+                const TV a = l.c + Norm(l.c - crownC) * (-0.02f);
+                const TV b = l.c + d * (l.r * twig.R(0.8f, 1.2f));
+                Tube(m, {a, (a + b) * 0.5f + TV{0, 0.01f, 0}, b}, {0.006f, 0.004f, 0.0015f}, 3, 0.3f, 0.9f);
+            }
+        return m;
     }
     // leaf-cluster cards, biased to each lobe's shell, emitted outermost first
     struct C
@@ -283,7 +310,7 @@ struct Px
 };
 // The left half: a leaf cluster (broadleaf) or a needle spray (conifer) with alpha; the right
 // half: bark.
-std::vector<uint8_t> Atlas(bool conifer)
+std::vector<uint8_t> Atlas(bool conifer, bool snow = false)
 {
     constexpr int W = 256, H = 256;
     Px px{std::vector<uint8_t>(W * H * 4, 0), W, H};
@@ -347,8 +374,22 @@ std::vector<uint8_t> Atlas(bool conifer)
                     continue;
                 float col[3];
                 leafColour(0.35f + 0.65f * stripe, col);
-                const float inner = 0.74f + 0.26f * std::min(1.0f, edge * 1.6f);
-                if (al < 0.012f)
+                float inner = 0.74f + 0.26f * std::min(1.0f, edge * 1.6f);
+                if (snow)
+                {
+                    // EARTH-SNOW: pads of snow on the bough (lumps along the spray, thinning to its tip and edge),
+                    // the needles between them winter-dull and rimed
+                    const float lump = 0.5f + 0.5f * std::sin(v * 23.0f + std::sin(lat * 17.0f) * 1.3f) * std::sin(v * 9.0f + 1.7f);
+                    const float pad = std::clamp((lump - 0.28f) * 3.0f, 0.0f, 1.0f) * (1.0f - std::clamp((edge - 0.7f) * 4.0f, 0.0f, 1.0f)) *
+                                      (1.0f - 0.5f * v);
+                    for (int c = 0; c < 3; ++c)
+                        col[c] = col[c] * 0.9f + 0.05f;
+                    const float white = 0.86f + 0.08f * stripe;
+                    for (int c = 0; c < 3; ++c)
+                        col[c] = col[c] * inner * (1.0f - pad) + white * (c == 2 ? 1.02f : 1.0f) * pad;
+                    inner = 1.0f;
+                }
+                if (al < 0.012f && !snow)
                     px.Set(x, y, 0.25f, 0.18f, 0.1f, 1);
                 else
                     px.Set(x, y, col[0] * inner, col[1] * inner, col[2] * inner, 1);
@@ -381,13 +422,24 @@ void EarthTreeDetail::EnsureMeshes()
         for (int l = 0; l < Lods; ++l)
         {
             const Mesh m = v < BroadleafVariants ? BuildBroadleaf(v, l) : BuildConifer(v - BroadleafVariants, l);
-            _meshes[size_t(v) * Lods + l] = wgr_mesh_create(_renderer, WgrSlice<WgrMeshVertex>(m.v), WgrSlice<uint32_t>(m.idx));
+            _meshes[size_t(v) * Lods + l] = wgr_mesh_create(WGR_OWNED(_renderer), WgrSlice<WgrMeshVertex>(m.v), WgrSlice<uint32_t>(m.idx));
             _indexCounts[size_t(v) * Lods + l] = uint32_t(m.idx.size());
             tris += m.idx.size() / 3;
         }
-    const auto broad = Atlas(false), con = Atlas(true);
-    _broadleaf = wgr_texture_create(_renderer, 256, 256, WGR_TEXTURE_RGBA8, 1, WGR_TEXTURE_GEN_MIPS, broad.data(), uint32_t(broad.size()));
-    _conifer = wgr_texture_create(_renderer, 256, 256, WGR_TEXTURE_RGBA8, 1, WGR_TEXTURE_GEN_MIPS, con.data(), uint32_t(con.size()));
+    const auto broad = Atlas(false), con = Atlas(true), conSnow = Atlas(true, true);
+    _broadleaf = wgr_texture_create(WGR_OWNED(_renderer), 256, 256, WGR_TEXTURE_RGBA8, 1, WGR_TEXTURE_GEN_MIPS, broad.data(), uint32_t(broad.size()));
+    _conifer = wgr_texture_create(WGR_OWNED(_renderer), 256, 256, WGR_TEXTURE_RGBA8, 1, WGR_TEXTURE_GEN_MIPS, con.data(), uint32_t(con.size()));
+    _coniferSnow = wgr_texture_create(WGR_OWNED(_renderer), 256, 256, WGR_TEXTURE_RGBA8, 1, WGR_TEXTURE_GEN_MIPS, conSnow.data(), uint32_t(conSnow.size()));
+    // EARTH-SNOW: the broadleaves bare, as meshes of their own (trunk, limbs, twigs)
+    _bare.assign(size_t(BroadleafVariants) * Lods, 0);
+    _bareCounts.assign(_bare.size(), 0);
+    for (int v = 0; v < BroadleafVariants; ++v)
+        for (int l = 0; l < Lods; ++l)
+        {
+            const Mesh m = BuildBroadleaf(v, l, true);
+            _bare[size_t(v) * Lods + l] = wgr_mesh_create(WGR_OWNED(_renderer), WgrSlice<WgrMeshVertex>(m.v), WgrSlice<uint32_t>(m.idx));
+            _bareCounts[size_t(v) * Lods + l] = uint32_t(m.idx.size());
+        }
     LOG_INFO(Graphics, "Earth detail trees: {} broadleaf + {} conifer variants x {} levels ({} triangles)", BroadleafVariants,
              ConiferVariants, Lods, tris);
 }
@@ -441,7 +493,7 @@ void EarthTreeDetail::Hide(const Vector3& centre)
             for (size_t v = 0; v < EarthTrees::VertexCount; ++v)
                 _upload[i * EarthTrees::VertexCount + v].pos = {_trees[i].x, _trees[i].y, _trees[i].z};
     EngineWgpu::AcquireProducerWindow("Earth detail trees hide");
-    wgr_mesh_update(_renderer, _coarse, WgrSlice<WgrMeshVertex>(_upload));
+    wgr_mesh_update(WGR_OWNED(_renderer), _coarse, WgrSlice<WgrMeshVertex>(_upload));
 }
 
 void EarthTreeDetail::Draw(const Vector3& camera, float time)
@@ -456,7 +508,11 @@ void EarthTreeDetail::Draw(const Vector3& camera, float time)
     EnsureMeshes();
     if (!_hasCentre || (camera - _centre).SquareSize() > Rehide * Rehide)
         Hide(camera);
-    int drawn = 0;
+    int drawn = 0, wintry = 0;
+    // EARTH-SNOW: the climate at each tree, now (read every frame: the A/B switch)
+    const bool snow = EarthClimateSnow::Enabled() && EarthStreaming::Enabled() && !EarthStreaming::MoonFrameActive();
+    const auto origin = EarthStreaming::GetLocation();
+    const float winterN = snow ? EarthClimateSnow::WinterNorth(Glob.clock.GetTimeInYear()) : 0.0f;
     for (size_t i = 0; i < _trees.size(); ++i)
     {
         if (!_hidden[i])
@@ -476,14 +532,26 @@ void EarthTreeDetail::Draw(const Vector3& camera, float time)
         const float h = t.height * (conifer ? 1.25f : 1.0f);
         const float c = std::cos(yaw) * h, sn = std::sin(yaw) * h;
         const float world[16] = {c, 0, -sn, 0, 0, h, 0, 0, sn, 0, c, 0, t.x, t.y, t.z, 1};
-        _engine.SubmitDynamicMesh(_meshes[mi], _indexCounts[mi], world, conifer ? _conifer : _broadleaf, 2, 0.5f);
+        // (snow decides tree by tree from bits the species and shape do not use: the same forest stands in summer)
+        bool winter = false;
+        if (snow)
+        {
+            const auto at = Earth::FromLocal(origin.latitude, origin.longitude, t.x, t.z);
+            const float cover = EarthClimateSnow::Cover(at.latitude, at.longitude, t.y, winterN);
+            winter = cover > 0.0f && float((s >> 48) & 0xffff) / 65535.0f < cover;
+        }
+        wintry += winter ? 1 : 0;
+        if (winter && !conifer)
+            _engine.SubmitDynamicMesh(_bare[size_t(variant) * Lods + lod], _bareCounts[size_t(variant) * Lods + lod], world, _broadleaf, 2, 0.5f);
+        else
+            _engine.SubmitDynamicMesh(_meshes[mi], _indexCounts[mi], world, conifer ? (winter ? _coniferSnow : _conifer) : _broadleaf, 2, 0.5f);
         ++drawn;
     }
     static float nextLog = 0;
     if (time >= nextLog)
     {
         nextLog = time + 5.0f;
-        LOG_INFO(Graphics, "Earth detail trees: {} of {} drawn", drawn, _trees.size());
+        LOG_INFO(Graphics, "Earth detail trees: {} of {} drawn ({} in winter)", drawn, _trees.size(), wintry);
     }
 }
 } // namespace Poseidon

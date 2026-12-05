@@ -1773,6 +1773,15 @@ void NetworkClient::ExplosionDammageEffects(EntityAI* owner, Shot* shot, Object*
         return; // send event messages only when playing
     }
 
+    // A shot that never became a network object (a script-made shell, a warhead spawned by
+    // an effect) failed the reference transfer - "Ref to nonnetwork object" - and the whole
+    // message was dropped, so other machines got no crater, sound or smoke for that blast.
+    // The receiver's Landscape::ExplosionDammageEffects is null-safe for the shot, so send
+    // none (VBS1 Remastered e367673).
+    if (shot && shot->GetNetworkId().IsNull())
+    {
+        shot = nullptr;
+    }
     ExplosionDammageEffectsMessage msg;
     msg.owner = owner;
     msg.shot = shot;
@@ -1889,6 +1898,32 @@ void NetworkClient::OnIncomingMissile(EntityAI* target, RString ammo, EntityAI* 
     msg._target = target;
     msg._ammo = ammo;
     msg._owner = owner;
+    SendMsg(&msg, NMFGuaranteed);
+}
+
+// armour: a round's verdict against armour - every machine must get it (a ricochet's flight)
+void NetworkClient::ArmorHit(Object* target, Object* shot, Object* shooter, RString ammo, int info, Vector3Par pos,
+                             Vector3Par vel, Vector3Par out, float eff, float pen)
+{
+    if (_state < NGSPlay)
+    {
+        return;
+    }
+    ArmorHitMessage msg;
+    msg._target = target;
+    // a round that never became a network object (a script-made shell) cannot be referenced: send none (the
+    // receiver plays the strike without a copy to release)
+    if (shot && shot->GetNetworkId().IsNull())
+        shot = nullptr;
+    msg._shot = shot;
+    msg._shooter = shooter;
+    msg._ammo = ammo;
+    msg._info = info;
+    msg._pos = pos;
+    msg._vel = vel;
+    msg._out = out;
+    msg._eff = eff;
+    msg._pen = pen;
     SendMsg(&msg, NMFGuaranteed);
 }
 

@@ -1,0 +1,56 @@
+{
+ "name": "p5_bild",
+ "build": "bin_33c7807",
+ "expectCommit": "33c7807",
+ "reps": 2,
+ "resolutions": [
+  "1920x1080"
+ ],
+ "scenes": [
+  {
+   "id": "eb",
+   "mission": "EveronBilder.eden",
+   "timeout": 140,
+   "shots": "33s,46s,58s,70s,82s"
+  },
+  {
+   "id": "bsb",
+   "mission": "BigShellBilder.Intro",
+   "timeout": 140,
+   "mod": "@MGS2_BigShell_Original",
+   "shots": "33s,46s,58s,70s,82s"
+  }
+ ],
+ "commonEnv": {
+  "POSEIDON_FPS_CAP": "0",
+  "POSEIDON_VSYNC": "0",
+  "WGR_FRAME_STATS": "1"
+ },
+ "arms": [
+  {
+   "id": "basis"
+  },
+  {
+   "id": "gl33",
+   "render": "gl33"
+  },
+  {
+   "id": "gras0",
+   "env": {
+    "WGR_GRASS_MID_LOD_PX": "0"
+   },
+   "scenes": [
+    "eb"
+   ]
+  },
+  {
+   "id": "gras05",
+   "env": {
+    "WGR_GRASS_MID_LOD_PX": "0.5"
+   },
+   "scenes": [
+    "eb"
+   ]
+  }
+ ]
+}

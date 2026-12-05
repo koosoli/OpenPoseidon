@@ -1,5 +1,9 @@
+#include <Poseidon/Core/RuntimeSwitch.hpp>
+#include <Poseidon/World/Entities/Weapons/A3ShotLayers.hpp>
 #include <Poseidon/World/Entities/Weapons/GrenadeFuse.hpp>
+#include <Poseidon/World/Weather/AirflowField.hpp>
 #include <Poseidon/Core/Application.hpp>
+#include <Poseidon/World/Terrain/Roads.hpp>
 #include <Poseidon/Dev/Diag/OpDiag.hpp> // DIAG-001 hooks, empty unless POSEIDON_DIAG
 #include <Poseidon/World/Simulation/CollisionQueryMath.hpp>
 #include <Poseidon/World/Physics/ProjectileImpulse.hpp>
@@ -8,6 +12,8 @@
 #include <Poseidon/World/Terrain/CraterField.hpp>
 #include <Poseidon/World/Effects/FireVolumes.hpp>
 #include <Poseidon/World/Effects/BuildingBreach.hpp>
+#include <Poseidon/World/Effects/BreakablePillar.hpp>
+#include <Poseidon/World/Effects/WindowGlass.hpp>
 #include <Poseidon/Graphics/Rendering/Effects/Smokes.hpp>
 #include <Poseidon/IO/ParamFileExt.hpp>
 #include <Poseidon/World/Weather/SnowField.hpp>
@@ -17,6 +23,7 @@
 #include <Poseidon/World/Terrain/EarthStreamingMode.hpp>
 #include <Poseidon/World/Terrain/WaterSurfaceQuery.hpp>
 #include <Poseidon/World/Terrain/WaterBodies.hpp>
+#include <Poseidon/World/Terrain/WaterZones.hpp>
 #include <stdlib.h>
 #include <algorithm>
 #include <atomic>
@@ -43,6 +50,7 @@ namespace Poseidon
 {
 using Poseidon::Foundation::MStorage;
 } // namespace Poseidon
+#include <Poseidon/World/Effects/ImpactDebris.hpp>
 #include <Poseidon/World/Scene/Scene.hpp>
 #include <Poseidon/World/World.hpp>
 #include <Poseidon/World/Entities/Vehicles/Vehicle.hpp>
@@ -62,6 +70,7 @@ using Poseidon::Foundation::MStorage;
 #include <Poseidon/Graphics/Rendering/Effects/UnderwaterBubbles.hpp>
 #include <Poseidon/World/Entities/Infantry/SwimView.hpp>
 #include <Poseidon/World/Entities/Weapons/UnderwaterBallistics.hpp>
+#include <Poseidon/World/Entities/Vehicles/Armor/VehicleArmor.hpp> // armour
 #define PROFILE_COLLISIONS 1
 
 #if PROFILE_COLLISIONS
@@ -254,6 +263,10 @@ void Landscape::CheckObjectCollision(int x, int z, CollisionBuffer& retVal, Chec
         {
             continue;
         }
+        if (obj->ScriptHidden())
+        {
+            continue; // Arma 2/3 hideObject: no collision
+        }
         if (obj->GetType() == Network && obj->GetShape()->FindGeometryLevel() < 0)
         {
             continue; // no collisions with roads
@@ -315,6 +328,10 @@ void Landscape::ObjectCollision(CollisionBuffer& retVal, Object* with, Object* i
                 if (obj == ignore)
                 {
                     continue;
+                }
+                if (obj->ScriptHidden())
+                {
+                    continue; // Arma 2/3 hideObject: no collision
                 }
                 if (obj->GetType() == Network && obj->GetShape()->FindGeometryLevel() < 0)
                 {
@@ -794,6 +811,19 @@ void Landscape::GroundCollision(GroundCollisionBuffer& retVal, Object* with, con
         {
             surfaceY = SurfaceY(pos[0], pos[2], &dX, &dZ, &texture);
         }
+        // Generated road ways (.ways sidecar): wheel/track contacts use GroundCollision, not
+        // RoadSurfaceY. Replace the terrain contact by the way surface AND its donor's roadway
+        // texture, or the vehicle keeps the grass roughness, dust and sound. No-op without ways.
+        if (hole < 0 && GRoadNet && GRoadNet->HasWays())
+        {
+            Texture* wayTexture = nullptr;
+            if (GRoadNet->WaySurface(pos[0], pos[2], 0.f, &wayTexture))
+            {
+                surfaceY = SurfaceY(pos[0], pos[2], &dX, &dZ, &texture) + RoadWaySurfaceOffset;
+                texture = wayTexture;
+                bump = 0.f; // no grassy height noise on a paved road
+            }
+        }
         float underLevel = surfaceY + above - pos[1];
         // WRL-003 / WRL-006b — the local water surface is the containing BODY's mean level when
         // the point lies inside a registered lake or river, and the global sea otherwise. This is
@@ -801,14 +831,14 @@ void Landscape::GroundCollision(GroundCollisionBuffer& retVal, Object* with, con
         // through exactly the force/torque model the sea does, with the body's own wave scale
         // (a lake has ripples, not swell) and its own `underFlat` datum -- never the sea's.
         // With no bodies registered (every stock world) this is a single empty-vector check.
-        float localSeaLevel = _seaLevelWave;
-        float localWaveScale = 1.0f;
-        if (const WaterBody* body = GetWaterBodies().Find(pos[0], pos[2]))
-        {
-            // The body carries no tide: its level already is the mean surface.
-            localSeaLevel = body->SurfaceLevelAt(pos[0], pos[2]);
-            localWaveScale = body->waveScale;
-        }
+        // WASSER-ZONEN (MrDudeX, 2026-12-02): a point inside a sealed dry zone (a dock below the
+        // waterline) has the zone's water level instead -- LocalWaterAt asks with the point's
+        // height, so a hull under the zone's box is still in the sea. Without a zone at the point
+        // it returns exactly the body's level and wave scale, else the sea's (the old lookup).
+        // (The body carries no tide: its level already is the mean surface.)
+        const LocalWater localWater = LocalWaterAt(pos[0], pos[1], pos[2], _seaLevelWave);
+        const float localSeaLevel = localWater.level;
+        const float localWaveScale = localWater.waveScale;
         // Sinkhole W1 (Malprave terrainHole3b): down in a terrain hole there is no sea contact either -- the floor
         // is the hole's, not the terrain's, and a cellar below sea level is not flooded. (Flooded caves come with W4:
         // a water body registered over a hole is the place to revisit this.)
@@ -907,6 +937,116 @@ void Landscape::GroundCollision(GroundCollisionBuffer& retVal, Object* with, con
         info.type = GroundSolid;
     }
     int nLands = retVal.Size();
+    // one roadway object: its contact with each of our points
+    auto touchRoadway = [&](Object* obj)
+    {
+        LODShape* objShape = obj->GetShape();
+        if (!objShape)
+        {
+            return;
+        }
+        int roadwayLevel = objShape->FindRoadwayLevel();
+        if (obj == with || obj->ScriptHidden()) // (hideObject: nothing to stand on)
+        {
+            return;
+        }
+
+        float oRad = obj->GetRadius();
+        if (obj->Position().Distance2Inline(wPos) > Square(oRad + wRad))
+        {
+            return;
+        }
+
+        obj->Animate(roadwayLevel);
+        objShape->RoadwayLevel()->RecalculateNormalsAsNeeded();
+
+        Matrix4Val fromWithToObj = obj->GetInvTransform() * withTrans;
+
+        for (int j = 0; j < withShape->NPos(); j++)
+        {
+            Vector3Val wPos = withShape->Pos(j);
+            // check against topplane equation
+            // if( wTopPlane.Distance(wPos)<0 ) continue; // no colision is possible
+            Point3 pos(VFastTransform, fromWithToObj, wPos - Vector3(0, above, 0));
+            float dX, dZ; // plane differential in obj model space
+            Texture* texture = nullptr;
+            float underLevel = UnderRoadSurface(obj, pos, bumpy, &dX, &dZ, &texture);
+            if (underLevel <= -1.5f)
+            {
+                continue;
+            }
+            if (!soldier && underLevel < -0.15)
+            {
+                continue;
+            }
+            UndergroundInfo info;
+            info.texture = texture;
+            info.obj = obj;
+            info.under = underLevel;
+            info.underFlat = info.under;
+            info.pos = obj->PositionModelToWorld(pos);
+            info.dX = dX;
+            info.dZ = dZ;
+
+            info.vertex = j;
+            info.level = level;
+            info.type = GroundSolid;
+            // prefer road to deal with landscape bumps
+            float preferRoad = bumpy * 0.5;
+            bool noAdd = false;
+            for (int p = 0; p < nLands; p++)
+            {
+                UndergroundInfo& pInfo = retVal[p];
+                if (pInfo.vertex != j)
+                {
+                    continue;
+                }
+                // A vessel's deck (the roadway of something that moves: a boat) is dry: its hull keeps the
+                // sea off it. A wave crest standing higher than the deck at this point read as deeper
+                // "ground" and threw the deck's contact away, and the man on it dropped half a metre
+                // through it (2026-10-19, Tidewater's boat in a swell).
+                if (pInfo.type == GroundWater && !obj->Static())
+                {
+                    retVal.Delete(p);
+                    nLands--;
+                    break;
+                }
+                // prefer road: delete land info already present if road is higher
+                if (pInfo.under <= underLevel + preferRoad)
+                {
+                    retVal.Delete(p);
+                    nLands--;
+                }
+                else
+                {
+                    noAdd = true;
+                }
+                break;
+            }
+            for (int p = nLands; p < retVal.Size(); p++)
+            {
+                UndergroundInfo& pInfo = retVal[p];
+                if (pInfo.vertex != j)
+                {
+                    continue;
+                }
+                if (pInfo.under <= underLevel)
+                {
+                    retVal.Delete(p);
+                }
+                else
+                {
+                    noAdd = true;
+                }
+                break;
+            }
+            if (!noAdd)
+            {
+                retVal.Add(info);
+            }
+        }
+        obj->Deanimate(roadwayLevel);
+    };
     for (z = zMin; z <= zMax; z++)
     {
         for (x = xMin; x <= xMax; x++)
@@ -921,115 +1061,16 @@ void Landscape::GroundCollision(GroundCollisionBuffer& retVal, Object* with, con
             int n = fullList->GetRoadwayObjectCount();
             for (int i = 0; i < n; i++)
             {
-                Object* obj = fullList->GetRoadwayObject(i);
-                LODShape* objShape = obj->GetShape();
-                if (!objShape)
-                {
-                    continue;
-                }
-                int roadwayLevel = objShape->FindRoadwayLevel();
-                if (obj == with)
-                {
-                    continue;
-                }
-
-                float oRad = obj->GetRadius();
-                if (obj->Position().Distance2Inline(wPos) > Square(oRad + wRad))
-                {
-                    continue;
-                }
-
-                obj->Animate(roadwayLevel);
-                objShape->RoadwayLevel()->RecalculateNormalsAsNeeded();
-
-                Matrix4Val fromWithToObj = obj->GetInvTransform() * withTrans;
-
-                for (int j = 0; j < withShape->NPos(); j++)
-                {
-                    Vector3Val wPos = withShape->Pos(j);
-                    // check against topplane equation
-                    // if( wTopPlane.Distance(wPos)<0 ) continue; // no colision is possible
-                    Point3 pos(VFastTransform, fromWithToObj, wPos - Vector3(0, above, 0));
-                    float dX, dZ; // plane differential in obj model space
-                    Texture* texture = nullptr;
-                    float underLevel = UnderRoadSurface(obj, pos, bumpy, &dX, &dZ, &texture);
-                    if (underLevel <= -1.5f)
-                    {
-                        continue;
-                    }
-                    if (!soldier && underLevel < -0.15)
-                    {
-                        continue;
-                    }
-                    UndergroundInfo info;
-                    info.texture = texture;
-                    info.obj = obj;
-                    info.under = underLevel;
-                    info.underFlat = info.under;
-                    info.pos = obj->PositionModelToWorld(pos);
-                    info.dX = dX;
-                    info.dZ = dZ;
-
-                    info.vertex = j;
-                    info.level = level;
-                    info.type = GroundSolid;
-                    // prefer road to deal with landscape bumps
-                    float preferRoad = bumpy * 0.5;
-                    bool noAdd = false;
-                    for (int p = 0; p < nLands; p++)
-                    {
-                        UndergroundInfo& pInfo = retVal[p];
-                        if (pInfo.vertex != j)
-                        {
-                            continue;
-                        }
-                        // A vessel's deck (the roadway of something that moves: a boat) is dry: its hull keeps the
-                        // sea off it. A wave crest standing higher than the deck at this point read as deeper
-                        // "ground" and threw the deck's contact away, and the man on it dropped half a metre
-                        // through it (2026-10-19, Tidewater's boat in a swell).
-                        if (pInfo.type == GroundWater && !obj->Static())
-                        {
-                            retVal.Delete(p);
-                            nLands--;
-                            break;
-                        }
-                        // prefer road: delete land info already present if road is higher
-                        if (pInfo.under <= underLevel + preferRoad)
-                        {
-                            retVal.Delete(p);
-                            nLands--;
-                        }
-                        else
-                        {
-                            noAdd = true;
-                        }
-                        break;
-                    }
-                    for (int p = nLands; p < retVal.Size(); p++)
-                    {
-                        UndergroundInfo& pInfo = retVal[p];
-                        if (pInfo.vertex != j)
-                        {
-                            continue;
-                        }
-                        if (pInfo.under <= underLevel)
-                        {
-                            retVal.Delete(p);
-                        }
-                        else
-                        {
-                            noAdd = true;
-                        }
-                        break;
-                    }
-                    if (!noAdd)
-                    {
-                        retVal.Add(info);
-                    }
-                }
-                obj->Deanimate(roadwayLevel);
+                touchRoadway(fullList->GetRoadwayObject(i));
             }
         }
+    }
+    // (OP) and the long ones, wherever they stand (Landscape::AddWideRoadway): a man on the New Jersey's foredeck
+    // fell through her
+    for (int i = 0; i < _wideRoadways.Size(); i++)
+    {
+        if (Object* longOne = _wideRoadways[i].GetLink())
+            touchRoadway(longOne); // (again if the cells above held it: the highest contact wins either way)
     }
     with->Deanimate(level);
 
@@ -1226,9 +1267,17 @@ void GroundBurstEffects(Vector3Par ground, float height, const AmmoType& type)
     const float k = std::sqrt(coupling);
     // the earth's colour: loam, linear albedo; the solver's density scale in w
     // (owner, 2026-10-18: no sprite smoke -- the volumetric one, and much more of it)
-    static const float soil[4] = {0.085f, 0.060f, 0.040f, 1.6f};
+    // SMOKE-LESS: thinner by the blast-smoke share, and it hangs for less long
+    const float less = BlastSmokeAmount();
+    // (the cloud stood near black against a sunlit scene: dry earth and dust, not wet loam, below a share of 1)
+    // (r32, WGR_FIRE=0 against it: the hand grenade's black cloud IS this thrown earth -- loam at an
+    // albedo of 0.14 under its own shadow. Dry dust in sunlight, as in the references, is 0.4-0.5.)
+    const bool dry = less < 0.99f;
+    const float soil[4] = {dry ? 0.44f : 0.085f, dry ? 0.38f : 0.060f, dry ? 0.30f : 0.040f,
+                           1.6f * less * (dry ? 0.6f : 1.0f)};
     if (FireVolumesEnabled())
-        SpawnFireVolume(ground, (0.5f + 2.7f * s) * k, 1.0f, 1.0f + 2.5f * s, FireKindDirt, soil); // shell: 3.2 m, 3.5 s
+        SpawnFireVolume(ground, (0.5f + 2.7f * s) * k, 1.0f, (1.0f + 2.5f * s) * (0.5f + 0.5f * less), FireKindDirt,
+                        soil); // shell: 3.2 m, 3.5 s at a share of 1
 
     const Camera* camera = GScene ? GScene->GetCamera() : nullptr;
     if (!camera || camera->Position().Distance2(ground) > Square(700.0f))
@@ -1273,8 +1322,17 @@ void GroundBurstEffects(Vector3Par ground, float height, const AmmoType& type)
         DropBurstParticle(puff, 2.5f + 2.0f * Rand01(), ground + Vector3(0, 0.3f, 0), vel, 3.0f, 0.002f,
                           {size, size, size}, {c, c, c, Color(c.R(), c.G(), c.B(), 0.0f)});
     }
-    // hot fragments: high explosive only (a big indirect-hit range), bright, fast, short-lived
-    if (type.indirectHitRange >= 2.0f)
+    // hot fragments: high explosive only (a big indirect-hit range), bright, fast, short-lived.
+    // SPARK-STREAK (2026-11-21): with the debris renderer on, its streaks are the blast's sparks
+    // (ExplosionDammageEffects); these 0.14 m sprites read as coarse blobs beside them. Streaks are
+    // MrDudeX's spark look (WGR_SPARK_VIS / WGR_DUDEX_VFX, debris/mod.rs spark_vis): off, the sprites stay.
+    static const bool sparkStreaks = []
+    {
+        const char* v = std::getenv("WGR_SPARK_VIS");
+        if (!v || !*v) v = std::getenv("WGR_DUDEX_VFX");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    if (type.indirectHitRange >= 2.0f && !(sparkStreaks && ImpactDebris::Enabled()))
     {
         const int sparks = std::clamp(int((20 + 25 * s) * k), 8, 70);
         for (int i = 0; i < sparks; ++i)
@@ -1312,7 +1370,79 @@ void Landscape::ExplosionDammageEffects(EntityAI* owner, Shot* shot, Object* dir
                      shot ? shot->Position().Y() : 0.0f, shot ? shot->Position().Z() : 0.0f,
                      shot ? shot->Speed().X() : 0.0f, shot ? shot->Speed().Y() : 0.0f, shot ? shot->Speed().Z() : 0.0f,
                      dir.X(), dir.Y(), dir.Z());
-        BuildingBreach::Breach(directHit, pos, dir, type->indirectHit, type->indirectHitRange);
+        bool refused = false;
+        BuildingBreach::Breach(directHit, pos, dir, type->indirectHit, type->indirectHitRange, 0.0f, &refused);
+        // BREAK-MAT-1: a wall whose material does not open (steel, armour, sandbags, earth) still shows the blast:
+        // a scorch mark, sparks, dust
+        if (refused && directHit->Static())
+            BuildingBreach::BlastImpact(directHit, pos, dir, type->indirectHit, type->indirectHitRange, nullptr);
+    }
+    // IMPACT-001: a grenade or a 20-40 mm HE round too small to breach still spalls the wall it hits
+    else if (directHit && type->explosive && type->indirectHit > 0.0f && directHit->Static())
+    {
+        BuildingBreach::BlastImpact(directHit, pos, dir, type->indirectHit, type->indirectHitRange, nullptr);
+    }
+
+    // BLAST-SPARKS (MrDudeX, 2026-11-16: "es kommen keine Funken bei einem LAW-Einschlag in Gebaeude oder
+    // Objekte. Auch Handgranaten erzeugen keine Funken"): every explosion throws a rain of hot fragments,
+    // as the references do -- on the ground, on a wall, on the pillar. The ground burst's own sparks
+    // were 0.14 m sprites for half a second and only for a large range; these are the debris
+    // renderer's streaks, half of them out along the surface, the rest back up the line of flight.
+    if (type->explosive && type->indirectHit > 0.0f && ImpactDebris::Enabled())
+    {
+        const float strength = std::clamp(std::cbrt(type->indirectHit / 20.0f), 0.8f, 3.0f);
+        float distance = 50.0f;
+        if (GScene && GScene->GetCamera()) distance = GScene->GetCamera()->Position().Distance(pos);
+        const float detail = ImpactDebris::DistanceDetail(distance);
+        if (detail > 0.0f)
+        {
+            ImpactDebris::Burst b;
+            b.pos = pos;
+            Vector3 back = -dir;
+            if (!directHit || back.SquareSize() < 1e-4f) back = Vector3(0, 1, 0);
+            back.Normalize();
+            b.normal = (back + Vector3(0, 0.6f, 0)).Normalized();
+            b.dir = dir;
+            // (r36: at 30-50 m/s a hand grenade's sparks had left the picture 0.2 s on)
+            // (owner, 2026-11-16: a hand grenade still shows few sparks -- its own dust swallows them:
+            // a small charge throws more of them, and fast enough to leave its cloud)
+            // (2026-11-20: part of MrDudeX's spark look, off until the owner accepts it --
+            // WGR_SPARK_VIS=1 or WGR_DUDEX_VFX=1, as in the renderer's debris/mod.rs spark_vis)
+            static const bool sparkVis = []
+            {
+                const char* v = std::getenv("WGR_SPARK_VIS");
+                if (!v || !*v) v = std::getenv("WGR_DUDEX_VFX");
+                return v && *v && std::strcmp(v, "0") != 0;
+            }();
+            // SPARK-P1 (MrDudeX 2026-11-23, VFX audit: a LAW throws ~450, the audit says 300-600) is part
+            // of the same look: with it on, (150 + 130 s)(1 + 0.5 small); off, the 70 + 90 s of before
+            const float small = sparkVis ? 1.0f - std::clamp((strength - 1.0f) / 0.6f, 0.0f, 1.0f) : 0.0f;
+            b.pieces = sparkVis ? (150.0f + 130.0f * strength) * (1.0f + 0.5f * small) * detail
+                                : (70.0f + 90.0f * strength) * detail;
+            b.speed = 8.0f + 6.0f * strength + 5.0f * small;
+            b.spread = 1.0f;
+            b.color[0] = 1.0f; b.color[1] = 0.62f; b.color[2] = 0.25f;
+            b.maxPiece = 0.012f;
+            b.elongation = 4.0f;
+            b.flatness = 1.0f;
+            b.sparks = 1.0f;
+            b.restitution = 0.45f;
+            b.jitter = 0.05f;
+            b.lifeScale = 1.6f;
+            b.dust = 0.0f;
+            b.detail = detail;
+            ImpactDebris::Report(b);
+        }
+    }
+
+    // FRACTURE-002: and an explosion at or beside a breakable pillar throws its blocks out
+    if (type->explosive && type->indirectHit > 0.0f && BreakablePillar::Any()) BreakablePillar::Blast(pos, type->indirectHit, type->indirectHitRange, directHit);
+
+    // BLAST-AIR: the blast wave pushes the air, and with it every other fire's flames and smoke
+    // (every client runs this, so every client's smoke moves alike).
+    if (type->explosive && type->indirectHit > 0 && type->indirectHitRange > 0)
+    {
+        GAirflow.AddBlast(pos, type->indirectHit, type->indirectHitRange);
     }
 
     // RFG-158: native Enfusion window panes inside the blast break (every client runs this).
@@ -1325,6 +1455,13 @@ void Landscape::ExplosionDammageEffects(EntityAI* owner, Shot* shot, Object* dir
             return v > 0.0f ? v : 1.5f;
         }();
         BreakNativeGlassInRadius(pos, std::min(type->indirectHitRange * blastScale, 30.0f), type);
+    }
+
+    // WGR_WINDOW_GLASS: and the OFP buildings' panes, out to twice the lethal range -- glass goes
+    // well beyond the blast that hurts people (every client runs this).
+    if (type->explosive && type->indirectHit > 0 && type->indirectHitRange > 0 && WindowGlass::Enabled())
+    {
+        WindowGlass::BreakInRadius(pos, std::min(type->indirectHitRange * 2.0f, 25.0f), type);
     }
 
     // TW-WATER W8a: an explosion on open water tells the water renderers so, with the ammo's blast
@@ -1426,6 +1563,10 @@ void Landscape::ExplosionDammageEffects(EntityAI* owner, Shot* shot, Object* dir
             }
         }
     }
+    // Arma 3 rounds name more surfaces (A3ShotLayers.hpp): stone and gravel underfoot sound hard,
+    // a tree sounds like wood
+    if (const RandomSound* a3 = A3HitSoundsFor(*type, directHit, pos))
+        hitSounds = a3;
     const SoundPars& pars = hitSounds->SelectSound(GRandGen.RandomValue());
     if (pars.name.GetLength() > 0)
     {
@@ -1435,6 +1576,8 @@ void Landscape::ExplosionDammageEffects(EntityAI* owner, Shot* shot, Object* dir
             GSoundScene->SimulateSpeedOfSound(sound);
             GSoundScene->AddSound(sound);
         }
+        if (A3SoundLog())
+            LOG_INFO(Audio, "A3HIT {} {} vol={:.4f}", (const char*)type->GetName(), (const char*)pars.name, pars.vol);
     }
 
     // small/big explosion
@@ -1535,7 +1678,13 @@ void Landscape::ExplosionDammageEffects(EntityAI* owner, Shot* shot, Object* dir
                          pos.X(), pos.Z(), shape.radius, shape.depth, shape.lip, type->indirectHit,
                          type->indirectHitRange, y, GCraters().Craters(), GCraters().Chunks());
         }
-        if (y < maxY && !underWater && !dug)
+        // REF-SWEEP-20261203 (idea: VBS1 Remastered 2.3.9 craterfix, GPLv3): a direct hit on a vehicle, house or
+        // rock digs no hole and throws no clods; a light scorch only within 0.3 m of the ground. Before, any
+        // big burst under 2 x indirectHitRange over the ground left the full crater decal and clods (5 m up
+        // for an RPG). POSEIDON_CRATERFIX=0 restores.
+        static const RuntimeFlag craterFix("POSEIDON_CRATERFIX", true);
+        const bool scorchOnly = directHit && craterFix.On();
+        if (y < maxY && !underWater && !dug && (!scorchOnly || y < 0.3f))
         {
             // place explosion crater on the ground
             float hit = floatMax(type->indirectHit * type->indirectHitRange, 5);
@@ -1547,6 +1696,8 @@ void Landscape::ExplosionDammageEffects(EntityAI* owner, Shot* shot, Object* dir
                 saturateMin(landAlpha, 2);
                 // use smoke simulation for drawing
                 float scale = landAlpha * (GRandGen.RandomValue() * 0.3 + 0.8);
+                if (scorchOnly)
+                    scale *= 0.4f; // a light scorch
                 float alpha = 0.5 * landAlpha * (GRandGen.RandomValue() * 0.3 + 0.7);
                 float azimut = GRandGen.RandomValue() * H_PI * 2;
                 Matrix4 transform(MIdentity);
@@ -1651,7 +1802,8 @@ void Landscape::ExplosionDammage(EntityAI* owner, Shot* shot, Object* directHit,
             Vector3 force = shot->Speed() * (shot->GetMass() * impulseKinScale);
             if (type->explosive)
             {
-                force += relPos.Normalized() * (hitVal * factor * -impulseExplScale);
+                force += relPos.Normalized() * (hitVal * factor * -impulseExplScale) *
+                         VehicleArmor::BlastImpulseFactor(veh); // armour: a burst on a tank does not shove and roll it
             }
             Vector3 torque=forcePos.CrossProduct(force);
             if (!type->explosive && dyn_cast<ShotBullet>(shot) && dyn_cast<Man>(veh))
@@ -1713,7 +1865,9 @@ void Landscape::ExplosionDammage(EntityAI* owner, Shot* shot, Object* directHit,
                     continue;
                 }
                 float unshielded = 1;
-                if (obj != directHit)
+                // FOREST-DESTRUCT: a forest block's trees stand all over it; its centre says nothing about
+                // what shields them (ForestPlain::DoDammage weighs every trunk by its own distance)
+                if (obj != directHit && !obj->TakesPartDamage())
                 {
                     float objectSize = obj->VisibleSizeRequired() * 0.8;
                     unshielded = Visible(pos, obj->Position(), objectSize, directHit, obj, ObjIntersectIFire);
@@ -1771,7 +1925,8 @@ void Landscape::ExplosionDammage(EntityAI* owner, Shot* shot, Object* directHit,
                     float minRelDist = Square(type->indirectHitRange);
                     float hitFactor = relDist > minRelDist ? minRelDist / relDist : 1;
                     float hitVal = unshieldedHit * hitFactor;
-                    Vector3 force = relPos.Normalized() * (hitVal * factor * -impulseExplScale);
+                    Vector3 force = relPos.Normalized() * (hitVal * factor * -impulseExplScale) *
+                                    VehicleArmor::BlastImpulseFactor(veh); // armour
                     veh->AddImpulseNetAware(force, forcePos.CrossProduct(force));
                 }
             }
@@ -1955,9 +2110,9 @@ void Landscape::PredictCollision(VehicleCollisionBuffer& ret, const Vehicle* veh
             for (int i = 0; i < list->GetTypeVehicleCount(); i++)
             {
                 const Object* obj = list->GetTypeVehicle(i);
-                if (obj->Position().Distance2Inline(vehPos) > maxDist2)
+                if (obj->ScriptHidden() || obj->Position().Distance2Inline(vehPos) > maxDist2)
                 {
-                    continue;
+                    continue; // (a hidden vehicle is nothing to steer round)
                 }
                 const EntityAI* ai = dyn_cast<const EntityAI>(obj);
                 if (!ai)
@@ -2076,6 +2231,10 @@ bool Landscape::CheckVisibility(int x, int z, VisCheckContext& context, ObjInter
         {
             continue;
         }
+        if (obstacle->ScriptHidden())
+        {
+            continue; // Arma 2/3 hideObject: blocks no view
+        }
         if (obstacle->GetType() == TypeTempVehicle)
         {
             continue;
@@ -2168,7 +2327,13 @@ bool Landscape::CheckVisibility(int x, int z, VisCheckContext& context, ObjInter
                     {
                         distanceThrough += result[i].dirOut.Size();
                     }
-                    if (distanceThrough > 0 && obstacleAlpha > 0)
+                    // (OP) Measurement switch OP_A2_VIEWDENSITY=file: also a shape whose colour alpha is 0
+                    // but which carries a view density of its own (Arma 2 ODOL; see ShapeAdapter.cpp).
+                    static const bool a2FileDensity = [] {
+                        const char* v = std::getenv("OP_A2_VIEWDENSITY");
+                        return v && std::strcmp(v, "file") == 0;
+                    }();
+                    if (distanceThrough > 0 && (obstacleAlpha > 0 || (a2FileDensity && obstacle->ViewDensity() < 0)))
                     {
                         float viewDensity = obstacle->ViewDensity();
                         float vtLog = viewDensity * distanceThrough;
@@ -2559,7 +2724,7 @@ void Landscape::IsInside(StaticArrayAuto<OLink<Object>>& objects, Object* ignore
             for (int i = 0; i < n; i++)
             {
                 Object* obj = list[i];
-                if (obj == ignore)
+                if (obj == ignore || obj->ScriptHidden())
                 {
                     continue;
                 }

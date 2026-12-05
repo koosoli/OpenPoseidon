@@ -1,4 +1,5 @@
 #include <Poseidon/Core/TaskPool.hpp>
+#include <Poseidon/Foundation/Threads/ThreadRole.hpp> // thread-role checks (VBS1R c600e3d)
 #include <Poseidon/Foundation/Platform/FpEnvironment.hpp>
 #include <Poseidon/Foundation/Threads/ThreadAffinity.hpp>
 
@@ -6,8 +7,13 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
+#include <cstdlib>
+#include <numeric>
+#include <random>
 #include <stddef.h>
 #include <string>
+#include <thread>
 #include <utility>
 
 // enki's WaitforTask synchronises workers and the waiter through its own atomics/semaphores, which
@@ -44,7 +50,8 @@ namespace
 class RangeTask : public enki::ITaskSet
 {
   public:
-    RangeTask(uint32_t count, const std::function<void(uint32_t, uint32_t)>& work) : enki::ITaskSet(count), _work(work)
+    RangeTask(uint32_t count, const std::function<void(uint32_t, uint32_t)>& work, uint32_t minRange = 1)
+        : enki::ITaskSet(count, minRange), _work(work)
     {
     }
 
@@ -60,15 +67,20 @@ class RangeTask : public enki::ITaskSet
     const std::function<void(uint32_t, uint32_t)>& _work;
 };
 
-// Adapter for fire-and-forget Submit.  Owns the callable by value so
-// the task survives across the (asynchronous) Submit-to-Execute gap.
-// `TaskPool::_pending` owns one of these per in-flight submission and
-// reaps via `GetIsComplete()` on the next Submit (and at shutdown).
-struct FireAndForgetTask : public enki::ITaskSet
+} // namespace
+
+// Adapter for Submit.  Owns the callable by value so the task survives
+// across the (asynchronous) Submit-to-Execute gap.  Shared between
+// `TaskPool::_pending` (reaped via `GetIsComplete()` on the next Submit
+// and at shutdown) and any TaskHandle the caller kept.
+namespace Detail
+{
+struct SubmittedTask : public enki::ITaskSet
 {
     std::function<void()> work;
+    TaskPool*             pool;
 
-    explicit FireAndForgetTask(std::function<void()> w) : enki::ITaskSet(1), work(std::move(w)) {}
+    SubmittedTask(std::function<void()> w, TaskPool* p) : enki::ITaskSet(1), work(std::move(w)), pool(p) {}
 
     void ExecuteRange(enki::TaskSetPartition /*range*/, uint32_t /*threadnum*/) override
     {
@@ -76,6 +88,10 @@ struct FireAndForgetTask : public enki::ITaskSet
         work();
     }
 };
+} // namespace Detail
+
+namespace
+{
 
 // Lifetime-of-process slot for the optional global pool.  Tests
 // construct their own `TaskPool` directly and bypass this entirely.
@@ -88,7 +104,7 @@ std::unique_ptr<TaskPool> g_globalPool;
 // exposes a per-thread start hook (`profilerCallbacks.threadStart`), so use it.
 static void TaskPoolWorkerThreadStart(uint32_t threadnum)
 {
-    Foundation::SetCurrentThreadName(("task-pool-" + std::to_string(threadnum)).c_str());
+    Threads::SetThreadRole(Threads::ThreadRole::Worker, ("task-pool-" + std::to_string(threadnum)).c_str());
     Foundation::ApplyMainFpEnvironment();
 }
 
@@ -120,11 +136,7 @@ TaskPool::~TaskPool()
         _scheduler->WaitforAllAndShutdown();
     }
     // After WaitforAllAndShutdown every pending task has finished —
-    // safe to delete them all unconditionally.
-    for (void* p : _pending)
-    {
-        delete static_cast<FireAndForgetTask*>(p);
-    }
+    // safe to release them all (a TaskHandle may still hold one; it reports done).
     _pending.clear();
 }
 
@@ -134,11 +146,17 @@ void TaskPool::ParallelFor(uint32_t count, const std::function<void(uint32_t, ui
     {
         return;
     }
-    if (count == 1)
+    if (count == 1 || _modes.serial)
     {
         // Single-item shortcut: avoids scheduling overhead for the
         // degenerate case landscape's nMiss==1 path already hand-coded.
-        work(0, 1);
+        // Serial mode (POSEIDON_JOBS=0): the whole range on the caller.
+        work(0, count);
+        return;
+    }
+    if (_modes.stress)
+    {
+        StressParallelFor(count, work);
         return;
     }
 
@@ -150,13 +168,110 @@ void TaskPool::ParallelFor(uint32_t count, const std::function<void(uint32_t, ui
     POSEIDON_TSAN_ACQUIRE(&task); // acquire every partition's writes before returning to the caller
 }
 
-void TaskPool::Submit(std::function<void()> work)
+// Stress mode: up to 64 chunks, a shuffled order, a random yield or short sleep before each.
+// The union of the chunks is still exactly [0, count), so a correct caller sees the same result.
+void TaskPool::StressParallelFor(uint32_t count, const std::function<void(uint32_t, uint32_t)>& work)
 {
+    static std::atomic<uint32_t> s_call{0};
+    const uint32_t chunks = std::min<uint32_t>(count, 64);
+    std::vector<uint32_t> order(chunks);
+    std::iota(order.begin(), order.end(), 0u);
+    std::minstd_rand rng(0x9E3779B9u ^ s_call.fetch_add(1, std::memory_order_relaxed));
+    std::shuffle(order.begin(), order.end(), rng);
+    const std::function<void(uint32_t, uint32_t)> run = [&](uint32_t s, uint32_t e)
+    {
+        for (uint32_t k = s; k < e; ++k)
+        {
+            const uint32_t c = order[k];
+            const uint32_t h = (c * 2654435761u) ^ (k * 40503u);
+            if ((h & 3u) == 0)
+                std::this_thread::sleep_for(std::chrono::microseconds(h % 200u));
+            else
+                std::this_thread::yield();
+            const uint32_t begin = static_cast<uint32_t>(uint64_t(count) * c / chunks);
+            const uint32_t end = static_cast<uint32_t>(uint64_t(count) * (c + 1) / chunks);
+            if (begin < end)
+                work(begin, end);
+        }
+    };
+    std::lock_guard<std::mutex> lock(_submitMutex);
+    RangeTask task(chunks, run, 1);
+    POSEIDON_TSAN_RELEASE(&task);
+    _scheduler->AddTaskSetToPipe(&task);
+    _scheduler->WaitforTask(&task);
+    POSEIDON_TSAN_ACQUIRE(&task);
+}
+
+TaskHandle TaskPool::Submit(std::function<void()> work)
+{
+    if (_modes.serial)
+    {
+        // Serial mode: run it now, on the caller. The handle is empty, i.e. done.
+        Foundation::EnsureFpEnvironmentMatchesMain();
+        work();
+        return {};
+    }
+    if (_modes.stress)
+    {
+        static std::atomic<uint32_t> s_job{0};
+        const uint32_t delayUs = (s_job.fetch_add(1, std::memory_order_relaxed) * 2654435761u) % 300u;
+        work = [w = std::move(work), delayUs]()
+        {
+            std::this_thread::sleep_for(std::chrono::microseconds(delayUs));
+            w();
+        };
+    }
     std::lock_guard<std::mutex> lock(_submitMutex);
     GcCompletedPending();
-    auto* task = new FireAndForgetTask(std::move(work));
+    auto task = std::make_shared<Detail::SubmittedTask>(std::move(work), this);
     _pending.push_back(task);
-    _scheduler->AddTaskSetToPipe(task);
+    _scheduler->AddTaskSetToPipe(task.get());
+    TaskHandle handle;
+    handle._task = std::move(task);
+    return handle;
+}
+
+bool TaskPool::CallerIsPoolThread() const
+{
+    return _scheduler && _scheduler->GetThreadNum() != enki::NO_THREAD_NUM;
+}
+
+bool TaskHandle::IsDone() const
+{
+    return !_task || _task->GetIsComplete();
+}
+
+void TaskHandle::Wait() const
+{
+    if (IsDone())
+        return;
+    TaskPool* pool = _task->pool;
+    if (pool && pool->CallerIsPoolThread())
+    {
+        // Runs other queued jobs while it waits (enkiTS WaitforTask).
+        pool->_scheduler->WaitforTask(_task.get());
+        return;
+    }
+    while (!_task->GetIsComplete())
+        std::this_thread::yield();
+}
+
+TaskPoolModes ParseTaskPoolModes(const char* jobs, const char* stress)
+{
+    TaskPoolModes m;
+    m.serial = jobs && jobs[0] == '0' && jobs[1] == 0;
+    m.stress = stress && *stress && std::atoi(stress) != 0;
+    return m;
+}
+
+void TaskPool::WaitIdle()
+{
+    // No _submitMutex: Submit is main-thread only, and a task waiting on the
+    // mutex would deadlock against us.
+    if (_scheduler)
+    {
+        _scheduler->WaitforAll();
+    }
 }
 
 void TaskPool::GcCompletedPending()
@@ -164,20 +279,7 @@ void TaskPool::GcCompletedPending()
     // Caller holds _submitMutex.  enki::ICompletable::GetIsComplete()
     // is safe to query from any thread that submitted (and is the
     // standard way to poll fire-and-forget tasks).
-    size_t writeIdx = 0;
-    for (size_t i = 0; i < _pending.size(); ++i)
-    {
-        auto* task = static_cast<FireAndForgetTask*>(_pending[i]);
-        if (task->GetIsComplete())
-        {
-            delete task;
-        }
-        else
-        {
-            _pending[writeIdx++] = _pending[i];
-        }
-    }
-    _pending.resize(writeIdx);
+    std::erase_if(_pending, [](const std::shared_ptr<Detail::SubmittedTask>& task) { return task->GetIsComplete(); });
 }
 
 uint32_t TaskPool::ThreadCount() const
@@ -215,6 +317,7 @@ void InitGlobalTaskPool(uint32_t threadCount)
     if (!g_globalPool)
     {
         g_globalPool = std::make_unique<TaskPool>(threadCount);
+        g_globalPool->SetModes(ParseTaskPoolModes(std::getenv("POSEIDON_JOBS"), std::getenv("POSEIDON_JOBS_STRESS")));
     }
 }
 

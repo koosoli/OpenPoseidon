@@ -5,7 +5,9 @@
 
 #include <Poseidon/Core/Global.hpp>
 #include <Poseidon/Graphics/Core/Engine.hpp> // pulls Engine + extern GEngine
+#include <Poseidon/Graphics/GraphicsEngineFactory.hpp>
 #include <Poseidon/World/Scene/Scene.hpp>
+#include <Poseidon/World/Scene/Camera/GameplayDof.hpp>
 
 namespace Poseidon
 {
@@ -14,6 +16,7 @@ namespace Poseidon
 #include <Poseidon/Core/Game/GameLoop.hpp>
 #include <Poseidon/Foundation/Framework/Log.hpp>
 #include <cstdlib>
+#include <cstring>
 namespace Poseidon
 {
 using Poseidon::gUserFpsCap;
@@ -126,6 +129,81 @@ void ApplyGrassTier(GraphicsConfig::Tier tier, Engine::GrassSettings& g)
 }
 } // namespace
 
+// PERF-EFFECTS (2026-11-07): Low turns off screen-space AO (the screen-space GI reads the AO
+// pass, so it goes with it) and the god rays; High leaves them as the renderer and the Sky tab
+// have them. Written only when the tier CHANGES (or is Low on the first apply), so a later edit
+// in the dev panel, or an Enfusion world's own AO choice, is not undone by touching an unrelated
+// row. WGR_GTAO / WGR_GODRAYS keep the last word for captures.
+static void ApplyEffectsTier(GraphicsConfig::Tier tier)
+{
+    static int s_applied = -1;
+    if (!GEngine || s_applied == static_cast<int>(tier))
+        return;
+    const bool first = s_applied < 0;
+    s_applied = static_cast<int>(tier);
+    const bool on = tier != GraphicsConfig::TierLow;
+    if (first && on)
+        return; // the renderer starts with the High look
+    if (std::getenv("WGR_GTAO") == nullptr)
+    {
+        Engine::AoSettings ao = GEngine->GetAoSettings();
+        if (ao.enabled != on)
+        {
+            ao.enabled = on;
+            GEngine->SetAoSettings(ao);
+        }
+    }
+    if (std::getenv("WGR_GODRAYS") == nullptr)
+    {
+        Engine::SkySettings sky = GEngine->GetSkySettings();
+        if (sky.godRays != on)
+        {
+            sky.godRays = on;
+            GEngine->SetSkySettings(sky);
+        }
+    }
+    LOG_INFO(Graphics, "Graphics: effects {} -> screen-space AO/GI {}, god rays {}", on ? "High" : "Low",
+             std::getenv("WGR_GTAO") ? "from WGR_GTAO" : (on ? "on" : "off"),
+             std::getenv("WGR_GODRAYS") ? "from WGR_GODRAYS" : (on ? "on" : "off"));
+}
+
+// UMBAU-E1 (2026-11-13): the Shadow Quality row beyond on/off, behind POSEIDON_SHADOW_TIERS=1.
+// Without the variable nothing here runs and Low..Ultra stay labels, as before. WGPU only (GL33
+// is frozen). Same shape as ApplyEffectsTier: written when the tier CHANGES, and on the first
+// apply only when the tier is below the shipped look, so the dev panel's Shadows tab is not
+// undone by touching an unrelated row. Read-modify-write of the two cost fields (ShadowCostForTier);
+// every look field (darkness, bias, PCSS, splits) stays as it is. POSEIDON_SHADOW_DISTANCE keeps
+// the last word on the reach. Off is the scene's switch below and leaves the tuning alone.
+static void ApplyShadowTier(GraphicsConfig::Tier tier)
+{
+    static const bool s_enabled = []
+    {
+        const char* v = std::getenv("POSEIDON_SHADOW_TIERS");
+        return v != nullptr && v[0] == '1';
+    }();
+    static int s_applied = -1;
+    if (!s_enabled || !GEngine || tier == GraphicsConfig::TierOff || s_applied == static_cast<int>(tier))
+        return;
+    if (std::strcmp(GraphicsEngineFactory::ActiveBackendCode(), "wgpu") != 0)
+        return;
+    const bool first = s_applied < 0;
+    s_applied = static_cast<int>(tier);
+    const ShadowTierCost cost = ShadowCostForTier(tier);
+    const Engine::ShadowMapTuning shipped{};
+    if (first && cost.distanceScale == 1.0f && cost.resolution == shipped.resolution)
+        return; // the renderer starts with the shipped look
+    Engine::ShadowMapTuning t = GEngine->GetShadowMapTuning();
+    const char* pin = std::getenv("POSEIDON_SHADOW_DISTANCE");
+    const bool reachPinned = pin != nullptr && pin[0] != 0;
+    if (!reachPinned)
+        t.shadowDistance = shipped.shadowDistance * cost.distanceScale;
+    t.resolution = cost.resolution;
+    GEngine->SetShadowMapTuning(t);
+    LOG_INFO(Graphics, "Graphics: shadow tier {} -> reach {:.0f} m{}, map {} (POSEIDON_SHADOW_TIERS)",
+             static_cast<int>(tier), t.shadowDistance, reachPinned ? " from POSEIDON_SHADOW_DISTANCE" : "",
+             t.resolution);
+}
+
 void ApplyGraphicsConfigToEngine(const GraphicsConfig& cfg)
 {
     if (GScene)
@@ -133,8 +211,8 @@ void ApplyGraphicsConfigToEngine(const GraphicsConfig& cfg)
         GScene->SetPreferredTerrainGrid(TerrainGridForTier(cfg.terrainDetail));
         GScene->SetObjectLODBias(ObjectLodTierToBias(cfg.objectLod));
         // Shadow tier — Off → both off; Low+ → both on.  Low/Med/High
-        // discrimination is UI-only until a shadow-distance bias hook
-        // lands.
+        // discrimination is UI-only by default; POSEIDON_SHADOW_TIERS=1
+        // turns on the reach/map hook (ApplyShadowTier, UMBAU-E1).
         const bool shadowsOn = cfg.shadowQuality != GraphicsConfig::TierOff;
         GScene->SetObjectShadows(shadowsOn);
         GScene->SetVehicleShadows(shadowsOn);
@@ -151,6 +229,7 @@ void ApplyGraphicsConfigToEngine(const GraphicsConfig& cfg)
     if (GEngine)
     {
         GEngine->SetSwapInterval(VsyncToInterval(cfg.vsync));
+        SetGameplayDofMode(cfg.depthOfField); // DOF-GAMEPLAY: read per frame by the camera update
         GEngine->SetBrightness(cfg.brightness);
         GEngine->SetGamma(cfg.gamma);
         GEngine->SetAlphaToCoverage(cfg.alphaToCoverage);
@@ -187,10 +266,25 @@ void ApplyGraphicsConfigToEngine(const GraphicsConfig& cfg)
                 }
                 if (cfg.dlssMode == 1 || (cfg.dlssMode == -1 && info.dlssRoute))
                     t.temporalOn = true;
+                // 3 = TAA: the engine's own TAAU (WgpuRenderer taau.rs), no DLSS needed. It renders at
+                // Upscaler Quality's 67 / 58 / 50 %, or 75 % on Auto, and rebuilds the window resolution
+                // from the jittered frames; at 100 % it is plain TAA. FSR off: with FSR on, TAAU stands
+                // aside (taau.rs), which is what keeps the FSR choice FSR. WGR_TAAU=0 falls back to bilinear.
+                if (cfg.dlssMode == 3)
+                {
+                    const int pct = (cfg.upscalerQuality >= 50 && cfg.upscalerQuality <= 100) ? cfg.upscalerQuality : 75;
+                    t.temporalOn = true;
+                    t.fsrOn = false;
+                    t.renderScalePct = pct;
+                }
             }
             GEngine->SetTemporalTuning(t);
         }
         GEngine->SetMultitexturing(cfg.multitexturing);
+        // REFLECT-001 R.5: Off / Low / Medium / High / Very high (= TierOff..TierUltra).
+        GEngine->SetReflectionQuality(static_cast<int>(cfg.reflectionQuality));
+        ApplyEffectsTier(cfg.effectsQuality);
+        ApplyShadowTier(cfg.shadowQuality);
     }
     // POSEIDON_FPS_CAP=<n> pins the cap for a benchmark run without touching the saved setting
     // (same shape as POSEIDON_VSYNC in EngineWgpu::SetSwapInterval). 0 = uncapped.

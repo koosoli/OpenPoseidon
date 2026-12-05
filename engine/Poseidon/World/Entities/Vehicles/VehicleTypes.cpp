@@ -182,12 +182,13 @@ EntityType* VehicleTypeBank::New(const char* name)
     return Get(index);
 }
 
-EntityType* VehicleTypeBank::FindShape(const char* shape)
+// index of the first non-abstract type with this shape (and simulation, when sim is given), -1 = none
+int VehicleTypeBank::ScanShape(const char* shape, const char* sim)
 {
     for (int i = 0; i < Size(); i++)
     {
         EntityType* type = Get(i);
-        if (type->IsAbstract())
+        if (!type || type->IsAbstract())
         {
             continue;
         }
@@ -195,31 +196,60 @@ EntityType* VehicleTypeBank::FindShape(const char* shape)
         {
             continue;
         }
-        return type;
+        if (sim && strcmpi(type->_simName, sim))
+        {
+            continue;
+        }
+        return i;
     }
-    return nullptr;
+    return -1;
+}
+
+// PERF-SHAPE-LOOKUP: see ShapeLookupScope (Vehicle.hpp).
+EntityType* VehicleTypeBank::FindShapeCachedOrScan(const char* shape, const char* sim)
+{
+    if (_shapeCacheDepth <= 0)
+    {
+        const int index = ScanShape(shape, sim);
+        return index >= 0 ? Get(index) : nullptr;
+    }
+    if (_shapeCacheSize != Size())
+    {
+        _shapeCache.clear(); // a type was added (or removed): remembered misses no longer hold
+        _shapeCacheSize = Size();
+    }
+    std::string key = shape ? shape : "";
+    key += sim ? "\n=" : "\n*"; // FindShape (any simulation) and FindShapeAndSimulation kept apart
+    if (sim)
+        key += sim;
+    for (char& c : key)
+        c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (auto it = _shapeCache.find(key); it != _shapeCache.end())
+    {
+        const int index = it->second;
+        if (index < 0)
+            return nullptr;
+        if (index < Size())
+        {
+            EntityType* type = Get(index);
+            if (type && !type->IsAbstract() && !strcmpi(type->GetShapeName(), shape) &&
+                (!sim || !strcmpi(type->_simName, sim)))
+                return type;
+        }
+    }
+    const int index = ScanShape(shape, sim);
+    _shapeCache[key] = index;
+    return index >= 0 ? Get(index) : nullptr;
+}
+
+EntityType* VehicleTypeBank::FindShape(const char* shape)
+{
+    return FindShapeCachedOrScan(shape, nullptr);
 }
 
 EntityType* VehicleTypeBank::FindShapeAndSimulation(const char* shape, const char* sim)
 {
-    for (int i = 0; i < Size(); i++)
-    {
-        EntityType* type = Get(i);
-        if (type->IsAbstract())
-        {
-            continue;
-        }
-        if (strcmpi(type->GetShapeName(), shape))
-        {
-            continue;
-        }
-        if (strcmpi(type->_simName, sim))
-        {
-            continue;
-        }
-        return type;
-    }
-    return nullptr;
+    return FindShapeCachedOrScan(shape, sim ? sim : "");
 }
 
 void GlobalAlive();

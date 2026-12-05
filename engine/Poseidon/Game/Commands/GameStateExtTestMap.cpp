@@ -59,6 +59,39 @@ GameValue TriMapGetScale(const GameState* /*state*/)
     return GameValue((GameScalarType)map->GetMap()->GetScale());
 }
 
+/// triMapClick [x, y, button] -> "OK" or "FAIL:<reason>": a press and release of that mouse
+/// button (0 left, 1 right) on the in-mission map at screen point x, y, as the map control gets
+/// them from the mouse (Arma 2's map click handlers, onMapSingleClick)
+GameValue TriMapClick(const GameState* /*state*/, GameValuePar arg)
+{
+    if (!GWorld)
+        return GameValue("FAIL:no_world");
+    auto* map = dynamic_cast<DisplayMap*>(GWorld->Map());
+    if (!map || !map->GetMap())
+        return GameValue("FAIL:no_map");
+    if (arg.GetType() != GameArray)
+        return GameValue("FAIL:expected_array");
+    const GameArrayType& a = arg;
+    if (a.Size() < 2 || a[0].GetType() != GameScalar || a[1].GetType() != GameScalar)
+        return GameValue("FAIL:expected_x_y");
+    const float x = a[0], y = a[1];
+    const int button = a.Size() > 2 && a[2].GetType() == GameScalar ? static_cast<int>(static_cast<float>(a[2])) : 0;
+    CStaticMap* m = map->GetMap();
+    if (button == 1)
+    {
+        m->OnRButtonDown(x, y);
+        m->OnRButtonUp(x, y);
+    }
+    else
+    {
+        m->OnLButtonDown(x, y);
+        m->OnLButtonUp(x, y);
+        m->OnLButtonClick(x, y);
+    }
+    LOG_INFO(Core, "[tri] triMapClick {:.3f},{:.3f} button {}", x, y, button);
+    return GameValue("OK");
+}
+
 GameValue TriMapWheel(const GameState* /*state*/, GameValuePar arg)
 {
     if (!GWorld)

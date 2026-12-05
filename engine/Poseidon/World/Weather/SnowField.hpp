@@ -26,6 +26,13 @@ public:
     float metresPerMinute = 0.01f;
     float maxDepth = 0.5f;
     float flakeMultiplier = 1.0f;
+    // December snow (World::InitGeneral): the mission's date put this cover down, so the weather drives
+    // the snowfall (World::SimulateCloudlets) and the next mission takes it away again.
+    bool seasonal = false;
+    // WINTER-SNOW (PrecipitationPhase.hpp): how hard the flakes fall, 0..1, when the weather's snowfall
+    // drives it rather than the accumulation rate (whose game-time metres per minute are no measure of
+    // how a storm looks). < 0: from metresPerMinute as before.
+    float flakeIntensity = -1.0f;
     // Alpine snowline: permanent terrain cover above snowlineHeight, ramping
     // from first flakes to full cover over snowlineRange metres. This changes
     // WHERE snow lies, never the snowfall itself. Off when disabled.
@@ -35,6 +42,10 @@ public:
     // Depth of the alpine cover itself (m). Full white coverage is reached at
     // ~4 cm; more depth mainly lifts the surface and brightens the powder.
     float snowlineDepth = 0.06f;
+    // VBS1R-THAW (SnowMelt.hpp): metres the melt has taken off level open ground, and how soaked the
+    // cover is (slush settles by up to 22 %). Written each step by World; 0 = no thaw.
+    float meltLoss = 0.0f;
+    float meltSlush = 0.0f;
 
     void ApplySnowstormPreset()
     {
@@ -53,6 +64,7 @@ public:
         metresPerMinute = defaults.metresPerMinute;
         maxDepth = defaults.maxDepth;
         flakeMultiplier = defaults.flakeMultiplier;
+        flakeIntensity = defaults.flakeIntensity;
         snowlineEnabled = defaults.snowlineEnabled;
         snowlineHeight = defaults.snowlineHeight;
         snowlineRange = defaults.snowlineRange;
@@ -61,6 +73,8 @@ public:
 
     float FallingIntensity() const
     {
+        if (flakeIntensity >= 0.0f)
+            return enabled && falling && std::isfinite(flakeIntensity) ? std::min(flakeIntensity, 1.0f) : 0.0f;
         return enabled && falling && std::isfinite(metresPerMinute)
             ? std::clamp(metresPerMinute * 30.0f, 0.0f, 1.0f) : 0.0f;
     }
@@ -84,6 +98,7 @@ public:
 
     void Reset()
     {
+        flakeIntensity = -1.0f; // the weather sets it again while it drives the snowfall
         _chunks.clear();
         _chunkKeys.clear();
         _reclaimCursor = 0;
@@ -220,7 +235,11 @@ public:
     }
     // Effective snow base depth: snowfall deposit (only while enabled) or
     // altitude cover, whichever is deeper. Tracks and presses scale against this.
-    float BaseDepthAt(float x, float z) const { return std::max(enabled ? _depth : 0.0f, AltitudeDepthAt(x, z)); }
+    float BaseDepthAt(float x, float z) const
+    {
+        const float deposit = enabled ? std::max(_depth * (1.0f - 0.22f * meltSlush) - meltLoss, 0.0f) : 0.0f;
+        return std::max(deposit, AltitudeDepthAt(x, z));
+    }
 
     void Stamp(float x, float z, float radius, float strength = 0.9f)
     {
@@ -385,6 +404,19 @@ public:
         const float distance = std::hypot(headX - bodyX, headZ - bodyZ);
         if (!std::isfinite(distance) || distance > 2.5f) return;
         Trail(bodyX, bodyZ, headX, headZ, 0.4f, 1.0f);
+    }
+    // Height of the snow actually lying at (x, z) above the terrain: the base depth (deposit or altitude
+    // cover) less what tracks, bodies and blasts have pressed out of it there. 0 with no cover.
+    float SurfaceDepthAt(float x, float z) const
+    {
+        if (!CoverActive() || !std::isfinite(x) || !std::isfinite(z) || std::abs(x) > 1000000.0f ||
+            std::abs(z) > 1000000.0f)
+            return 0.0f;
+        const float base = BaseDepthAt(x, z);
+        if (base <= 0.0f)
+            return 0.0f;
+        const int ix = static_cast<int>(std::floor(x / CellSize)), iz = static_cast<int>(std::floor(z / CellSize));
+        return std::max(0.0f, base - DeficitAt(ix, iz));
     }
     float DeficitAt(int ix, int iz) const
     {

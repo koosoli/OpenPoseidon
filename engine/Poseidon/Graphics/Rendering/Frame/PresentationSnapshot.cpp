@@ -11,6 +11,8 @@
 #include <Poseidon/World/World.hpp>
 #include <Poseidon/World/Entities/Vehicles/Air/Helicopter.hpp>
 #include <Poseidon/World/Entities/Vehicles/Misc/Ship.hpp>
+#include <Poseidon/World/Entities/Vehicles/Ground/Tank.hpp>
+#include <Poseidon/World/Entities/Vehicles/TankOrCar.hpp>
 #include <Poseidon/World/Terrain/WaterSurfaceQuery.hpp>
 
 #include <Poseidon/Foundation/Framework/Log.hpp>
@@ -27,6 +29,30 @@
 #include <Poseidon/World/Weather/RainVolume.hpp>
 #include <Poseidon/World/Weather/SnowField.hpp>
 #include <Poseidon/World/Weather/WindModel.hpp>
+
+namespace
+{
+// MrDudeX-Tunnel: a lamp under the terrain inside a terrain hole (tunnel, cellar, bunker -- also a car's headlights in a
+// tunnel) shines by day. The renderer fades daylight with the distance from the opening (cave_daylight), so down there
+// a lamp is the only light; the night-only gate below left a lit tunnel black at noon (owner's test, 2026-11-07).
+// Lights on the surface keep the old rule. Checked per frame, so a lamp placed before its tunnel piece registered its
+// hole still comes on. POSEIDON_LIGHT_UNDERGROUND_DAY=0 switches it off.
+bool UndergroundByDay(const Poseidon::Light* light)
+{
+    static const bool on = []
+    {
+        const char* e = std::getenv("POSEIDON_LIGHT_UNDERGROUND_DAY");
+        return !e || !*e || *e != '0';
+    }();
+    if (!on || !Poseidon::GLandscape)
+    {
+        return false;
+    }
+    Poseidon::LightDescription desc;
+    light->GetDescription(desc);
+    return Poseidon::GLandscape->InTerrainHoleBelow(desc.pos, 0.5f);
+}
+} // namespace
 
 namespace Poseidon::render::frame
 {
@@ -141,6 +167,7 @@ static void FillPresentationSnapshot(PresentationSnapshot& snap)
         snap.fogMaxRange = GScene->GetFogMaxRange();
         snap.objectDrawDistance = GScene->GetObjectDrawDistance();
         snap.lodInvWidth = GScene->GetLodInvWidth();
+        snap.visibilityInvWidth = GScene->GetVisibilityInvWidth();
         if (Camera* camera = GScene->GetCamera())
         {
             snap.hasCamera = true;
@@ -192,7 +219,7 @@ static void FillPresentationSnapshot(PresentationSnapshot& snap)
         for (int i = 0, n = GScene->NLights(); i < n && !anyDaylight; ++i)
         {
             const Light* light = GScene->GetLight(i);
-            anyDaylight = light != nullptr && light->IsOn() && light->IsDaylightVisible();
+            anyDaylight = light != nullptr && light->IsOn() && (light->IsDaylightVisible() || UndergroundByDay(light));
         }
         if (night > 0.0f || anyDaylight)
         {
@@ -215,7 +242,7 @@ static void FillPresentationSnapshot(PresentationSnapshot& snap)
                 const bool isSpot = desc.type == LTSpotLight;
                 if (desc.type != LTPoint && !isSpot)
                     continue; // point + spot only; the sun is the directional main light
-                const float gate = light->IsDaylightVisible() ? 1.0f : night;
+                const float gate = (light->IsDaylightVisible() || (night < 1.0f && UndergroundByDay(light))) ? 1.0f : night;
                 if (gate <= 0.0f)
                     continue;
                 PresentationSnapshot::LocalLight entry;
@@ -229,6 +256,8 @@ static void FillPresentationSnapshot(PresentationSnapshot& snap)
                 entry.coneOuter = isSpot ? desc.phi : 0.0f;   // LGT-010
                 entry.coneInner = isSpot ? desc.theta : 0.0f; // LGT-011
                 entry.endAttenScale = desc.endAttenScale; // LGT-014
+                entry.ueFalloff = desc.ueFalloff;         // TUNNEL-LIGHT
+                entry.sourceRadius = desc.sourceRadius;   // LAMP-CORE
                 const float range = std::max(desc.startAtten * desc.endAttenScale, 1.0f);
                 const float score = desc.pos.Distance2(cameraPos) / (range * range);
                 candidates.push_back({score, entry});
@@ -252,7 +281,7 @@ static void FillPresentationSnapshot(PresentationSnapshot& snap)
         snap.overcast = GSnow().RenderOvercast(GLandscape->GetOvercast());
         snap.weatherFog = GSnow().RenderFog(GLandscape->GetFog());
         snap.seaLevel = GLandscape->GetSeaLevel();
-        snap.landscapeRainDensity = GLandscape->GetRainDensity();
+        snap.landscapeRainDensity = GLandscape->GetLiquidRainDensity(); // WINTER-SNOW: liquid part only
     }
 
     snap.rainEffectiveDensity = GRain.EffectiveDensity();
@@ -271,6 +300,7 @@ static void FillPresentationSnapshot(PresentationSnapshot& snap)
             snap.hasInteractor = true;
             snap.interactorPos = cameraOn->Position();
             snap.interactorVisibleSize = cameraOn->VisibleSize();
+            snap.interactorId = reinterpret_cast<uintptr_t>(cameraOn);
         }
         auto addRotor = [&](const Helicopter* helicopter)
         {
@@ -324,6 +354,61 @@ static void FillPresentationSnapshot(PresentationSnapshot& snap)
             const Helicopter* helicopter = vehicle ? vehicle->AsHelicopter() : nullptr;
             if (helicopter && helicopter != cameraHeli)
                 addRotor(helicopter);
+        }
+
+        // GRASS-TRACKS: tanks and cars on the ground within the grass's reach of the camera.
+        if (GLandscape)
+        {
+            constexpr float kReach = 160.0f;
+            std::array<std::pair<float, PresentationSnapshot::GroundVehicle>, 64> found{};
+            int foundCount = 0;
+            for (int i = 0; i < GWorld->NVehicles() && foundCount < int(found.size()); ++i)
+            {
+                const Entity* vehicle = GWorld->GetVehicle(i);
+                const auto* ground = dynamic_cast<const TankOrCar*>(vehicle);
+                if (!ground || !ground->GetShape())
+                    continue;
+                const Matrix4 pose = ground->RenderTransform();
+                const Vector3 pos = pose.Position();
+                const float dx = pos.X() - snap.cameraPos.X();
+                const float dz = pos.Z() - snap.cameraPos.Z();
+                const float d2 = dx * dx + dz * dz;
+                if (d2 > kReach * kReach)
+                    continue;
+                const Vector3 mn = ground->GetShape()->Min();
+                const Vector3 mx = ground->GetShape()->Max();
+                // on the ground: the hull's underside within a metre of the terrain (not airlifted)
+                if (pos.Y() + mn.Y() > GLandscape->SurfaceY(pos.X(), pos.Z()) + 1.0f)
+                    continue;
+                PresentationSnapshot::GroundVehicle v;
+                v.id = reinterpret_cast<uintptr_t>(ground);
+                const Vector3 fwd = pose.Direction();
+                const float len = std::sqrt(fwd.X() * fwd.X() + fwd.Z() * fwd.Z());
+                if (len < 0.1f)
+                    continue;
+                v.fwdX = fwd.X() / len;
+                v.fwdZ = fwd.Z() / len;
+                v.x = pos.X();
+                v.z = pos.Z();
+                const float halfWidth = std::clamp(0.5f * (mx.X() - mn.X()), 0.6f, 2.5f);
+                if (dynamic_cast<const Tank*>(ground))
+                {
+                    // a track's centre sits about three quarters out; its belt is ~ a sixth of the width
+                    v.trackOffset = halfWidth * 0.74f;
+                    v.trackRadius = std::max(0.6f, halfWidth * 0.40f);
+                }
+                else
+                {
+                    v.trackOffset = halfWidth * 0.78f;
+                    v.trackRadius = std::max(0.4f, halfWidth * 0.30f);
+                }
+                found[foundCount++] = {d2, v};
+            }
+            std::sort(found.begin(), found.begin() + foundCount,
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            snap.groundVehicleCount = std::min(foundCount, PresentationSnapshot::kMaxGroundVehicles);
+            for (int i = 0; i < snap.groundVehicleCount; ++i)
+                snap.groundVehicles[i] = found[i].second;
         }
 
         // TW-WATER W6: the boats for the wake simulation, nearest the camera first. A boat that

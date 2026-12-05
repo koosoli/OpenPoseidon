@@ -45,7 +45,13 @@ const SKY_Z: f32 = 1.0e7;
 // Cigolle et al. octahedral decode — must match shaders/gbuffer.wgsl's oct_encode, which is what
 // the prepass wrote. Duplicated rather than imported: this module is built with include_str! and
 // has no naga_oil composer, the same reason underwater.wgsl duplicates the FFT helpers.
-fn oct_decode(e: vec2<f32>) -> vec3<f32> {
+fn oct_decode(e_in: vec2<f32>) -> vec3<f32> {
+    // REFLECT-001 R.6d: the object prepass marks surfaces that take screen-space reflections by
+    // moving x out of [-1, 1] (gbuffer.wgsl oct_mark); undone here so AO sees the plain normal.
+    var e = e_in;
+    if (abs(e.x) > 1.125) {
+        e.x = sign(e.x) * min((abs(e.x) - 1.25) / 0.75, 1.0);
+    }
     var v = vec3<f32>(e.xy, 1.0 - abs(e.x) - abs(e.y));
     if (v.z < 0.0) {
         let s = vec2<f32>(select(-1.0, 1.0, v.x >= 0.0), select(-1.0, 1.0, v.y >= 0.0));
@@ -187,9 +193,19 @@ fn cs_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let pxf = vec2<f32>(px);
     let p = view_pos(pxf, z);
-    let n = oct_decode(textureLoad(normal_tex, px, 0).xy);
     // View vector: view-space positions put the eye at the origin.
     let v = normalize(-p);
+    // A pixel the camera sees faces the camera. A normal pointing AWAY from it (a model whose file
+    // stores its normals the wrong way round, a double-sided face seen from behind) puts the whole
+    // view-facing hemisphere behind the surface, and the integral below returns 0: every such
+    // surface lost its entire sky ambient. Owner report 2026-11-12, the Fab tunnel ("schwarzer
+    // Schleier"): its exporter wrote Unreal's outward normals, the loader negates MLOD normals, and
+    // pipes, shaft wall and stair tower went black wherever the sun did not reach. Face it at the
+    // eye, as the SSGI trace already does.
+    var n = oct_decode(textureLoad(normal_tex, px, 0).xy);
+    if (dot(n, v) < 0.0) {
+        n = -n;
+    }
 
     let radius = max(params.tuning.x, 0.01);
     let slices = max(i32(params.tuning.z), 1);
@@ -333,5 +349,151 @@ fn cs_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bent_n = select(n, bent / bent_len, bent_len > 1e-5);
     // Replicate over the block (identity at scale 1); the bilateral denoise resolves it back to
     // per-pixel detail along depth and normal edges.
+    store_block(block, dims, scale, vec4<f32>(bent_n, ao));
+}
+
+// ---------------------------------------------------------------------------------------------
+// SSILVB-001 — the VISIBILITY-BITMASK variant (WGR_SSILVB=1, default off; the pipeline picks this
+// entry point instead of cs_gtao). Therrien, Levesque & Gilet 2023, "Screen Space Indirect
+// Lighting with Visibility Bitmask".
+//
+// GTAO keeps ONE horizon per half-slice: the highest thing it met. So a single thin trunk in
+// front of an open forest floor takes the whole sky above it -- everything from the trunk's top
+// edge up to the vertical counts as blocked, although the sky behind the trunk is open. That is
+// why GTAO over-darkens foliage and fences. Here every depth sample is a SLAB of finite world
+// thickness: it blocks only the angular interval between its front face and its back face
+// (the front pushed `thickness` metres away from the eye), recorded in a 32-sector bitmask per
+// slice. Light passes behind thin occluders; a wall (many samples, contiguous) still closes the
+// whole arc. Visibility = the unset sectors.
+//
+// Sectors are uniform in sin(angle - gamma) over the normal's hemisphere, i.e. uniform in the
+// in-slice COSINE-weighted measure, so counting bits is the Lambert-weighted visibility of the
+// slice; slices are weighted by the projected normal's length exactly as in cs_gtao.
+//
+// Same inputs, same output (bent normal + AO), same blur, same block scale. `limits.y` (the GTAO
+// thickness falloff) is reused as the SLAB thickness. No colour term here: GTAO runs before the
+// lit colour exists this frame; the one-bounce colour stays REN-GI-012's SSGI.
+fn vb_sector_bits(a0: f32, a1: f32, gamma: f32) -> u32 {
+    // Hemisphere-relative angles, clamped, mapped to [0, 1] by 0.5 + 0.5 sin.
+    let r0 = clamp(min(a0, a1) - gamma, -0.5 * PI, 0.5 * PI);
+    let r1 = clamp(max(a0, a1) - gamma, -0.5 * PI, 0.5 * PI);
+    let x0 = 0.5 + 0.5 * sin(r0);
+    let x1 = 0.5 + 0.5 * sin(r1);
+    let start = u32(clamp(floor(x0 * 32.0), 0.0, 31.0));
+    let count = u32(clamp(ceil((x1 - x0) * 32.0), 0.0, 32.0));
+    if (count == 0u) {
+        return 0u;
+    }
+    var span = 0xffffffffu;
+    if (count < 32u) {
+        span = (1u << count) - 1u;
+    }
+    return span << start;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_gtao_vb(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dims = vec2<i32>(textureDimensions(ao_out));
+    let scale = max(i32(params.limits.z), 1);
+    let block = vec2<i32>(gid.xy) * scale;
+    if (block.x >= dims.x || block.y >= dims.y) {
+        return;
+    }
+    var px = block;
+    var z = sample_z_mip(block, 0);
+    for (var y = 0; y < scale; y = y + 1) {
+        for (var x = 0; x < scale; x = x + 1) {
+            let q = min(block + vec2<i32>(x, y), dims - vec2<i32>(1));
+            let zq = sample_z_mip(q, 0);
+            if (zq < z) {
+                z = zq;
+                px = q;
+            }
+        }
+    }
+    if (z >= SKY_Z * 0.5) {
+        store_block(block, dims, scale, vec4<f32>(0.0, 0.0, -1.0, 1.0));
+        return;
+    }
+
+    let pxf = vec2<f32>(px);
+    let p = view_pos(pxf, z);
+    let n = oct_decode(textureLoad(normal_tex, px, 0).xy);
+    let v = normalize(-p);
+    let radius = max(params.tuning.x, 0.01);
+    let slices = max(i32(params.tuning.z), 1);
+    let steps = max(i32(params.tuning.w), 1);
+    let thickness = max(params.limits.y, 0.01);
+    let max_mip = i32(max(params.proj.w, 0.0));
+    let dist = max(length(p), 1e-3);
+    let px_radius = clamp(radius / dist * params.proj.y * params.screen.y * 0.5, 2.0, max(params.limits.x, 2.0));
+    let noise = ign(pxf);
+    var vis_sum = 0.0;
+    var w_sum = 0.0;
+    var bent = vec3<f32>(0.0);
+
+    for (var s = 0; s < slices; s = s + 1) {
+        let phi = (f32(s) + noise) * PI / f32(slices);
+        let dir = vec2<f32>(cos(phi), sin(phi));
+        let slice_ref = view_pos(pxf + dir * max(px_radius, 1.0), z) - p;
+        let w_raw = slice_ref - v * dot(slice_ref, v);
+        let w_len = length(w_raw);
+        if (w_len < 1e-6) {
+            continue;
+        }
+        let w = w_raw / w_len;
+        let n_v = dot(n, v);
+        let n_w = dot(n, w);
+        let proj_len = length(vec2<f32>(n_v, n_w));
+        if (proj_len < 1e-6) {
+            continue;
+        }
+        let gamma = atan2(n_w, n_v);
+        var bits = 0u;
+        for (var t = 1; t <= steps; t = t + 1) {
+            let step_px = (f32(t) - 1.0 + noise) / f32(steps) * px_radius;
+            let o = vec2<i32>(dir * step_px);
+            let mip = clamp(log2(max(step_px, 1.0)) - 1.0, 0.0, f32(max_mip));
+            // Both sides in one loop body: side 0 = +dir (+w, positive angles), 1 = -dir.
+            for (var side = 0; side < 2; side = side + 1) {
+                let sg = select(1.0, -1.0, side == 1);
+                let q = clamp(px + o * i32(sg), vec2<i32>(0), dims - vec2<i32>(1));
+                let zq = sample_z(q, mip);
+                if (zq >= SKY_Z * 0.5) {
+                    continue;
+                }
+                let sp = view_pos(vec2<f32>(q), zq) - p;
+                let len = length(sp);
+                // Beyond the radius a sample says nothing (no fade needed: the slab is bounded).
+                if (len < 1e-4 || len > radius) {
+                    continue;
+                }
+                // Front face, and the back face `thickness` further from the eye.
+                let back = sp - v * thickness;
+                let a_front = sg * acos(clamp(dot(sp / len, v), -1.0, 1.0));
+                let a_back = sg * acos(clamp(dot(normalize(back), v), -1.0, 1.0));
+                bits = bits | vb_sector_bits(a_front, a_back, gamma);
+            }
+        }
+        let open = 32u - countOneBits(bits);
+        vis_sum = vis_sum + proj_len * f32(open) / 32.0;
+        w_sum = w_sum + proj_len;
+        // Bent normal: the mean direction of the open sectors.
+        var bd = vec2<f32>(0.0);
+        for (var k = 0u; k < 32u; k = k + 1u) {
+            if ((bits & (1u << k)) == 0u) {
+                let a = gamma + asin((f32(k) + 0.5) / 16.0 - 1.0);
+                bd = bd + vec2<f32>(cos(a), sin(a));
+            }
+        }
+        if (open > 0u) {
+            let bl = normalize(bd);
+            bent = bent + proj_len * (v * bl.x + w * bl.y);
+        }
+    }
+    let visibility = select(1.0, vis_sum / max(w_sum, 1e-5), w_sum > 1e-5);
+    let ao = pow(clamp(visibility, 0.0, 1.0), max(params.tuning.y, 0.0));
+    let bent_len = length(bent);
+    let bent_n = select(n, bent / bent_len, bent_len > 1e-5);
     store_block(block, dims, scale, vec4<f32>(bent_n, ao));
 }

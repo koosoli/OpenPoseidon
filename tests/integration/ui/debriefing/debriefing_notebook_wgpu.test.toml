@@ -1,0 +1,17 @@
+# The debriefing notebook under WGPU, with a screenshot for the eye.
+#
+# Same flow as campaign_result_current_section, pinned to the WGPU backend. The text asserts
+# prove the display's CONTENT; they cannot see the bug this guards (2026-11-11: whole lines and
+# the objective ticks of the 3D notebook were not drawn under WGPU while the control text was
+# intact), so the run also saves 00_debriefing_wgpu.png -- compare it against the gl33 run of
+# campaign_result_current_section when the notebook is touched.
+#
+# ci-host-blocked for the same measured reason as rendering/shadow_map_scene_dump: WGPU does
+# not start under Xvfb on the hosted runner. Runs locally.
+binary = "PoseidonGame"
+render = "wgpu"
+extra_args = ["--mods-dir", "../../tests/fixtures/mods-campaigns", "--mod", "@tridebrief", "--no-strict", "--nosound"]
+no_autotest = true
+no_menu = true
+tags = ["demo", "exclusive", "ui", "headful", "ci-host-blocked"]
+timeout = 150

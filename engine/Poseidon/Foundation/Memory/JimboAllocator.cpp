@@ -11,6 +11,58 @@
 #include <Poseidon/Foundation/Memory/MemFreeReq.hpp>
 #include <Poseidon/Foundation/Types/Pointers.hpp>
 #include <Poseidon/Foundation/platform.hpp>
+
+// RFG-HEAP (2026-11-18): under AddressSanitizer every engine allocation goes to the CRT instead of
+// mimalloc, so ASan's redzones and quarantine see the engine's heap; mimalloc memory is invisible to
+// it, and a corruption inside it only surfaces later as a crash in mi_malloc (the Reforger case).
+// Compile-time only: release and RelWithDebInfo builds are unchanged.
+#if defined(__SANITIZE_ADDRESS__)
+#define POSEIDON_JIMBO_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define POSEIDON_JIMBO_ASAN 1
+#endif
+#endif
+#if defined(POSEIDON_JIMBO_ASAN)
+#include <cstring>
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#else
+#include <malloc.h>
+#endif
+// The CRT's aligned heap, per platform: _aligned_* exist only on Windows, so the Linux and macOS
+// sanitizer builds stopped here ("use of undeclared identifier '_aligned_malloc'").
+namespace
+{
+void* JimboAsanAlloc(size_t size)
+{
+#if defined(_WIN32)
+    return _aligned_malloc(size, 16);
+#else
+    void* mem = nullptr;
+    return posix_memalign(&mem, 16, size) == 0 ? mem : nullptr;
+#endif
+}
+size_t JimboAsanSize(void* mem)
+{
+#if defined(_WIN32)
+    return _aligned_msize(mem, 16, 0);
+#elif defined(__APPLE__)
+    return malloc_size(mem);
+#else
+    return malloc_usable_size(mem);
+#endif
+}
+void JimboAsanFree(void* mem)
+{
+#if defined(_WIN32)
+    _aligned_free(mem);
+#else
+    free(mem);
+#endif
+}
+} // namespace
+#endif
 #ifndef _WIN32
 #include <unistd.h>
 #endif
@@ -108,11 +160,15 @@ void* JimboAllocator::New(size_t size)
         return nullptr;
     }
 
-    // Extreme terrain allocates an 8192 x 8192 float heightmap at the 256 MiB limit.
-    // TODO: Reduce terrain subdivision's peak allocation.
+    // Extreme terrain allocates 8192 x 8192 float grids (256 MiB each, plus the STL's alignment
+    // padding); the limit (JimboAllocator.hpp) sits well above them and only stops corrupted sizes.
     if (size > kMaxSingleAllocation)
     {
-        LOG_DEBUG(Memory, "JimboAllocator: Rejecting allocation of %zu bytes (too large)", size);
+        // An error, not debug: the caller gets nullptr and usually crashes next, so the log must say why.
+        // ({} placeholders: the logger is std::format-style, so the old %zu printed literally.)
+        LOG_ERROR(Memory, "JimboAllocator: rejecting an allocation of {} bytes ({} MiB): over the {} MiB "
+                  "single-allocation limit, most likely a corrupted size", size, size >> 20,
+                  kMaxSingleAllocation >> 20);
         return nullptr;
     }
 
@@ -120,7 +176,18 @@ void* JimboAllocator::New(size_t size)
     // Zero on alloc — callers rely on `new` returning zeroed memory.
     // Use mi_zalloc_aligned (not mi_heap_zalloc_aligned) so mimalloc routes
     // through thread-local heaps automatically for thread safety.
+#if defined(POSEIDON_JIMBO_ASAN)
+    void* mem = JimboAsanAlloc(size ? size : 1);
+    if (mem)
+        std::memset(mem, 0, size);
+    if (mem)
+    {
+        Account(static_cast<int64_t>(JimboAsanSize(mem)), 1);
+        return mem;
+    }
+#else
     void* mem = mi_zalloc_aligned(size, 16);
+#endif
 
     if (!mem)
     {
@@ -136,7 +203,7 @@ void* JimboAllocator::New(size_t size)
     {
         // Nothing to hand back: accounting follows the backing allocation.
         _outOfMemory = true;
-        LOG_DEBUG(Memory, "JimboAllocator: Out of memory allocating %zu bytes", size);
+        LOG_ERROR(Memory, "JimboAllocator: out of memory allocating {} bytes ({} MiB)", size, size >> 20);
         return nullptr;
     }
 
@@ -158,6 +225,11 @@ void JimboAllocator::Delete(void* mem)
         return;
     }
 
+#if defined(POSEIDON_JIMBO_ASAN)
+    Account(-static_cast<int64_t>(JimboAsanSize(mem)), -1);
+    JimboAsanFree(mem);
+    return;
+#endif
     if (!mi_is_in_heap_region(mem))
     {
         free(mem);
@@ -432,6 +504,6 @@ size_t MemHeap::TotalAllocated() const
 }
 void MemHeap::LogAllocStats() const
 {
-    LOG_DEBUG(Memory, "JimboAllocator: %zu bytes allocated", GSafeJimboAllocatorInstance.HeapUsed());
+    LOG_DEBUG(Memory, "JimboAllocator: {} bytes allocated", GSafeJimboAllocatorInstance.HeapUsed());
 }
 } // namespace Poseidon::Foundation

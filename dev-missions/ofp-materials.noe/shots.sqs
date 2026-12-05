@@ -1,0 +1,27 @@
+; OFP-MATERIALS / GGX-ALL A/B on Nogova (scripts/Capture-OfpMaterials.ps1): forest edges and fields at four
+; spots, sun then rain. [name, x, z, height above the terrain, azimuth, elevation].
+player setPos [1500, 4600, 0]
+_poses = [["edge_a", 1800, 4900, 6, 45, -6], ["edge_b", 3000, 6000, 6, 0, -6], ["edge_c", 6000, 8000, 6, 90, -6], ["edge_d", 8000, 4000, 6, 270, -6], ["over_b", 3000, 6000, 40, 0, -18]]
+_wet = 0
+~8
+#weather
+_i = 0
+#pose
+_p = _poses select _i
+_h = (triTerrainHeight [_p select 1, _p select 2]) + (_p select 3)
+_c = triFreeFlyPose format ["[%1,%2,%3] az %4 el %5", _p select 1, _p select 2, _h, _p select 4, _p select 5]
+~3.5
+? _wet == 0 : triScreenshot format ["sun_%1", _p select 0]
+? _wet == 1 : triScreenshot format ["rain_%1", _p select 0]
+~0.6
+_i = _i + 1
+? _i < count _poses : goto "pose"
+? _wet == 1 : goto "end"
+0 setOvercast 1
+0 setRain 1
+_wet = 1
+~20
+goto "weather"
+#end
+~1
+triEndTest

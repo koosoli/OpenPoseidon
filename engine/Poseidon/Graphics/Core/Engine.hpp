@@ -20,6 +20,8 @@
 
 #include <Poseidon/Foundation/Containers/Array.hpp>
 #include <array>
+#include <initializer_list>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -412,6 +414,9 @@ class Engine : public IGraphicsEngine
     void Pause() override = 0;   // stop and prepare everything for GDI
     void Restore() override = 0; // restore after minimized - before app goes to fullscreen
     virtual void StopAll() {}    // stop all background activity - used before termination
+    // PIPE-WARM-WAIT: called by the loading screen before the first mission frame. A backend that
+    // compiles pipelines in the background waits here (refreshing the progress bar) until they exist.
+    virtual void WaitPipelinesWarm() {}
     // Drop all GPU resources tied to game content (textures, shaders, buffers)
     // and rebuild the GL infrastructure, keeping the window + device alive. Used
     // by the in-process mod re-mount; default no-op for headless backends.
@@ -434,6 +439,9 @@ class Engine : public IGraphicsEngine
     virtual void SceneObjectCreated(Object* /*obj*/) {}
     virtual void SceneObjectRemoved(Object* /*obj*/) {}
     virtual void SceneObjectMoved(Object* /*obj*/) {}
+    // FOREST-DESTRUCT: part tree `tree` of `obj` (a forest block) changed its fall pose
+    // (Object::PartTreeFall); a retained renderer re-poses that tree's proxy child only.
+    virtual void SceneObjectPartTreeChanged(Object* /*obj*/, int /*tree*/) {}
     // Any GPU involvement at all (Full or Partial); delegates to GpuDrivenCoverage (class end).
     virtual bool GpuDrivenObject(const Object* obj) const { return GpuDrivenCoverage(obj) != GpuDrawCoverage::None; }
 
@@ -816,6 +824,9 @@ class Engine : public IGraphicsEngine
 
     virtual void Screenshot(RString filename) {}
     virtual void FlushPendingScreenshot() {}
+    /// VFX-VIDEO: pin the backend's own real-time effect clocks (wgpu fire solver, debris, ...)
+    /// to `dt` seconds per frame while triCaptureFrames records; dt <= 0 = real time (default).
+    virtual void SetEffectClockOverride(float dt) {}
 
     /// Read back a small sample of pixels from the back buffer.
     /// Returns the number of non-black pixels found in the sample.
@@ -915,9 +926,21 @@ class Engine : public IGraphicsEngine
         // PCF spread in texels: < 0.5 = single hardware bilinear tap (crisp),
         // >= 0.5 = 4 taps spread by this many texels (soft). wgpu path only.
         float pcf = 1.0f;
-        // Shared WGPU CSM receiver experiment. 0=fixed, 1=PCSS, 2=budget PCSS.
-        int contactShadows = 2;
+        // Shared WGPU CSM receiver experiment. 0=fixed, 1=PCSS, 2=budget PCSS,
+        // 3=SUN-PCSS (full disk near, 40 m blocker search, source sunPcssDeg). Default since
+        // 2026-11-08 (owner); WGR_SUN_PCSS=0 falls back to the budget mode 2.
+        int contactShadows = 3;
         float sunAngularRadius = 0.266f; // physical solar radius in degrees
+        // SUN-PCSS source radius in degrees (mode 3 only; WGR_SUN_PCSS_DEG). 0.266 = the bare disc;
+        // the default 0.53 also counts the bright circumsolar aureole a real canopy sees.
+        float sunPcssDeg = 0.53f;
+        // (OP, LIGHT-SOFT, 2026-11-04) Cloud-diffused sun. Thin and broken cloud scatters the disc
+        // into a bright aureole, so the light the shadows see is a LARGER source and their penumbra
+        // widens -- the owner's "weiche Schatten bei Bewoelkung". The PCSS source radius rises from
+        // sunAngularRadius to this many degrees as cloud coverage goes 0.05 -> 0.75 (smoothstep);
+        // the existing overcast fade (shadow darkness -> none, beam -> 5 %) still takes over above
+        // that. <= sunAngularRadius = the old behaviour (clouds only fade, never soften).
+        float cloudSunAngularRadius = 1.2f;
         // Long-distance terrain sun-shadow (heightfield self-shadow) — a compute
         // sweep ray-marches the heightmap toward the sun into a world-aligned mask
         // the terrain samples, giving terrain-on-terrain occlusion at any range
@@ -949,6 +972,12 @@ class Engine : public IGraphicsEngine
         int terrainSkyVisAzimuths = 12;
         int terrainSkyVisDownsample = 2;
         bool terrainSkyVisDebug = false;
+        // GROUND-GLOSS live test (wgpu): gain on the derived ground gloss (0 = build default, 5 = 500 %),
+        // roughness override for that ground (0 = its albedo class). Dev panel only.
+        float groundGlossGain = 0.0f;
+        float groundGlossRough = 0.0f;
+        bool groundGlossDebug = false;
+        float groundGlossWetRough = 0.0f; // 0 = build default (0.15)
     };
 
     /// Shadow-map (depth-buffer) shadows — durable replacement for the projected
@@ -1012,7 +1041,8 @@ class Engine : public IGraphicsEngine
         // Amplitude is quoted in METRES OF TIP TRAVEL at a 12 m reference canopy height
         // (VEG_SWAY_HEIGHT_REF in frame.wgsl) at the reference wind speed below, so one
         // number reads sensibly on a 1 m bush and a 25 m spruce.
-        float swayStrength = 0.35f;  // 0 = OFF (and the whole term is branched out)
+        // 0.35 until 2026-11-01; owner, with the SW Vegetation trees and forest in: "I want much more wind sway"
+        float swayStrength = 0.6f;  // 0 = OFF (and the whole term is branched out)
         float swaySpeed = 1.0f;      // rate multiplier on the trunk oscillation
         float swayLeafFlutter = 1.0f; // extra fast flutter on cutout (leaf) sections only
         // Height exponent. 1 = a linear lean (the whole trunk slides), >1 keeps the lower
@@ -1905,6 +1935,108 @@ class Engine : public IGraphicsEngine
     // animation system additionally hands the bone palette + per-vertex weights
     // to the renderer (VertexBuffer::SetSkinData/SetPalette) for graphical LODs.
     virtual bool UsesGpuSkinning() const { return false; }
+    // REFLECT-001 R.5: object reflection quality from the Graphics options row "Reflections"
+    // (0 Off, 1 Low, 2 Medium, 3 High, 4 Very high). wgpu only; others ignore it.
+    virtual void SetReflectionQuality(int /*level*/) {}
+    // TUNNEL-OPTIK A1: set a named renderer tunable at runtime (SQF triRenderTune). A NaN value
+    // resets it to its environment/default. Returns false on backends without tunables (all but wgpu).
+    virtual bool SetRenderTunable(const char* /*name*/, float /*value*/) { return false; }
+    // TUNNEL-HAZE-OPTION (owner 12.11.): strength of the underground haze for players -- SQF
+    // setTunnelHaze / tunnelHaze, dev panel Tonemap tab, radio in the tunnel test mission. 0 = no
+    // haze, 1 = the look measured against the Fab shots on 12.11. (WGR_TUNNEL_HAZE_SIGMA default),
+    // up to 3. Applies whenever the camera is below the terrain surface (any tunnel, cave, bunker
+    // under ground), like the rest of the cave look. Before the first set it reports what the
+    // environment asked for (WGR_TUNNEL_HAZE / WGR_TUNNEL_HAZE_STRENGTH, start files).
+    static constexpr float kTunnelHazeMax = 3.0f;
+    static float& TunnelHazeSlot()
+    {
+        static float s = -1.0f; // -1 = never set in this run
+        return s;
+    }
+    float GetTunnelHazeStrength() const
+    {
+        if (TunnelHazeSlot() >= 0.0f)
+            return TunnelHazeSlot();
+        const char* on = std::getenv("WGR_TUNNEL_HAZE");
+        if (on == nullptr || std::atof(on) <= 0.0)
+            return 0.0f;
+        const char* st = std::getenv("WGR_TUNNEL_HAZE_STRENGTH");
+        const double v = st != nullptr ? std::atof(st) : 1.0;
+        return v > 0.0 ? static_cast<float>(v < kTunnelHazeMax ? v : kTunnelHazeMax) : 0.0f;
+    }
+    bool SetTunnelHazeStrength(float s)
+    {
+        if (!(s > 0.0f)) // also NaN
+            s = 0.0f;
+        if (s > kTunnelHazeMax)
+            s = kTunnelHazeMax;
+        s = static_cast<float>(static_cast<int>(s * 100.0f + 0.5f)) / 100.0f; // 0.1 steps stay exact
+        TunnelHazeSlot() = s;
+        const bool ok = SetRenderTunable("WGR_TUNNEL_HAZE_STRENGTH", s);
+        SetRenderTunable("WGR_TUNNEL_HAZE", s > 0.0f ? 1.0f : 0.0f);
+        return ok;
+    }
+    // TUNNEL-GRADE (owner 18.11.): the Unreal tunnel's post-process grade below the ground -- SQF
+    // setTunnelGrade [lut, strength, biasEV, saturation, vignette]. `lut` is a file (Unreal's 256x16
+    // LUT strip, TGA/PNG) or empty for none; strength 0..1 blends it; biasEV is the exposure bias in
+    // EV; sat is the saturation per channel (r, g, b; Unreal's .a already multiplied in); vignette is
+    // Unreal's VignetteIntensity. Weighted by how far underground the camera is (like the tunnel haze);
+    // all neutral (no LUT, 1, 0, 1, 0) switches it off. WGR_TUNNEL_GRADE=0 in the environment wins.
+    // Returns false when the backend has no grade (GL33) or the LUT could not be loaded.
+    virtual bool SetTunnelGradeLut(const char* /*path*/) { return false; }
+    static bool& TunnelGradeTouched()
+    {
+        static bool touched = false; // set by SetTunnelGrade, cleared by ResetTunnelLook
+        return touched;
+    }
+    bool SetTunnelGrade(const char* lut, float strength, float biasEv, const float sat[3], float vignette)
+    {
+        TunnelGradeTouched() = true;
+        auto finite = [](float v, float d) { return v == v && v > -1.0e6f && v < 1.0e6f ? v : d; };
+        const bool hasLut = lut != nullptr && lut[0] != '\0';
+        const bool lutOk = SetTunnelGradeLut(hasLut ? lut : "");
+        strength = finite(strength, 1.0f);
+        biasEv = finite(biasEv, 0.0f);
+        vignette = finite(vignette, 0.0f);
+        const float r = finite(sat[0], 1.0f), g = finite(sat[1], 1.0f), b = finite(sat[2], 1.0f);
+        const bool on = (hasLut && lutOk && strength > 0.0f) || biasEv != 0.0f || r != 1.0f || g != 1.0f ||
+                        b != 1.0f || vignette > 0.0f;
+        bool ok = SetRenderTunable("WGR_TUNNEL_GRADE_LUT", strength);
+        SetRenderTunable("WGR_TUNNEL_GRADE_BIAS", biasEv);
+        SetRenderTunable("WGR_TUNNEL_GRADE_SAT_R", r);
+        SetRenderTunable("WGR_TUNNEL_GRADE_SAT_G", g);
+        SetRenderTunable("WGR_TUNNEL_GRADE_SAT_B", b);
+        SetRenderTunable("WGR_TUNNEL_GRADE_VIGNETTE", vignette);
+        SetRenderTunable("WGR_TUNNEL_GRADE", on ? 1.0f : 0.0f);
+        return ok && (!hasLut || lutOk);
+    }
+    // Mission change (World::CleanUp; licht-aa plan 18.11., phase 2): what a mission set with setTunnelHaze /
+    // setTunnelGrade (or the dev panel) does not carry into the next mission. Haze and grade go back to what the
+    // environment / start file asked for (the WGR_TUNNEL_GRADE_LUT_FILE LUT is loaded again). Untouched values stay
+    // as they are, so a start file's look is never disturbed.
+    void ResetTunnelLook()
+    {
+        const float unset = std::numeric_limits<float>::quiet_NaN(); // SetRenderTunable: back to env/default
+        if (TunnelHazeSlot() >= 0.0f)
+        {
+            TunnelHazeSlot() = -1.0f;
+            SetRenderTunable("WGR_TUNNEL_HAZE_STRENGTH", unset);
+            SetRenderTunable("WGR_TUNNEL_HAZE", unset);
+        }
+        if (TunnelGradeTouched())
+        {
+            TunnelGradeTouched() = false;
+            for (const char* name : {"WGR_TUNNEL_GRADE_LUT", "WGR_TUNNEL_GRADE_BIAS", "WGR_TUNNEL_GRADE_SAT_R",
+                                     "WGR_TUNNEL_GRADE_SAT_G", "WGR_TUNNEL_GRADE_SAT_B", "WGR_TUNNEL_GRADE_VIGNETTE",
+                                     "WGR_TUNNEL_GRADE"})
+                SetRenderTunable(name, unset);
+            const char* file = std::getenv("WGR_TUNNEL_GRADE_LUT_FILE");
+            SetTunnelGradeLut(file != nullptr ? file : "");
+        }
+    }
+    // Vehicle part animation (wheels, suspension, doors, turrets) as per-part matrices on the
+    // GPU instead of rewriting the shared shape's vertices on the CPU every draw.
+    virtual bool UsesGpuPartAnimation() const { return false; }
 
     /// Screen-space overlay renderer: indexed, textured, scissored triangles
     /// composited over the finished frame. This is the dev panel's (ImGui)
@@ -1995,6 +2127,30 @@ class Engine : public IGraphicsEngine
     virtual DepthOfFieldSettings GetDepthOfFieldSettings() const { return {}; }
     virtual void SetDepthOfFieldSettings(const DepthOfFieldSettings& /*s*/) {}
 
+    /// DOF-GAMEPLAY: the depth of field the game drives while PLAYING (Options -> Graphics ->
+    /// Depth of Field; World/Scene/Camera/GameplayDof.cpp picks the numbers per situation).
+    /// Picture Mode's settings above win while Picture Mode has it enabled. Thin-lens shape in
+    /// dioptres: near CoC = nearK * (1/d - 1/focus - band), far CoC = farK * (1/focus - 1/d -
+    /// band), both in pixels at 1080p and capped at nearMax / farMax -- so with the focus far
+    /// away, everything distant is sharp by construction.
+    struct GameplayDepthOfField
+    {
+        bool active = false;
+        bool autofocus = true;     // median depth around (focusU, focusV), on the GPU
+        float focusDistance = 10;  // metres, when autofocus is off (third person: the subject)
+        float focusU = 0.5f, focusV = 0.5f;
+        float minFocus = 1.2f;     // metres; nearer autofocus taps are ignored (the weapon)
+        float nearK = 8, farK = 4; // px*m at 1080p
+        float nearMax = 6, farMax = 1.5f; // px at 1080p
+        float sharpDiopters = 0.05f;
+        float rateIn = 10, rateOut = 5; // 1/s focus pull, toward nearer / farther
+        int samples = 16;
+        bool snap = false;         // jump this frame (cut, situation change)
+        int situation = 0;         // GameplayDofSituation, for the dev panel and the log
+        bool operator==(const GameplayDepthOfField&) const = default;
+    };
+    virtual void SetGameplayDepthOfField(const GameplayDepthOfField& /*g*/) {}
+
     // REN-TEMP-001 §6.7 — live temporal/upscaler tuning (dev panel Temporal tab).
     // Defaults mirror the renderer's shipped seeds; the panel pushes only on change, so
     // an env-tuned session is not clobbered by merely opening the tab.
@@ -2036,7 +2192,7 @@ class Engine : public IGraphicsEngine
         // Active MSAA sample count of the scene targets (1 = off). Fixed at launch;
         // SetMsaaSamples changes the NEXT launch.
         int msaaSamples = 1;
-        // 0 none/native, 1 DLSS, 2 FSR1, 3 bilinear.
+        // 0 none/native, 1 DLSS, 2 FSR1, 3 bilinear, 4 TAAU.
         int activeUpscaler = 0;
     };
 
@@ -2232,6 +2388,8 @@ class Engine : public IGraphicsEngine
         float cloudHgG = 0.35f;                            // forward-scatter anisotropy (silver lining)
         float cloudPowder = 1.0f;                          // Beer-Powder dark-edge strength (0..1)
         float cloudAmbient = 1.0f;                         // sky-ambient fill scale on the shadowed sides
+        float cloudBaseShade = 1.0f;                       // CLOUD-SHADE: how dark broken cloud's bases go (0 = off)
+        float overcastGloom = 1.0f;                        // OVERCAST-GLOOM: the more overcast, the darker the clouds (owner 2026-10-27)
         float cloudMaxDist = 60000.0f;                     // march / visibility cap (m); keep <= ~80 km
         // SECOND CLOUD LAYER — high cirrus at ~7 km, above the cumulus deck. It is what stops the
         // sky reading as one populated slab with clear air above it. Off = the upper sky is bare.
@@ -2568,6 +2726,10 @@ class Engine : public IGraphicsEngine
             float foamCoverage = 1.0f;     // whitecap / foam coverage gain
             float foamIntensity = 1.0f;    // foam brightness
             bool ssr = true;               // screen-space reflections of the scene
+            bool sunGlitter = true;        // SEA-GLINTS: the sun's glitter on the sea (owner sign-off 2026-10-26)
+            bool seaHydro = true;          // SEA-HYDRO: short waves bunched on crests (owner sign-off 2026-10-26)
+            bool seaSmear = true;          // SEA-SMEAR: froth trailing downwind (owner sign-off 2026-10-26)
+            bool ultraWater = true;        // ULTRA-WATER: heightfield shore reflection under SSR + roughness F90 (owner: default on, 2026-11-04)
             float reflectionStrength = 1.0f;
             float cascadeScale = 1.0f;     // x 733 / 157 / 33.3 / 7.1 m cascade tiles
             float roughness = 0.035f;      // base GGX roughness
@@ -2793,7 +2955,15 @@ class Engine : public IGraphicsEngine
         // view straddling the surface can be classified per ray; well past the crest height it
         // just pays for froxel and caustic dispatches that produce no water path.
         float underwaterEngageBand = 1.5f;
-        // Absorption density multiplier. 1.0 is the tuned default; lower is clearer water.
+        // Absorption density multiplier for the view from INSIDE the water (both backends: the
+        // legacy compositor and, since UW-SICHT, Tidewater's underwater composite). Lower is clearer
+        // water. UW-SICHT (MrDudeX, 2026-11-29): 1.0 -> 0.3. At 1.0 the island water left a 20 m
+        // vehicle 25-40 m from its camera a black silhouette and daylight was gone 30 m down; at
+        // 0.3 the view reads ~45-60 m and the depths stay lit. 1.0 restores the old look. A water
+        // look profile older than v6 that holds exactly 1.0 (an automatic snapshot of the old
+        // default) loads as this default (EngineWgpu.cpp, `underwater` group).
+        // 2026-11-30 (owner: "I like our underwater, his is far too bright"): back to 1.0, the classic look;
+        // the Water tab slider still goes down to 0.3 for MrDudeX's clear-water look.
         float underwaterDensity = 1.0f;
         // 1 = absorption hue derived from the authored deep colour, so the volume is the same
         // substance as the surface. 0 = the fixed (0.280, 0.065, 0.020) curve the effect used
@@ -3025,7 +3195,17 @@ class Engine : public IGraphicsEngine
         kWeatherCoverNearDraw = 86,
         kWeatherCoverFarDraw = 87,
         kLayeredFog = 88,
-        kGpuRegionEnd = 89, // WGR_GPU_TIMER_REGION_COUNT: append-only shared timing contract
+        kFireGpuRegionSim = 89,
+        kFireGpuRegionMarch = 90,
+        kSmokeGpuRegionVolume = 91,
+        kGiGpuRegionVoxelRaster = 92,
+        kGiGpuRegionVoxelLight = 93,
+        kGiGpuRegionSsgi = 94,
+        kGpuRegionDepthOfField = 95, // DOF-GAMEPLAY
+        kGpuRegionObjColorRefillSolid = 96, // COLOUR-UNTIMED: REFILL-SPLIT colour draw (solid / alpha)
+        kGpuRegionObjColorRefillAlpha = 97,
+        kGpuRegionForestVoxDraw = 98, // COLOUR-UNTIMED: FOREST-VOX volume draw
+        kGpuRegionEnd = 99, // WGR_GPU_TIMER_REGION_COUNT: append-only shared timing contract
         // Regions that are physically enclosed by another region (see GpuTimerContainedBy).
         kGrassGpuRegionShadow = 24,
         kTerrainGpuRegionColor = 32,
@@ -3083,6 +3263,9 @@ class Engine : public IGraphicsEngine
             // Region 15 is the water surface pass; the water block (0..18) is indexed
             // numerically here because it has no per-row constants, only Begin/End.
             region == kWaterGpuRegionBegin + 15 || region == kPostGpuRegionGodRays ||
+            region == kFireGpuRegionSim || region == kFireGpuRegionMarch || region == kSmokeGpuRegionVolume ||
+            region == kGpuRegionObjColorRefillSolid || region == kGpuRegionObjColorRefillAlpha ||
+            region == kGpuRegionForestVoxDraw ||
             (region >= kObjectGpuRegionBegin + 5 && region <= kObjectGpuRegionBegin + 6))
             return kObjectGpuContainerBegin + 1;
         // Grass casts into the cascade depth maps from INSIDE each cascade's render pass, so its
@@ -3153,7 +3336,10 @@ class Engine : public IGraphicsEngine
         float radius = 0.0f;
         uint32_t colour = 0xFFFFFFFFu;
         uint32_t flags = 0; // bit0: 0 = card (vegetation), 1 = prism (structure)
-        uint32_t pad = 0;
+        // FAR-SHAPE: 0 = the legacy proxy (square, axis-aligned; every tree). Otherwise bit 31 set,
+        // bits 0-15 = the footprint's long-axis yaw over [0, pi), bits 16-23 = its width / length
+        // (unorm8), and `radius` is half the long side: far.wgsl draws the real footprint, turned.
+        uint32_t shape = 0;
     };
     // Replace the whole far-proxy set. Called ONCE per world load. Empty releases it.
     virtual void SetFarProxyInstances(const FarProxyInstance* /*data*/, size_t /*count*/) {}
@@ -3588,6 +3774,26 @@ class Engine : public IGraphicsEngine
     // end -- a distance, not the cull complement. Negative = the ordinary far-tier start rule.
     // APPENDED at the class end (vtable-slot note above).
     virtual void SetNativeFarProxyStart(float /*metres*/) {}
+    // WORLD-LEAK (owner 2026-11-23): what the renderer still holds that belongs to ONE world --
+    // retained static objects, their furniture/forest proxy parents, far and near-clutter
+    // instances and the far-proxy rows. Landscape::Init logs it before and after a world switch
+    // releases the previous world; every field must read 0 afterwards (the unit test
+    // "World switch leaves no renderer state of the previous world" and the log line
+    // "World switch residue" assert it). APPENDED at the class end (vtable-slot note above).
+    struct WorldResidue
+    {
+        size_t retainedObjects = 0; // static Objects in the GPU-driven retained scene
+        size_t proxyParents = 0;    // Objects whose proxies (furniture, forest trees) are GPU children
+        size_t farObjects = 0;      // authored far-window instances (native worlds)
+        size_t clutterObjects = 0;  // near-clutter instances (native worlds)
+        size_t farProxyRows = 0;    // far instance tier rows (every placement of an OPRW/native world)
+        size_t Total() const { return retainedObjects + proxyParents + farObjects + clutterObjects + farProxyRows; }
+    };
+    virtual WorldResidue GetWorldResidue() const { return {}; }
+    // HW-RT phase 1 (wgpu rt/mod.rs): the hardware ray-tracing status for the dev panel's "Ray Tracing"
+    // tab -- whether the adapter offers it, whether it is active, the acceleration-structure memory and
+    // build/trace times. Appended (vtable order). Every other backend has no ray tracing.
+    virtual std::string GetRayTracingStatus() { return "Hardware ray tracing: not available on this renderer."; }
 
   protected:
     // Post-hook fires from OnWindowResized so apps can re-run the aspect policy

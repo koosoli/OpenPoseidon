@@ -257,6 +257,9 @@ class NetworkClient : public NetworkComponent
     void OnVehicleDamaged(EntityAI* damaged, EntityAI* killer, float damage, RString ammo);
     // Transfer message about fired missile to other clients
     void OnIncomingMissile(EntityAI* target, RString ammo, EntityAI* owner);
+    // Armour: a round's verdict against a vehicle's armour, to every machine
+    void ArmorHit(Object* target, Object* shot, Object* shooter, RString ammo, int info, Vector3Par pos, Vector3Par vel,
+                  Vector3Par out, float eff, float pen);
     // Transfer info about (user made) marker creation to other clients
     void MarkerCreate(int channel, AIUnit* sender, RefArray<NetworkObject>& units, ArcadeMarkerInfo& info);
     // Transfer info about (user made) marker was deleted to other clients

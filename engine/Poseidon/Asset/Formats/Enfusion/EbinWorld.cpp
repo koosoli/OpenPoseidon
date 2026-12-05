@@ -1,8 +1,11 @@
 #include <Poseidon/Asset/Formats/Enfusion/EbinWorld.hpp>
 
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
+#include <string>
 
 namespace Poseidon::Asset::Formats::Enfusion
 {
@@ -605,6 +608,154 @@ EbinWorld ReadEbin(const void* data, size_t size)
     if (world.consumed != size)
         world.error = "record stream consumed " + std::to_string(world.consumed) + " of " + std::to_string(size);
     return world;
+}
+
+namespace
+{
+uint32_t WstBe32(const uint8_t* p)
+{
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+template <class T> T WstLe(const uint8_t* p)
+{
+    T v;
+    std::memcpy(&v, p, sizeof(T));
+    return v;
+}
+} // namespace
+
+size_t AppendWorldStatics(const void* data, size_t size, EbinWorld& world, std::string& error)
+{
+    const auto* b = static_cast<const uint8_t*>(data);
+    error.clear();
+    if (size < 12 || std::memcmp(b, "FORM", 4) != 0 || std::memcmp(b + 8, "WSTR", 4) != 0)
+    {
+        error = "not a FORM/WSTR file";
+        return 0;
+    }
+    const uint8_t* pref = nullptr;
+    const uint8_t* head = nullptr;
+    size_t prefSize = 0, headSize = 0, gridBegin = 0, gridEnd = 0;
+    uint32_t version = 0;
+    for (size_t o = 12; o + 8 <= size;)
+    {
+        const uint32_t chunk = WstBe32(b + o + 4);
+        if (chunk > size - o - 8)
+        {
+            error = "chunk runs past the end of the file";
+            return 0;
+        }
+        const uint8_t* body = b + o + 8;
+        if (std::memcmp(b + o, "VERS", 4) == 0 && chunk >= 4)
+            version = WstLe<uint32_t>(body);
+        else if (std::memcmp(b + o, "PREF", 4) == 0)
+            pref = body, prefSize = chunk;
+        else if (std::memcmp(b + o, "HEAD", 4) == 0)
+            head = body, headSize = chunk;
+        else if (std::memcmp(b + o, "GRID", 4) == 0)
+            gridBegin = o + 8, gridEnd = o + 8 + chunk;
+        o += 8 + chunk;
+    }
+    if (version != 1)
+    {
+        error = "WSTR version " + std::to_string(version) + " (reader knows 1)";
+        return 0;
+    }
+    if (!pref || !head || headSize < 24 || gridEnd == 0)
+    {
+        error = "missing PREF, HEAD or GRID";
+        return 0;
+    }
+    // PREF: length-prefixed "{GUID}path\0" strings, indexed by the GRID's groups.
+    std::vector<std::string> guids;
+    for (size_t o = 0; o + 4 <= prefSize;)
+    {
+        const uint32_t n = WstLe<uint32_t>(pref + o);
+        if (n > prefSize - o - 4)
+        {
+            error = "PREF entry runs past its chunk";
+            return 0;
+        }
+        std::string s(reinterpret_cast<const char*>(pref + o + 4), n);
+        while (!s.empty() && s.back() == '\0')
+            s.pop_back();
+        std::string guid;
+        if (s.size() > 2 && s[0] == '{')
+            if (const size_t close = s.find('}'); close != std::string::npos)
+                guid = s.substr(1, close - 1);
+        for (char& c : guid)
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        guids.push_back(std::move(guid));
+        o += 4 + n;
+    }
+    // HEAD: int32 bounds minX minZ maxX maxZ, total instances, cell size (m), then per occupied
+    // cell (key = z << 16 | x, prefab groups, instances, absolute file offset of its GRID data).
+    const int32_t total = WstLe<int32_t>(head + 16);
+    const size_t before = world.placements.size();
+    if (total > 0)
+        world.placements.reserve(before + size_t(total));
+    for (size_t h = 24; h + 16 <= headSize; h += 16)
+    {
+        const uint32_t groups = WstLe<uint32_t>(head + h + 4);
+        const uint32_t count = WstLe<uint32_t>(head + h + 8);
+        const uint32_t at = WstLe<uint32_t>(head + h + 12);
+        const uint64_t need = uint64_t(groups) * 8 + uint64_t(count) * 36;
+        if (at < gridBegin || at > gridEnd || need > gridEnd - at)
+        {
+            error = "a cell's instances run outside the GRID chunk";
+            world.placements.resize(before);
+            return 0;
+        }
+        // Groups: (cumulative instance end, prefab index), then `count` 36-byte instances:
+        // position xyz (absolute, Y up), uniform scale, rotation quaternion xyzw, flags.
+        const uint8_t* g = b + at;
+        const uint8_t* inst = g + size_t(groups) * 8;
+        uint32_t first = 0;
+        for (uint32_t k = 0; k < groups; ++k)
+        {
+            const uint32_t end = WstLe<uint32_t>(g + k * 8);
+            const uint32_t prefab = WstLe<uint32_t>(g + k * 8 + 4);
+            if (end < first || end > count || prefab >= guids.size())
+            {
+                error = "a cell's prefab group is out of range";
+                world.placements.resize(before);
+                return 0;
+            }
+            for (uint32_t i = first; i < end; ++i)
+            {
+                const uint8_t* r = inst + size_t(i) * 36;
+                EbinPlacement p;
+                p.className = "WorldStatic";
+                p.prefabGuid = guids[prefab];
+                p.position[0] = WstLe<float>(r);
+                p.position[1] = WstLe<float>(r + 4);
+                p.position[2] = WstLe<float>(r + 8);
+                p.hasPosition = true;
+                p.scale = WstLe<float>(r + 12);
+                const double qx = WstLe<float>(r + 16), qy = WstLe<float>(r + 20), qz = WstLe<float>(r + 24),
+                             qw = WstLe<float>(r + 28);
+                // Textbook rotation of the quaternion (its tilt follows the slope under each tree,
+                // the conjugate's does not -- 3,441 tilted Everon trees), decomposed into the
+                // .ent's own convention: angles = (pitch X, yaw Y, roll Z) degrees with
+                // R = Ry(yaw) Rx(pitch) Rz(roll), the textbook form the placement path rebuilds.
+                const double r02 = 2 * (qx * qz + qy * qw), r22 = 1 - 2 * (qx * qx + qy * qy);
+                const double r12 = 2 * (qy * qz - qx * qw);
+                const double r10 = 2 * (qx * qy + qz * qw), r11 = 1 - 2 * (qx * qx + qz * qz);
+                constexpr double toDeg = 57.29577951308232;
+                p.angles[0] = float(std::asin(std::fmax(-1.0, std::fmin(1.0, -r12))) * toDeg);
+                p.angles[1] = float(std::atan2(r02, r22) * toDeg);
+                p.angles[2] = float(std::atan2(r10, r11) * toDeg);
+                // The stored Y is absolute (Everon median 50.9 m, sea plants at -55 m): the same
+                // answer the .ent gave these instances before they moved here (`Flags 0 0x80000`).
+                p.hasFlags = true;
+                p.flagsSet = 0;
+                p.flagsClear = 0x80000u;
+                world.placements.push_back(std::move(p));
+            }
+            first = end;
+        }
+    }
+    return world.placements.size() - before;
 }
 
 } // namespace Poseidon::Asset::Formats::Enfusion

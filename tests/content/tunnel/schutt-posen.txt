@@ -1,0 +1,5 @@
+# Schutthaufen (SM_DebrisPile, 15.11.): Auge 2,2 m ueber und 3 m vor dem Haufen; Format wie vergleich-posen.txt
+S1;-7.2;-43.0;10.7;-7.2;-45.3;13.7;70
+S2;-38.3;-44.0;-2.3;-38.3;-46.2;0.7;70
+S3;-45.6;-44.1;5.5;-45.6;-46.31;8.5;70
+S4;-55.2;-43.1;21.8;-55.2;-45.3;24.8;70

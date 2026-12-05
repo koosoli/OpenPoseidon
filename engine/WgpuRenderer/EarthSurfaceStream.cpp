@@ -237,7 +237,7 @@ EarthSurfaceStream::Atlas EarthSurfaceStream::BuildRegional(const Window& w,Imag
 }
 EarthSurfaceStream::EarthSurfaceStream(std::filesystem::path cache,std::filesystem::path overview):
     _cache(std::move(cache)),_overview(std::move(overview)) {
-    _tiles=std::make_unique<EarthImageryTiles>(_cache,EarthProviders::Load(_cache).Imagery());
+    _tiles=std::make_unique<EarthImageryTiles>(_cache,EarthProviders::Load(_cache).Imagery(),"window atlas");
     if(!_tiles->Enabled())_tiles.reset();
     _worker=std::thread(&EarthSurfaceStream::Run,this);
 }
@@ -378,19 +378,23 @@ void EarthSurfaceStream::Run() {
     const auto markFinal=[&](const Window& w){finalWindow=w;hasFinal=true;};
     const auto runPrefetch=[&](const std::vector<Window>& windows,uint64_t version,uint64_t serial) {
         const auto cancelled=[&]{return _stop.load() || _version!=version || _prefetchSerial!=serial;};
+        // Imagery keeps the two signals apart. Only shutdown may kill a transfer that already has bytes on
+        // the wire: a tile is keyed by z/x/y, so it stays valid for the window that superseded it, and
+        // throwing it away means fetching it again later having cached nothing.
+        const FetchSignals imagery{[this]{return _stop.load();},[&]{return _version!=version || _prefetchSerial!=serial;}};
         unsigned downloads=0;
         const auto start=std::chrono::steady_clock::now();
         for(const auto& w:windows) {
             const auto key=std::make_tuple(double(w.x),double(w.z),w.span,w.revision,w.horizonRadius);
             if(std::find(prefetched.begin(),prefetched.end(),key)!=prefetched.end())continue;
             double s,wst,n,e;boundsOf(w,s,wst,n,e);
-            if(previewOn)downloads+=_tiles->Prefetch(s,wst,n,e,nearMetresPerPixel(w),16,cancelled);
-            downloads+=_tiles->Prefetch(s,wst,n,e,nearMetresPerPixel(w),256,cancelled);
-            {double cs,cw,cn,ce;boundsOf(centreOf(w),cs,cw,cn,ce);downloads+=_tiles->Prefetch(cs,cw,cn,ce,nearMetresPerPixel(w),256,cancelled);}
+            if(previewOn)downloads+=_tiles->Prefetch(s,wst,n,e,nearMetresPerPixel(w),16,imagery);
+            downloads+=_tiles->Prefetch(s,wst,n,e,nearMetresPerPixel(w),256,imagery);
+            {double cs,cw,cn,ce;boundsOf(centreOf(w),cs,cw,cn,ce);downloads+=_tiles->Prefetch(cs,cw,cn,ce,nearMetresPerPixel(w),256,imagery);}
             const auto rings=ringsOf(w);
             for(size_t i=rings.size();i-- > 0 && !cancelled();) {
                 double rs,rw,rn,re;boundsOf(rings[i],rs,rw,rn,re);
-                downloads+=_tiles->Prefetch(rs,rw,rn,re,rings[i].span/2048.0,i?96:64,cancelled);
+                downloads+=_tiles->Prefetch(rs,rw,rn,re,rings[i].span/2048.0,i?96:64,imagery);
             }
             if(cancelled())break;
             prefetched.push_back(key);
@@ -455,6 +459,7 @@ void EarthSurfaceStream::Run() {
             }
             if(!sourceError.empty())throw std::runtime_error(sourceError);
             const auto cancelled=[&]{return _stop.load() || _version!=version;};
+            const FetchSignals imagery{[this]{return _stop.load();},[&]{return _version!=version;}};
             const auto prepared=preparedFor(window);
             // Two passes when a provider streams imagery: first only what is already on disk, published at
             // once (the ground is never left on the coarse globe while downloads run), then the network.
@@ -476,7 +481,7 @@ void EarthSurfaceStream::Run() {
                     const auto add=[&](const Window& w,double metresPerPixel,int size,unsigned tiles,EarthImageryTiles::Mosaic& m,
                                        bool outermost=false,bool ring=false) {
                         double s,wst,n,e;bounds(w,s,wst,n,e);
-                        if(!_tiles->Build(s,wst,n,e,metresPerPixel,size,tiles,m,cancelled,fetch))return;
+                        if(!_tiles->Build(s,wst,n,e,metresPerPixel,size,tiles,m,imagery,fetch))return;
                         found+=m.tiles-m.failures;
                         SourceView v;v.image={m.pixels.data(),m.width,m.height};
                         v.south=m.south;v.west=m.west;v.north=m.north;v.east=m.east;
@@ -510,7 +515,7 @@ void EarthSurfaceStream::Run() {
                         // way) over the coarse preview, over the rings on disk, over the globe.
                         double s,wst,n,e;bounds(window,s,wst,n,e);
                         EarthImageryTiles::Mosaic preview;
-                        if(previewOn)_tiles->Build(s,wst,n,e,nearMetresPerPixel(window),1024,16,preview,cancelled,true);
+                        if(previewOn)_tiles->Build(s,wst,n,e,nearMetresPerPixel(window),1024,16,preview,imagery,true);
                         SourceView under;
                         const bool hasPreview=preview.tiles>preview.failures && !preview.pixels.empty();
                         if(hasPreview) {
@@ -539,9 +544,9 @@ void EarthSurfaceStream::Run() {
                         if(preview.downloads>0 && !cancelled())
                             publish("(coarse preview) z"+std::to_string(preview.zoom)+" "+std::to_string(preview.downloads)+" new");
                         auto nearFetch=std::async(std::launch::async,[&]{
-                            const unsigned near=_tiles->Prefetch(s,wst,n,e,nearMetresPerPixel(window),256,cancelled);
+                            const unsigned near=_tiles->Prefetch(s,wst,n,e,nearMetresPerPixel(window),256,imagery);
                             double cs,cw,cn,ce;bounds(centreOf(window),cs,cw,cn,ce);
-                            return near+_tiles->Prefetch(cs,cw,cn,ce,nearMetresPerPixel(window),256,cancelled);});
+                            return near+_tiles->Prefetch(cs,cw,cn,ce,nearMetresPerPixel(window),256,imagery);});
                         uint64_t seen=_tiles->Arrivals();
                         int partials=0;
                         while(nearFetch.wait_for(std::chrono::milliseconds(1500))!=std::future_status::ready && !cancelled()) {
@@ -554,7 +559,7 @@ void EarthSurfaceStream::Run() {
                         auto ringFetch=std::async(std::launch::async,[&]{
                             for(size_t i=rings.size();i-- > 0 && !cancelled();) {
                                 double rs,rw,rn,re;bounds(rings[i],rs,rw,rn,re);
-                                _tiles->Prefetch(rs,rw,rn,re,rings[i].span/2048.0,i?96:64,cancelled);
+                                _tiles->Prefetch(rs,rw,rn,re,rings[i].span/2048.0,i?96:64,imagery);
                             }});
                         if(nearDownloads>0 && !cancelled())
                             publish("(near tiles first) "+std::to_string(nearDownloads)+" new");

@@ -1,0 +1,3 @@
+# Unveraendertes crates.io-Paket (bis auf den Open-Poseidon-Patch): Zeilenenden nicht
+# normalisieren, damit die Dateien bytegleich zum Original bleiben und poolfix.patch passt.
+* -text

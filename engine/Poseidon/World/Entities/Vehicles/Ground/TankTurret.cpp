@@ -1,4 +1,5 @@
 #include <Poseidon/Core/Global.hpp>
+#include <cstdlib>
 #include <Poseidon/Core/Application.hpp>
 
 #include <Poseidon/World/Entities/Vehicles/Ground/Tank.hpp>
@@ -16,6 +17,10 @@
 #include <Random/randomGen.hpp>
 
 #include <Poseidon/IO/ParamFile/ParamFile.hpp>
+#include <Poseidon/Asset/Formats/P3D/ModelBoneParents.hpp>
+#include <map>
+#include <algorithm>
+#include <string>
 
 #include <Poseidon/Network/Network.hpp>
 #include <Poseidon/Game/OperMap.hpp>
@@ -49,7 +54,23 @@ void TankType::Load(const ParamEntry& par)
     base::Load(par);
 
     _mainTurret.Load(par >> "Turret");
+    _mainTurret.ArmaServoSound(par);
     _comTurret.Load(par >> "ComTurret");
+    if (const ParamEntry* e = par.FindEntry("opAISpeedCoef"); e && !e->IsClass() && !e->IsArray())
+        _aiSpeedCoef = std::clamp(float(*e), 0.3f, 1.5f);
+    if (const ParamEntry* e = par.FindEntry("opRoadPathCost"); e && !e->IsClass() && !e->IsArray())
+        _roadPathCost = int(*e) != 0;
+}
+
+// (OP) A wheel's axle, when the model names one (memory point "osa_<wheel>", @OP_Tanks): without it the wheel turns
+// about its points' centroid, which on a sprocket or an idler with uneven teeth sits a hand's breadth off the axle and
+// the wheel wobbles round it (owner, 2026-10-31: "the first and last wheel are totally off"). A model without the point
+// keeps the centroid (AnimationWithCenter), as every retail tank does.
+static const char* WheelAxle(LODShapeWithShadow* shape, const RStringB& wheel)
+{
+    static char name[64];
+    snprintf(name, sizeof(name), "osa_%s", (const char*)wheel);
+    return shape && shape->MemoryPointExists(name) ? name : nullptr;
 }
 
 void TankType::InitShape()
@@ -70,8 +91,9 @@ void TankType::InitShape()
         int level = _shape->FindMemoryLevel();
         Shape* shape = _shape->MemoryLevel();
 
-        int mainBody = _mainTurret.GetBodySelection(level);
-        int comBody = _comTurret.GetBodySelection(level);
+        // a model whose memory level did not load (an Arma 3 mod's ODOL this engine cannot read) has none
+        int mainBody = shape && level >= 0 ? _mainTurret.GetBodySelection(level) : -1;
+        int comBody = shape && level >= 0 ? _comTurret.GetBodySelection(level) : -1;
         if (mainBody >= 0 && comBody >= 0)
         {
             const NamedSelection& mBody = shape->NamedSel(mainBody);
@@ -157,7 +179,7 @@ void TankType::InitShape()
     {
         RStringB wheel = rotLWheels[i];
         AnimationWithCenter& anim = _wheelsRotL.Append();
-        anim.Init(_shape, wheel, nullptr, nullptr);
+        anim.Init(_shape, wheel, nullptr, WheelAxle(_shape, wheel));
         // check if Animation is non-empty in some LOD
         if (anim.IsEmpty())
         {
@@ -171,7 +193,7 @@ void TankType::InitShape()
     {
         RStringB wheel = rotRWheels[i];
         AnimationWithCenter& anim = _wheelsRotR.Append();
-        anim.Init(_shape, wheel, nullptr, nullptr);
+        anim.Init(_shape, wheel, nullptr, WheelAxle(_shape, wheel));
         // check if Animation is non-empty in some LOD
         if (anim.IsEmpty())
         {
@@ -188,7 +210,7 @@ void TankType::InitShape()
         RStringB track = upDownLWheels[i + 1];
         AnimationWithCenter& animW = _wheelsUpDownL.Append();
         AnimationWithCenter& animT = _tracksUpDownL.Append();
-        animW.Init(_shape, wheel, nullptr, nullptr);
+        animW.Init(_shape, wheel, nullptr, WheelAxle(_shape, wheel));
         animT.Init(_shape, track, nullptr, nullptr);
         // check if Animation is non-empty in some LOD
         if (animW.IsEmpty() != animT.IsEmpty())
@@ -216,7 +238,7 @@ void TankType::InitShape()
         RStringB track = upDownRWheels[i + 1];
         AnimationWithCenter& animW = _wheelsUpDownR.Append();
         AnimationWithCenter& animT = _tracksUpDownR.Append();
-        animW.Init(_shape, wheel, nullptr, nullptr);
+        animW.Init(_shape, wheel, nullptr, WheelAxle(_shape, wheel));
         animT.Init(_shape, track, nullptr, nullptr);
         // check if Animation is non-empty in some LOD
         if (animW.IsEmpty() != animT.IsEmpty())
@@ -235,6 +257,146 @@ void TankType::InitShape()
     }
     _wheelsUpDownR.Compact();
     _tracksUpDownR.Compact();
+
+    if (const ParamEntry* above = par.FindEntry("opTrackRowAbove"))
+        _trackRowAbove = std::clamp(static_cast<float>(*above), 0.0f, 0.5f);
+    if (const ParamEntry* lift = par.FindEntry("opWheelLift"))
+        _wheelRise = std::clamp(static_cast<float>(*lift), 0.0f, 1.0f);
+    if (const ParamEntry* droop = par.FindEntry("opWheelDroop"))
+        _wheelDroop = std::clamp(static_cast<float>(*droop), 0.0f, 0.5f);
+
+    // (OP) the radius a wheel with no podkolo selection under it feels the ground at: half the first up/down wheel's
+    // height in the first level that has it
+    _wheelRadius = 0.0f;
+    for (const AutoArray<AnimationWithCenter>* wheels : {&_wheelsUpDownL, &_wheelsUpDownR})
+    {
+        for (int w = 0; w < wheels->Size() && _wheelRadius <= 0; w++)
+        {
+            for (int level = 0; level < _shape->NLevels() && _wheelRadius <= 0; level++)
+            {
+                const int sel = wheels->Get(w).GetSelection(level);
+                Shape* shape = _shape->Level(level);
+                if (sel < 0 || !shape || sel >= shape->NNamedSel())
+                    continue;
+                const NamedSelection& ns = shape->NamedSel(sel);
+                float lo = 1e10f, hi = -1e10f;
+                for (int i = 0; i < ns.Size(); i++)
+                {
+                    saturateMin(lo, shape->Pos(ns[i]).Y());
+                    saturateMax(hi, shape->Pos(ns[i]).Y());
+                }
+                if (hi > lo)
+                    _wheelRadius = 0.5f * (hi - lo);
+            }
+        }
+    }
+
+    // (OP) tracks modelled as links: their centre lines (TrackBand)
+    Shape* memoryLevel = _shape->MemoryLevel();
+    static const char* const bandNames[2] = {"op_track_l", "op_track_r"};
+    for (int side = 0; side < 2; side++)
+    {
+        TrackBand& band = _bands[side];
+        band.path.Clear();
+        band.along.Clear();
+        band.length = 0.0f;
+        for (int lod = 0; lod < MAX_LOD_LEVELS; lod++)
+        {
+            band.points[lod].Clear();
+            band.pieces[lod].Clear();
+            band.bound[lod] = false;
+        }
+        band.sel.Init(_shape, bandNames[side], nullptr);
+        if (!memoryLevel || band.sel.IsEmpty())
+            continue;
+        for (int i = 0; i < 1000; i++)
+        {
+            char name[32];
+            snprintf(name, sizeof(name), "%s_%03d", bandNames[side], i);
+            if (memoryLevel->PointIndex(name) < 0)
+                break;
+            band.path.Add(_shape->MemoryPoint(name));
+        }
+        if (band.path.Size() < 3)
+        {
+            band.path.Clear();
+            continue;
+        }
+        for (int i = 0; i < band.path.Size(); i++)
+        {
+            band.along.Add(band.length);
+            band.length += band.path[i].Distance(band.path[(i + 1) % band.path.Size()]);
+        }
+        LOG_INFO(Graphics, "{}: track {} runs {} points round a {:.2f} m line", (const char*)_shape->Name(),
+                 bandNames[side], band.path.Size(), band.length);
+    }
+
+    _driverOutGunElev = 0.0f;
+    if (const ParamEntry* elev = par.FindEntry("opDriverOutGunElev"))
+        _driverOutGunElev = std::clamp(static_cast<float>(*elev), 0.0f, 30.0f) * (H_PI / 180);
+    _driverOutTurretTurn = 0.0f;
+    if (const ParamEntry* turn = par.FindEntry("opDriverOutTurretTurn"))
+        _driverOutTurretTurn = std::clamp(static_cast<float>(*turn), -90.0f, 90.0f) * (H_PI / 180);
+
+    // (OP) the road wheels' springs (_suspension): each wheel's contact at rest, under its axle on the land contact's
+    // bottom; and the tracks' front and rear runs, which climb a step
+    _suspension = false;
+    _suspContact[0].Clear();
+    _suspContact[1].Clear();
+    _climbPoints.Clear();
+    if (const ParamEntry* on = par.FindEntry("opSuspension"); on && static_cast<float>(*on) > 0)
+    {
+        if (const ParamEntry* sag = par.FindEntry("opSuspensionSag"))
+            _suspSag = std::clamp(static_cast<float>(*sag), 0.02f, 0.5f);
+        if (const ParamEntry* damping = par.FindEntry("opSuspensionDamping"))
+            _suspDamping = std::clamp(static_cast<float>(*damping), 0.0f, 2.0f);
+        if (const ParamEntry* climb = par.FindEntry("opClimbHeight"))
+            _climbHeight = std::clamp(static_cast<float>(*climb), 0.0f, 2.0f);
+        Shape* lc = _shape->LandContactLevel();
+        if (!lc)
+            lc = _shape->GeometryLevel();
+        float bottom = lc && lc->NPoints() > 0 ? lc->Min().Y() : 0.0f;
+        const AutoArray<AnimationWithCenter>* wheels[2] = {&_wheelsUpDownL, &_wheelsUpDownR};
+        float zFront = -1e10f, zRear = 1e10f;
+        for (int side = 0; side < 2; side++)
+        {
+            for (int w = 0; w < wheels[side]->Size() && w < 16; w++)
+            {
+                const AnimationWithCenter& anim = wheels[side]->Get(w);
+                int level = 0;
+                while (level < _shape->NLevels() && anim.GetSelection(level) < 0)
+                    level++;
+                const Vector3 axle = anim.Center(level < _shape->NLevels() ? level : 0);
+                const float y = lc && lc->NPoints() > 0 ? bottom : axle.Y() - _wheelRadius - _trackRowAbove;
+                _suspContact[side].Add(Vector3(axle.X(), y, axle.Z()));
+                saturateMax(zFront, axle.Z());
+                saturateMin(zRear, axle.Z());
+            }
+        }
+        if (memoryLevel)
+        {
+            for (const char* name : bandNames)
+            {
+                for (int i = 0; i < 1000; i++)
+                {
+                    char point[32];
+                    snprintf(point, sizeof(point), "%s_%03d", name, i);
+                    if (memoryLevel->PointIndex(point) < 0)
+                        break;
+                    const Vector3 p = _shape->MemoryPoint(point);
+                    // (every other point: 6 cm apart is finer than a step needs)
+                    const bool end = p.Z() > zFront + 0.1f || p.Z() < zRear - 0.1f;
+                    if (i % 2 == 0 && end && p.Y() > bottom + 0.03f && p.Y() < bottom + _climbHeight)
+                        _climbPoints.Add(p);
+                }
+            }
+        }
+        _suspension = _suspContact[0].Size() > 0 && _suspContact[1].Size() > 0;
+        LOG_INFO(Physics, "{}: suspension {} -- {}+{} sprung wheels at rest {:.2f} m under the model's centre, sag {:.2f} m, "
+                 "damping {:.2f}, {} track points climb (front z {:.2f}, rear {:.2f})",
+                 (const char*)_shape->Name(), _suspension ? "on" : "off", _suspContact[0].Size(),
+                 _suspContact[1].Size(), bottom, _suspSag, _suspDamping, _climbPoints.Size(), zFront, zRear);
+    }
 }
 
 TurretType::TurretType() = default;
@@ -246,6 +408,13 @@ void TurretType::Load(const ParamEntry& cfg)
     _minTurn = (float)(cfg >> "minTurn") * (H_PI / 180);
     _maxTurn = (float)(cfg >> "maxTurn") * (H_PI / 180);
     GetValue(_servoSound, cfg >> "soundServo");
+}
+
+void TurretType::ArmaServoSound(const ParamEntry& vehicle)
+{
+    // an Arma 1 class carries its own turret's servo (the generated a1TurretSoundServo[])
+    if (const ParamEntry* s = vehicle.FindEntry("a1TurretSoundServo"); s && s->IsArray() && s->GetSize() >= 3)
+        GetValue(_servoSound, *s);
 }
 
 void TurretType::InitShape(const ParamEntry& cfg, LODShape* shape)
@@ -320,6 +489,76 @@ void TurretType::InitShape(const ParamEntry& cfg, LODShape* shape)
 
     _body.Init(shape, bodyName, nullptr);
     _gun.Init(shape, gunName, nullptr);
+
+    // An Arma model's parts below the turret and the gun in its skeleton ride with them. Another
+    // turret's part (a commander's "otoc..." cupola) keeps its own animation.
+    _bodyKids.clear();
+    _gunKids.clear();
+    _bodyBones.clear();
+    _gunBones.clear();
+    if (const auto* parents = Poseidon::Asset::Formats::FindModelBoneParents((const char*)shape->GetName()))
+    {
+        const std::string body = Poseidon::Asset::Formats::ModelBoneKey((const char*)bodyName);
+        const std::string gun = Poseidon::Asset::Formats::ModelBoneKey((const char*)gunName);
+        std::multimap<std::string, std::string> children;
+        for (const auto& [bone, parent] : *parents)
+            children.emplace(parent, bone);
+        const auto collect = [&](const std::string& root, const std::string& stop, std::vector<Animation>& out) {
+            std::vector<std::string> stack{root};
+            std::string names;
+            while (!stack.empty())
+            {
+                const std::string at = stack.back();
+                stack.pop_back();
+                const auto range = children.equal_range(at);
+                for (auto it = range.first; it != range.second; ++it)
+                {
+                    const std::string& kid = it->second;
+                    if (kid.empty() || kid == stop || kid.rfind("otoc", 0) == 0)
+                        continue;
+                    Animation part;
+                    part.Init(shape, kid.c_str(), nullptr);
+                    bool any = false;
+                    for (int level = 0; level < shape->NLevels() && !any; level++)
+                        any = part.GetSelection(level) >= 0;
+                    if (any)
+                    {
+                        out.push_back(part);
+                        names += " " + kid;
+                    }
+                    stack.push_back(kid);
+                }
+            }
+            return names;
+        };
+        const std::string bodyNames = body.empty() ? std::string() : collect(body, gun, _bodyKids);
+        const std::string gunNames = gun.empty() ? std::string() : collect(gun, std::string(), _gunKids);
+        // every descendant bone, other turrets' parts included
+        const auto all = [&](const std::string& root, const std::string& stop, std::vector<std::string>& out) {
+            std::vector<std::string> stack{root};
+            while (!stack.empty())
+            {
+                const std::string at = stack.back();
+                stack.pop_back();
+                const auto range = children.equal_range(at);
+                for (auto it = range.first; it != range.second; ++it)
+                    if (!it->second.empty() && it->second != stop &&
+                        std::find(out.begin(), out.end(), it->second) == out.end())
+                    {
+                        out.push_back(it->second);
+                        stack.push_back(it->second);
+                    }
+            }
+        };
+        if (!body.empty())
+            all(body, gun, _bodyBones);
+        if (!gun.empty())
+            all(gun, std::string(), _gunBones);
+        if (!_bodyKids.empty() || !_gunKids.empty())
+            LOG_INFO(Graphics, "TurretType::InitShape {}: with turret '{}':{}; with gun '{}':{}",
+                     (const char*)shape->GetName(), body, bodyNames.empty() ? " -" : bodyNames, gun,
+                     gunNames.empty() ? " -" : gunNames);
+    }
 }
 
 namespace
@@ -433,7 +672,25 @@ void Turret::Animate(const TurretType& type, const Object* obj, int level)
     }
 
     LODShape* lShape = obj->GetShape();
-    Shape* shape = lShape->Level(level);
+    Shape* shape = lShape ? lShape->Level(level) : nullptr;
+    // A vehicle whose model does not carry its type's turret selections (BigShip, made by a script, crashed here,
+    // 2026-10-27): what it does not have is not animated.
+    if (!shape)
+    {
+        return;
+    }
+    if (bodySel >= shape->NNamedSel())
+    {
+        bodySel = -1;
+    }
+    if (gunSel >= shape->NNamedSel())
+    {
+        gunSel = -1;
+    }
+    if (bodySel < 0 && gunSel < 0)
+    {
+        return;
+    }
 
     // AST-016 diagnostic (temporary): WGR_SKIP_TURRET_ANIM=1 skips the two
     // Transform calls, bisecting "the vanish happens inside Transform's side
@@ -491,6 +748,31 @@ void Turret::Animate(const TurretType& type, const Object* obj, int level)
         obj->AnimateMatrix(mat, level, gunSel);
         type._gun.Transform(lShape, mat, level);
     }
+    // an Arma model's parts below the turret / the gun (TurretType::_bodyKids, _gunKids) move as
+    // the turret / the gun itself does -- with a turret this one rides on included (a commander's
+    // hatch on his cupola on the main turret)
+    if (!type._bodyKids.empty())
+    {
+        Matrix4 mat = TurretTransform(type);
+        if (bodySel >= 0)
+        {
+            mat = MIdentity;
+            obj->AnimateMatrix(mat, level, bodySel);
+        }
+        for (const Animation& part : type._bodyKids)
+            part.Transform(lShape, mat, level);
+    }
+    if (!type._gunKids.empty())
+    {
+        Matrix4 mat = TurretTransform(type) * GunTransform(type);
+        if (gunSel >= 0)
+        {
+            mat = MIdentity;
+            obj->AnimateMatrix(mat, level, gunSel);
+        }
+        for (const Animation& part : type._gunKids)
+            part.Transform(lShape, mat, level);
+    }
 }
 
 void Turret::Deanimate(const TurretType& type, LODShape* shape, int level)
@@ -503,6 +785,12 @@ void Turret::Deanimate(const TurretType& type, LODShape* shape, int level)
     {
         type._gun.Restore(shape, level);
     }
+    for (const Animation& part : type._bodyKids)
+        if (part.GetSelection(level) >= 0)
+            part.Restore(shape, level);
+    for (const Animation& part : type._gunKids)
+        if (part.GetSelection(level) >= 0)
+            part.Restore(shape, level);
 }
 
 Matrix3 Turret::GetAimWanted() const
@@ -541,6 +829,7 @@ bool Turret::Aim(const TurretType& type, Vector3Val relDir)
 
 void Turret::MoveWeapons(const TurretType& type, AIUnit* unit, float deltaT)
 {
+    _netDriven = true;
     float maxSpeed = 0;
     float ability = unit->GetAbility();
     float delta;
@@ -690,6 +979,18 @@ void Turret::AnimateMatrix(const TurretType& type, Matrix4& mat, const Object* o
     // models, see AnimatePoint).
     if (onGun && !onBody)
         mat = TurretTransform(type) * mat;
+    // An Arma model's part below this turret or its gun in the skeleton -- another turret's (the
+    // commander's cupola under the main turret), whose own animation has run first -- rides on it.
+    if (!onGun && !onBody && (!type._bodyBones.empty() || !type._gunBones.empty()))
+    {
+        std::string name = (const char*)sel.Name();
+        for (char& c : name)
+            c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        if (std::find(type._gunBones.begin(), type._gunBones.end(), name) != type._gunBones.end())
+            mat = TurretTransform(type) * GunTransform(type) * mat;
+        else if (std::find(type._bodyBones.begin(), type._bodyBones.end(), name) != type._bodyBones.end())
+            mat = TurretTransform(type) * mat;
+    }
 }
 
 void Turret::Stabilize(const Object* obj, const TurretType& type, Matrix3Val oldTrans, Matrix3Val newTrans)
@@ -720,6 +1021,7 @@ void Turret::Stabilize(const Object* obj, const TurretType& type, Matrix3Val old
 
 void Turret::Stop(const TurretType& type)
 {
+    _netDriven = false;
     _gunStabilized = false;
     _servoVol = 0;
     _xSpeed = 0;
@@ -744,6 +1046,8 @@ class IndicesUpdateTurret : public NetworkMessageIndices
     int gunStabilized;
     int yRotWanted;
     int xRotWanted;
+    int yRot; // the actual angles (body-relative)
+    int xRot;
 
     IndicesUpdateTurret();
     NetworkMessageIndices* Clone() const override { return new IndicesUpdateTurret; }
@@ -755,11 +1059,13 @@ IndicesUpdateTurret::IndicesUpdateTurret()
     gunStabilized = -1;
     yRotWanted = -1;
     xRotWanted = -1;
+    yRot = -1;
+    xRot = -1;
 }
 
 void IndicesUpdateTurret::Scan(NetworkMessageFormatBase* format)
 {
-    SCAN(gunStabilized) SCAN(yRotWanted) SCAN(xRotWanted)
+    SCAN(gunStabilized) SCAN(yRotWanted) SCAN(xRotWanted) SCAN(yRot) SCAN(xRot)
 }
 
 } // namespace Poseidon
@@ -779,6 +1085,13 @@ NetworkMessageFormat& Turret::CreateFormat(NetworkMessageClass cls, NetworkMessa
                ET_ABS_DIF, ERR_COEF_VALUE_MAJOR);
     format.Add("xRotWanted", NDTFloat, NCTFloatAngle, DEFVALUE(float, 0), DOC_MSG("Wanted rotation in x axis"),
                ET_ABS_DIF, ERR_COEF_VALUE_MAJOR);
+    // where the turret actually points (relative to the body). Only the wanted angles used to
+    // travel, so a turret nobody moves on a client (an empty vehicle) never learnt where the
+    // owner's was (VBS1 Remastered 4e4ca8c)
+    format.Add("yRot", NDTFloat, NCTFloatAngle, DEFVALUE(float, 0), DOC_MSG("Actual rotation in y axis (body)"),
+               ET_ABS_DIF, ERR_COEF_VALUE_NORMAL);
+    format.Add("xRot", NDTFloat, NCTFloatAngle, DEFVALUE(float, 0), DOC_MSG("Actual rotation in x axis (body)"),
+               ET_ABS_DIF, ERR_COEF_VALUE_NORMAL);
     return format;
 }
 
@@ -790,7 +1103,42 @@ TMError Turret::TransferMsg(NetworkMessageContext& ctx)
     ITRANSF(gunStabilized)
     ITRANSF(yRotWanted)
     ITRANSF(xRotWanted)
+    // The owner's actual angles. A turret nobody moves here takes them as they are; one a unit
+    // moves here follows the wanted angles as before and is only put right when it is far off (a
+    // stale message of a turning turret must not pull it back on every update).
+    float yRot = _yRot, xRot = _xRot;
+    const TMError ey = ctx.IdxTransfer(indices->yRot, yRot);
+    const TMError ex = ctx.IdxTransfer(indices->xRot, xRot);
+    TMCHECK(ey)
+    TMCHECK(ex)
+    if (!ctx.IsSending() && ey == TMOK && ex == TMOK && !NetLegacyTurrets())
+    {
+        const float dy = AngleDifference(yRot, _yRot);
+        const float dx = xRot - _xRot;
+        const float farOff = 0.3f; // rad
+        if (!_netDriven || std::fabs(dy) > farOff || std::fabs(dx) > farOff)
+        {
+            _yRot = yRot;
+            _xRot = xRot;
+            if (!_netDriven)
+            {
+                _xSpeed = _ySpeed = 0;
+            }
+        }
+    }
     return TMOK;
+}
+
+// POSEIDON_NET_LEGACY_TURRETS=1: the old client behaviour (turrets take only the wanted angles,
+// and a copy's placement jump is stabilised as a hull rotation)
+bool NetLegacyTurrets()
+{
+    static const bool on = []
+    {
+        const char* e = std::getenv("POSEIDON_NET_LEGACY_TURRETS");
+        return e && *e && *e != '0';
+    }();
+    return on;
 }
 
 float Turret::CalculateError(NetworkMessageContext& ctx)
@@ -803,6 +1151,15 @@ float Turret::CalculateError(NetworkMessageContext& ctx)
     ICALCERR_NEQ(bool, gunStabilized, ERR_COEF_MODE)
     ICALCERR_ABSDIF(float, yRotWanted, ERR_COEF_VALUE_MAJOR)
     ICALCERR_ABSDIF(float, xRotWanted, ERR_COEF_VALUE_MAJOR)
+    {
+        // the actual angles (yaw wraps)
+        float yRot;
+        if (ctx.IdxTransfer(indices->yRot, yRot) == TMOK)
+        {
+            error += ERR_COEF_VALUE_NORMAL * std::fabs(AngleDifference(yRot, _yRot));
+        }
+    }
+    ICALCERR_ABSDIF(float, xRot, ERR_COEF_VALUE_NORMAL)
     return error;
 }
 

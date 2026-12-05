@@ -1,4 +1,6 @@
 #include <Poseidon/Foundation/Framework/PoTime.hpp>
+#include <Poseidon/Dev/Diag/OpDiag.hpp> // OpDiag hooks (from Open Malprave), empty unless POSEIDON_DIAG
+#include <chrono>
 #include <Poseidon/Core/Application.hpp>
 
 #include <Poseidon/AI/AI.hpp>
@@ -540,11 +542,19 @@ void AICenter::UpdateGroup()
             break; // no more group to update
         }
         AICost::AICosts().groupThinks++;
+#if POSEIDON_DIAG
+        const auto diagT0 = std::chrono::steady_clock::now();
+#endif
         bool think = [&]
         {
             AICost::ScopedCost cost(AICost::Bucket::GroupThink);
             return maxGrp->Think();
         }();
+#if POSEIDON_DIAG
+        // OpDiag: per-group AI cost and how stale each group's think is (diag_groups, group_slow)
+        ::Poseidon::Dev::OpDiag::OnGroupThink(
+            maxGrp, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diagT0).count());
+#endif
 
         if (think)
         {

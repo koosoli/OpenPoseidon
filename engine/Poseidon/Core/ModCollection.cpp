@@ -1,4 +1,5 @@
 #include <Poseidon/Core/ModCollection.hpp>
+#include <Poseidon/Core/GroveCache.hpp>
 
 #include <Poseidon/Foundation/Strings/LocaleCollate.hpp>
 #include <Poseidon/IO/Filesystem/FileOps.hpp>
@@ -398,8 +399,59 @@ DefaultContentResolveResult ResolveDefaultContentPacks(const std::string& gameDi
     static constexpr Pack packs[] = {{"@OP_VisualUpgrade", "op_ground_materials.pbo", true},
                                      {"@OP_VehicleActions", "op_jeep_actions.pbo", true},
                                      {"@OP_Swim", "swim.pbo", true}, // Sinkhole W3: swim moves (SWIM-W3-001)
+                                     {"@OP_Conquest", "op_conquest.pbo", true}, // Conquest's wars (Game/Conquest)
                                      {"@OP_TidewaterBoat", "op_tidewater_boat.pbo", true}, // Tidewater's lobster boat
                                      {"@OP_TidewaterWildlife", "op_tidewater_wildlife.pbo", true}, // Tidewater's humpback
+                                     {"@OP_ForestSound", "op_forest_sound.pbo", true}, // forest day ambience
+                                     {"@OP_Thunder", "op_thunder.pbo", true}, // THUNDER-SOUND: real thunder recordings
+                                     {"@OP_Battleship", "op_battleship.pbo", true}, // Conquest's warship
+                                     {"@OP_Rifles", "op_rifles.pbo", true}, // better rifles, 3D iron sights
+                                     {"@OP_Tanks", "op_tanks.pbo", true}, // better tank models, the retail levels kept
+                                     {"@OP_Planes", "op_planes.pbo", true}, // better plane models, the retail levels kept
+                                     // the F-16C (OP_F16) on the Su-25's levels, from our re-implementation of
+                                     // SmartImposter's generator (MIT); WHOLE WORLD's jet start flies it
+                                     {"@OP_Jet", "op_jet.pbo", true},
+                                     // ROCKET-003 (MrDudeX): the VFX rocket launcher (OP_VFX_RocketLauncher), own
+                                     // classes only; deployed since 2026-11-22 but not mounted without --mod until now
+                                     {"@OP_VFXWeapons", "op_vfx_weapons.pbo", true},
+                                     // W6 forest upgrade: own trees for the stock tree models, through its own
+                                     // op_forest_upgrade\models.json (ModelCache ModelRedirect); entries opt-in
+                                     {"@OP_ForestUpgrade", "op_forest_upgrade.pbo", true},
+                                     // forest ground: Poly Haven's CC0 rocks, stumps and deadwood on the forest
+                                     // floor, through op_forest_ground\models.json; entries on by default (OP_FOREST_GROUND=0 off)
+                                     {"@OP_ForestGround", "op_forest_ground.pbo", true},
+                                     // Quixel Megascans forest ground (Fab Standard License, compiled archive only,
+                                     // content/fab-packs/fab-forest/LICENSE-FAB.md); entries on by default (OP_FAB_FOREST=0 off)
+                                     {"@OP_FabForest", "op_fab_forest.pbo", true},
+                                     // the Megaplants trees' form with our own leaf and bark (Fab Standard License,
+                                     // compiled archive only, content/fab-packs/fab-trees/LICENSE-FAB.md); entries
+                                     // opt-in (OP_FAB_TREES=1) until the owner has compared them
+                                     {"@OP_FabTrees", "op_fab_trees.pbo", true},
+                                     // FOREST-TREES: the forest blocks rebuilt from generated trees, through
+                                     // op_forest_trees\models.json (loaded last, so it wins over the visual pack's
+                                     // SW Vegetation blocks); entries on by default (OP_FOREST_TREES=0 off). It was
+                                     // deployed but missing here until 2026-11-08, so it never mounted without --mod.
+                                     {"@OP_ForestTrees", "op_forest_trees.pbo", true},
+                                     // GROVE-TREES: the forest blocks as Grove Studio trees (generated outside the
+                                     // repo, staged by scripts/Stage-GroveTrees.ps1); on by default since 2026-11-15
+                                     // (OP_GROVE_TREES=0 off). Loaded after @OP_ForestTrees, so it wins for the blocks.
+                                     {"@OP_GroveTrees", "op_grove_trees.pbo", true},
+                                     // GROVE-SINGLES: the single trees and bushes as Grove Studio trees (a separate
+                                     // pack, scripts/Stage-GroveSingles.ps1); on by default (OP_GROVE_SINGLES=0 off).
+                                     {"@OP_GroveSingles", "op_grove_singles.pbo", true},
+                                     // Megascans cliff, moor, peat and road surfaces (Fab Standard License, compiled archive
+                                     // only, content/fab-packs/fab-ground/LICENSE-FAB.md); opt-in: WGR_FAB_GROUND=1 merges its
+                                     // ground_pbr.json over the CC0 catalog, WGR_ROAD_PBR=2 takes its road textures
+                                     {"@OP_FabGround", "op_fab_ground.pbo", true},
+                                     // Megascans building textures (brick pier, ruin brickwork, clay roof, stone, planks, concrete,
+                                     // plaster, corrugated metal) with normals + parallax; Fab Standard License, compiled archive only
+                                     // (content/fab-packs/fab-buildings/LICENSE-FAB.md); default since 2026-11-24 (owner),
+                                     // WGR_TEX_UPGRADE_BUILDINGS_FAB=0 keeps the retail textures
+                                     {"@OP_FabBuildings", "op_fab_buildings.pbo", true},
+                                     // ROOF-RELIEF: the retail roofs with relief derived from their own tile outlines
+                                     // (APL-SA, built by Deploy.ps1 from the player's retail install; never shipped
+                                     // in dist/assets); mounted when present (WGR_ROOF_RELIEF=0 keeps flat roofs)
+                                     {"@OP_RetailHD", "op_retail_hd.pbo", true},
                                      {"@OP_Fusion", "fusion_ofp.pbo", false},
                                      {"@OP_Showcase", "showcase_lab.pbo", false},
                                      {"@OP_SizeProbe", "fusion_size_probe.pbo", false}};
@@ -424,7 +476,19 @@ DefaultContentResolveResult ResolveDefaultContentPacks(const std::string& gameDi
         // Never the obsolete game-root location.
         const std::filesystem::path assetsPath = std::filesystem::path(gameDir) / "assets" / "Mods" / pack.folder;
         const std::filesystem::path modsPath = std::filesystem::path(gameDir) / "Mods" / pack.folder;
-        std::string path = AbsoluteResolvedModPath(pack.feature ? assetsPath : modsPath);
+        // GROVE-INGAME-GEN: a Grove pack the game generated (GroveCache, the player's cache) wins over a staged or
+        // downloaded copy in assets\Mods, which stays the fallback.
+        const std::string generated = GroveCache::CompletePackDir(gameDir, pack.folder);
+        std::string path = generated.empty() ? std::string() : AbsoluteResolvedModPath(generated);
+        if (!path.empty())
+            report("generated by this game (Grove cache)");
+        else if (GroveCache::PackPending(gameDir, pack.folder))
+        {
+            report("generated at the first loading screen, then mounted (a staged copy is the fallback)");
+            continue;
+        }
+        if (path.empty())
+            path = AbsoluteResolvedModPath(pack.feature ? assetsPath : modsPath);
         if (path.empty())
             path = AbsoluteResolvedModPath(pack.feature ? modsPath : assetsPath);
         if (path.empty())

@@ -481,6 +481,17 @@ TEST_CASE("NpcChat voices: ElevenLabs and Google lists parse; ElevenLabs speech 
     CHECK(voices[0].id == "abc123");
     CHECK(voices[0].name == "Adam");
     CHECK_THAT(voices[0].detail, ContainsSubstring("male"));
+    // Only the premade (free) voices: a library or professional voice needs a paid plan.
+    REQUIRE(ParseVoiceList(TtsProvider::ElevenLabs,
+                           R"({"voices":[{"voice_id":"free1","name":"Adam","category":"premade"},)"
+                           R"({"voice_id":"paid1","name":"Narrator","category":"professional"},)"
+                           R"({"voice_id":"paid2","name":"Library","category":"library"}]})",
+                           voices, error));
+    REQUIRE(voices.size() == 1);
+    CHECK(voices[0].id == "free1");
+    CHECK_FALSE(ParseVoiceList(TtsProvider::ElevenLabs, R"({"voices":[{"voice_id":"p","name":"P","category":"professional"}]})",
+                               voices, error));
+    CHECK_THAT(error, ContainsSubstring("only free"));
     REQUIRE(ParseVoiceList(TtsProvider::Google,
                            R"({"voices":[{"name":"en-GB-Standard-B","languageCodes":["en-GB"],"ssmlGender":"MALE"}]})",
                            voices, error));
@@ -628,7 +639,7 @@ TEST_CASE("NpcChat OpenRouter asks thinking models for a short think; old timeou
     Settings s;
     s.llm = LlmProvider::OpenRouter;
     const HttpRequest r = BuildLlmRequest(s, "k", "S", {{"user", "hi"}});
-    CHECK_THAT(r.body, ContainsSubstring("\"reasoning\":{\"effort\":\"low\""));
+    CHECK_THAT(r.body, ContainsSubstring("\"reasoning\":{\"max_tokens\":1024")); // a budget: some ignored effort "low"
     CHECK(r.timeoutSeconds == 90);
     s.llm = LlmProvider::OpenAI;
     CHECK(BuildLlmRequest(s, "k", "S", {{"user", "hi"}}).body.find("reasoning") == std::string::npos);
@@ -662,7 +673,8 @@ TEST_CASE("NpcChat: an empty reply from a thinking model says why", "[npcchat]")
     Settings s;
     s.llm = LlmProvider::OpenRouter;
     s.maxTokens = 500;
-    CHECK_THAT(BuildLlmRequest(s, "k", "S", {{"user", "hi"}}).body, ContainsSubstring("\"max_tokens\":2500"));
+    CHECK_THAT(BuildLlmRequest(s, "k", "S", {{"user", "hi"}}).body, ContainsSubstring("\"max_tokens\":3500"));
+    CHECK_THAT(BuildLlmRequest(s, "k", "S", {{"user", "hi"}}).body, ContainsSubstring("\"reasoning\":{\"max_tokens\":1024"));
     s.llm = LlmProvider::Anthropic; // the one provider that does not think unless asked
     CHECK_THAT(BuildLlmRequest(s, "k", "S", {{"user", "hi"}}).body, ContainsSubstring("\"max_tokens\":500"));
 }
@@ -767,7 +779,7 @@ TEST_CASE("NpcChat: a cut-off answer is recovered, never shown or spoken as JSON
     s.llm = LlmProvider::Gemini;
     s.maxTokens = 500;
     const std::string body = BuildLlmRequest(s, "k", "S", {{"user", "hi"}}).body;
-    CHECK_THAT(body, ContainsSubstring("\"max_tokens\":2500"));
+    CHECK_THAT(body, ContainsSubstring("\"max_tokens\":3500"));
     CHECK_THAT(body, ContainsSubstring("\"reasoning_effort\":\"low\""));
     s.tts = TtsProvider::Gemini;
     const HttpRequest tts = BuildTtsRequest(s, "g", "Morning, sir.", "Orus", "A person talking in the countryside");
@@ -775,15 +787,38 @@ TEST_CASE("NpcChat: a cut-off answer is recovered, never shown or spoken as JSON
     CHECK_THAT(tts.body, ContainsSubstring("\"text\":\"Morning, sir.\""));
 }
 
-TEST_CASE("NpcChat: hold Caps Lock to talk by default; the old End default is upgraded", "[npcchat]")
+TEST_CASE("NpcChat: hold U to talk by default; the old End and Caps Lock defaults are upgraded", "[npcchat]")
 {
-    CHECK(Settings().talkKey == 57); // SDL_SCANCODE_CAPSLOCK
+    // Not Caps Lock: that is the game's own voice-over-net key (VoiceOverNetPushToTalk).
+    CHECK(Settings().talkKey == 24); // SDL_SCANCODE_U
     Settings old;
     REQUIRE(SettingsFromJson(R"({"version":3,"talkKey":77})", old));
-    CHECK(old.talkKey == 57);
+    CHECK(old.talkKey == 24);
+    Settings capsLock;
+    REQUIRE(SettingsFromJson(R"({"version":4,"talkKey":57})", capsLock));
+    CHECK(capsLock.talkKey == 24);
     Settings custom;
     REQUIRE(SettingsFromJson(R"({"version":3,"talkKey":42})", custom));
     CHECK(custom.talkKey == 42); // a key the player chose stays
+}
+
+TEST_CASE("NpcChat: live (realtime voice) models are not offered for chat", "[npcchat]")
+{
+    // gemini-3.8-live answered every chat request with HTTP 400 (bidiGenerateContent only), 2026-10-26.
+    CHECK_FALSE(IsChatModelId("gemini-3.8-live"));
+    CHECK_FALSE(IsChatModelId("models/gemini-2.5-flash-native-audio-preview"));
+    CHECK_FALSE(IsChatModelId("gpt-4o-realtime-preview"));
+    CHECK(IsChatModelId("gemini-2.5-flash"));
+}
+
+TEST_CASE("NpcChat: a voice pool for another provider is not sent to Gemini", "[npcchat]")
+{
+    Settings s;
+    s.tts = TtsProvider::Gemini;
+    s.ttsVoices = "pNInz6obpgDQGcFmaJgB,iP95p4xoKVk53GoZ742B"; // ElevenLabs ids
+    CHECK(s.EffectiveTtsVoices() == DefaultTtsVoices(TtsProvider::Gemini));
+    s.ttsVoices = "Orus, pNInz6obpgDQGcFmaJgB, charon";
+    CHECK(s.EffectiveTtsVoices() == "Orus,Charon");
 }
 
 TEST_CASE("NpcChat: moderation models are not offered and their verdicts are never spoken", "[npcchat]")
@@ -931,4 +966,64 @@ TEST_CASE("NpcChat local models: Ollama's native API with a context window big e
     REQUIRE(SettingsFromJson(SettingsToJson(s), back));
     CHECK(back.localContextTokens == 16384);
     CHECK(DefaultSttBaseUrl(SttProvider::Custom) != DefaultLlmBaseUrl(LlmProvider::Custom));
+}
+
+TEST_CASE("NPC chat: a thinking model's answer with no reply is asked again without reasoning", "[npcchat]")
+{
+    using namespace Poseidon::NpcChat;
+    // the owner's free Nemotron, 2026-10-28: 2500 tokens of reasoning, content null, finish_reason "length"
+    CHECK(LlmThoughtInstead(R"({"choices":[{"message":{"content":null,"reasoning":"..."},"finish_reason":"length"}]})"));
+    CHECK(LlmThoughtInstead(R"({"choices":[{"message":{"content":"","reasoning":"..."},"finish_reason":"stop"}]})"));
+    CHECK_FALSE(LlmThoughtInstead(R"({"choices":[{"message":{"content":"Copy that."},"finish_reason":"stop"}]})"));
+    CHECK_FALSE(LlmThoughtInstead("not json"));
+    HttpRequest request;
+    request.body = R"({"model":"m","max_tokens":2500,"reasoning":{"effort":"low"}})";
+    const HttpRequest again = WithoutReasoning(request);
+    CHECK(again.body.find("\"enabled\":false") != std::string::npos);
+    CHECK(again.body.find("\"effort\"") == std::string::npos);
+    CHECK(again.body.find("\"max_tokens\":5000") != std::string::npos);
+    // a model that refuses reasoning off (400 "Reasoning is mandatory"): asked again, thinking, with room for it
+    const HttpRequest more = WithMoreThinking(request);
+    CHECK(more.body.find("\"enabled\"") == std::string::npos);
+    CHECK(more.body.find("\"max_tokens\":4096") != std::string::npos);
+    CHECK(more.body.find("\"max_tokens\":6596") != std::string::npos);
+}
+
+TEST_CASE("NPC chat: a rate-limited provider is asked again after the wait it names, capped, within a deadline", "[npcchat]")
+{
+    using namespace Poseidon::NpcChat;
+    // OpenRouter's shared free pool (2026-11-02, liquid/lfm-2.5-2.6b:free): Retry-After 1 s, in the body.
+    HttpResponse busy;
+    busy.status = 429;
+    busy.body = R"({"error":{"message":"Provider returned error","code":429,"metadata":{"retry_after_seconds":1,)"
+                R"("headers":{"Retry-After":"1"}}}})";
+    CHECK(IsBusy(busy));
+    CHECK(BusyWaitSeconds(busy, 3.0, 3.0) == 1.0);
+    // Only the header form: read too.
+    HttpResponse header = busy;
+    header.body = R"({"error":{"code":429,"metadata":{"headers":{"Retry-After":"2"}}}})";
+    CHECK(BusyWaitSeconds(header, 3.0, 3.0) == 2.0);
+    // A long wait asked: capped (a radio line cannot wait a minute).
+    HttpResponse slow = busy;
+    slow.body = R"({"error":{"code":429,"metadata":{"retry_after_seconds":60}}})";
+    CHECK(BusyWaitSeconds(slow, 3.0, 3.0) == 3.0);
+    // None named: the fallback, capped.
+    HttpResponse plain;
+    plain.status = 503;
+    plain.body = "Service Unavailable";
+    CHECK(IsBusy(plain));
+    CHECK(BusyWaitSeconds(plain, 3.0, 3.0) == 3.0);
+    CHECK(BusyWaitSeconds(plain, 6.0, 3.0) == 3.0);
+    // Not busy: a 400, a transport error.
+    HttpResponse bad;
+    bad.status = 400;
+    CHECK_FALSE(IsBusy(bad));
+    HttpResponse down;
+    down.status = 429;
+    down.error = "timeout";
+    CHECK_FALSE(IsBusy(down));
+    // The deadline: a retry that would start after it is not made; none set, always.
+    CHECK(RetryFits(2.0, 1.0, 12.0));
+    CHECK_FALSE(RetryFits(10.5, 3.0, 12.0));
+    CHECK(RetryFits(100.0, 3.0, 0.0));
 }

@@ -1,0 +1,104 @@
+# vfx-effekte.txt -- Effektwerte zum Abstimmen bei laufendem Spiel (E9, MrDudeX-vfx)
+# Ablage: neben OpenPoseidon.exe, oder Pfad in WGR_FX_FILE. Aendern, speichern: die naechste Explosion zeigt es
+# (das Spiel schaut hoechstens einmal je Sekunde nach). Eine gesetzte Umgebungsvariable gleichen Namens geht vor.
+# Fehlt ein Wert, gilt der eingebaute Standard; eine kaputte Zeile wird gemeldet und uebersprungen.
+# Ein '#' am Zeilenanfang schaltet einen Wert ab (dann gilt wieder der Standard).
+
+# Feuer einer Explosion
+WGR_FIRE_BLAST_LIFE = 0.35   # Lebensdauer der Flamme in s (vor dem Groessenfaktor), 0.1-3
+WGR_FIRE_PARCELS = 40        # Quellpakete (Staubstraehnen) je Explosion, 0 = aus, bis 256
+WGR_FIRE_SCATTER = 0.4       # Glut im Staub, 0 = aus, bis 4
+
+# Darstellung (P0, nach force-field-vfx-threejs)
+#WGR_FIRE_HOLDHUE = 0.22  # FIRE-ORIGINAL: Feuer wie vor VFX, Urteil 30.11.; zurueck: WGR_DUDEX_FIRE=1 oder vfx-varianten/FEUER-vfx.txt
+#WGR_FIRE_COLOR_CURVE = 1  # FIRE-ORIGINAL: Feuer wie vor VFX, Urteil 30.11.; zurueck: WGR_DUDEX_FIRE=1 oder vfx-varianten/FEUER-vfx.txt
+WGR_FIRE_EDGE = 0.35         # Rauch mit Kante (0 = aus)
+#WGR_FIRE_BODY = 4  # FIRE-ORIGINAL: Feuer wie vor VFX, Urteil 30.11.; zurueck: WGR_DUDEX_FIRE=1 oder vfx-varianten/FEUER-vfx.txt
+WGR_FIRE_RELIEF = 0.7        # Relief im Rauch (0-1)
+
+# Funken
+WGR_SPARK_COLOR = 1.5        # Helligkeit der orangen Funken (0 = alte weissgelbe)
+WGR_SPARK_AIR = 3            # Aufstieg der Explosionsluft, die die Glut mitnimmt (m/s, 0 = aus)
+
+# A/B-Rezepte nach NVIDIA Flow (BSD-3, nur Formeln), Standard aus -- '#' entfernen zum Einschalten
+# E3 Verbrennung: Flammenleben = Brennstoff, brennt je nach Hitze ueber der Zuendhitze schneller/langsamer, kalter Brennstoff erlischt
+#WGR_FIRE_COMBUST = 0.5      # Abbrand je Hitze ueber Zuendung (0 = aus; Vergleich 0.5 / 1)
+#WGR_FIRE_IGNITION = 0.5     # Zuendhitze (Feldeinheiten)
+#WGR_FIRE_BURN_MAX = 2.5     # hoechstens so viel schneller als die eingestellte Lebensdauer
+#WGR_FIRE_QUENCH = 2         # kalter Brennstoff erlischt mit 1/s (nur Russ, keine Hitze)
+# E4 Koppelraten: Quelle zieht Rauch/Hitze auf einen Zielwert statt stur aufzuaddieren
+#WGR_FIRE_COUPLE = 2         # 1/s (0 = aus; Flow-Standard 2)
+#WGR_FIRE_COUPLE_VEL = 2     # Aufstieg der Quelle, 1/s (0 = alte 8)
+
+# FIRE-JANGA (Abgleich EmberGen-Bodenexplosion), Standard seit 25.11. = r95-F (Werte unten); 0 = Bild vor FIRE-JANGA
+#WGR_FIRE_SOOT_EDGE = 2      # Russrand: Russ glueht nur wo noch heiss, sonst gleich fast schwarz (0-2; FIRE-ORIGINAL 30.11.: nur Explosion/Staub/Rauchgranate, Gluehschnitt nur mit WGR_DUDEX_FIRE=1)
+#WGR_FIRE_CORE = 2           # heller gelb-weisser Kern bei hoechster Hitze (0-2; FIRE-ORIGINAL 30.11.: Standard 0, 2 nur mit WGR_DUDEX_FIRE=1)
+#WGR_FIRE_HEAT_SMOKE = 2     # verlorene Hitze wird Russ: dunkler Rauchkoerper (0-2, nur Explosionen)
+#WGR_FIRE_PLUME = 1.5         # Auftrieb aus Resthitze und Russ: aufsteigende Rauchsaeule (0-3, nur Explosionen)
+#WGR_FIRE_PLUME_BODY = 2     # geschlossene Rauchsaeule: Russ duennt langsamer aus, kalter Russ weniger verwirbelt, leicht zur Achse gebuendelt (0-2, nur Explosionen)
+
+# FIRE-SOURCE-PATCHY (Abgleich NiagaraFluids Grid3D_Gas_Explosion, nur Zahlen), Standard 0 = aus (bitgleich)
+#WGR_FIRE_SOURCE_PATCHY = 0  # fleckige Quelle: Rauch+Hitze je Paket/Zelle x mix(1, 3,1 n^3, Wert), n 0,2-1 aus Rauschen (0-1, nur Explosionen)
+#WGR_FIRE_SOURCE_BURST = 0   # kurzer dichter radialer Quellstoss in den ersten 0,1 s, Tempo ~ Abstand zur Mitte (0-1, nur Explosionen)
+
+# VFX-E4-STANDARD (27.11.2026): Staub, Licht und Schwaden stehen seit diesem Tag auf Variante E4 (Lauf r104) als eingebautem Standard.
+# Die Zeilen unten zeigen die NEUEN Standards. Rueckweg auf den Stand davor: WGR_FX_FILE = vfx-varianten/ALT-vor-E4.txt
+# (oder die alten Werte, je Schalter in Klammern "vor E4", hier eintragen). Andere Varianten: vfx-varianten/E0..E3.txt.
+
+# DUST-ROPES (Abgleich NiagaraFluids Grid3D_Gas_DustExplosion, nur gemessene Zahlen), 0 = Stand vor DUST-ROPES
+#WGR_FIRE_DUST_ROPES = 1     # (vor E4: 0) Staubseile: flache Koerperscheibe traegt fleckigen Staub (5 n^5, Max-Uebernahme), 50 Stacheln nur Bewegung (0-1, nur Explosionen)
+#WGR_FIRE_DUST_SETTLE = 1    # (vor E4: 0) Staub als Gas: sinkt leicht (+0,1), Stroemungsbremse 0,2/s, Dissipation 0,25/s, Turbulenz nur im Staub (0-1, nur Explosionen)
+#WGR_FIRE_DUST_OPACITY = 1   # (vor E4: 0) Deckkraft: Staub ab halber Dichte voll deckend, Farbe bleibt (0-1)
+
+# DUST-ROPES-2 (Feinabstimmung zu DUST-ROPES, wirkt nur mit WGR_FIRE_DUST_ROPES > 0 bzw. SETTLE > 0); "vor E4" = Bild wie DUST-ROPES
+#WGR_FIRE_DUST_UNIT = 5          # (vor E4: 2) eine Epic-Staubdichte in unseren Rauch-Einheiten (0,5-40); hoeher = dichterer Koerperstaub, SETTLE-Schwellen wandern mit (OPACITY nicht)
+#WGR_FIRE_DUST_BODY_GAIN = 1.5   # (vor E4: 1) Faktor auf den Staub der Koerperscheibe (0-20)
+#WGR_FIRE_DUST_ROPE_WIDTH = 3    # (vor E4: 1.5) Mindestbreite eines Seils in Zellen (1-8)
+#WGR_FIRE_DUST_ROPE_DUST = 0.4   # (vor E4: 0) eigener Staub entlang der Seilbahnen, Anteil vom dichtesten Koerperstaub (0-1, 0 = aus)
+#WGR_FIRE_DUST_KEEP_PARCELS = 0.2  # (vor E4: 0) Anteil des alten Paketstaubs, der trotz ROPES bleibt (0-1, 0 = ausgeblendet wie bisher)
+
+# PLUME-EPIC (Abgleich NiagaraFluids Grid3D_Gas_Explosion / DustExplosion, nur gemessene Zahlen); "vor E4" = Loeser bitgleich wie vor PLUME-EPIC
+# Umrechnung: 1 Epic-Temperatur ~ 2,1 unserer Hitze (gleicher Auftrieb 9,81 vs 4,7), 1 Epic-Dichte = 2 Rauch-Einheiten, cm/s^2 / 100 = m/s^2
+# Arm EPIC: VORT 2.5, SMOKE_DECAY 0.9, SMOKE_SUB 0.02, TURB_HOTMASK 0.2, TURB_GAIN 5, TURB_SMALL 1, SMOKE_RISE 0
+# Arm halb: VORT 2,   SMOKE_DECAY 0.95, SMOKE_SUB 0.01, TURB_HOTMASK 0.1, TURB_GAIN 2.5, TURB_SMALL 0.5, SMOKE_RISE 0.5
+#WGR_FIRE_VORT = 6           # (vor E4: 0) Wirbelverstaerkung eps statt 1,5, ohne Halbierung im kalten Russ (0 = aus, Epic 2,5; 0-10, nur Explosionen)
+#WGR_FIRE_SMOKE_DECAY = 0.9  # (vor E4: 1) Faktor auf Rauch-Dissipation (<1 haelt laenger; Russ jetzt 0,1125/s, Epic 0,1 -> 0,9; 0,05-4)
+#WGR_FIRE_SMOKE_SUB = 0.02   # (vor E4: 0) fester Rauchabzug je s, duenne Schleier weg, klare Kante (0 = aus, Epic 0,01 x 2 = 0,02; 0-1)
+#WGR_FIRE_TURB_HOTMASK = 0.2 # (vor E4: 0) grosse Turbulenz nur wo Hitze > Wert (Rampe bis 1,5x; 0 = aus, Epic 0,1-0,15 x 2,1 = 0,2; 0-5)
+#WGR_FIRE_TURB_GAIN = 5      # (vor E4: 1) Faktor auf grosse Turbulenz (Epic 25 m/s^2 / unsere 3,6-5,1 = 5-7; mit HOTMASK gedacht; 0-10)
+#WGR_FIRE_TURB_SMALL = 4     # (vor E4: 0) kleine Wirbel (4 Zellen) nur an der Rauchoberflaeche, m/s^2 (0 = aus, Epic 1, Dust 0,5; 0-20)
+#WGR_FIRE_SMOKE_RISE = 0     # (vor E4: 1) Faktor auf Eigenauftrieb des Rauchs (Gewicht + Plume-Russhub, jetzt +0,75/Einheit; Epic 0 -> 0; 0-2)
+
+# PLUME-LOOK (Licht im March statt Loeser; Abgleich Niagara Grid3D_Gas_Explosion-Render: Albedo 0,25); "vor E4" = March bitgleich wie vor PLUME-LOOK
+# wirkt nur im Explosionskasten (Art 2), mit WGR_FIRE_LOOK_ALL = 1 in jedem Kasten. Explosionsruss heute: Albedo 0,022, nur 2 Schattenschritte, Himmel ohne Verdeckung
+# Albedo ist Streuung/Extinktion (Verhaeltnis): Epic 0,25 = 0,25, ohne Umrechnung ueber die Dichteeinheit
+# Arm EPIC-LICHT: SMOKE_ALBEDO 0.25, SHADOW_DENSITY 2, SHADOW_STEPS 6, SHADOW_LEN 1, AMBIENT 0.6, SKY_SHADOW 1, POWDER 0.5, DENSITY_CONTRAST 0.15
+#WGR_FIRE_SMOKE_ALBEDO = 0.25   # (vor E4: 0) Albedo des Russanteils, fester Wert im Farbton des Kastens (0 = aus; Epic 0,25; 0-1); Grauanteil bleibt
+#WGR_FIRE_SHADOW_DENSITY = 2    # (vor E4: 1) Faktor auf Dichte im Schattenstrahl zur Sonne -> tiefere Falten (0-8)
+#WGR_FIRE_SHADOW_STEPS = 6      # (vor E4: 0) Schritte des Schattenstrahls (0 = wie bisher, 2 bei Explosion; 1-12; je Schritt ein Feldzugriff mehr)
+#WGR_FIRE_SHADOW_LEN = 1        # (vor E4: 1) Faktor auf Schrittlaengen (Reichweite: 2 ~8 Zellen, 6 ~57, 12 ~222; 0,25-4)
+#WGR_FIRE_AMBIENT = 0.6         # (vor E4: 1) Faktor Himmelslicht auf den Rauch, weniger = mehr Kontrast (0-2)
+#WGR_FIRE_SKY_SHADOW = 1        # (vor E4: 0) Himmelsverdeckung nach oben (4 Schritte) auch fuer dunklen Russ: dunkle Unterseiten (0 = aus; 0-1)
+#WGR_FIRE_POWDER = 0.5          # (vor E4: 0) Beer-Powder: dichte Woelbungen bis 2x heller, duenne Raender dunkler, zur Sonne hin aus (0 = aus; 0-1)
+#WGR_FIRE_DENSITY_CONTRAST = 0.15  # (vor E4: 0) Dichte-Schnitt smoothstep(0,5c, 1,5c): Schleier weg, klare Kante, nur Sichtstrahl (0 = aus; 0-2 Einheiten)
+#WGR_FIRE_LOOK_ALL = 0          # (unveraendert) 1 = PLUME-LOOK auch auf Lagerfeuer/Wracks/Staub
+
+# SMOKE-120-GREY (27.11.2026): die Saeule grosser Explosionen (120-mm-Granate) war reiner Russ (Explosionskasten ohne Grauanteil,
+# Hitze-Russ schwarz, Albedo nach SOOT_EDGE <= 0,1) -> flach schwarz, Ober- und Unterseite nicht getrennt. Der Schalter gibt neuem
+# Russ grosser Explosionen (Gewicht nach Ladungsradius: 0 bei 1,3 m, 1 ab 2,4 m; LAW ~0,9, Shell120 1) einen fleckigen Grauanteil
+# (Mittel 0,45 x Wert) und hebt dessen Albedo von 0,16 Richtung 0,40 (x Wert). Rueckweg: 0 = Bild vorher (bitgleich).
+#WGR_FIRE_BIG_SMOKE_GREY = 0.6  # Grau im Rauch der Explosionen (0 = aus/schwarz wie vorher; 0-1; seit SMOKE-GREY-2 Staerke = Wurzel des Werts)
+
+# SMOKE-GREY-2 (27.11.2026, nach Lauf r106: Arme grau 0/0,6/1 sahen gleich aus). Ursache: (1) Gewicht nach Ladungsradius --
+# Shell120 hat Groesse 0,60 (Rakete 0,90), Feuerball 1,79 m -> Gewicht 0,44; (2) Grauanteil nur 0,45 x Wert, Albedo 0,40, und
+# SOOT_EDGE teilte die GEMISCHTE Albedo -> Rakete mit grau 1 nur ~1,6x heller; (3) FIRE-MS ~0,05 im dichten Rauch.
+# Jetzt: jede Explosion mit Feuerball (Groesse >= MIN_SIZE), Staerke = Wurzel(Wert) (0,6 -> 0,77), Grauanteil bis 0,9,
+# Albedo grau-braun bis 0,55; SOOT_EDGE nur auf den Russ; Russ-Albedo im kalten Rauch mind. 0,12; Mehrfachstreuung x1,5.
+# Rueckweg r104/E4 (bitgleich): GREY 0, SOOT_EDGE_SPLIT 0, SOOT_ALBEDO_MIN 0, BIG_SMOKE_MS 1.
+# Rueckweg etwa 01213dbc0: MIN_SIZE -1, SHARE 0.45, ALBEDO 0.40, SPLIT 0, SOOT_ALBEDO_MIN 0, MS 1, GREY = Wert^2 (0.36 statt 0.6).
+#WGR_FIRE_BIG_SMOKE_MIN_SIZE = 0.3  # Gewicht 1 ab dieser Explosionsgroesse (0.3 = jede mit Feuerball; -1 = alte Radius-Rampe 1,3-2,4 m)
+#WGR_FIRE_BIG_SMOKE_SHARE = 0.9     # (vorher 0.45) mittlerer Grauanteil bei Wert 1 (0-1)
+#WGR_FIRE_BIG_SMOKE_ALBEDO = 0.55   # (vorher 0.40 neutral) Albedo des Grauanteils bei Wert 1, grau-braun (0.16-0.8)
+#WGR_FIRE_SOOT_EDGE_SPLIT = 1       # (vorher 0) SOOT_EDGE verdunkelt nur den Russanteil (0/1)
+#WGR_FIRE_SOOT_ALBEDO_MIN = 0.12    # (vorher 0) Untergrenze der Russ-Albedo nach SOOT_EDGE im kalten Rauch (0 = aus; 0-0.5)
+#WGR_FIRE_BIG_SMOKE_MS = 1.5        # (vorher 1) Faktor auf FIRE-MS (Mehrfachstreuung) im Explosionskasten (0-4)

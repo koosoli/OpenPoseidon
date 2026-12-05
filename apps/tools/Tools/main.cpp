@@ -68,6 +68,7 @@ class ToolApplication : public Poseidon::Application
 #include "commands/TerrainCommand.hpp"
 #include "commands/FontCommand.hpp"
 #include "commands/SoundCommand.hpp"
+#include "commands/ThunderCommand.hpp"
 #include "commands/ConfigCommand.hpp"
 #include "commands/StringtableCommand.hpp"
 #include "commands/LintCommand.hpp"
@@ -78,6 +79,8 @@ class ToolApplication : public Poseidon::Application
 #include "commands/TimelineCommand.hpp"
 #include "commands/GeometryPageCommand.hpp"
 #include "commands/TextureProfileCommand.hpp"
+#include "commands/GroveCommand.hpp"
+#include "commands/TreeCommand.hpp"
 #ifndef _WIN32
 #include "commands/InputCommand.hpp"
 #endif
@@ -112,6 +115,7 @@ int main(int argc, char** argv)
     PoseidonTools::TerrainCommand::Setup(app);
     PoseidonTools::FontCommand::Setup(app);
     PoseidonTools::SoundCommand::Setup(app);
+    PoseidonTools::ThunderCommand::Setup(app);
     PoseidonTools::ConfigCommand::Setup(app);
     PoseidonTools::StringtableCommand::Setup(app);
     PoseidonTools::LintCommand::Setup(app);
@@ -122,6 +126,8 @@ int main(int argc, char** argv)
     PoseidonTools::TextureProfileCommand::Setup(app);
     PoseidonTools::TimelineCommand::Setup(app);
     PoseidonTools::GeometryPageCommand::Setup(app);
+    PoseidonTools::GroveCommand::Setup(app);
+    PoseidonTools::TreeCommand::Setup(app);
 #ifndef _WIN32
     PoseidonTools::InputCommand::Setup(app);
 #endif

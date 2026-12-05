@@ -1,6 +1,7 @@
 #pragma once
 
 #include "EarthCoordinates.hpp"
+#include "EarthDem.hpp"
 #include <Poseidon/World/Terrain/EarthStreamingMode.hpp>
 #include <Poseidon/World/Terrain/EarthProviders.hpp>
 #include <atomic>
@@ -62,6 +63,12 @@ class EarthTerrainStream
     // `height` sampled at `zoom`, with the sea's depth where it is the open sea's 0 m fill, and land kept above the
     // sea where the land cover says land (`shore`: near the camera only).
     float WithSeaDepth(const Earth::Coordinate& c, int zoom, float height, bool shore);
+    // EARTH-DEM: the ground at a place for samples of `zoom`'s spacing -- from EarthDem (POSEIDON_EARTH_DEM=glo30) at the
+    // matching level where it has the data, else Terrarium at `zoom` (falling back to `coarsest` when >= 0) with
+    // WithSeaDepth. The pyramid (EarthHeightCache::Source) reads the same levels for the same spacing.
+    float Ground(const Earth::Coordinate& c, int zoom, bool shore, int coarsest = -1);
+    // WithSeaDepth's shore rule for a DEM height (`fill`: the depth under GLO-30's 0 m sea).
+    float DemShore(const Earth::Coordinate& c, float height, bool fill, bool shore);
     bool Download(const std::string& url, std::vector<unsigned char>& bytes);
     bool DownloadOnce(const std::string& url, std::vector<unsigned char>& bytes, long& status);
     void TrimDisk();
@@ -85,6 +92,7 @@ class EarthTerrainStream
     Earth::NearDetail _requestDetail = Earth::NearDetail::Coarse;
     bool _requested = false;
     std::unique_ptr<Patch> _ready;
+    std::unique_ptr<EarthDem::Sampler> _dem; // worker only; null unless POSEIDON_EARTH_DEM=glo30
     std::map<std::tuple<int,int,int>, Tile> _tiles;
     // Tiles that failed to download recently: skipped for a minute instead of being retried per sample.
     std::map<std::tuple<int,int,int>, std::chrono::steady_clock::time_point> _failedTiles;

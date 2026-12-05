@@ -715,6 +715,22 @@ void WaveOAL::KickAsyncLoad()
     LOG_DEBUG(Audio, "WaveOAL::KickAsyncLoad async-dispatch: {} ({} bytes)",
               static_cast<const char*>(Name()), _state.size);
     AddRef();
+    if (Audio::AudioRacefixEnabled())
+    {
+        // If every other holder let go during the decode, a plain Release() here
+        // ran ~WaveOAL on the worker (AL deletes, ~RemoveLinks, RString frees).
+        // Hand the reference to the main thread instead and count the task so
+        // ~SoundSystemOAL waits for it (VBS1 Remastered 6300f26).
+        SoundSystemOAL* sys = _sys;
+        sys->_tasks.TaskBegin();
+        pool->Submit([this, sys]()
+        {
+            DecodePcm();
+            sys->_tasks.DeferRelease(this);
+            sys->_tasks.TaskEnd();
+        });
+        return;
+    }
     pool->Submit([this]()
     {
         DecodePcm();
@@ -829,6 +845,10 @@ void WaveOAL::ApplyVolume()
     {
         // DX8 path 3: 3D enabled — volume is in MinDistance, buffer gain is just the adjust
         gain = AudioMath::Gain3D(_volumeAdjust);
+        // WGR_AUDIO_AIR_LOSS: plus the air between source and listener (1 when off); the
+        // system refreshes it every Commit as either end moves.
+        if (_sys && AudioMath::AirLossEnabled())
+            gain *= AudioMath::AirGain(_position.Distance(_sys->_listenerPos));
     }
     else if (_createdAs3D)
     {
@@ -845,6 +865,10 @@ void WaveOAL::ApplyVolume()
         // DX8 path 1: pure 2D — vol * accom * adjust
         gain = AudioMath::Gain2D(_volume, _accommodation, _accomEnabled, _volumeAdjust);
     }
+
+    // a voice being taken away fades out (StopFaded)
+    if (_fadeLeft > 0.0f && _fadeTime > 0.0f)
+        gain *= _fadeLeft / _fadeTime;
 
     // Only update OpenAL if gain changed significantly (ArmA3:423)
     static const float minRelDiff = 1e-2f;
@@ -864,6 +888,10 @@ void WaveOAL::ApplyVolume()
     _gainSet = gain;
 }
 
+// AL_SOFT_source_spatialize (alext.h)
+static constexpr int kAlSourceSpatializeSoft = 0x1214;
+static constexpr int kAlAutoSoft = 0x0002;
+
 void WaveOAL::Apply3D()
 {
     if (!_alSource)
@@ -871,18 +899,30 @@ void WaveOAL::Apply3D()
     if (_is3D)
     {
         alSourcei(_alSource, AL_SOURCE_RELATIVE, AL_FALSE);
+        // stereo buffers too: without this OpenAL ignores position and distance for them
+        // (VBS1 Remastered 95fae09; mono sources are spatialised either way)
+        if (_sys && _sys->_canSpatializeStereo)
+            alSourcei(_alSource, kAlSourceSpatializeSoft, AL_TRUE);
         // Coordinate transform: invert X (left-handed → right-handed OpenAL)
         alSource3f(_alSource, AL_POSITION, -_position[0], _position[1], _position[2]);
         alSource3f(_alSource, AL_VELOCITY, -_velocity[0], _velocity[1], _velocity[2]);
         float accom = _accomEnabled ? _accommodation : 1.f;
         float refDist = DX8::referenceDistance(_volume, accom);
         alSourcef(_alSource, AL_REFERENCE_DISTANCE, refDist);
-        alSourcef(_alSource, AL_MAX_DISTANCE, DX8::maxDistance(refDist));
+        // WGR_AUDIO_AIR_LOSS: no max distance - past it the clamped model stops attenuating and
+        // every far sound holds at -40 dB; the air loss above takes over (VBS1 Remastered f228b87).
+        const bool airLoss = AudioMath::AirLossEnabled();
+        alSourcef(_alSource, AL_MAX_DISTANCE, airLoss ? DX8::maxDistanceHW() : DX8::maxDistance(refDist));
         alSourcef(_alSource, AL_ROLLOFF_FACTOR, 1.f);
+        // distant sounds lose their highs: a rotor far off is a thump, not a whine
+        if (airLoss && _sys && _sys->_canEAX)
+            alSourcef(_alSource, AL_AIR_ABSORPTION_FACTOR, 1.f);
     }
     else
     {
         alSourcei(_alSource, AL_SOURCE_RELATIVE, AL_TRUE);
+        if (_sys && _sys->_canSpatializeStereo)
+            alSourcei(_alSource, kAlSourceSpatializeSoft, kAlAutoSoft); // 2D stereo stays a plain stereo mix
         alSource3f(_alSource, AL_POSITION, 0.f, 0.f, 0.f);
         alSource3f(_alSource, AL_VELOCITY, 0.f, 0.f, 0.f);
     }
@@ -895,6 +935,14 @@ void WaveOAL::Play()
         return; // Waiting for predecessor in Queue() chain — see WaveOAL.hpp
     if (_state.terminated)
         return;
+    // the voice budget wants it back while it was fading out (not one whose voice went to a
+    // newer round - that one ends)
+    if (_fadeLeft > 0.0f && !_fadeTerminate)
+    {
+        _fadeLeft = 0.0f;
+        _fadeTime = 0.0f;
+        ApplyVolume();
+    }
     if (_playing)
         return; // Already playing — no-op (DX8 behavior)
     _wantPlaying = true;
@@ -1207,8 +1255,62 @@ void WaveOAL::DetachEFX()
 
 void WaveOAL::Stop()
 {
+    _fadeLeft = 0.0f;
+    _fadeTime = 0.0f;
+    _fadeTerminate = false;
     DoStop();
     Unload();
+}
+
+// Take the voice away over `seconds` instead of cutting it (VBS1 Remastered 7aa1038). Not
+// playing (or no time): stops at once. Called every frame while the budget keeps it out - a
+// running fade just carries on.
+void WaveOAL::StopFaded(float seconds, bool terminate)
+{
+    if (!_playing || !_alSource || seconds <= 0.0f)
+    {
+        _wantPlaying = false;
+        _state.wantPlaying = false;
+        Stop();
+        if (terminate && !_state.terminated)
+        {
+            _state.terminated = true;
+            OnTerminateOnce();
+        }
+        return;
+    }
+    if (terminate)
+        _fadeTerminate = true;
+    if (_fadeLeft > 0.0f)
+    {
+        if (_fadeLeft > seconds)
+            _fadeLeft = seconds; // sooner, never later
+        return;
+    }
+    _fadeTime = seconds;
+    _fadeLeft = seconds;
+    ApplyVolume();
+}
+
+bool WaveOAL::AdvanceFade(float dt)
+{
+    if (_fadeLeft <= 0.0f)
+        return false;
+    _fadeLeft -= dt;
+    if (_fadeLeft > 0.0f)
+    {
+        ApplyVolume();
+        return false;
+    }
+    const bool terminate = _fadeTerminate;
+    Stop();
+    if (terminate && !_state.terminated)
+    {
+        _state.terminated = true;
+        _state.curPosition = _state.size;
+        OnTerminateOnce();
+    }
+    return true;
 }
 
 void WaveOAL::Resume()
@@ -1580,6 +1682,25 @@ float WaveOAL::AppliedPitchForTest() const
     ALfloat pitch = 1.0f;
     alGetSourcef(_alSource, AL_PITCH, &pitch);
     return pitch;
+}
+
+float WaveOAL::DiagLevel(Vector3Par listener) const
+{
+    if (!_alSource)
+        return 0.0f;
+    ALfloat gain = 1.0f;
+    alGetSourcef(_alSource, AL_GAIN, &gain);
+    if (!_is3D)
+        return gain;
+    ALfloat ref = 1.0f, maxD = 1e9f, rolloff = 1.0f;
+    alGetSourcef(_alSource, AL_REFERENCE_DISTANCE, &ref);
+    alGetSourcef(_alSource, AL_MAX_DISTANCE, &maxD);
+    alGetSourcef(_alSource, AL_ROLLOFF_FACTOR, &rolloff);
+    // AL_INVERSE_DISTANCE_CLAMPED
+    float d = (_position - listener).Size();
+    d = std::max(ref, std::min(d, maxD));
+    const float att = ref > 0 ? ref / (ref + rolloff * (d - ref)) : 1.0f;
+    return gain * att;
 }
 
 float WaveOAL::AppliedGainForTest() const

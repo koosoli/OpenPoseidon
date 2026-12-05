@@ -1,0 +1,29 @@
+; The showcase camera circling an object (moving or not) at a radius and a height, sweeping so many degrees in so many
+; seconds, eased in and out; the radius and the height may change on the way (a spiral in, a crane up). The engine holds
+; the camera at the offset every simulation step (camAttach, in the object's heading frame: no pitching or rolling with
+; it) and the script moves the offset round each frame: smooth on a moving tank as on a parked one (owner, 2026-11-01:
+; "make sure ... the movement is smooth").
+; [camera, target, [radius from, radius to], [height from, height to], start bearing (off the target's heading),
+;  sweep degrees, seconds, aim height] exec "orbit.sqs"
+_c = _this select 0
+_o = _this select 1
+_r = _this select 2
+_h = _this select 3
+_a0 = _this select 4
+_sw = _this select 5
+_s = _this select 6
+_ah = _this select 7
+; (heights from the bottom of an object on the ground, not its centre: follow.sqs)
+_dz = 0
+? ((getPos _o) select 2) < 5 : _dz = ((_o modelToWorld [0, 0, 0]) select 2) - ((getPos _o) select 2)
+_t0 = _time
+#frame
+_f = (_time - _t0) / _s
+? _f > 1 : exit
+_e = _f * _f * (3 - 2 * _f)
+_a = _a0 + _sw * _e
+_rr = (_r select 0) + ((_r select 1) - (_r select 0)) * _e
+_hh = (_h select 0) + ((_h select 1) - (_h select 0)) * _e
+_c camAttach [_o, [_rr * (sin _a), _rr * (cos _a), _hh - _dz], [0, 0, _ah - _dz]]
+~0.001
+goto "frame"

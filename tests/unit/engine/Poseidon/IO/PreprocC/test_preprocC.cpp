@@ -398,6 +398,43 @@ TEST_CASE("PreprocC - Function-like macros", "[preprocC][macro]")
     REQUIRE(processed.find("5") != std::string::npos);
 }
 
+// A macro without parameters called with "()" (Arma 3's Old Man: QINIT(), GET_REPUTATION_VALUE())
+// expands; before, the empty argument counted as one too many and the call vanished.
+TEST_CASE("PreprocC - Function-like macro without parameters", "[preprocC][macro]")
+{
+    const char* content = "#define QINIT()\t\t[1, 2] call init\n"
+                          "_logic setVariable [\"queue\", QINIT()];";
+
+    const char* path = CreateTestFile("macro_noparams.txt", content);
+
+    CPreprocessorFunctions preproc;
+    QOStream output;
+    bool result = preproc.Preprocess(output, path);
+
+    REQUIRE(result == true);
+    std::string processed = ReadOutput(output);
+    REQUIRE(processed.find("[\"queue\", [1, 2] call init]") != std::string::npos);
+}
+
+// An object-like macro leaves a "(" after it alone, as in C (it used to read an argument list
+// there and lose it).
+TEST_CASE("PreprocC - Object-like macro before a parenthesis", "[preprocC][macro]")
+{
+    const char* content = "#define LOGIC (missionNamespace getVariable \"l\")\n"
+                          "x = LOGIC (5);";
+
+    const char* path = CreateTestFile("macro_object_paren.txt", content);
+
+    CPreprocessorFunctions preproc;
+    QOStream output;
+    bool result = preproc.Preprocess(output, path);
+
+    REQUIRE(result == true);
+    std::string processed = ReadOutput(output);
+    REQUIRE(processed.find("(missionNamespace getVariable \"l\")") != std::string::npos);
+    REQUIRE(processed.find("(5)") != std::string::npos);
+}
+
 // Section 4: Conditional Compilation (5 tests)
 
 TEST_CASE("PreprocC - ifdef with defined macro", "[preprocC][conditional]")

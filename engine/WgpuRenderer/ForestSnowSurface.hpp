@@ -2,6 +2,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <string_view>
 namespace Poseidon::ForestSnowSurface
 {
@@ -151,6 +152,13 @@ inline constexpr std::array<ModelPolicy, 25> Models{{
 inline const ModelPolicy* FindModel(std::string_view model)
 {
     for (const auto& p : Models) if (AssetEquals(model,p.path)) return &p;
+    // FOREST-MIX: a stand variant `<block>_op<k>.p3d` (ModelCache::VariantFor) has its stock block's policy
+    const size_t dot = model.rfind('.');
+    const size_t op = model.rfind("_op", dot);
+    if (dot == std::string_view::npos || op == std::string_view::npos || op + 3 >= dot) return nullptr;
+    for (size_t i = op + 3; i < dot; ++i) if (model[i] < '0' || model[i] > '9') return nullptr;
+    const std::string stock = std::string(model.substr(0, op)) + std::string(model.substr(dot));
+    for (const auto& p : Models) if (AssetEquals(stock,p.path)) return &p;
     return nullptr;
 }
 inline bool AuditedModel(std::string_view model) { return FindModel(model) != nullptr; }

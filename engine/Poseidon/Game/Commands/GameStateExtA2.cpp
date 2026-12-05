@@ -21,17 +21,26 @@
 // Everything is ordinary OFP script machinery underneath: code is a string, a task or
 // diary record is a tagged string ("::TASK::3"), an FSM handle a number.
 
+#include <algorithm>
+#include <Poseidon/Game/Scripting/ScriptGame.hpp>
+#include <cctype>
 #include <set>
+#include <vector>
 #include <Poseidon/Graphics/Core/Engine.hpp>
 #include <Poseidon/Game/Commands/GameStateExt.hpp>
+#include <Poseidon/IO/ParamFileExt.hpp>
 #include <Poseidon/Game/Commands/GameStateExtCommon.hpp>
+#include <Poseidon/World/Effects/BreakablePillar.hpp>
 #include <Poseidon/World/Scene/ScriptLight.hpp>
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
 #include <Poseidon/Game/Scripting/Scripts.hpp>
 #include <Poseidon/Input/InputSubsystem.hpp>
 #include <Poseidon/Input/KeyInput.hpp>
+#include <Poseidon/Input/KeyboardState.hpp>
 #include <Poseidon/UI/DisplayUI.hpp>
+#include <Poseidon/UI/Map/UIMap.hpp>
 #include <Poseidon/UI/Arma3Menu.hpp>
+#include <Poseidon/UI/InGame/InGameUI.hpp>
 
 #include <Poseidon/AI/AI.hpp>
 #include <Poseidon/AI/AICenter.hpp>
@@ -41,6 +50,8 @@
 #include <Poseidon/Audio/Streaming/WaveStream.hpp>
 #include <Poseidon/World/Entities/Infantry/Person.hpp>
 #include <Poseidon/World/Entities/Infantry/SoldierOld.hpp>
+#include <Poseidon/Core/Application.hpp>
+#include <Poseidon/Core/Config/EngineConfig.hpp>
 #include <Poseidon/Core/Global.hpp>
 #include <Poseidon/Foundation/Framework/Log.hpp>
 #include <Poseidon/Foundation/Platform/AppConfig.hpp>
@@ -65,6 +76,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -77,6 +89,10 @@
 GameValue CutTextEffect(const GameState* state, GameValuePar oper1);
 GameValue CutRscEffect(const GameState* state, GameValuePar oper1);
 
+GameValue WaypointGetDescription(const GameState*, GameValuePar oper1); // GameStateExtWorldWaypoint.cpp
+GameValue EstimatedEndServerTime(const GameState* state);              // GameStateExtWorld.cpp
+GameValue A3Items(const GameState* state, GameValuePar unit);           // GameStateExtA3.cpp
+
 namespace Poseidon
 {
 extern Input GInput; // InputSubsystem.cpp
@@ -85,6 +101,9 @@ GameValue VehDoMove(const GameState* state, GameValuePar oper1, GameValuePar ope
 GameValue VehDone(const GameState* state, GameValuePar oper1);                        // GameStateExtGrp.cpp
 
 using namespace Poseidon;
+
+// VBS1R-THERMAL: OA setCamUseTi (GameStateExtThermal.cpp)
+GameValue ThermalSetCamUseTi(const GameState*, GameValuePar oper1, GameValuePar oper2);
 
 bool PreprocessScriptFile(const char* name, std::string& out); // GameStateExtWorldConfig.cpp
 bool A1ConfigIsNull(GameValuePar v);                           // GameStateExtA1Config.cpp
@@ -129,13 +148,23 @@ GameValue ObjSetPosASL(const GameState* state, GameValuePar oper1, GameValuePar 
 GameValue ObjSetVelocity(const GameState* state, GameValuePar oper1, GameValuePar oper2);
 GameValue ObjSetVectorDirectionAndUp(const GameState* state, GameValuePar oper1, GameValuePar oper2);
 GameValue GrpKnowsAbout(const GameState* state, GameValuePar oper1, GameValuePar oper2);
+float A2ScaledKnowsAbout(float accuracy); // GameStateExtGrp.cpp
 GameValue GroupCreate(const GameState* state, GameValuePar oper1);
 GameValue SideCivilian(const GameState* state);
+GameValue ArmaEnableSimulation(const GameState* state, GameValuePar oper1, GameValuePar oper2); // GameStateExtA3.cpp
+GameValue ArmaSimulationEnabled(const GameState* state, GameValuePar oper1);                    // GameStateExtA3.cpp
+bool ArmaCreateAmmo(const GameState* state, const RString& armaClass, GameValuePar where,
+                    GameValue& result); // GameStateExtA3World.cpp
+GameValue ArmaHideObject(const GameState* state, GameValuePar oper1, GameValuePar oper2); // GameStateExtA3World.cpp
+GameValue ArmaHideObjectUnary(const GameState* state, GameValuePar oper1);               // GameStateExtA3World.cpp
+void ArmaResolveMapObjects(Vector3Par pos, float radius, const std::function<bool(Object*)>& wanted); // GameStateExtA3World.cpp
+void ArmaStartAgentTasks(GameValuePar agent, GameValuePar createArgs);                     // GameStateExtA3World.cpp
 GameValue CenterCreate(const GameState* state, GameValuePar oper1); // GameStateExtWorldConfig.cpp
 GameValue ListJoin(const GameState* state, GameValuePar oper1, GameValuePar oper2);
 GameValue A1UnitCreate(const GameState* state, GameValuePar oper1, GameValuePar oper2);
 
 GameValue VehProcessAction(const GameState* state, GameValuePar oper1, GameValuePar oper2); // GameStateExtGrp.cpp
+bool A2ScriptUnconscious(const Poseidon::Object* obj);                                      // GameStateExtA2World.cpp
 GameValue ObjVehicle(const GameState* state, GameValuePar oper1);                         // GameStateExtUi.cpp
 GameValue PlaySound(const GameState* state, GameValuePar oper1);                          // GameStateExtUi.cpp
 
@@ -190,6 +219,7 @@ struct Task
     std::string name;
     std::string description;
     std::string state = "CREATED";
+    std::string type; // Arma 3 setSimpleTaskType ("attack", "defend", ...; "" none)
     GameValue destination;
     OLink<Object> owner;
 };
@@ -207,11 +237,13 @@ struct Runtime
     int diaryRecords = 0;
     struct DiaryEntry
     {
+        int id = 0; // the n of the record's handle "::DIARY::n"
         std::string subject;
         std::string title;
         std::string text;
     };
     std::vector<DiaryEntry> diary;
+    std::set<std::string> diarySubjects; // createDiarySubject's names, lower case (Arma 3 diarySubjectExists)
     int revision = 0; // bumped whenever the diary or a task changes (briefing refresh)
     // kb: topic -> parsed bikb, per speaker
     std::map<std::string, std::shared_ptr<ParamFile>> bikbFiles;                 // file -> parsed
@@ -226,6 +258,21 @@ struct Runtime
         GameValue code;
     };
     std::map<const void*, std::map<std::string, KbReaction>> reactions;
+    // the player's conversation menu: what his event handler offered him to say back, and to whom
+    struct ConvReply
+    {
+        std::string topic;
+        std::string id;
+        GameValue args;
+    };
+    OLink<Object> convTo;
+    std::vector<ConvReply> convReplies;
+    // "Talk to": the unit the player points at whom his handlers offer something to say
+    OLink<Object> talkTarget;
+    int talkAction = -1;
+    std::vector<ConvReply> talkReplies;
+    AutoArray<RString> talkTexts;
+    float nextTalkCheck = 0;
     // lines told: a speaker says one line after another, and the one he told it to reacts
     // once it has been said
     struct KbLine
@@ -274,6 +321,13 @@ struct Runtime
     std::vector<std::pair<int, std::vector<int>>> missionSync;
     // addAction arguments (Arma 2 form), by entity and action id
     std::map<std::pair<const void*, int>, GameValue> actionArguments;
+    // display event handlers ((findDisplay 46) displayAddEventHandler ["KeyDown", code]):
+    // by display and event (lower case), each with the id displayAddEventHandler gave it
+    std::map<std::pair<int, std::string>, std::vector<std::pair<int, std::string>>> displayHandlers;
+    int nextDisplayHandler = 0;
+    // control event handlers, by control (as displayCtrl gives it: the IDC) and event
+    std::map<std::pair<int, std::string>, std::vector<std::pair<int, std::string>>> ctrlHandlers;
+    int nextCtrlHandler = 0;
 };
 
 Runtime& RT()
@@ -335,14 +389,25 @@ GameValue A2SetVariable(const GameState* state, GameValuePar oper1, GameValuePar
     }
     const void* key = VarKey(oper1);
     if (key)
-        RT().objectVars[key][Lower((const char*)name)] = args[1];
+    {
+        // setVariable [name, nil] removes it: getVariable [name, default] answers the default again
+        if (args[1].GetNil())
+        {
+            if (const auto it = RT().objectVars.find(key); it != RT().objectVars.end())
+                it->second.erase(Lower((const char*)name));
+        }
+        else
+            RT().objectVars[key][Lower((const char*)name)] = args[1];
+    }
     return NOTHING;
 }
 
 GameValue A2GetVariable(const GameState* state, GameValuePar oper1, GameValuePar oper2)
 {
     RString name;
-    GameValue fallback;
+    // no default: Arma 2 answers a value that is nil to isNil but formats as "<null>"
+    // (GameDataNull); Arma 3 a plain nil
+    GameValue fallback = ScriptDialectGame() == 2 ? GameValue(new GameDataNull()) : GameValue();
     if (oper2.GetType() == GameArray)
     {
         const GameArrayType& args = oper2;
@@ -375,6 +440,16 @@ GameValue A2GetVariable(const GameState* state, GameValuePar oper1, GameValuePar
             }
             return fallback;
         }
+        // Arma 3: `this` and `thisList` live in a trigger's or an init's own scope,
+        // never in missionNamespace; here a trigger's condition leaves `this` (its activation, a
+        // Bool) behind as a global, and Contact's presence conditions ("this" call
+        // bin_fnc_isNull, s_swarog_19) took it for an object
+        if (ScriptDialectGame() >= 3)
+        {
+            const std::string lower = Lower((const char*)name);
+            if (lower == "this" || lower == "thislist")
+                return fallback;
+        }
         GameValue v = state->VarGet(name);
         return v.GetNil() ? fallback : v;
     }
@@ -386,7 +461,7 @@ GameValue A2GetVariable(const GameState* state, GameValuePar oper1, GameValuePar
     if (obj == all.end())
         return fallback;
     const auto it = obj->second.find(Lower((const char*)name));
-    return it != obj->second.end() ? it->second : fallback;
+    return it != obj->second.end() && !it->second.GetNil() ? it->second : fallback;
 }
 
 // ---------------------------------------------------------------------------
@@ -548,6 +623,18 @@ GameValue A2TaskHint(const GameState* state, GameValuePar oper1)
     return NOTHING;
 }
 
+// unit createDiarySubject [name, title, picture]: the subject's name is kept (Arma 3's diarySubjectExists asks for it)
+// and given back, as Arma 2 and 3 do; the briefing shows its records under their own subject already.
+GameValue A2CreateDiarySubject(const GameState*, GameValuePar, GameValuePar oper2)
+{
+    const GameArrayType& args = oper2;
+    if (args.Size() < 1 || args[0].GetType() != GameString)
+        return GameValue(RString(""));
+    const RString name = args[0];
+    RT().diarySubjects.insert(Lower((const char*)name));
+    return GameValue(name);
+}
+
 GameValue A2CreateDiaryRecord(const GameState*, GameValuePar oper1, GameValuePar oper2)
 {
     const GameArrayType& args = oper2;
@@ -560,6 +647,7 @@ GameValue A2CreateDiaryRecord(const GameState*, GameValuePar oper1, GameValuePar
             record.title = (const char*)RString(entry[0]);
         if (entry.Size() > 1 && entry[1].GetType() == GameString)
             record.text = (const char*)RString(entry[1]);
+        record.id = RT().diaryRecords + 1;
         LOG_INFO(Mission, "Arma 2: diary '{}': {}", record.subject, record.title);
         RT().diary.push_back(std::move(record));
         RT().revision++;
@@ -601,6 +689,67 @@ void StripSqfLineComment(std::string& out, size_t from)
             return;
         }
     }
+}
+
+// An object-like "#define NAME value" line in a code string (Arma 3's BIS_fnc_moduleHandle FSM:
+// "#define ACTIVATED_ID\t3", then "_module set [ACTIVATED_ID,true]"): the fragment out[from..]
+// either is such a line, which is remembered, or has the names defined before replaced by their
+// values, outside of strings. The define line itself is then dropped by StripSqfLineComment.
+void ApplyFragmentDefines(std::string& out, size_t from, std::vector<std::pair<std::string, std::string>>& defines)
+{
+    auto ident = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+    size_t i = from;
+    while (i < out.size() && (out[i] == ' ' || out[i] == '\t'))
+        i++;
+    if (out.compare(i, 7, "#define") == 0)
+    {
+        i += 7;
+        while (i < out.size() && (out[i] == ' ' || out[i] == '\t'))
+            i++;
+        const size_t nameStart = i;
+        while (i < out.size() && ident(out[i]))
+            i++;
+        if (i == nameStart || (i < out.size() && out[i] == '('))
+            return; // a macro with arguments is not taken
+        std::string value = out.substr(i);
+        const size_t a = value.find_first_not_of(" \t");
+        const size_t b = value.find_last_not_of(" \t");
+        value = a == std::string::npos ? std::string() : value.substr(a, b - a + 1);
+        defines.emplace_back(out.substr(nameStart, i - nameStart), value);
+        return;
+    }
+    if (defines.empty())
+        return;
+    std::string result = out.substr(0, from);
+    bool dq = false, sq = false;
+    for (size_t k = from; k < out.size();)
+    {
+        const char c = out[k];
+        if (!sq && c == '"' && k + 1 < out.size() && out[k + 1] == '"')
+        {
+            dq = !dq;
+            result.append("\"\"");
+            k += 2;
+            continue;
+        }
+        if (!dq && c == '\'')
+            sq = !sq;
+        if (!dq && !sq && ident(c) && (k == from || !ident(out[k - 1])))
+        {
+            size_t e = k;
+            while (e < out.size() && ident(out[e]))
+                e++;
+            const std::string word = out.substr(k, e - k);
+            const auto it = std::find_if(defines.rbegin(), defines.rend(),
+                                         [&](const auto& d) { return d.first == word; });
+            result.append(it != defines.rend() ? it->second : word);
+            k = e;
+            continue;
+        }
+        result.push_back(c);
+        k++;
+    }
+    out = std::move(result);
 }
 
 // The FSM editor and conversation files continue a string over lines as
@@ -667,6 +816,7 @@ std::string JoinConfigStrings(const std::string& in)
         out.push_back('"');
         i++;
         size_t fragment = out.size();
+        std::vector<std::pair<std::string, std::string>> defines; // this string's #defines
         while (i < n)
         {
             if (in[i] != '"')
@@ -690,6 +840,7 @@ std::string JoinConfigStrings(const std::string& in)
                     k++;
                 if (k < n && in[k] == '"')
                 {
+                    ApplyFragmentDefines(out, fragment, defines);
                     StripSqfLineComment(out, fragment);
                     out.push_back(' ');
                     fragment = out.size();
@@ -697,6 +848,7 @@ std::string JoinConfigStrings(const std::string& in)
                     continue;
                 }
             }
+            ApplyFragmentDefines(out, fragment, defines);
             out.push_back('"');
             i++;
             // The value's ';' may stand on a later line, behind the editor's markers
@@ -867,7 +1019,7 @@ GameValue A2KbTell(const GameState* state, GameValuePar oper1, GameValuePar oper
         return NOTHING;
     Object* to = args[0].GetType() == GameObject ? GetObject(args[0]) : nullptr;
     const std::string topic = (const char*)RString(args[1]);
-    const std::string id = (const char*)RString(args[2]);
+    std::string id = (const char*)RString(args[2]);
     Runtime& rt = RT();
     std::string file;
     {
@@ -888,6 +1040,10 @@ GameValue A2KbTell(const GameState* state, GameValuePar oper1, GameValuePar oper
             const ParamEntry* sentence = sentences ? sentences->FindEntry(id.c_str()) : nullptr;
             if (sentence && sentence->IsClass())
             {
+                // the listener hears the sentence by its class name in the .bikb, whatever case
+                // the script wrote it in: T04 tells "t04_instructions_i_1", and its player
+                // handler and FSM answer only "t04_instructions_I_1" (case-sensitive switch, in)
+                id = (const char*)sentence->GetName();
                 if (const ParamEntry* text = sentence->FindEntry("text"); text && !text->IsClass() && !text->IsArray())
                     shown = (const char*)LocalizeText((const char*)(RStringB)*text);
                 if (const ParamEntry* speech = sentence->FindEntry("speech"); speech && speech->IsArray() && speech->GetSize() > 0)
@@ -1043,6 +1199,14 @@ void FsmStep(Fsm& fsm)
         return;
     }
     const ParamEntry* st = fsm.states ? fsm.states->FindEntry(fsm.state.c_str()) : nullptr;
+    // A state's precondition runs on every step before its links are checked, and each link's
+    // precondition right before its condition -- Showcase_Helicopters starts the mortar bombardment
+    // in one ("if (Bis_Heli distance Bis_HelipadMike26 < 400) then {spawn bombardment}"); without
+    // it the mission waited forever for mortars nobody had told to fire (2026-11-26)
+    if (st)
+        FsmRun(fsm, EntryText(st, "precondition"));
+    if (fsm.done || fsm.state.empty())
+        return;
     const ParamEntry* links = st ? st->FindEntry("Links") : nullptr;
     if (!links || !links->IsClass())
         return;
@@ -1059,8 +1223,14 @@ void FsmStep(Fsm& fsm)
     for (const auto& [priority, link] : ordered)
     {
         (void)priority;
+        FsmRun(fsm, EntryText(link, "precondition"));
         if (!FsmTrue(fsm, EntryText(link, "condition")))
             continue;
+        // a mission's flow (missionFlow.fsm): which way it went, to read how a test run ended
+        static std::map<std::string, int> flowReported;
+        if (Lower(fsm.file).find("missionflow") != std::string::npos && flowReported[fsm.file]++ < 200)
+            LOG_INFO(Mission, "Arma 2: FSM {}: '{}' -> '{}' ({})", fsm.file, fsm.state, EntryText(link, "to"),
+                     (const char*)link->GetName());
         FsmRun(fsm, EntryText(link, "action"));
         FsmEnter(fsm, EntryText(link, "to"));
         return;
@@ -1122,7 +1292,7 @@ bool A2ExecFsmAllowed(const std::string& file)
         const char* e = std::getenv("OP_A2_EXECFSM");
         return e && _stricmp(e, "animals") == 0;
     }();
-    if (!animalsOnly || Arma1Compat::Generation() == 3)
+    if (!animalsOnly || ScriptDialectGame() == 3)
         return true;
     std::string f = Lower(file);
     while (!f.empty() && f[0] == '\\')
@@ -1153,6 +1323,96 @@ GameValue A2ExecFSM(const GameState*, GameValuePar oper1, GameValuePar oper2)
     const int handle = fsm->handle;
     RT().fsms.push_back(std::move(fsm));
     return GameValue(static_cast<float>(handle));
+}
+
+// cursorTarget: what the player points at -- the target the HUD names under his cursor
+GameValue A2CursorTarget(const GameState*)
+{
+    Object* obj = GWorld && GWorld->UI() ? GWorld->UI()->GetCursorTargetObject() : nullptr;
+    return obj ? GameValueExt(obj) : OBJECT_NULL;
+}
+
+GameValue A2KbTell(const GameState* state, GameValuePar oper1, GameValuePar oper2);
+
+// The player chose reply `index` of his conversation menu (-1: closed without one): he says
+// it to the one he answers, as kbTell [to, topic, sentenceId, args...].
+void ChooseReply(int index)
+{
+    Runtime& rt = RT();
+    Object* to = rt.convTo;
+    if (!to || !GWorld || !GWorld->PlayerOn() || rt.convReplies.empty() ||
+        index >= static_cast<int>(rt.convReplies.size()))
+    {
+        rt.convReplies.clear();
+        return;
+    }
+    Runtime::ConvReply reply;
+    if (index < 0)
+    {
+        // closed with Backspace: the player says the topic's "Interrupted" sentence when its
+        // .bikb has one (empty text and speech; the listener's FSM and the player's own
+        // handler react to it -- T01 offers the questions again)
+        reply.topic = rt.convReplies[0].topic;
+        reply.id = "Interrupted";
+        Object* player = static_cast<Object*>(GWorld->PlayerOn());
+        std::string file;
+        const auto& mine = rt.topics[player];
+        if (const auto it = mine.find(Lower(reply.topic)); it != mine.end())
+            file = it->second;
+        const std::shared_ptr<ParamFile> cfg = file.empty() ? nullptr : LoadBikb(file);
+        const ParamEntry* sentences = cfg ? cfg->FindEntry("Sentences") : nullptr;
+        if (!sentences || !sentences->FindEntry("Interrupted"))
+        {
+            rt.convReplies.clear();
+            return;
+        }
+    }
+    else
+        reply = rt.convReplies[index];
+    rt.convReplies.clear();
+    GameState* gstate = GWorld->GetGameState();
+    GameValue args = gstate->CreateGameValue(GameArray);
+    GameArrayType& a = args;
+    a.Add(GameValueExt(to));
+    a.Add(GameValue(RString(reply.topic.c_str())));
+    a.Add(GameValue(RString(reply.id.c_str())));
+    if (reply.args.GetType() == GameArray)
+    {
+        const GameArrayType& extra = reply.args;
+        for (int i = 0; i < extra.Size(); i++)
+            a.Add(extra[i]);
+    }
+    LOG_INFO(Mission, "Arma 2: the player answers '{}' / '{}'", reply.topic, reply.id);
+    A2KbTell(gstate, GameValueExt(static_cast<Object*>(GWorld->PlayerOn())), args);
+}
+
+// What the player's event handler returned when a line reached him: each [text, topic,
+// sentenceId, args] is a reply in his conversation menu.
+void OfferReplies(Object* to, const GameValue& replies)
+{
+    if (replies.GetType() != GameArray || !GWorld || !GWorld->UI())
+        return;
+    const GameArrayType& list = replies;
+    Runtime& rt = RT();
+    std::vector<Runtime::ConvReply> offered;
+    AutoArray<RString> texts;
+    for (int i = 0; i < list.Size(); i++)
+    {
+        if (list[i].GetType() != GameArray)
+            continue;
+        const GameArrayType& r = list[i];
+        if (r.Size() < 3 || r[0].GetType() != GameString || r[1].GetType() != GameString || r[2].GetType() != GameString)
+            continue;
+        offered.push_back({(const char*)RString(r[1]), (const char*)RString(r[2]), r.Size() > 3 ? r[3] : GameValue()});
+        texts.Add(RString(r[0]));
+    }
+    if (offered.empty())
+        return;
+    rt.convTo = to;
+    rt.convReplies = std::move(offered);
+    LOG_INFO(Mission, "Arma 2: conversation menu with {} repl{} to {}", texts.Size(), texts.Size() == 1 ? "y" : "ies",
+             (const char*)to->GetDebugName());
+    GWorld->UI()->ShowConversationMenu(texts, &ChooseReply);
 }
 
 // A line has been said: the one it was told to reacts -- an AI by the topic's FSM, the
@@ -1197,9 +1457,153 @@ void KbReact(const Runtime::KbLine& line)
                  (const char*)to->GetDebugName(), player ? " (player)" : "");
         GameState* gstate = GWorld->GetGameState();
         gstate->BeginContext(&vars);
-        gstate->EvaluateMultiple((const char*)RString(reaction.code));
+        const GameValue replies = gstate->EvaluateMultiple((const char*)RString(reaction.code));
         gstate->EndContext();
+        // the player's replies -- [[text, topic, sentenceId, args], ...] -- go into his
+        // conversation menu (OP_A2_CONV_MENU=0: none, as before)
+        static const bool convMenu = [] {
+            const char* e = std::getenv("OP_A2_CONV_MENU");
+            return !(e && *e == '0');
+        }();
+        if (player && convMenu)
+            OfferReplies(who, replies);
     }
+}
+
+// Arma 2's "Talk to": while the player points at a unit, each of his topics' event handlers is
+// asked with an empty _sentenceId what he could say to it; if any offers a reply, the unit gets
+// the action "Talk to <name>" (str_action_ask; a single reply's own text instead), shown by
+// CWA's rule for actions on another unit (in front, within 10 m), which opens the replies in
+// the conversation menu. Arma 2 asks every frame; here four times a second.
+void RemoveTalkAction(Runtime& rt)
+{
+    if (rt.talkAction >= 0)
+        if (EntityAI* old = dyn_cast<EntityAI>(static_cast<Object*>(rt.talkTarget)))
+            old->RemoveUserAction(rt.talkAction);
+    rt.talkAction = -1;
+    rt.talkTarget = nullptr;
+    rt.talkReplies.clear();
+    rt.talkTexts.Clear();
+}
+
+// FRACTURE-002: `op_breakablePillar [x, z, azimuth]` stands a breakable concrete pillar on the ground
+// there (BreakablePillar.hpp); at a place that has one already, that one is made whole again.
+GameValue OpBreakablePillar(const GameState*, GameValuePar oper1)
+{
+    const GameArrayType& args = oper1;
+    if (args.Size() < 2 || args[0].GetType() != GameScalar || args[1].GetType() != GameScalar)
+        return NOTHING;
+    const float azimuth = args.Size() > 2 && args[2].GetType() == GameScalar ? static_cast<float>(args[2]) : 0.0f;
+    BreakablePillar::Spawn(static_cast<float>(args[0]), static_cast<float>(args[1]), azimuth);
+    return NOTHING;
+}
+
+GameValue A2TalkOpen(const GameState*, GameValuePar oper1)
+{
+    Runtime& rt = RT();
+    Object* to = GetObject(oper1);
+    if (!to || to != static_cast<Object*>(rt.talkTarget) || rt.talkReplies.empty() || !GWorld->UI())
+        return NOTHING;
+    rt.convTo = to;
+    rt.convReplies = rt.talkReplies;
+    LOG_INFO(Mission, "Arma 2: the player talks to {} ({} repl{})", (const char*)to->GetDebugName(),
+             rt.talkTexts.Size(), rt.talkTexts.Size() == 1 ? "y" : "ies");
+    if (rt.talkTexts.Size() == 1)
+        ChooseReply(0);
+    else
+        GWorld->UI()->ShowConversationMenu(rt.talkTexts, &ChooseReply);
+    return NOTHING;
+}
+
+void TalkStep(Runtime& rt)
+{
+    static const bool convMenu = [] {
+        const char* e = std::getenv("OP_A2_CONV_MENU");
+        return !(e && *e == '0');
+    }();
+    const float now = Now();
+    if (!convMenu || now < rt.nextTalkCheck || !GWorld || !GWorld->UI())
+        return;
+    rt.nextTalkCheck = now + 0.25f;
+    Object* player = GWorld->PlayerOn();
+    Object* target = GWorld->UI()->GetCursorTargetObject();
+    EntityAI* unit = dyn_cast<EntityAI>(target);
+    const auto mine = player ? rt.reactions.find(player) : rt.reactions.end();
+    if (!player || !unit || unit == player || mine == rt.reactions.end() || unit->IsDammageDestroyed() ||
+        player->Position().Distance2(unit->Position()) > Square(10.0f))
+    {
+        if (rt.talkAction >= 0)
+            RemoveTalkAction(rt);
+        return;
+    }
+    GameState* gstate = GWorld->GetGameState();
+    std::vector<Runtime::ConvReply> offered;
+    AutoArray<RString> texts;
+    const std::map<std::string, Runtime::KbReaction> topics = mine->second; // a handler may add topics
+    for (const auto& [topic, reaction] : topics)
+    {
+        if (reaction.code.GetType() != GameString || RString(reaction.code).GetLength() == 0)
+            continue;
+        GameVarSpace vars;
+        vars.VarSet("_this", GameValueExt(player), true);
+        vars.VarSet("_from", GameValueExt(unit), true);
+        vars.VarSet("_sentenceid", GameValue(RString("")), true);
+        vars.VarSet("_topic", GameValue(RString(topic.c_str())), true);
+        gstate->BeginContext(&vars);
+        const GameValue replies = gstate->EvaluateMultiple((const char*)RString(reaction.code));
+        gstate->EndContext();
+        if (replies.GetType() != GameArray)
+            continue;
+        const GameArrayType& list = replies;
+        for (int i = 0; i < list.Size(); i++)
+        {
+            if (list[i].GetType() != GameArray)
+                continue;
+            const GameArrayType& r = list[i];
+            if (r.Size() < 3 || r[0].GetType() != GameString || r[1].GetType() != GameString ||
+                r[2].GetType() != GameString)
+                continue;
+            offered.push_back({(const char*)RString(r[1]), (const char*)RString(r[2]), r.Size() > 3 ? r[3] : GameValue()});
+            texts.Add(RString(r[0]));
+        }
+    }
+    if (offered.empty())
+    {
+        if (rt.talkAction >= 0)
+            RemoveTalkAction(rt);
+        return;
+    }
+    RString label;
+    if (texts.Size() == 1)
+        label = texts[0];
+    else
+    {
+        GameVarSpace vars;
+        vars.VarSet("_u", GameValueExt(unit), true);
+        gstate->BeginContext(&vars);
+        const GameValue name = gstate->Evaluate("name _u");
+        gstate->EndContext();
+        std::string text = (const char*)LocalizeText("$STR_ACTION_ASK");
+        if (text.empty() || text[0] == '$')
+            text = "Talk to %1";
+        const std::string who = name.GetType() == GameString ? (const char*)RString(name) : "";
+        if (const size_t at = text.find("%1"); at != std::string::npos)
+            text.replace(at, 2, who);
+        label = RString(text.c_str());
+    }
+    const bool same = static_cast<Object*>(rt.talkTarget) == unit && rt.talkAction >= 0 &&
+                      rt.talkTexts.Size() == texts.Size() && (texts.Size() != 1 || rt.talkTexts[0] == texts[0]);
+    rt.talkReplies = std::move(offered);
+    rt.talkTexts = texts;
+    if (same)
+        return;
+    if (rt.talkAction >= 0)
+        if (EntityAI* old = dyn_cast<EntityAI>(static_cast<Object*>(rt.talkTarget)))
+            old->RemoveUserAction(rt.talkAction);
+    rt.talkTarget = unit;
+    rt.talkAction = unit->AddUserAction(label, "op_a2talk (_this select 0)");
+    LOG_INFO(Mission, "Arma 2: 'Talk to' on {}: {} repl{}", (const char*)unit->GetDebugName(), texts.Size(),
+             texts.Size() == 1 ? "y" : "ies");
 }
 
 // Lines whose turn has come are spoken; lines said out reach their listener.
@@ -1223,6 +1627,7 @@ void KbStep(Runtime& rt)
     }
     for (const Runtime::KbLine& line : said)
         KbReact(line);
+    TalkStep(rt);
 }
 
 // unit moveTo position: Arma 2's low-level move for an agent (an animal's main.fsm walks it
@@ -1265,7 +1670,7 @@ GameValue A2MoveTo(const GameState* state, GameValuePar oper1, GameValuePar oper
                 if (!main && group->MainSubgroup())
                     GetNetworkManager().CreateObject(group->MainSubgroup());
                 GetNetworkManager().CreateObject(unit);
-                if (!group->Leader() && group->GetCenter())
+                if (!group->HasLeader() && group->GetCenter())
                     group->GetCenter()->SelectLeader(group);
             }
             if (joinLogged < 5)
@@ -1354,6 +1759,7 @@ GameValue A2EndMission(const GameState*, GameValuePar oper1)
 
 GameValue A2FailMission(const GameState* state, GameValuePar oper1)
 {
+    LOG_INFO(Mission, "Arma 2: failMission \"{}\"", (const char*)oper1.GetText());
     GWorld->SetEndMode(EMLoser);
     return NOTHING;
 }
@@ -1401,10 +1807,17 @@ GameValue A2AllGroups(const GameState* state)
     return result;
 }
 
+
 GameValue A2LifeState(const GameState*, GameValuePar oper1)
 {
     Object* obj = GetObject(oper1);
-    return GameValue(RString(obj && !obj->IsDammageDestroyed() ? "ALIVE" : "DEAD"));
+    const bool alive = obj && !obj->IsDammageDestroyed();
+    // A unit put down with setUnconscious: Arma 3 "INCAPACITATED", Arma 2 "UNCONSCIOUS".
+    // A living one: Arma 3 "HEALTHY" (Arma 2: "ALIVE"); its revive scripts test for it (05.12.).
+    const bool down = alive && A2ScriptUnconscious(obj);
+    if (Poseidon::Arma1Compat::Generation() >= 3)
+        return GameValue(RString(!alive ? "DEAD" : down ? "INCAPACITATED" : "HEALTHY"));
+    return GameValue(RString(!alive ? "DEAD" : down ? "UNCONSCIOUS" : "ALIVE"));
 }
 
 GameValue A2VehicleVarName(const GameState*, GameValuePar oper1)
@@ -1467,7 +1880,14 @@ GameValue A2GetPosATL(const GameState* state, GameValuePar oper1)
     GameValue result = state->CreateGameValue(GameArray);
     GameArrayType& array = result;
     if (!obj)
+    {
+        // objNull is at [0,0,0], as getPos and getPosASL answer (Arma 2 and 3): a waitUntil
+        // that sets a sound source on a projectile already gone (BIS_fnc_moduleProjectile) ran
+        // into "0 elements" every frame and never saw its isNull exit (2,141 errors in one site)
+        for (int i = 0; i < 3; i++)
+            array.Add(GameValue(0.0f));
         return result;
+    }
     const Vector3 pos = obj->Position();
     array.Add(GameValue(pos.X()));
     array.Add(GameValue(pos.Z()));
@@ -1520,6 +1940,12 @@ GameValue A2One(const GameState*)
     return GameValue(1.0f);
 }
 
+// viewDistance: the current view distance (sens: the original said 1600 in SP_EyeForEye, the stub 1)
+GameValue A2ViewDistance(const GameState*)
+{
+    return GameValue(ENGINE_CONFIG.tacticalZ);
+}
+
 GameValue A2NothingNular(const GameState*)
 {
     return NOTHING;
@@ -1548,6 +1974,11 @@ GameValue A2TrueBinary(const GameState*, GameValuePar, GameValuePar)
 GameValue A2OneUnary(const GameState*, GameValuePar)
 {
     return GameValue(1.0f);
+}
+
+GameValue A2CurrentVisionMode(const GameState*, GameValuePar)
+{
+    return GameValue(static_cast<float>(VisionModes::A2Mode(VisionModes::Current())));
 }
 
 GameValue A2ZeroUnary(const GameState*, GameValuePar)
@@ -1644,6 +2075,37 @@ GameValue A2GroupIconParams(const GameState* state, GameValuePar)
 GameValue A2EmptyArrayBinary(const GameState* state, GameValuePar, GameValuePar)
 {
     return state->CreateGameValue(GameArray);
+}
+
+// units unitsBelowHeight height: the units (of a group or an array) less than height above the
+// ground. Warfare's town patrols count enemies through it; an empty answer meant no town ever
+// saw an attacker and no patrol was ever spawned.
+GameValue A2UnitsBelowHeight(const GameState* state, GameValuePar oper1, GameValuePar oper2)
+{
+    GameValue result = state->CreateGameValue(GameArray);
+    GameArrayType& out = result;
+    const float height = oper2;
+    auto keep = [&](Object* obj, const GameValue& value) {
+        if (!obj)
+            return;
+        const Vector3 pos = obj->Position();
+        if (pos.Y() - GLandscape->SurfaceY(pos.X(), pos.Z()) < height)
+            out.Add(value);
+    };
+    if (oper1.GetType() == GameGroup)
+    {
+        if (AIGroup* g = GetGroup(oper1))
+            for (int i = 0; i < MAX_UNITS_PER_GROUP; i++)
+                if (AIUnit* unit = g->UnitWithID(i + 1))
+                    if (EntityAI* person = unit->GetPerson())
+                        keep(person, GameValueExt(person));
+        return result;
+    }
+    const GameArrayType& list = oper1;
+    for (int i = 0; i < list.Size(); i++)
+        if (list[i].GetType() == GameObject)
+            keep(GetObject(list[i]), list[i]);
+    return result;
 }
 
 // ppEffectCreate [name, priority] gives a handle; [[name, priority], ...] an array of them.
@@ -1789,14 +2251,14 @@ GameValue A2CtrlShown(const GameState*, GameValuePar oper1)
 GameValue A2AddBackpack(const GameState*, GameValuePar oper1, GameValuePar oper2)
 {
     if (Poseidon::Man* man = dyn_cast<Poseidon::Man>(GetObject(oper1));
-        man && Poseidon::Arma1Compat::Generation() == 3 && oper2.GetType() == GameString)
+        man && ScriptDialectGame() == 3 && oper2.GetType() == GameString)
         man->SetA3Gear(Poseidon::ManType::A3GearBackpack, RString(oper2));
     return NOTHING;
 }
 
 GameValue A2RemoveBackpack(const GameState*, GameValuePar oper1)
 {
-    if (Poseidon::Man* man = dyn_cast<Poseidon::Man>(GetObject(oper1)); man && Poseidon::Arma1Compat::Generation() == 3)
+    if (Poseidon::Man* man = dyn_cast<Poseidon::Man>(GetObject(oper1)); man && ScriptDialectGame() == 3)
         man->SetA3Gear(Poseidon::ManType::A3GearBackpack, RString());
     return NOTHING;
 }
@@ -1838,7 +2300,12 @@ GameValue A2DeleteCollection(const GameState* state, GameValuePar oper1)
 GameValue A2CreateAgent(const GameState* state, GameValuePar oper1)
 {
     const GameValue group = GroupCreate(state, SideCivilian(state));
-    return A1UnitCreate(state, group, oper1);
+    const GameValue agent = A1UnitCreate(state, group, oper1);
+    // Arma 3 runs an agent by its agent tasks (an animal's AnimalMainTask), which
+    // BIS_fnc_animalSiteSpawn relies on (GameStateExtA3World.cpp; Arma 2 unchanged)
+    if (ScriptDialectGame() == 3)
+        ArmaStartAgentTasks(agent, oper1);
+    return agent;
 }
 
 // switchableUnits: in single player the player alone (no team switch here)
@@ -1968,13 +2435,20 @@ GameValue A2SetVelocityTransformation(const GameState* state, GameValuePar oper1
     return NOTHING;
 }
 
-// side knowsAbout target: the best a group of that side knows
+// side knowsAbout target: what the side's centre knows (its target database, fed by every group's
+// reports, keeping the best value and fading over 7200 s), at least the best a group of that side
+// knows. radarnt (Utes): the original's `west knowsAbout bmp` holds 0.82 for 300 s after the pass;
+// ours, the best group's 240 s list, faded to 0 by ~195 s.
 GameValue A2SideKnowsAbout(const GameState* state, GameValuePar oper1, GameValuePar oper2)
 {
     std::vector<AIGroup*> groups;
     CollectGroups(groups);
     const TargetSide side = GetSide(oper1);
     float best = 0;
+    if (EntityAI* veh = dyn_cast<EntityAI>(GetObject(oper2)))
+        if (AICenter* center = GWorld->GetCenter(side))
+            if (const AITargetInfo* info = center->FindTargetInfo(veh))
+                best = A2ScaledKnowsAbout(info->FadingSideAccuracy()); // as the groups' (ka)
     for (AIGroup* g : groups)
         if (g->GetCenter() && g->GetCenter()->GetSide() == side)
             best = std::max(best, static_cast<float>(GrpKnowsAbout(state, GameValueExt(g), oper2)));
@@ -2014,6 +2488,7 @@ GameValue A2EmptyArrayNular(const GameState* state)
 {
     return state->CreateGameValue(GameArray);
 }
+
 
 GameValue A2TextLogEmpty(const GameState*, GameValuePar)
 {
@@ -2104,6 +2579,9 @@ GameValue A2IsNullLocation(const GameState*, GameValuePar oper1)
     const RString s = oper1;
     if (strncmp(s, "::CFG::", 7) == 0 || strncmp(s, "::MCFG::", 8) == 0)
         return GameValue(A1ConfigIsNull(oper1)); // Arma 3: isNull on a config entry
+    // Arma 3: isNull on a task; taskNull ("::TASK::-1") and a task id that names none are null
+    if (strncmp(s, kTask, strlen(kTask)) == 0)
+        return GameValue(FindTask(oper1) == nullptr);
     if (strncmp(s, LocTag, strlen(LocTag)) != 0)
         return GameValue(false);
     return GameValue(LocationOf(oper1) == nullptr);
@@ -2138,6 +2616,21 @@ GameValue A2Wind(const GameState* state)
 }
 
 // serverCommand: there is no dedicated server to command.
+// isOnRoad object|position: whether its land cell carries the road bit -- the bit the AI's path
+// cost reads, set on Arma 2 worlds from the world's road network (LandSave.cpp). Per land cell,
+// so coarser than Arma 2's own test of the road's surface. It answered false everywhere.
+GameValue A2IsOnRoad(const GameState* state, GameValuePar oper1)
+{
+    Vector3 pos;
+    if (!GetPos(state, pos, oper1) || !GLandscape)
+        return GameValue(false);
+    const int x = toIntFloor(pos.X() * InvLandGrid);
+    const int z = toIntFloor(pos.Z() * InvLandGrid);
+    if (x < 0 || z < 0 || x >= LandRange || z >= LandRange)
+        return GameValue(false);
+    return GameValue(GLandscape->GetGeography(x, z).u.road != 0);
+}
+
 GameValue A2ServerCommand(const GameState*, GameValuePar)
 {
     return GameValue(false);
@@ -2403,6 +2896,9 @@ GameValue A2CreateVehicleArray(const GameState* state, GameValuePar oper1)
     GameValue pos = args[1];
     if (pos.GetType() == GameObject)
         pos = A2GetPosATL(state, pos);
+    // an ammunition class makes its round (a script's explosion, smoke or flare)
+    if (GameValue shot; ArmaCreateAmmo(state, type, pos, shot))
+        return shot;
     GameValue created = VehCreate(state, args[0], pos);
     // [type, pos, markers, radius, "FLY"]: an aircraft starts in the air, engine running,
     // at flight speed -- as a mission.sqm vehicle placed "FLY" does (AICenter).
@@ -2497,7 +2993,7 @@ GameValue A2CutTextLayer(const GameState* state, GameValuePar oper1, GameValuePa
 {
     const std::string key = Poseidon::Arma3Rsc::LayerKey(oper1);
     Poseidon::Arma3Rsc::CloseLayer(key);
-    const int layer = Poseidon::Arma1Compat::Generation() == 3 ? std::atoi(key.c_str()) : 0;
+    const int layer = ScriptDialectGame() == 3 ? std::atoi(key.c_str()) : 0;
     if (GWorld)
         GWorld->SetCutLayer(layer);
     const GameValue r = ::CutTextEffect(state, oper2);
@@ -2510,7 +3006,7 @@ GameValue A2CutFadeOutLayer(const GameState*, GameValuePar oper1, GameValuePar)
 {
     const std::string key = Poseidon::Arma3Rsc::LayerKey(oper1);
     Poseidon::Arma3Rsc::CloseLayer(key);
-    if (GWorld && Poseidon::Arma1Compat::Generation() == 3 && std::atoi(key.c_str()) != 0)
+    if (GWorld && ScriptDialectGame() == 3 && std::atoi(key.c_str()) != 0)
     {
         GWorld->SetCutLayer(std::atoi(key.c_str()));
         GWorld->SetCutEffect(nullptr);
@@ -2521,7 +3017,10 @@ GameValue A2CutFadeOutLayer(const GameState*, GameValuePar oper1, GameValuePar)
 
 GameValue A2CutRscLayer(const GameState* state, GameValuePar oper1, GameValuePar oper2)
 {
-    Poseidon::Arma3Rsc::Open(Poseidon::Arma3Rsc::LayerKey(oper1), oper2);
+    // Arma 2: a resource whose controls became script controls is on its own layer, over the
+    // single CWA one, which keeps what it shows (fn_credits.sqf's layer 789 over a black screen)
+    if (Poseidon::Arma3Rsc::Open(Poseidon::Arma3Rsc::LayerKey(oper1), oper2))
+        return NOTHING;
     return ::CutRscEffect(state, oper2);
 }
 
@@ -2832,6 +3331,320 @@ GameValue A2SelectionPosition(const GameState* state, GameValuePar oper1, GameVa
     a.Add(GameValue(centre.Y()));
     return result;
 }
+
+// ---------------------------------------------------------------------------
+// Display event handlers. Arma 2's missions and modules hook the mission display (46) for
+// keys: the bootcamp's advanced hints wait for the key a hint names, HALO steers the
+// parachute, the UAV module flies by the keyboard, the outros end on Space. Until
+// 2026-11-01 displayAddEventHandler answered 0 and nothing was ever called.
+// ---------------------------------------------------------------------------
+std::string LowerText(GameValuePar v)
+{
+    std::string s = (const char*)RString(v);
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+// [event, code] of display(Add|Set)EventHandler; false unless both are there
+bool HandlerArgs(GameValuePar args, std::string& event, std::string& code)
+{
+    if (args.GetType() != GameArray)
+        return false;
+    const GameArrayType& a = args;
+    if (a.Size() < 2 || a[0].GetType() != GameString || a[1].GetType() != GameString)
+        return false;
+    event = LowerText(a[0]);
+    code = (const char*)RString(a[1]);
+    return true;
+}
+
+GameValue A2DisplayAddEventHandler(const GameState*, GameValuePar oper1, GameValuePar oper2)
+{
+    std::string event, code;
+    if (oper1.GetType() != GameScalar || !HandlerArgs(oper2, event, code))
+        return GameValue(-1.0f);
+    Runtime& rt = RT();
+    const int id = rt.nextDisplayHandler++;
+    rt.displayHandlers[{toInt((float)oper1), event}].emplace_back(id, code);
+    static int logged = 0;
+    if (logged++ < 40)
+        LOG_INFO(Mission, "Arma 2: display {} event handler '{}' #{} added", toInt((float)oper1), event, id);
+    return GameValue(static_cast<float>(id));
+}
+
+GameValue A2DisplayRemoveEventHandler(const GameState*, GameValuePar oper1, GameValuePar oper2)
+{
+    if (oper1.GetType() != GameScalar || oper2.GetType() != GameArray)
+        return NOTHING;
+    const GameArrayType& a = oper2;
+    if (a.Size() < 2 || a[0].GetType() != GameString || a[1].GetType() != GameScalar)
+        return NOTHING;
+    auto it = RT().displayHandlers.find({toInt((float)oper1), LowerText(a[0])});
+    if (it != RT().displayHandlers.end())
+    {
+        const int id = toInt((float)a[1]);
+        auto& list = it->second;
+        list.erase(std::remove_if(list.begin(), list.end(), [id](const auto& h) { return h.first == id; }), list.end());
+    }
+    return NOTHING;
+}
+
+GameValue A2DisplayRemoveAllEventHandlers(const GameState*, GameValuePar oper1, GameValuePar oper2)
+{
+    if (oper1.GetType() == GameScalar && oper2.GetType() == GameString)
+        RT().displayHandlers.erase({toInt((float)oper1), LowerText(oper2)});
+    return NOTHING;
+}
+
+// SDL scancode -> the DirectInput key code Arma 2's scripts compare with (DIK_*)
+int DikOf(int sc)
+{
+    if (sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_Z)
+    {
+        static const unsigned char letters[26] = {0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17,
+                                                  0x24, 0x25, 0x26, 0x32, 0x31, 0x18, 0x19, 0x10, 0x13,
+                                                  0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C};
+        return letters[sc - SDL_SCANCODE_A];
+    }
+    if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_0)
+        return 0x02 + (sc - SDL_SCANCODE_1); // 1..9 = 0x02..0x0A, 0 = 0x0B
+    if (sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F10)
+        return 0x3B + (sc - SDL_SCANCODE_F1);
+    switch (sc)
+    {
+        case SDL_SCANCODE_RETURN: return 0x1C;
+        case SDL_SCANCODE_ESCAPE: return 0x01;
+        case SDL_SCANCODE_BACKSPACE: return 0x0E;
+        case SDL_SCANCODE_TAB: return 0x0F;
+        case SDL_SCANCODE_SPACE: return 0x39;
+        case SDL_SCANCODE_MINUS: return 0x0C;
+        case SDL_SCANCODE_EQUALS: return 0x0D;
+        case SDL_SCANCODE_LEFTBRACKET: return 0x1A;
+        case SDL_SCANCODE_RIGHTBRACKET: return 0x1B;
+        case SDL_SCANCODE_BACKSLASH: return 0x2B;
+        case SDL_SCANCODE_SEMICOLON: return 0x27;
+        case SDL_SCANCODE_APOSTROPHE: return 0x28;
+        case SDL_SCANCODE_GRAVE: return 0x29;
+        case SDL_SCANCODE_COMMA: return 0x33;
+        case SDL_SCANCODE_PERIOD: return 0x34;
+        case SDL_SCANCODE_SLASH: return 0x35;
+        case SDL_SCANCODE_CAPSLOCK: return 0x3A;
+        case SDL_SCANCODE_F11: return 0x57;
+        case SDL_SCANCODE_F12: return 0x58;
+        case SDL_SCANCODE_PRINTSCREEN: return 0xB7;
+        case SDL_SCANCODE_SCROLLLOCK: return 0x46;
+        case SDL_SCANCODE_PAUSE: return 0xC5;
+        case SDL_SCANCODE_INSERT: return 0xD2;
+        case SDL_SCANCODE_HOME: return 0xC7;
+        case SDL_SCANCODE_PAGEUP: return 0xC9;
+        case SDL_SCANCODE_DELETE: return 0xD3;
+        case SDL_SCANCODE_END: return 0xCF;
+        case SDL_SCANCODE_PAGEDOWN: return 0xD1;
+        case SDL_SCANCODE_RIGHT: return 0xCD;
+        case SDL_SCANCODE_LEFT: return 0xCB;
+        case SDL_SCANCODE_DOWN: return 0xD0;
+        case SDL_SCANCODE_UP: return 0xC8;
+        case SDL_SCANCODE_NUMLOCKCLEAR: return 0x45;
+        case SDL_SCANCODE_KP_DIVIDE: return 0xB5;
+        case SDL_SCANCODE_KP_MULTIPLY: return 0x37;
+        case SDL_SCANCODE_KP_MINUS: return 0x4A;
+        case SDL_SCANCODE_KP_PLUS: return 0x4E;
+        case SDL_SCANCODE_KP_ENTER: return 0x9C;
+        case SDL_SCANCODE_KP_1: return 0x4F;
+        case SDL_SCANCODE_KP_2: return 0x50;
+        case SDL_SCANCODE_KP_3: return 0x51;
+        case SDL_SCANCODE_KP_4: return 0x4B;
+        case SDL_SCANCODE_KP_5: return 0x4C;
+        case SDL_SCANCODE_KP_6: return 0x4D;
+        case SDL_SCANCODE_KP_7: return 0x47;
+        case SDL_SCANCODE_KP_8: return 0x48;
+        case SDL_SCANCODE_KP_9: return 0x49;
+        case SDL_SCANCODE_KP_0: return 0x52;
+        case SDL_SCANCODE_KP_PERIOD: return 0x53;
+        case SDL_SCANCODE_LCTRL: return 0x1D;
+        case SDL_SCANCODE_LSHIFT: return 0x2A;
+        case SDL_SCANCODE_LALT: return 0x38;
+        case SDL_SCANCODE_LGUI: return 0xDB;
+        case SDL_SCANCODE_RCTRL: return 0x9D;
+        case SDL_SCANCODE_RSHIFT: return 0x36;
+        case SDL_SCANCODE_RALT: return 0xB8;
+        case SDL_SCANCODE_RGUI: return 0xDC;
+        case SDL_SCANCODE_APPLICATION: return 0xDD;
+        default: return 0;
+    }
+}
+
+// Runs the mission display's handlers for one key event; true when one of them took the key
+bool A2MissionKeyHook(int sc, bool down, const KeyboardState& kb)
+{
+    if (ScriptDialectGame() != 2 || !GWorld || GWorld->UserDialog() || GWorld->HasMap())
+        return false;
+    Runtime& rt = RT();
+    if (rt.displayHandlers.empty())
+        return false;
+    const auto it = rt.displayHandlers.find({46, down ? "keydown" : "keyup"});
+    if (it == rt.displayHandlers.end() || it->second.empty())
+        return false;
+    const int dik = DikOf(sc);
+    if (dik == 0)
+        return false;
+    const auto held = [&kb](SDL_Scancode a, SDL_Scancode b) { return kb.keyPressed[a] != 0 || kb.keyPressed[b] != 0; };
+    GameState* gstate = GWorld->GetGameState();
+    bool taken = false;
+    // a copy: a handler may add or remove handlers
+    const std::vector<std::pair<int, std::string>> handlers = it->second;
+    for (const auto& [id, code] : handlers)
+    {
+        (void)id;
+        GameValue args = gstate->CreateGameValue(GameArray);
+        GameArrayType& a = args;
+        a.Add(GameValue(46.0f));
+        a.Add(GameValue(static_cast<float>(dik)));
+        a.Add(GameValue(held(SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT)));
+        a.Add(GameValue(held(SDL_SCANCODE_LCTRL, SDL_SCANCODE_RCTRL)));
+        a.Add(GameValue(held(SDL_SCANCODE_LALT, SDL_SCANCODE_RALT)));
+        GameVarSpace vars;
+        vars.VarSet("_this", args, true);
+        gstate->BeginContext(&vars);
+        const GameValue r = gstate->EvaluateMultiple(code.c_str());
+        gstate->EndContext();
+        if (r.GetType() == GameBool && static_cast<bool>(r))
+            taken = true;
+    }
+    static int logged = 0;
+    if (logged++ < 60)
+        LOG_INFO(Mission, "Arma 2: display 46 {} DIK 0x{:02X}: {} handler(s){}", down ? "KeyDown" : "KeyUp", dik,
+                 handlers.size(), taken ? ", key taken" : "");
+    return taken;
+}
+
+// ---------------------------------------------------------------------------
+// Control event handlers and the main map. High Command, the UAV module and Warfare's
+// commander take clicks on the map ((findDisplay 12) displayCtrl 51) and turn them into
+// positions with ctrlMapScreenToWorld; until 2026-11-01 the handlers were never called and
+// the conversions were not there.
+// ---------------------------------------------------------------------------
+GameValue A2CtrlAddEventHandler(const GameState*, GameValuePar oper1, GameValuePar oper2)
+{
+    std::string event, code;
+    if (oper1.GetType() != GameScalar || !HandlerArgs(oper2, event, code))
+        return GameValue(-1.0f);
+    Runtime& rt = RT();
+    const int id = rt.nextCtrlHandler++;
+    rt.ctrlHandlers[{toInt((float)oper1), event}].emplace_back(id, code);
+    static int logged = 0;
+    if (logged++ < 40)
+        LOG_INFO(Mission, "Arma 2: control {} event handler '{}' #{} added", toInt((float)oper1), event, id);
+    return GameValue(static_cast<float>(id));
+}
+
+GameValue A2CtrlRemoveEventHandler(const GameState*, GameValuePar oper1, GameValuePar oper2)
+{
+    if (oper1.GetType() != GameScalar || oper2.GetType() != GameArray)
+        return NOTHING;
+    const GameArrayType& a = oper2;
+    if (a.Size() < 2 || a[0].GetType() != GameString || a[1].GetType() != GameScalar)
+        return NOTHING;
+    auto it = RT().ctrlHandlers.find({toInt((float)oper1), LowerText(a[0])});
+    if (it != RT().ctrlHandlers.end())
+    {
+        const int id = toInt((float)a[1]);
+        auto& list = it->second;
+        list.erase(std::remove_if(list.begin(), list.end(), [id](const auto& h) { return h.first == id; }), list.end());
+    }
+    return NOTHING;
+}
+
+GameValue A2CtrlRemoveAllEventHandlers(const GameState*, GameValuePar oper1, GameValuePar oper2)
+{
+    if (oper1.GetType() == GameScalar && oper2.GetType() == GameString)
+        RT().ctrlHandlers.erase({toInt((float)oper1), LowerText(oper2)});
+    return NOTHING;
+}
+
+CStaticMap* MainMap()
+{
+    auto* display = GWorld ? dynamic_cast<DisplayMap*>(GWorld->Map()) : nullptr;
+    return display ? display->GetMap() : nullptr;
+}
+
+// control ctrlMapScreenToWorld [x, y] -> [x, y] on the map (also posScreenToWorld). Arma 2's
+// scripts ask it of the main map; any control stands for it here.
+GameValue A2CtrlMapScreenToWorld(const GameState* state, GameValuePar, GameValuePar oper2)
+{
+    GameValue result = state->CreateGameValue(GameArray);
+    CStaticMap* map = MainMap();
+    if (!map || oper2.GetType() != GameArray)
+        return result;
+    const GameArrayType& a = oper2;
+    if (a.Size() < 2 || a[0].GetType() != GameScalar || a[1].GetType() != GameScalar)
+        return result;
+    const Point3 w = map->ScreenToWorld(DrawCoord((float)a[0], (float)a[1]));
+    GameArrayType& out = result;
+    out.Add(GameValue(w.X()));
+    out.Add(GameValue(w.Z()));
+    return result;
+}
+
+// control ctrlMapWorldToScreen position -> [x, y] on the screen (also posWorldToScreen)
+GameValue A2CtrlMapWorldToScreen(const GameState* state, GameValuePar, GameValuePar oper2)
+{
+    GameValue result = state->CreateGameValue(GameArray);
+    CStaticMap* map = MainMap();
+    Vector3 pos;
+    if (!map || !GetPos(state, pos, oper2))
+        return result;
+    const DrawCoord p = map->WorldToScreen(pos);
+    GameArrayType& out = result;
+    out.Add(GameValue(p.x));
+    out.Add(GameValue(p.y));
+    return result;
+}
+
+// The main map's button presses and releases for the map control's handlers (IDC 51):
+// _this = [control, button, x, y, shift, ctrl, alt]; a true answer keeps the map's own
+// handling from running.
+bool A2MapMouseHook(CStaticMap* map, int button, bool down, float x, float y)
+{
+    if (ScriptDialectGame() != 2 || map != MainMap())
+        return false;
+    Runtime& rt = RT();
+    if (rt.ctrlHandlers.empty())
+        return false;
+    const auto it = rt.ctrlHandlers.find({51, down ? "mousebuttondown" : "mousebuttonup"});
+    if (it == rt.ctrlHandlers.end() || it->second.empty())
+        return false;
+    const KeyboardState& kb = GInput.keyboard;
+    const auto held = [&kb](SDL_Scancode a, SDL_Scancode b) { return kb.keyPressed[a] != 0 || kb.keyPressed[b] != 0; };
+    GameState* gstate = GWorld->GetGameState();
+    bool taken = false;
+    const std::vector<std::pair<int, std::string>> handlers = it->second;
+    for (const auto& [id, code] : handlers)
+    {
+        (void)id;
+        GameValue args = gstate->CreateGameValue(GameArray);
+        GameArrayType& a = args;
+        a.Add(GameValue(51.0f));
+        a.Add(GameValue(static_cast<float>(button)));
+        a.Add(GameValue(x));
+        a.Add(GameValue(y));
+        a.Add(GameValue(held(SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT)));
+        a.Add(GameValue(held(SDL_SCANCODE_LCTRL, SDL_SCANCODE_RCTRL)));
+        a.Add(GameValue(held(SDL_SCANCODE_LALT, SDL_SCANCODE_RALT)));
+        GameVarSpace vars;
+        vars.VarSet("_this", args, true);
+        gstate->BeginContext(&vars);
+        const GameValue r = gstate->EvaluateMultiple(code.c_str());
+        gstate->EndContext();
+        if (r.GetType() == GameBool && static_cast<bool>(r))
+            taken = true;
+    }
+    static int logged = 0;
+    if (logged++ < 60)
+        LOG_INFO(Mission, "Arma 2: map {} button {} at {:.3f},{:.3f}: {} handler(s){}", down ? "MouseButtonDown" : "MouseButtonUp",
+                 button, x, y, handlers.size(), taken ? ", click taken" : "");
+    return taken;
+}
 } // namespace
 
 // Arma 2 briefing: the diary and the simple tasks, as the HTML sections the CWA map
@@ -2903,7 +3716,7 @@ std::string ResolveLocalizedTags(const std::string& html)
 
 int Arma2BriefingRevision()
 {
-    return Arma1Compat::Generation() >= 2 ? RT().revision : 0;
+    return ScriptDialectGame() >= 2 ? RT().revision : 0;
 }
 
 // The diary as Arma 3's map lists it: {subject, title, text} per record, in the order they were made,
@@ -2930,7 +3743,7 @@ std::vector<std::array<std::string, 3>> Arma2DiaryRecords()
 
 std::string Arma2BriefingHtml(const std::string& html)
 {
-    if (Arma1Compat::Generation() < 2)
+    if (ScriptDialectGame() < 2)
         return html;
     std::string out = ResolveLocalizedTags(html);
     const std::string lower = Lower(out);
@@ -2981,6 +3794,201 @@ GameValue A2Waypoints(const GameState* state, GameValuePar oper1)
 // synchronizedObjects: the mission.sqm "synchronizations[]" links between objects
 // (a Warfare module and the teams it runs, say). Links go both ways.
 // ---------------------------------------------------------------------------
+GameValue A3AssignedItems(const GameState* state, GameValuePar oper1); // GameStateExtA3.cpp
+
+GameValue WaypointGetType(const GameState* state, GameValuePar oper1);        // GameStateExtWorldWaypoint.cpp
+GameValue WaypointGetCombatMode(const GameState* state, GameValuePar oper1);  // GameStateExtWorldWaypoint.cpp
+GameValue WaypointGetFormation(const GameState* state, GameValuePar oper1);   // GameStateExtWorldWaypoint.cpp
+GameValue WaypointGetSpeed(const GameState* state, GameValuePar oper1);       // GameStateExtWorldWaypoint.cpp
+GameValue WaypointGetBehaviour(const GameState* state, GameValuePar oper1);   // GameStateExtWorldWaypoint.cpp
+GameValue WaypointGetDescription(const GameState* state, GameValuePar oper1); // GameStateExtWorldWaypoint.cpp
+GameValue WaypointGetScript(const GameState* state, GameValuePar oper1);      // GameStateExtWorldWaypoint.cpp
+GameValue WaypointGetStatements(const GameState* state, GameValuePar oper1);  // GameStateExtWorldWaypoint.cpp
+GameValue WaypointGetTimeout(const GameState* state, GameValuePar oper1);     // GameStateExtWorldWaypoint.cpp
+GameValue WaypointGetVisible(const GameState* state, GameValuePar oper1);     // GameStateExtWorldWaypoint.cpp
+GameValue WaypointSetVisible(const GameState* state, GameValuePar oper1, GameValuePar oper2); // GameStateExtWorldWaypoint.cpp
+
+GameValue VehAddEventHandler(const GameState* state, GameValuePar oper1, GameValuePar oper2);        // GameStateExtGrp.cpp
+GameValue VehRemoveEventHandler(const GameState* state, GameValuePar oper1, GameValuePar oper2);     // GameStateExtGrp.cpp
+GameValue VehRemoveAllEventHandlers(const GameState* state, GameValuePar oper1, GameValuePar oper2); // GameStateExtGrp.cpp
+
+// vehicles: "Return a list of vehicles in the current mission" (Arma 2's command help) --
+// every vehicle, manned or empty, not the men themselves.
+GameValue A2Vehicles(const GameState* state)
+{
+    // entities is the Arma 3 table's, registered for Arma 2 too (Arma3RegisterForArma2)
+    const GameValue all = state->Evaluate("entities \"AllVehicles\"");
+    const GameArrayType& entities = all;
+    GameValue result = state->CreateGameValue(GameArray);
+    GameArrayType& array = result;
+    for (int i = 0; i < entities.Size(); i++)
+        if (Object* obj = GetObject(entities[i]); obj && !dyn_cast<Poseidon::Man>(obj))
+            array.Add(entities[i]);
+    return result;
+}
+
+// addMPEventHandler [type, code]: Arma 2's MP event handlers (MPKilled, MPHit, MPRespawn) run on
+// every machine; a single-player mission has one, so they are the plain Killed / Hit / Respawn
+// handlers here. Their indices share the plain handlers' numbering.
+namespace
+{
+GameValue A2MPEventArray(const GameState* state, GameValuePar oper2)
+{
+    const GameArrayType& args = oper2;
+    GameValue copy = state->CreateGameValue(GameArray);
+    GameArrayType& out = copy;
+    for (int i = 0; i < args.Size(); i++)
+        out.Add(args[i]);
+    if (out.Size() > 0 && out[0].GetType() == GameString)
+    {
+        const std::string type((const char*)(RString)out[0]);
+        if (type.size() > 2 && Lower(type.substr(0, 2)) == "mp")
+            out[0] = GameValue(RString(type.substr(2).c_str()));
+    }
+    return copy;
+}
+} // namespace
+
+GameValue A2AddMPEventHandler(const GameState* state, GameValuePar oper1, GameValuePar oper2)
+{
+    return VehAddEventHandler(state, oper1, A2MPEventArray(state, oper2));
+}
+
+GameValue A2RemoveMPEventHandler(const GameState* state, GameValuePar oper1, GameValuePar oper2)
+{
+    return VehRemoveEventHandler(state, oper1, A2MPEventArray(state, oper2));
+}
+
+GameValue A2RemoveAllMPEventHandlers(const GameState* state, GameValuePar oper1, GameValuePar oper2)
+{
+    std::string type((const char*)(RString)oper2);
+    if (type.size() > 2 && Lower(type.substr(0, 2)) == "mp")
+        type = type.substr(2);
+    return VehRemoveAllEventHandlers(state, oper1, GameValue(RString(type.c_str())));
+}
+
+// unitPos: the stance rule setUnitPos gave the unit, as Arma 2 names it ("Up", "Down", "Auto").
+GameValue A2UnitPos(const GameState* state, GameValuePar oper1)
+{
+    Person* person = dyn_cast<Person>(GetObject(oper1));
+    AIUnit* unit = person ? person->Brain() : nullptr;
+    if (!unit)
+        return GameValue(RString(""));
+    std::string name((const char*)Poseidon::Foundation::FindEnumName(unit->GetUnitPosition()));
+    for (size_t i = 0; i < name.size(); i++)
+        name[i] = static_cast<char>(i == 0 ? std::toupper(static_cast<unsigned char>(name[i]))
+                                           : std::tolower(static_cast<unsigned char>(name[i])));
+    return GameValue(RString(name.c_str()));
+}
+
+// paramsArray (Operation Arrowhead): the values of the mission's parameters, one per class of
+// description.ext's Params, in their order -- a single-player mission plays with each
+// parameter's default. Missing before: MP scenarios and Warfare read it at their start.
+GameValue A2ParamsArray(const GameState* state)
+{
+    GameValue result = state->CreateGameValue(GameArray);
+    GameArrayType& array = result;
+    const ParamEntry* params = ExtParsMission.FindEntry("Params");
+    for (int i = 0; params && params->IsClass() && i < params->GetEntryCount(); i++)
+    {
+        const ParamEntry& p = params->GetEntry(i);
+        if (!p.IsClass())
+            continue;
+        const ParamEntry* def = p.FindEntry("default");
+        array.Add(GameValue(def && !def->IsClass() && !def->IsArray() ? static_cast<float>(*def) : 0.0f));
+    }
+    return result;
+}
+
+// supportInfo "t:name*": the script commands this engine knows, as Arma 2 lists them -- "n:" nular,
+// "u:" unary, "b:" binary, then the name; the mask's type letter (or * for all) and a name with
+// an optional trailing * pick them, case-insensitively. Arma 2's own modules test for a command
+// this way before they use it (count supportInfo "u:entities*" > 0 picks the Operation
+// Arrowhead garbage collector; "u:surfaceNormal*" the SILVIE vehicle placement). Arma 2 also
+// writes the argument types after the name ("b:ARRAY select SCALAR"); this lists the names only.
+// "t:" (types) answers nothing.
+namespace
+{
+bool AnyWord(const char*)
+{
+    return true;
+}
+} // namespace
+
+GameValue A2SupportInfo(const GameState* state, GameValuePar oper1)
+{
+    const std::string mask = Lower(std::string((const char*)(RString)oper1));
+    char kind = '*';
+    std::string pattern = mask;
+    if (mask.size() >= 2 && mask[1] == ':')
+    {
+        kind = mask[0];
+        pattern = mask.substr(2);
+    }
+    bool prefix = false;
+    if (!pattern.empty() && pattern.back() == '*')
+    {
+        prefix = true;
+        pattern.pop_back();
+    }
+    GameValue result = state->CreateGameValue(GameArray);
+    GameArrayType& array = result;
+    const auto add = [&](char k, const AutoArray<RStringS>& names)
+    {
+        if (kind != '*' && kind != k)
+            return;
+        for (int i = 0; i < names.Size(); i++)
+        {
+            const std::string name((const char*)names[i]);
+            const std::string lower = Lower(name);
+            if (prefix ? lower.compare(0, pattern.size(), pattern) == 0 : lower == pattern || pattern.empty())
+                array.Add(GameValue(RString((std::string(1, k) + ":" + name).c_str())));
+        }
+    };
+    AutoArray<RStringS> nulars, unary, binary;
+    state->AppendNularOpList(nulars, AnyWord);
+    state->AppendFunctionList(unary, AnyWord);
+    state->AppendOperatorList(binary, AnyWord);
+    add('n', nulars);
+    add('u', unary);
+    add('b', binary);
+    return result;
+}
+
+// assignedItems: Arma 3's are tracked (A3AssignedItems); Arma 2 keeps none
+GameValue A2Items(const GameState* state, GameValuePar oper1)
+{
+    if (ScriptDialectGame() >= 3)
+        return A3Items(state, oper1);
+    return state->CreateGameValue(GameArray);
+}
+
+GameValue A2AssignedItems(const GameState* state, GameValuePar oper1)
+{
+    if (ScriptDialectGame() >= 3)
+        return A3AssignedItems(state, oper1);
+    return state->CreateGameValue(GameArray);
+}
+
+// Arma 3 (Eden): the triggers an object is synchronised with, by the names the mission import
+// writes into its init (op_syncTriggers; a trigger has no id in the Arma 2 layout)
+std::vector<Object*> A3SyncedTriggers(const GameState* state, Runtime& rt, const void* key)
+{
+    std::vector<Object*> out;
+    const auto vars = rt.objectVars.find(key);
+    if (vars == rt.objectVars.end())
+        return out;
+    const auto names = vars->second.find("op_synctriggers");
+    if (names == vars->second.end() || names->second.GetType() != GameArray)
+        return out;
+    const GameArrayType& list = names->second;
+    for (int i = 0; i < list.Size(); i++)
+        if (list[i].GetType() == GameString)
+            if (Object* trigger = GetObject(state->VarGet(RString(list[i]))))
+                out.push_back(trigger);
+    return out;
+}
+
 GameValue A2SynchronizedObjects(const GameState* state, GameValuePar oper1)
 {
     GameValue value = state->CreateGameValue(GameArray);
@@ -2991,6 +3999,17 @@ GameValue A2SynchronizedObjects(const GameState* state, GameValuePar oper1)
     for (const auto& [id, o] : rt.missionObjects)
         if (o.GetLink() == obj)
             self = id;
+    if (obj && ScriptDialectGame() >= 3)
+    {
+        // a trigger: the objects synchronised with it; an object: its triggers, then the rest
+        for (const auto& [id, o] : rt.missionObjects)
+            if (Object* other = o.GetLink(); other && other != obj)
+                for (Object* t : A3SyncedTriggers(state, rt, other))
+                    if (t == obj)
+                        out.Add(GameValueExt(other));
+        for (Object* t : A3SyncedTriggers(state, rt, obj))
+            out.Add(GameValueExt(t));
+    }
     if (!obj || self < 0)
         return value;
     std::vector<int> ids;
@@ -3016,6 +4035,31 @@ GameValue A2SynchronizedObjects(const GameState* state, GameValuePar oper1)
 
 // Arma 2 addAction: arguments are passed as _this select 3; the script is a .sqf (run
 // like execVM), a .sqs, or code.
+// displaySetEventHandler (GameStateExtWorldDialog.cpp): the one handler of that event,
+// replacing those there were; an empty code removes them
+void Arma2SetDisplayHandler(int idd, const char* event, const char* code)
+{
+    std::string e = event ? event : "";
+    std::transform(e.begin(), e.end(), e.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    Runtime& rt = RT();
+    auto& list = rt.displayHandlers[{idd, e}];
+    list.clear();
+    if (code && *code)
+        list.emplace_back(rt.nextDisplayHandler++, std::string(code));
+}
+
+// ctrlSetEventHandler (GameStateExt.cpp, Arma 2 mode): the one handler of that event
+void Arma2SetCtrlHandler(int idc, const char* event, const char* code)
+{
+    std::string e = event ? event : "";
+    std::transform(e.begin(), e.end(), e.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    Runtime& rt = RT();
+    auto& list = rt.ctrlHandlers[{idc, e}];
+    list.clear();
+    if (code && *code)
+        list.emplace_back(rt.nextCtrlHandler++, std::string(code));
+}
+
 void Arma2SetUserActionArguments(EntityAI* veh, int id, GameValuePar arguments)
 {
     RT().actionArguments[{veh, id}] = arguments;
@@ -3036,7 +4080,7 @@ GameValue ScriptExecVM(const GameState* state, GameValuePar oper1, GameValuePar 
 
 bool Arma2RunUserAction(EntityAI* veh, Person* caller, int id, const RString& script)
 {
-    if (Arma1Compat::Generation() < 2)
+    if (ScriptDialectGame() < 2)
         return false;
     GameState* gstate = GWorld->GetGameState();
     GameValue args = gstate->CreateGameValue(GameArray);
@@ -3084,7 +4128,7 @@ void StallMonitor()
     // 180 s, afterwards 60 s without a step end a test run.
     bool simulating = false;
     // Arma 3 mounts some 550 archives and its steps can be long (preInit compiles): 120 s per step.
-    const bool arma3 = Arma1Compat::Generation() >= 3;
+    const bool arma3 = ScriptDialectGame() >= 3;
     for (;;)
     {
         std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -3133,7 +4177,7 @@ void TraceExpression(const char* expression)
 void Arma2StartStallMonitor()
 {
     static bool started = false;
-    if (started || Arma1Compat::Generation() < 2 ||
+    if (started || ScriptDialectGame() < 2 ||
         Poseidon::Foundation::AppConfig::Instance().GetArma1TestSeconds() <= 0.0f)
         return;
     started = true;
@@ -3148,13 +4192,29 @@ void Arma2RuntimeSimulate()
 {
     GSimulateTick.fetch_add(1, std::memory_order_relaxed);
     Arma3RuntimeSimulate();
-    if (Arma1Compat::Generation() < 2 || !GWorld || !GWorld->GetGameState())
+    if (ScriptDialectGame() < 2 || !GWorld || !GWorld->GetGameState())
         return;
     Runtime& rt = RT();
     KbStep(rt);
     for (size_t i = 0; i < rt.fsms.size(); i++) // FSMs may start FSMs
         FsmStep(*rt.fsms[i]);
     UpdateAttachments(rt);
+
+    // The map objects where the player stands are there to stand on. Arma 2's worlds stream
+    // their map objects in around the camera, a dozen a frame, in no particular order: in
+    // CE2_Pathfinder the player starts on a control tower 9 m up (setPosASL from the mission's
+    // FSM), and with the tower not yet created he fell from it and died at 16-41 s in three
+    // runs of four -- in every run whose probe asked nearestObjects around him (which makes
+    // them resident) he stood. Twice a second, the ones within 25 m of him are made resident.
+    if (static float nextFoothold = 0; Now() >= nextFoothold || Now() + 1.0f < nextFoothold)
+    {
+        nextFoothold = Now() + 0.5f;
+        if (Person* man = GWorld->GetRealPlayer())
+        {
+            Object* where = man->Brain() && man->Brain()->GetVehicle() ? man->Brain()->GetVehicle() : man;
+            ArmaResolveMapObjects(where->Position(), 25.0f, [](Object*) { return true; });
+        }
+    }
 
     // Diagnostics: OP_A2_WATCH="var1,var2,..." logs those variables every OP_A2_PERIOD s of game time.
     static const std::string watch = [] {
@@ -3202,6 +4262,8 @@ void Arma2RuntimeSimulate()
 namespace
 {
 const GameNular A2Nular[] = {
+    GameNular(GameArray, "vehicles", A2Vehicles),
+    GameNular(GameArray, "paramsArray", A2ParamsArray),
     GameNular(GameString, "missionNamespace", A2MissionNamespace),
     GameNular(GameString, "uiNamespace", A2UiNamespace),
     GameNular(GameString, "parsingNamespace", A2MissionNamespace),
@@ -3228,19 +4290,19 @@ const GameNular A2Nular[] = {
     GameNular(GameBool, "visibleMap", A2VisibleMap),
     GameNular(GameBool, "savingEnabled", A2True),
     GameNular(GameBool, "teamSwitchEnabled", A2False),
-    GameNular(GameScalar, "viewDistance", A2One),
+    GameNular(GameScalar, "viewDistance", A2ViewDistance),
     GameNular(GameNothing, "processInitCommands", A2ProcessInitCommands),
     GameNular(GameString, "campaignConfigFile", A1MissionConfigFile),
     GameNular(GameSide, "sideUnknown", A2SideUnknown),
     GameNular(GameArray, "playableUnits", A2EmptyArrayNular),
     GameNular(GameArray, "switchableUnits", A2SwitchableUnits),
     GameNular(GameString, "worldName", A2WorldName),
-    GameNular(GameObject, "cursorTarget", A2ObjNull),
+    GameNular(GameObject, "cursorTarget", A2CursorTarget),
     GameNular(GameScalar, "overcast", A2Overcast),
     GameNular(GameScalar, "fog", A2Fog),
     GameNular(GameScalar, "rain", A2Rain),
     GameNular(GameArray, "wind", A2Wind),
-    GameNular(GameScalar, "estimatedEndServerTime", A2Zero),
+    GameNular(GameScalar, "estimatedEndServerTime", EstimatedEndServerTime),
     GameNular(GameBool, "serverCommandAvailable", A2False),
     GameNular(GameArray, "groupIconsVisible", A2EmptyArrayNular),
     GameNular(GameString, "commandingMenu", A2EmptyString),
@@ -3314,21 +4376,24 @@ const GameFunction A2Unary[] = {
     GameFunction(GameString, "WFSideText", A2WFSideText, GameSide | GameObject | GameGroup),
     GameFunction(GameNothing, "clearVehicleInit", A2ClearVehicleInit, GameObject),
     GameFunction(GameNothing, "detach", A2Detach, GameObject),
+    GameFunction(GameNothing, "op_a2talk", A2TalkOpen, GameObject),
+    GameFunction(GameNothing, "op_breakablePillar", OpBreakablePillar, GameArray),
     GameFunction(GameNothing, "deleteCollection", A2DeleteCollection, GameObject),
     GameFunction(GameObject, "createAgent", A2CreateAgent, GameArray),
     GameFunction(GameArray, "toArray", A2ToArray, GameString),
     GameFunction(GameString, "with", A2With, GameString),
-    GameFunction(GameNothing, "hideObject", A2NothingUnary, GameObject),
+    GameFunction(GameNothing, "hideObject", ArmaHideObjectUnary, GameObject), // GameStateExtA3World.cpp
     GameFunction(GameScalar, "inputAction", A2ZeroUnary, GameString),
     GameFunction(GameNothing, "showHUD", A2ShowHud, GameBool),
     GameFunction(GameNothing, "showHUD", A2ShowHud, GameArray),
     GameFunction(GameNothing, "moveOut", A2MoveOut, GameObject),
     GameFunction(GameNothing, "playSound", A2PlaySoundArray, GameArray),
     GameFunction(GameObject, "unitBackpack", A2ObjNullUnary, GameObject),
+    GameFunction(GameBool, "simulationEnabled", ArmaSimulationEnabled, GameObject),
     GameFunction(GameNothing, "removeBackpack", A2RemoveBackpack, GameObject),
     GameFunction(GameNothing, "ctrlMapAnimCommit", A2NothingUnary, GameAny),
     GameFunction(GameString, "keyName", A2TextLogEmpty, GameScalar),
-    GameFunction(GameScalar, "currentVisionMode", A2ZeroUnary, GameObject),
+    GameFunction(GameScalar, "currentVisionMode", A2CurrentVisionMode, GameObject),
     GameFunction(GameString, "toString", A2ToString, GameArray),
     GameFunction(GameString, "toLower", A2ToLower, GameString),
     GameFunction(GameString, "toUpper", A2ToUpper, GameString),
@@ -3340,8 +4405,9 @@ const GameFunction A2Unary[] = {
     GameFunction(GameBool, "isNull", A2IsNullHandle, GameScalar),
     GameFunction(GameBool, "ctrlShown", A2CtrlShown, GameScalar),
     GameFunction(GameBool, "isNull", A2IsNullLocation, GameString),
-    GameFunction(GameArray, "items", A2EmptyArrayUnary, GameObject),
-    GameFunction(GameArray, "assignedItems", A2EmptyArrayUnary, GameObject),
+    GameFunction(GameArray, "items", A2Items, GameObject),
+    GameFunction(GameArray, "assignedItems", A2AssignedItems, GameObject),
+    GameFunction(GameArray, "supportInfo", A2SupportInfo, GameString),
     GameFunction(GameArray, "triggerArea", A2TriggerArea, GameObject),
     GameFunction(GameScalar, "currentWaypoint", A2CurrentWaypoint, GameGroup | GameObject),
     GameFunction(GameString, "mapGridPosition", A2MapGridPosition, GameObject | GameArray),
@@ -3367,7 +4433,7 @@ const GameFunction A2Unary[] = {
     GameFunction(GameNothing, "copyToClipboard", A2NothingUnary, GameString),
     GameFunction(GameArray, "nearRoads", A2EmptyArrayUnary, GameArray),
     GameFunction(GameArray, "roadsConnectedTo", A2EmptyArrayUnary, GameObject),
-    GameFunction(GameBool, "isOnRoad", A2ServerCommand, GameObject | GameArray),
+    GameFunction(GameBool, "isOnRoad", A2IsOnRoad, GameObject | GameArray),
     GameFunction(GameString, "getPlayerUID", A2TextLogEmpty, GameObject),
     GameFunction(GameArray, "assignedCargo", A2EmptyArrayUnary, GameObject),
     GameFunction(GameBool, "difficultyEnabled", A2ServerCommand, GameString),
@@ -3380,7 +4446,17 @@ const GameFunction A2Unary[] = {
     GameFunction(GameNothing, "setCamUseTi", A2NothingUnary, GameArray),
     GameFunction(GameScalar, "ctrlMapScale", A2OneUnary, GameScalar),
     GameFunction(GameString, "createDiaryLink", A2TextLogEmpty, GameArray),
-    GameFunction(GameString, "waypointDescription", A2TextLogEmpty, GameArray),
+    GameFunction(GameString, "waypointDescription", WaypointGetDescription, GameArray),
+    GameFunction(GameString, "waypointType", WaypointGetType, GameArray),
+    GameFunction(GameString, "unitPos", A2UnitPos, GameObject),
+    GameFunction(GameString, "waypointCombatMode", WaypointGetCombatMode, GameArray),
+    GameFunction(GameString, "waypointFormation", WaypointGetFormation, GameArray),
+    GameFunction(GameString, "waypointSpeed", WaypointGetSpeed, GameArray),
+    GameFunction(GameString, "waypointBehaviour", WaypointGetBehaviour, GameArray),
+    GameFunction(GameString, "waypointScript", WaypointGetScript, GameArray),
+    GameFunction(GameArray, "waypointStatements", WaypointGetStatements, GameArray),
+    GameFunction(GameArray, "waypointTimeout", WaypointGetTimeout, GameArray),
+    GameFunction(GameBool, "waypointVisible", WaypointGetVisible, GameArray),
     GameFunction(GameArray, "getGroupIconParams", A2GroupIconParams, GameGroup),
     GameFunction(GameScalar, "lnbSize", A2ZeroUnary, GameScalar | GameArray),
 };
@@ -3397,7 +4473,7 @@ const GameOperator A2Binary[] = {
     GameOperator(GameNothing, "setCurrentTask", function, A2SetCurrentTask, GameObject, GameString),
     GameOperator(GameNothing, "removeSimpleTask", function, A2NothingBinary, GameObject, GameString),
     GameOperator(GameString, "createDiaryRecord", function, A2CreateDiaryRecord, GameObject, GameArray),
-    GameOperator(GameString, "createDiarySubject", function, A2NothingBinary, GameObject, GameArray),
+    GameOperator(GameString, "createDiarySubject", function, A2CreateDiarySubject, GameObject, GameArray),
     GameOperator(GameNothing, "selectDiarySubject", function, A2NothingBinary, GameObject, GameString),
     GameOperator(GameNothing, "kbAddTopic", function, A2KbAddTopic, GameObject, GameArray),
     GameOperator(GameNothing, "kbRemoveTopic", function, A2KbRemoveTopic, GameObject, GameString),
@@ -3451,13 +4527,14 @@ const GameOperator A2Binary[] = {
     GameOperator(GameNothing, "setRectangular", function, A2NothingBinary, GameString, GameBool),
     GameOperator(GameNothing, "setDirection", function, A2NothingBinary, GameString, GameScalar),
     GameOperator(GameNothing, "moveInCargo", function, A2MoveInCargoIndex, GameObject, GameArray),
-    GameOperator(GameNothing, "hideObject", function, A2NothingBinary, GameObject, GameBool),
+    GameOperator(GameNothing, "hideObject", function, ArmaHideObject, GameObject, GameBool), // GameStateExtA3World.cpp
     GameOperator(GameNothing, "forceWalk", function, A2NothingBinary, GameObject, GameBool),
     GameOperator(GameNothing, "say2D", function, A2NothingBinary, GameObject, GameString | GameArray),
+    GameOperator(GameNothing, "enableSimulation", function, ArmaEnableSimulation, GameObject | GameGroup, GameBool),
     GameOperator(GameNothing, "ctrlSetScale", function, A2CtrlSetScale, GameScalar, GameScalar),
     GameOperator(GameNothing, "groupSelectUnit", function, A2NothingBinary, GameObject, GameArray),
     GameOperator(GameNothing, "setVehicleTiPars", function, A2NothingBinary, GameObject, GameArray),
-    GameOperator(GameArray, "unitsBelowHeight", function, A2EmptyArrayBinary, GameGroup | GameArray, GameScalar),
+    GameOperator(GameArray, "unitsBelowHeight", function, A2UnitsBelowHeight, GameGroup | GameArray, GameScalar),
     GameOperator(GameNothing, "addBackpack", function, A2AddBackpack, GameObject, GameString),
     GameOperator(GameBool, "in", function, A2InLocation, GameArray | GameObject, GameString),
     GameOperator(GameNothing, "hcSetGroup", function, A2NothingBinary, GameObject, GameArray),
@@ -3472,10 +4549,17 @@ const GameOperator A2Binary[] = {
     GameOperator(GameNothing, "setCurrentWaypoint", function, A2SetCurrentWaypoint, GameGroup, GameArray),
     GameOperator(GameScalar, "emptyPositions", function, A2EmptyPositions, GameObject, GameString),
     GameOperator(GameNothing, "useAudioTimeForMoves", function, A2NothingBinary, GameObject, GameBool),
-    GameOperator(GameScalar, "displayAddEventHandler", function, A2ZeroBinary, GameAny, GameArray),
-    GameOperator(GameNothing, "displayRemoveEventHandler", function, A2NothingBinary, GameAny, GameArray),
-    GameOperator(GameScalar, "ctrlAddEventHandler", function, A2ZeroBinary, GameAny, GameArray),
-    GameOperator(GameNothing, "ctrlRemoveEventHandler", function, A2NothingBinary, GameAny, GameArray),
+    GameOperator(GameScalar, "displayAddEventHandler", function, A2DisplayAddEventHandler, GameAny, GameArray),
+    GameOperator(GameNothing, "displayRemoveEventHandler", function, A2DisplayRemoveEventHandler, GameAny, GameArray),
+    GameOperator(GameNothing, "displayRemoveAllEventHandlers", function, A2DisplayRemoveAllEventHandlers, GameAny, GameString),
+    GameOperator(GameScalar, "ctrlAddEventHandler", function, A2CtrlAddEventHandler, GameAny, GameArray),
+    GameOperator(GameNothing, "ctrlRemoveEventHandler", function, A2CtrlRemoveEventHandler, GameAny, GameArray),
+    GameOperator(GameNothing, "ctrlRemoveAllEventHandlers", function, A2CtrlRemoveAllEventHandlers, GameAny, GameString),
+    GameOperator(GameArray, "ctrlMapScreenToWorld", function, A2CtrlMapScreenToWorld, GameAny, GameArray),
+    GameOperator(GameArray, "posScreenToWorld", function, A2CtrlMapScreenToWorld, GameAny, GameArray),
+    GameOperator(GameArray, "ctrlMapWorldToScreen", function, A2CtrlMapWorldToScreen, GameAny, GameArray | GameObject),
+    GameOperator(GameArray, "posWorldToScreen", function, A2CtrlMapWorldToScreen, GameAny, GameArray | GameObject),
+    GameOperator(GameNothing, "ctrlMapCursor", function, A2NothingBinary, GameAny, GameArray),
     GameOperator(GameArray, "selectionPosition", function, A2SelectionPosition, GameObject, GameString | GameArray),
     GameOperator(GameNothing, "hcSelectGroup", function, A2NothingBinary, GameObject, GameArray),
     GameOperator(GameNothing, "lnbSetColumnsPos", function, A2NothingBinary, GameScalar, GameArray),
@@ -3491,15 +4575,162 @@ const GameOperator A2Binary[] = {
     GameOperator(GameNothing, "setVehicleArmor", function, A2NothingBinary, GameObject, GameScalar),
     GameOperator(GameNothing, "lockCargo", function, A2NothingBinary, GameObject, GameBool | GameArray),
     GameOperator(GameNothing, "lockDriver", function, A2NothingBinary, GameObject, GameBool),
+    GameOperator(GameScalar, "addMPEventHandler", function, A2AddMPEventHandler, GameObject, GameArray),
+    GameOperator(GameNothing, "setWaypointVisible", function, WaypointSetVisible, GameArray, GameBool),
+    // camPrepareFocus: the prepared focus blur -- not rendered, as camSetFocus (accepted, not an error)
+    GameOperator(GameNothing, "camPrepareFocus", function, A2NothingBinary, GameObject, GameArray),
+    // OA: "true setCamUseTi 0" switches the camera to thermal mode n (VBS1R-THERMAL: even n white hot,
+    // odd black hot, drawn by the wgpu renderer's thermal imager; GameStateExtThermal.cpp)
+    GameOperator(GameNothing, "setCamUseTi", function, ThermalSetCamUseTi, GameBool, GameScalar),
+    GameOperator(GameNothing, "removeMPEventHandler", function, A2RemoveMPEventHandler, GameObject, GameArray),
+    GameOperator(GameNothing, "removeAllMPEventHandlers", function, A2RemoveAllMPEventHandlers, GameObject, GameString),
     GameOperator(GameNothing, "lockTurret", function, A2NothingBinary, GameObject, GameArray),
 };
 } // namespace
+
+// Arma 3's task type (registered with the Arma 3 commands, GameStateExtA3.cpp): task setSimpleTaskType "attack"
+// keeps the type with the task, taskType reads it back ("" for none). BIS_fnc_taskCreate / BIS_fnc_taskSetType set
+// it and the task handlers read it to pick the task's icon; it was a stub (109 missions).
+GameValue Arma3SetSimpleTaskType(const GameState*, GameValuePar oper1, GameValuePar oper2)
+{
+    if (Task* task = FindTask(oper1); task && oper2.GetType() == GameString)
+    {
+        task->type = (const char*)RString(oper2);
+        RT().revision++;
+    }
+    return NOTHING;
+}
+
+GameValue Arma3TaskType(const GameState*, GameValuePar oper1)
+{
+    const Task* task = FindTask(oper1);
+    return GameValue(RString(task ? task->type.c_str() : ""));
+}
+
+// attachedTo / attachedObjects / allVariables for the Arma 3 table (GameStateExtA3.cpp), read from what attachTo and
+// setVariable keep here. They were stubs (objNull, [], []): BIS_fnc_attachToRelative, the vehicle-in-vehicle and
+// carry scripts ask what is attached, and the loadout and respawn functions copy a unit's variables.
+GameValue Arma3AttachedTo(const GameState*, GameValuePar oper1)
+{
+    Object* obj = GetObject(oper1);
+    for (const Runtime::Attachment& a : RT().attachments)
+        if (obj && a.object == obj && a.target)
+            return GameValueExt(a.target.GetLink());
+    return GameValueExt(static_cast<Object*>(nullptr));
+}
+
+GameValue Arma3AttachedObjects(const GameState* state, GameValuePar oper1)
+{
+    Object* obj = GetObject(oper1);
+    GameValue result = state->CreateGameValue(GameArray);
+    GameArrayType& array = result;
+    for (const Runtime::Attachment& a : RT().attachments)
+        if (obj && a.target == obj && a.object)
+            array.Add(GameValueExt(a.object.GetLink()));
+    return result;
+}
+
+// The names (lower case) of an object's, group's or uiNamespace's variables; the engine's own op_* bookkeeping is left
+// out. missionNamespace answers [] (its variables are the script engine's globals, not kept here).
+GameValue Arma3AllVariables(const GameState* state, GameValuePar oper1)
+{
+    GameValue result = state->CreateGameValue(GameArray);
+    GameArrayType& array = result;
+    const auto add = [&](const std::map<std::string, GameValue>& vars)
+    {
+        for (const auto& [name, value] : vars)
+            if (name.rfind("op_", 0) != 0 && !value.GetNil())
+                array.Add(GameValue(RString(name.c_str())));
+    };
+    if (oper1.GetType() == GameString)
+    {
+        if (strcmp(RString(oper1), kNsUi) == 0)
+            add(RT().uiVars);
+        return result;
+    }
+    if (const void* key = VarKey(oper1))
+        if (const auto it = RT().objectVars.find(key); it != RT().objectVars.end())
+            add(it->second);
+    return result;
+}
+
+// Arma 3: unit setDiaryRecordText [[subject, record], [title, text, icon]] and unit removeDiaryRecord [subject, record]
+// on a record createDiaryRecord made (its handle "::DIARY::n"). They were stubs: missions that rewrite a briefing
+// entry as the story goes on (43 missions) kept the first text.
+namespace
+{
+Runtime::DiaryEntry* FindDiaryRecord(GameValuePar handle)
+{
+    if (handle.GetType() != GameString)
+        return nullptr;
+    const RString s = handle;
+    if (strncmp(s, "::DIARY::", 9) != 0)
+        return nullptr;
+    const int id = atoi((const char*)s + 9);
+    for (Runtime::DiaryEntry& e : RT().diary)
+        if (e.id == id)
+            return &e;
+    return nullptr;
+}
+} // namespace
+
+GameValue Arma3SetDiaryRecordText(const GameState*, GameValuePar, GameValuePar oper2)
+{
+    const GameArrayType& args = oper2;
+    if (args.Size() < 2 || args[0].GetType() != GameArray || args[1].GetType() != GameArray)
+        return NOTHING;
+    const GameArrayType& which = args[0];
+    const GameArrayType& text = args[1];
+    Runtime::DiaryEntry* e = which.Size() > 1 ? FindDiaryRecord(which[1]) : nullptr;
+    if (!e)
+        return NOTHING;
+    if (text.Size() > 0 && text[0].GetType() == GameString)
+        e->title = (const char*)RString(text[0]);
+    if (text.Size() > 1 && text[1].GetType() == GameString)
+        e->text = (const char*)RString(text[1]);
+    RT().revision++;
+    return NOTHING;
+}
+
+GameValue Arma3RemoveDiaryRecord(const GameState*, GameValuePar, GameValuePar oper2)
+{
+    const GameArrayType& args = oper2;
+    const Runtime::DiaryEntry* e = args.Size() > 1 ? FindDiaryRecord(args[1]) : nullptr;
+    if (!e)
+        return NOTHING;
+    auto& diary = RT().diary;
+    diary.erase(diary.begin() + (e - diary.data()));
+    RT().revision++;
+    return NOTHING;
+}
+
+// Arma 3: unit diarySubjectExists name -- one createDiarySubject made, one a record was written to, or the briefing's
+// own "Diary"
+GameValue Arma3DiarySubjectExists(const GameState*, GameValuePar, GameValuePar oper2)
+{
+    const std::string name = Lower((const char*)RString(oper2));
+    if (name == "diary" || RT().diarySubjects.count(name) > 0)
+        return GameValue(true);
+    for (const Runtime::DiaryEntry& e : RT().diary)
+        if (Lower(e.subject) == name)
+            return GameValue(true);
+    return GameValue(false);
+}
+
+// for the tests: the title and text of a diary record, "" when there is none
+std::string Arma3DiaryRecordText(const char* handle)
+{
+    const Runtime::DiaryEntry* e = FindDiaryRecord(GameValue(RString(handle)));
+    return e ? e->title + "|" + e->text : std::string();
+}
 
 void RegisterA2WorldCommands(); // GameStateExtA2World.cpp
 
 INIT_MODULE(GameStateExtA2, 3)
 {
     RegisterA2WorldCommands();
+    KeyboardState::s_missionKeyHook = A2MissionKeyHook;
+    CStaticMap::s_scriptMouseHook = A2MapMouseHook;
     for (const GameNular& n : A2Nular)
         GGameState.NewNularOp(n);
     for (const GameFunction& f : A2Unary)

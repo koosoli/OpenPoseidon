@@ -1,0 +1,22 @@
+; SSS-BEND-001 look: grass close-up (two headings: into the low sun and across it), then the
+; forest floor (two headings), ~18 s each (mission time).
+showCinemaBorder false
+player setPos [5000, 3860, 0]
+_cam = "camera" camCreate [5025, 3900, 0.7]
+_cam cameraEffect ["internal", "back"]
+_cam camSetFOV 0.8
+_cam camSetPos [5025, 3900, 0.7]
+_cam camSetTarget [5021, 3903, 0.0]
+_cam camCommit 0
+~18
+_cam camSetTarget [5028, 3904, 0.0]
+_cam camCommit 0
+~18
+player setPos [5030, 6020, 0]
+_cam camSetPos [5060, 6040, 1.6]
+_cam camSetTarget [5064, 6049, 0.0]
+_cam camCommit 0
+~18
+_cam camSetTarget [5052, 6046, 0.0]
+_cam camCommit 0
+~30

@@ -1,0 +1,30 @@
+; Tunnel-Film (make_tunnel_film.py, MrDudeX). Schwarzbild, Anlage aufbauen, dann film.sqs.
+cutText ["", "BLACK OUT", 0.01]
+showCinemaBorder true
+FILM_FERTIG = false
+FILM_T = -1
+FILM_Z = 0
+{_x setCaptive true} forEach [pl, s1, s2, s3, e1, e2, h1, p1, p2, c1, w1]
+{_x setBehaviour "SAFE"; _x setSpeedMode "LIMITED"} forEach [s1, e1, h1, p1, c1, w1]
+{_x moveInCargo tr} forEach [s1, s2, s3]
+heli flyInHeight 45
+fbPr = "HeliHEmpty" createVehicle [6400, 5600, 0]
+fbPr setPos [6400, 5600, 0]
+fbH = (getPosASL fbPr) select 2
+deleteVehicle fbPr
+OP_FAB_TEILE = []
+OP_FAB_FERTIG = false
+[6400, 5600, fbH] exec "\op_tunfab\aufbau.sqs"
+playSound "filmWind"
+~1
+titleText ["O P E N   P O S E I D O N", "PLAIN", 2]
+~11
+titleText ["Die Anlage wird aufgebaut und die Kolonne rollt an -- das dauert ein bis zwei Minuten", "PLAIN DOWN", 2]
+~6
+titleText ["nach dem Fab-Asset\nU n d e r g r o u n d   T u n n e l\nvon MacKenzie Shirk", "PLAIN", 2]
+#warte
+~1
+?(!OP_FAB_FERTIG): goto "warte"
+~2
+[] exec "film.sqs"
+exit

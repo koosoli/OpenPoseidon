@@ -1,0 +1,7 @@
+; ROAD-WAYS ground views (scripts/Capture-RoadWays.ps1 -Mission road-ways-views -Camera ...):
+; one fixed freefly pose per run, one frame after the scene has settled.
+player setPos [4900, 3800, 0]
+~12
+triScreenshot "view"
+~4
+triEndTest

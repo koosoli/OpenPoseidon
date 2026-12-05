@@ -1383,7 +1383,12 @@ bool EntityAI::WhatFireResult(FireResult& result, const Target& target, int weap
         return false;
     }
     const WeaponModeType* mode = GetWeaponMode(weapon);
-    PoseidonAssert(mode);
+    // A magazine with fewer modes than its muzzle (mod content) has no mode here; the other
+    // overload already guarded this (VBS1 Remastered be42998).
+    if (!mode)
+    {
+        return false;
+    }
     const AmmoType* ammo = mode->_ammo;
     if (!ammo)
     {

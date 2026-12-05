@@ -28,6 +28,11 @@ namespace Poseidon::Dev
 
 void DrawAITab()
 {
+    if (ImGui::CollapsingHeader("What this AI sees (AI eye)", ImGuiTreeNodeFlags_DefaultOpen))
+    {
+        DrawAIEyeSection();
+    }
+    ImGui::Separator();
     ImGui::TextUnformatted("Infantry combat");
     Dev::PanelSameLine();
     Dev::PanelHelp("Switch friendly-fire checks, grenade safety and ballistic shot evaluation "

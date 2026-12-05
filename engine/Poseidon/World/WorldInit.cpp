@@ -1,9 +1,14 @@
 #include <Poseidon/World/Scene/ScriptLight.hpp>
+#include <Poseidon/AI/AIDesignRange.hpp>
+#include <Poseidon/World/Effects/GrassFire.hpp>
 #include <Poseidon/World/Terrain/CraterField.hpp>
+#include <Poseidon/World/Terrain/WaterZones.hpp>
 #include <Poseidon/World/Effects/BuildingBreach.hpp>
+#include <Poseidon/World/Effects/WindowGlass.hpp>
 #include <Poseidon/Core/Game/GameLoop.hpp> // LockstepPacingActive (SIM-815)
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/World/Weather/SnowField.hpp>
+#include <Poseidon/World/Weather/SnowMelt.hpp> // VBS1R-THAW
 #include <Poseidon/World/Weather/MudField.hpp>
 #include <Poseidon/World/Weather/SandField.hpp>
 #include <Poseidon/World/Weather/RainWaterField.hpp>
@@ -22,6 +27,7 @@
 #include <Poseidon/World/World.hpp>
 #include <Poseidon/World/EnvSoundRegions.hpp> // OFP Fusion: ambient loops per island
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
+#include <Poseidon/Game/Compat/ArmaWorldConfig.hpp>
 #include <Poseidon/World/Scene/Scene.hpp>
 #include <Poseidon/Graphics/Core/Engine.hpp>
 #include <Poseidon/Graphics/Rendering/Lighting/Lights.hpp>
@@ -86,10 +92,14 @@
 #undef DrawText
 
 #include <Poseidon/Core/resincl.hpp>
+#include <Poseidon/World/Weather/SeasonFoliage.hpp>
+#include <Poseidon/World/Terrain/EarthStreamingMode.hpp>
+#include <Poseidon/World/Terrain/EarthClimateSnow.hpp>
 
 using namespace Poseidon;
 extern char LoadFile[];
 extern RString GMapOnSingleClick;
+void ArmaRestoreHiddenObjects(); // GameStateExtA3World.cpp: map objects an Arma mission hid
 
 namespace Poseidon
 {
@@ -240,6 +250,10 @@ void World::InitGeneral()
     _speedOvercast = 1.0 / (60 * 60);
     _speedFog = 1.0 / (60 * 60);
     _weatherTime = 0;
+    if (GLandscape)
+    {
+        GLandscape->ClearScriptedRain();
+    }
     _nextWeatherChange = 0;
     _firstFrame = true;
 
@@ -257,6 +271,10 @@ void World::InitGeneral(const ParamEntry& cfg)
     _speedOvercast = fabs(_wantedOvercast - _actualOvercast) / (30 * 60);
     _speedFog = fabs(_wantedFog - _actualFog) / (30 * 60);
     _weatherTime = 0;
+    if (GLandscape)
+    {
+        GLandscape->ClearScriptedRain();
+    }
     _nextWeatherChange = 30 * 60;
     _nearImportanceDistributionTime = Poseidon::Foundation::Time(0);
     _farImportanceDistributionTime = Poseidon::Foundation::Time(0);
@@ -294,6 +312,10 @@ void World::InitGeneral(ArcadeIntel& intel)
     _speedOvercast = fabs(_wantedOvercast - _actualOvercast) / (30 * 60);
     _speedFog = fabs(_wantedFog - _actualFog) / (30 * 60);
     _weatherTime = 0;
+    if (GLandscape)
+    {
+        GLandscape->ClearScriptedRain();
+    }
     _nextWeatherChange = 30 * 60;
     _nearImportanceDistributionTime = Poseidon::Foundation::Time(0);
     _farImportanceDistributionTime = Poseidon::Foundation::Time(0);
@@ -310,6 +332,32 @@ void World::InitGeneral(ArcadeIntel& intel)
     Glob.clock.SetTimeInYear(time);
     Glob.clock.SetTimeOfDay(intel.hour, intel.minute);
     Glob.clock.SetYear(year);
+    // Owner, 2026-11-02: "do we have snow as a default if the time is set to december? if not, do it ...
+    // in the mission editor make a toggle ... (for missions it should be on at default)". The Intel
+    // dialog's "Snow in December" button (mission.sqm winterSnow) turns it off. Dev-panel or test snow
+    // that a mission did not put down is left alone.
+    SnowField& snow = GSnow();
+    if (snow.seasonal)
+    {
+        snow.Reset();
+        snow.enabled = snow.seasonal = false;
+    }
+    // GROVE-SEASONS (owner, 2026-11-17: "extend the winter months to maybe December to February"): the
+    // whole meteorological winter, December to February (June to August south of the equator, none
+    // within 30 degrees of it; World latitude is BI's negative-north convention). Deepest in January.
+    // A world that sets no latitude (exactly 0) keeps the OFP islands' 40 N.
+    const float geoLatDeg = Poseidon::SeasonFoliage::GeoLatitudeDeg(GetLatitude());
+    // EARTH-SNOW (WGR_EARTH_SNOW=1): on the Whole World the climate decides where snow lies (EarthClimateSnow.hpp,
+    // the ground per pixel, the objects by the snowline), not a uniform winter deposit -- that whitened Paris too.
+    const bool earthClimateSnow = Poseidon::EarthStreaming::Enabled() && Poseidon::EarthClimateSnow::Enabled();
+    if (intel.winterSnow && !earthClimateSnow && Poseidon::SeasonFoliage::IsSnowMonth(intel.month, geoLatDeg) && !snow.enabled)
+    {
+        snow.enabled = snow.seasonal = true;
+        snow.falling = false;
+        const bool deepest = intel.month == 1 || intel.month == 7;
+        snow.Deposit(deepest ? 0.2f : 0.15f);
+        LOG_INFO(Core, "Winter (month {}): snow on the ground (mission winterSnow = 1)", intel.month);
+    }
     LightSun* sun = _scene.MainLight();
     sun->Recalculate(this);
     _scene.MainLightChanged();
@@ -661,6 +709,8 @@ bool World::InitVehicles(GameMode gameMode, ArcadeTemplate& t)
     _endMission = EMContinue;
     EnableRadio();
 
+    // AI-DESIGN-RANGE: each phase (intro / mission / outro) starts at the default view distance, as in 2001.
+    AIDesignRange::OnMissionPhaseStart();
     AdjustSubdivision(gameMode);
 
     ArcadeUnitInfo* uInfo = t.FindPlayer();
@@ -711,7 +761,7 @@ bool World::InitVehicles(GameMode gameMode, ArcadeTemplate& t)
     PoseidonAssert(CheckVehicleStructure());
 
     _logicCenter = ::CreateCenter(t, TLogic, mode);
-    LOG_DEBUG(Core, "LOAD: CreateCenters {}ms", GetTickCount() - tCenters);
+    LOG_INFO(Core, "LOAD: CreateCenters {}ms", GetTickCount() - tCenters);
     ProgressRefresh();
     PoseidonAssert(CheckVehicleStructure());
 
@@ -839,22 +889,22 @@ bool World::InitVehicles(GameMode gameMode, ArcadeTemplate& t)
 
     DWORD tPreload = GetTickCount();
     _engine->TextBank()->Preload();
-    LOG_DEBUG(Core, "LOAD: TextBank Preload {}ms", GetTickCount() - tPreload);
+    LOG_INFO(Core, "LOAD: TextBank Preload {}ms", GetTickCount() - tPreload);
     DWORD tOpt = GetTickCount();
     Shapes.OptimizeAll();
-    LOG_DEBUG(Core, "LOAD: Shapes.OptimizeAll {}ms", GetTickCount() - tOpt);
+    LOG_INFO(Core, "LOAD: Shapes.OptimizeAll {}ms", GetTickCount() - tOpt);
 
     // Pre-fill terrain segment cache in parallel before first frame. FillCache /
     // CreateNearVBuffers self-skip when a GPU terrain renderer is active (see Landscape.cpp).
     if (_cameraOn && _scene.GetLandscape())
     {
         auto& camPos = _cameraOn->Position();
-        LOG_DEBUG(Core, "LOAD: Terrain FillCache start pos=({},{},{})", camPos.X(), camPos.Y(), camPos.Z());
+        LOG_INFO(Core, "LOAD: Terrain FillCache start pos=({},{},{})", camPos.X(), camPos.Y(), camPos.Z());
         DWORD tFill = GetTickCount();
         _scene.GetLandscape()->FillCache(*_cameraOn);
         float warmRadius = _scene.GetPreferredViewDistance() * 0.5f;
         _scene.GetLandscape()->CreateNearVBuffers(camPos.X(), camPos.Z(), warmRadius);
-        LOG_DEBUG(Core, "LOAD: Terrain FillCache+NearVBs {}ms", GetTickCount() - tFill);
+        LOG_INFO(Core, "LOAD: Terrain FillCache+NearVBs {}ms", GetTickCount() - tFill);
     }
 
     _sensorList->UpdateAll();
@@ -884,8 +934,15 @@ bool World::InitVehicles(GameMode gameMode, ArcadeTemplate& t)
         GLOB_ENGINE->TextBank()->BoostLoadBudget(60);
     }
 
+    // PIPE-WARM-WAIT: after a shader change the object pipelines compile for a while; without this the
+    // mission opened with every draw lacking one left out (MGS4 RAY invisible, 2026-12-01).
+    if (GLOB_ENGINE)
+    {
+        GLOB_ENGINE->WaitPipelinesWarm();
+    }
+
     ProgressFinish();
-    LOG_DEBUG(Core, "LOAD: InitVehicles total {}ms", GetTickCount() - tInitVehicles);
+    LOG_INFO(Core, "LOAD: InitVehicles total {}ms", GetTickCount() - tInitVehicles);
     GLOB_ENGINE->ReinitCounters();
 
     return GetMaxError() < Poseidon::Foundation::EMError;
@@ -955,10 +1012,14 @@ void World::InitLandscape(Landscape* landscape)
     Dev::ClearTerrainEditBaseline();
     Dev::EndPhysicsShowcase();
     GSnow().Reset();
+    GSnowMelt().Reset(); // VBS1R-THAW: none left over from a mission
     GMud().Reset();
     GSand().Reset();
     GCraters().Reset();
+    GetWaterZones().Clear(); // WASSER-ZONEN: a mission's dry zones go with the mission
+    ResetGrassFire(); // GRASS-FIRE: the last mission's fires are out
     BuildingBreach::Reset();
+    WindowGlass::Reset();
     GRainWater().Reset();
     GSnowFlakes.ClearParticles();
     GSnow().enabled = false;
@@ -1198,6 +1259,8 @@ Type LoadValue(const ParamEntry& cfg, const char* name, const Type& defVal)
 
 void World::ParseCfgWorld()
 {
+    // ARMA-WORLD-CFG: a substituted Arma world brings its own place names, grid and airfield
+    Poseidon::Arma1Compat::ApplySubstitutedWorldConfig(Glob.header.worldname);
     const ParamEntry& cls = Pars >> "CfgWorlds" >> Glob.header.worldname;
 
     _latitude = LoadValue(cls, "latitude", -40) * (H_PI / 180); // -40 - Croatia, -90 - north pole;
@@ -1245,6 +1308,7 @@ const float PreferredGridSizeMP = 25;
 
 void World::CleanUpDeinit()
 {
+    ::ArmaRestoreHiddenObjects();
     Dev::ClearEditorCaves();
     Dev::ClearTerrainEditBaseline();
     // Release procedural precipitation textures while the renderer bank is alive.
@@ -1359,7 +1423,10 @@ void World::CleanUpInit()
 void World::CleanUp()
 {
     if (GEngine)
+    {
         GEngine->SetMenuSeaSceneActive(false);
+        GEngine->ResetTunnelLook(); // setTunnelHaze / setTunnelGrade last for one mission
+    }
     CleanUpDeinit();
     CleanUpInit();
 }

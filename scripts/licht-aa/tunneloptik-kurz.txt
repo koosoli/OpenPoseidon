@@ -1,0 +1,4 @@
+# Kurzer Satz fuer Diagnose-Laeufe (ein Start je ENV-Variante)
+baseline
+lampamb-0.3   LAMP_AMB=0.3
+licht-neu     LIGHTS=lichter-neu.sqf

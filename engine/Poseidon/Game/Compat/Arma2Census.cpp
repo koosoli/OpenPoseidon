@@ -554,6 +554,18 @@ void LogSoundCensus()
         if (e.failed > 0 && listed++ < 40)
             LOG_INFO(Mission, "{}: sound failed {} ({}x)", Label(), name, e.failed);
 }
+void LogArmaDeath(const Object* victim, const Object* killer)
+{
+    static int logged = 0;
+    if (Generation() < 2 || !victim || logged >= 60)
+        return;
+    ++logged;
+    const Object* player = GWorld ? GWorld->GetRealPlayer() : nullptr;
+    LOG_INFO(Mission, "{}: {} died, killer {}{}", Label(), (const char*)victim->GetDebugName(),
+             killer ? (const char*)killer->GetDebugName() : "none",
+             killer && player && (killer == player || killer == GWorld->CameraOn()) ? " (the player)" : "");
+}
+
 // Test runs: a few script values at the end, to see where a mission's scripted opening stood
 // (Arma 3: did the title card finish, did the establishing shot start the mission). More
 // expressions with OP_A3_PROBE="expr;;expr".

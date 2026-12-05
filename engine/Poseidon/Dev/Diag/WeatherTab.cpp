@@ -28,10 +28,15 @@
 #include <Poseidon/Core/Global.hpp>
 #include <Poseidon/Graphics/Core/Engine.hpp>
 #include <Poseidon/World/Terrain/Landscape.hpp>
+#include <Poseidon/World/Terrain/GroundDents.hpp>
 #include <Poseidon/World/Weather/RainVolume.hpp>
 #include <Poseidon/World/Weather/WindModel.hpp>
 #include <Poseidon/World/Weather/SnowField.hpp>
+#include <Poseidon/World/Weather/PrecipitationPhase.hpp>
+#include <Poseidon/World/Weather/SeasonFoliage.hpp>
 #include <Poseidon/World/World.hpp>
+#include <Poseidon/World/Terrain/EarthLiveWeather.hpp>
+#include <Poseidon/World/Terrain/EarthStreamingMode.hpp>
 
 #include <algorithm>
 #include <array>
@@ -428,6 +433,14 @@ void DrawRainSection()
             {
                 GWorld->SetWeather(savedOvercast, GWorld->GetFog(), 5.0f);
             }
+            // The forced rain is a SET rain (Weather::SetRain), and a set rain is held whatever the
+            // overcast does, so unticking left it pouring (owner, 2026-10-26: "when i stop the rain
+            // in dev tools by unchecking the rain box, it still continues"). Unticking stops it:
+            // the density falls to nothing over 5 s and stays dry until rain is set again.
+            if (GLandscape != nullptr)
+            {
+                GLandscape->SetRain(0.0f, 5.0f);
+            }
         }
     }
     if (ImGui::IsItemHovered())
@@ -584,6 +597,23 @@ void DrawRainSection()
         }
 
         ImGui::SeparatorText("Look");
+        if (ImGui::Checkbox("New rain look", &params.modernLook))
+        {
+            changed = true;
+        }
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("Drops lit by the scene (bright against dark ground, faint against the sky,\n"
+                              "glinting toward the sun), thin tapered streaks and flat ring splashes.\n"
+                              "Drawing only: roofs, puddles and wind are unchanged. The tint sliders\n"
+                              "below apply to the old look only.");
+        }
+        if (params.modernLook)
+        {
+            changed |= ImGui::SliderFloat("New look: visibility", &params.modernAlpha, 0.02f, 0.4f, "%.2f");
+            changed |= ImGui::SliderFloat("New look: streak length", &params.modernLength, 0.2f, 1.5f, "%.2f");
+            changed |= ImGui::SliderFloat("New look: drops (x)", &params.modernCount, 1.0f, 8.0f, "%.1f");
+        }
         if (ImGui::SliderFloat("Streak length (m)", &params.streakLength, 0.2f, 3.0f, "%.2f"))
         {
             changed = true;
@@ -1087,6 +1117,17 @@ void DrawWeatherStateSection()
         return;
     }
 
+    if (EarthStreaming::Enabled())
+    {
+        // Whole World: the real weather at the real place, off unless the player asked for it (menu or here).
+        bool live = EarthLiveWeather::Enabled();
+        if (ImGui::Checkbox("Live weather (real place)", &live))
+            EarthLiveWeather::SetEnabled(live);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Nearest METAR within 60 km, else Open-Meteo. Off: the weather stays where it is.\n"
+                              "The Whole World menu's Live weather row sets the default for the next start.");
+    }
+
     bool frozen = GWorld->IsWeatherFrozen();
     if (ImGui::Checkbox("Freeze forecast", &frozen))
     {
@@ -1104,6 +1145,29 @@ void DrawWeatherStateSection()
     if (ImGui::SliderFloat("Overcast", &wantedOvercast, 0.0f, 1.0f, "%.2f"))
         GWorld->SetWeather(wantedOvercast, GWorld->GetFog(), 0.0f);
     ImGui::TextDisabled("Live weather controls share the same state as Zeus.");
+
+    // Rain is its own control: heavy overcast need not mean rain. Until a mission (setRain) or
+    // this slider sets it, OFP's rule holds -- above 0.67 overcast the rain wanders at random.
+    if (GLandscape != nullptr)
+    {
+        bool followOvercast = !GLandscape->IsRainScripted();
+        if (ImGui::Checkbox("Rain follows overcast", &followOvercast))
+        {
+            if (followOvercast)
+            {
+                GLandscape->ClearScriptedRain();
+            }
+            else
+            {
+                GLandscape->SetRain(GLandscape->GetRainDensity(), 0.0f);
+            }
+        }
+        float rain = GLandscape->GetRainDensity();
+        if (ImGui::SliderFloat("Rain", &rain, 0.0f, 1.0f, "%.2f"))
+        {
+            GLandscape->SetRain(rain, 0.0f);
+        }
+    }
 
     ImGui::TextDisabled("Actual: overcast %.2f, fog %.2f", GWorld->GetOvercast(), GWorld->GetFog());
     ImGui::TextDisabled("Overcast also drives the wind: mean speed and gust envelope");
@@ -1140,6 +1204,58 @@ void DrawWeatherTab()
     }
     if (ImGui::CollapsingHeader("Fog", ImGuiTreeNodeFlags_DefaultOpen)) DrawFogSection();
     if (ImGui::CollapsingHeader("Rain")) DrawRainSection();
+    if (ImGui::CollapsingHeader("Ground prints"))
+    {
+        // FOOTPRINT-POM: boot prints and tracks pressed into the parallax ground (GroundDents.hpp)
+        if (GroundDents::Compiled())
+        {
+            bool on = GroundDents::RuntimeOn().load();
+            if (ImGui::Checkbox("Footprints dent the parallax ground", &on)) GroundDents::RuntimeOn().store(on);
+            ImGui::Text("%zu prints/tracks recorded", GGroundDents().Size());
+        }
+        else
+        {
+            ImGui::TextDisabled("Footprint dents: start with WGR_FOOTPRINT_POM=1");
+        }
+    }
+    // WINTER-SNOW (PrecipitationPhase.hpp): in December to February the weather's rain falls as snow.
+    if (ImGui::CollapsingHeader("Winter snow (rain falls as snow in winter)", ImGuiTreeNodeFlags_DefaultOpen))
+    {
+        bool on = PrecipitationPhase::Enabled();
+        if (ImGui::Checkbox("Rain turns to snow in winter (OP_WINTER_SNOW)", &on))
+            PrecipitationPhase::EnabledRef().store(on, std::memory_order_relaxed);
+        float day = SeasonFoliage::SeasonPreviewDay();
+        bool useDate = day < 0.0f;
+        if (ImGui::Checkbox("Use the mission's date", &useDate))
+            SeasonFoliage::SetSeasonPreviewDay(useDate ? -1.0f : Glob.clock.GetTimeInYear() * 365.0f);
+        if (!useDate)
+        {
+            static const char* const months[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                                   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+            static const int startDay[13] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365};
+            int month = 0;
+            while (month < 11 && day >= static_cast<float>(startDay[month + 1]))
+                ++month;
+            const int dom = static_cast<int>(day) - startDay[month] + 1;
+            char label[32];
+            std::snprintf(label, sizeof(label), "%d %s (day %%.0f)", dom, months[month]);
+            if (ImGui::SliderFloat("Preview day", &day, 0.0f, 364.0f, label))
+                SeasonFoliage::SetSeasonPreviewDay(day);
+            ImGui::SameLine();
+            if (ImGui::Button("Jan"))
+                SeasonFoliage::SetSeasonPreviewDay(14.0f);
+            ImGui::SameLine();
+            if (ImGui::Button("Jul"))
+                SeasonFoliage::SetSeasonPreviewDay(195.0f);
+            ImGui::TextDisabled("Also moves the Grove seasonal trees (OP_SEASON_DAY).");
+        }
+        ImGui::Text("Snow share %.2f | precipitation %.2f = water %.2f + snow %.2f", PrecipitationPhase::CurrentSnowShare(),
+                    GLandscape ? GLandscape->GetRainDensity() : 0.0f, GLandscape ? GLandscape->GetLiquidRainDensity() : 0.0f,
+                    GLandscape ? GLandscape->GetSnowfallDensity() : 0.0f);
+        ImGui::TextWrapped("Dec-Feb all snow; 16-30 Nov and 1-15 Mar sleet; the season widens ~4 days per 100 m of altitude. "
+                           "Snow lies and builds up while it falls (%.1f cm/min at full precipitation).",
+                           PrecipitationPhase::AccumulationPerMinute() * 100.0f);
+    }
     if (ImGui::CollapsingHeader("Snow", ImGuiTreeNodeFlags_DefaultOpen))
     {
         auto& snow = GSnow();

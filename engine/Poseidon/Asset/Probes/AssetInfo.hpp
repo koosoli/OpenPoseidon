@@ -124,6 +124,14 @@ struct PboInfo
 
 PboInfo InspectPbo(const std::string& path);
 
+// Licence-restricted content (the development guidelines rule 1g): packs built from Fab Standard-License assets ship compiled only,
+// and the Fab EULA (4(c)) requires end users to be kept from extracting them. Such a pack declares a mount prefix
+// starting with `op_fab_` (any case, leading backslashes ignored); its models carry the property
+// `op_licence=fab-standard`. The tools refuse to unpack or export either.
+bool IsLicenceRestrictedPrefix(const std::string& prefix);
+bool IsLicenceRestrictedProperty(const std::string& value);
+extern const char* const LicenceRestrictedMessage;
+
 struct FontInfo
 {
     std::string path;

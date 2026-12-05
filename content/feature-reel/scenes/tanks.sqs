@@ -1,0 +1,109 @@
+; Showcase: the tank battle at golden hour (generate_showcase.py tanks). Four M60s from the south, four T-72s from the
+; north; this camera cuts between them, round and round, until stopped (owner, 2026-11-01: "make interesting camera
+; movements, and lots of different shots"): a crane up over the M60s, the grass as one rolls past, an orbit, a low
+; chase, the gunner's sight and the driver's slit, down the barrel over the turret, a T-72 side on as it fires, a spiral
+; in on a T-72, a long lens across the field, a fly-through between the lines, from high above, a burning wreck.
+; _at: a point in an object's frame [right, ahead] at a height above the ground (the model's centre is 1.5-3 m up)
+_at = {_atp = (_this select 0) modelToWorld [_this select 1, _this select 2, 0]; [_atp select 0, _atp select 1, _this select 3]}
+showCinemaBorder false
+[] exec "noborder.sqs"
+enableRadio false
+camUseNVG false
+setViewDistance 2500
+_cam = "camera" camCreate [4800, 10150, 40]
+_cam cameraEffect ["internal", "back"]
+_cam camSetFov 0.7
+_cam camCommit 0
+titleCut ["", "BLACK IN", 3]
+#shots
+{_x setVehicleAmmo 1} forEach [w1, w2, w3, w4, e1, e2, e3, e4]
+_w = []
+{if (alive _x) then {_w = _w + [_x]}} forEach [w1, w2, w3, w4]
+_e = []
+{if (alive _x) then {_e = _e + [_x]}} forEach [e1, e2, e3, e4]
+_dead = []
+{if (!(alive _x)) then {_dead = _dead + [_x]}} forEach [w1, w2, w3, w4, e1, e2, e3, e4]
+_tw = w1
+? count _w > 0 : _tw = _w select 0
+_tw2 = _tw
+? count _w > 1 : _tw2 = _w select 1
+_te = e1
+? count _e > 0 : _te = _e select 0
+_te2 = _te
+? count _e > 1 : _te2 = _e select 1
+
+; a crane up from behind the M60s to over the whole line
+_cam camSetFov 0.7
+_cam camSetPos ([_tw, -6, -22, 1.2] call _at)
+_cam camSetTarget ([_tw, 0, 40, 1] call _at)
+_cam camCommit 0
+~0.1
+_cam camSetPos ([_tw, -30, -55, 38] call _at)
+_cam camSetTarget ([_tw, 10, 260, 0] call _at)
+_cam camCommit 9
+~9
+
+; at the grass: an M60 rolls past, its tracks pressing the grass, its exhaust
+_cam camSetPos ([_tw2, 6, 45, 1.5] call _at)
+_cam camSetTarget _tw2
+_cam camCommit 0
+~7
+
+; round the lead M60
+[_cam, _tw, [15, 12], [2.5, 5], 300, 140, 8, 1.5] exec "orbit.sqs"
+~8
+
+; a low chase, the exhaust and the tracks
+[_cam, _tw, [-2.5, -11, 1.6], [0, 25, 1.4], 6] exec "follow.sqs"
+~6
+
+; inside: the gunner's sight, the driver's slit
+_cam cameraEffect ["terminate", "back"]
+(gunner _tw) switchCamera "GUNNER"
+~5
+(driver _tw) switchCamera "INTERNAL"
+~3.5
+_cam cameraEffect ["internal", "back"]
+camUseNVG false
+
+; down the barrel, over the turret
+[_cam, _tw, [1.6, -2.5, 3.6], [0, 30, 1.8], 6] exec "follow.sqs"
+~6
+
+; a T-72 side on as it fires
+[_cam, _te, [11, 2, 1.3], [0, 0, 1.5], 7] exec "follow.sqs"
+~7
+
+; a spiral in on a T-72 from ahead, low
+[_cam, _te2, [30, 9], [1, 3], 20, -70, 8, 1.4] exec "orbit.sqs"
+~8
+
+; a long lens across the field, between the two lines
+_y = (((getPos _tw) select 1) + ((getPos _te) select 1)) / 2
+_cam camSetFov 0.2
+_cam camSetPos [4470, _y, 6]
+_cam camSetTarget _te
+_cam camCommit 0
+~6
+_cam camSetFov 0.7
+
+; a fly-through between the lines, low and fast
+_cam camSetPos [4560, _y - 60, 9]
+_cam camSetTarget _tw
+_cam camCommit 0
+~0.1
+_cam camSetPos [5040, _y + 40, 7]
+_cam camSetTarget _te
+_cam camCommit 7
+~7
+
+; from high above, both lines and the shots between them
+[_cam, _tw, [10, 10], [70, 85], 200, 40, 7, 0] exec "orbit.sqs"
+~7
+
+; a wreck burning, if there is one yet
+? count _dead == 0 : goto "shots"
+_d = _dead select ((count _dead) - 1)
+[_cam, _d, [18, 12], [3, 7], 30, 120, 8, 1.5] exec "orbit.sqs"
+~8
+goto "shots"

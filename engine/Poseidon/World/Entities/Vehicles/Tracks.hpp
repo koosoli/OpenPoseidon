@@ -13,10 +13,13 @@ class TrackStep: public Vehicle //,public CLTLink<1>
 	Foundation::Time _startTime;
 	float _alpha; // current alpha value
 	Ref<Texture> _texture;
+	bool _overDent = false; // FOOTPRINT-POM-DECAL: drawn faint while the ground dents are on
 
 	public:
 
 	TrackStep(float alpha, Texture *texture);
+	void SetOverDent(bool on) { _overDent = on; UpdateAlpha(); }
+	bool OverDent() const { return _overDent; }
 	~TrackStep() override;
 
 	void Change
@@ -64,6 +67,7 @@ class TrackDraw: public RefCount
 	
 	Texture *_texture;
 	float _alpha;
+	float _dentPhase = 0.0f; // FOOTPRINT-POM: trail length so far, the tread pattern's phase
 	
 	public:
 	TrackDraw();
@@ -93,11 +97,13 @@ class Mark: public Vehicle
 {
 	float _alpha,_alphaSpeed;
 	bool _bootRelief = false;
+	bool _overDent = false; // FOOTPRINT-POM-DECAL
 
 	public:
 	Mark( LODShapeWithShadow *shape, float alpha=1.0, float timeToLive=10 );
 	~Mark() override;
 	void SetBootRelief(bool enabled) { _bootRelief = enabled; }
+	void SetOverDent(bool on) { _overDent = on; UpdateAlpha(); }
 	bool HasBootRelief() const { return _bootRelief; }
 	float BootReliefOpacity() const { return _alpha; }
 

@@ -15,9 +15,10 @@ triSimFrames 1;
 triSendKey 40;
 triSimFrames 5;
 
-// Page focus starts on Quality Preset; Multitexturing is eleven focus steps
-// down, the Advanced header being skipped rather than focused.
-for "_i" from 1 to 11 do {
+// Page focus starts on Quality Preset (row 0); Multitexturing is row 15, so
+// fourteen focus steps down, the Advanced header (row 12) being skipped rather
+// than focused. (Was eleven before Grass, Reflections and Effects joined the tiers.)
+for "_i" from 1 to 14 do {
     triSendKey 81;
     triSimFrames 1;
 };

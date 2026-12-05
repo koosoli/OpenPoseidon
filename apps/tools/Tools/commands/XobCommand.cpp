@@ -2565,11 +2565,27 @@ int Export(const ExportOptions& options)
             return 1;
         }
     }
-    const EbinWorld world = ReadEbin(worldBytes.data(), worldBytes.size());
+    EbinWorld world = ReadEbin(worldBytes.data(), worldBytes.size());
     if (!world.valid())
     {
         std::cerr << "Error: " << worldPath << " does not close: " << world.error << "\n";
         return 1;
+    }
+    // RFG-WST: since Reforger's 2026-11-05 update the trees, bushes and rocks are in <world>.wst
+    // beside the .ent (EbinWorld.hpp AppendWorldStatics); an export without it has no forest.
+    if (worldPath.size() > 4)
+    {
+        const std::string wstPath = worldPath.substr(0, worldPath.size() - 4) + ".wst";
+        std::vector<uint8_t> wstBytes;
+        if (paks.Read(wstPath, wstBytes))
+        {
+            std::string wstError;
+            const size_t added = AppendWorldStatics(wstBytes.data(), wstBytes.size(), world, wstError);
+            if (!wstError.empty())
+                std::cerr << "Warning: " << wstPath << " not read (" << wstError << "): trees and rocks are missing\n";
+            else
+                std::cout << "Statics:    " << wstPath << "  " << added << " world statics (trees, bushes, rocks)\n";
+        }
     }
     std::cout << "World:      " << worldPath << "  " << world.placements.size() << " placements, " << world.consumed
               << " / " << worldBytes.size() << " bytes accounted for\n";

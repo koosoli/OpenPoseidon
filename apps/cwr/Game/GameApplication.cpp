@@ -1,4 +1,5 @@
 #include <Poseidon/UI/ArmaContentMenu.hpp>
+#include <Poseidon/Foundation/Threads/ThreadRole.hpp> // thread-role checks (VBS1R c600e3d)
 #include <Poseidon/Dev/Diag/FixedStepStats.hpp>
 #include <Poseidon/UI/LocalMapWorlds.hpp>
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
@@ -37,6 +38,11 @@
 #include <Poseidon/World/Scene/Scene.hpp> // GScene->GetLodInvWidth for the capture JSON
 #include <Poseidon/Graphics/Shared/RenderDocCapture.hpp>
 #include <Poseidon/World/World.hpp>
+#include <Poseidon/IO/ParamFileExt.hpp> // GetWorldName (POSEIDON_SHOT_SWITCH_WORLD)
+#include <Poseidon/World/Model/TreeSets.hpp> // the dev panel's persisted tree version, seeded at boot
+#include <Poseidon/Core/GroveCache.hpp>
+#include <Poseidon/Core/ProgressSystem.hpp>
+#include <Poseidon/World/Model/ModelCache.hpp> // OptInEnabled: Grove pins the prepass Hi-Z cull at boot
 #include <Evaluator/express.hpp>
 #include <Poseidon/Dev/Debug/DebugTrap.hpp>
 #include <Poseidon/Dev/Diag/OpDiag.hpp> // DIAG-001: --diag event log, diag_* harness commands
@@ -156,8 +162,8 @@ bool WriteCaptureMetrics(const std::string& path)
             cJSON_AddNumberToObject(build, "output_width", ti.outputWidth);
             cJSON_AddNumberToObject(build, "output_height", ti.outputHeight);
             cJSON_AddNumberToObject(build, "msaa_samples", ti.msaaSamples);
-            static const char* kUpscalers[] = {"native", "dlss", "fsr1", "bilinear"};
-            const int u = (ti.activeUpscaler >= 0 && ti.activeUpscaler <= 3) ? ti.activeUpscaler : 0;
+            static const char* kUpscalers[] = {"native", "dlss", "fsr1", "bilinear", "taau"};
+            const int u = (ti.activeUpscaler >= 0 && ti.activeUpscaler <= 4) ? ti.activeUpscaler : 0;
             cJSON_AddStringToObject(build, "upscaler", kUpscalers[u]);
             // dlss_route is "the NGX device came up at launch"; dlss_active is "it ran
             // last frame". They come apart when nvngx_dlss.dll is missing beside the exe,
@@ -1043,7 +1049,7 @@ void SeedRendererEnvFromGraphicsConfig()
     // The user turned DLSS off, or picked FSR explicitly (dev panel save /
     // options): honour it from boot, or the renderer would flash a DLSS frame
     // before the config could catch up.
-    if (cfg.dlssMode == 0 || cfg.dlssMode == 2)
+    if (cfg.dlssMode == 0 || cfg.dlssMode == 2 || cfg.dlssMode == 3)
     {
 #ifdef _WIN32
         _putenv_s("WGR_DLSS", "0");
@@ -1096,6 +1102,50 @@ void SeedRendererEnvFromGraphicsConfig()
         setenv("POSEIDON_ENFUSION_MULTI_LAYERS", "0", 1);
 #endif
     }
+    // Dev panel Foliage tab: the tree version and the forest-floor / bark switches. ModelCache resolves
+    // its models.json opt-ins once, on the first model load, and the bark shader is built at wgr_create,
+    // so the persisted choice must be in the environment before either. An explicitly set variable wins
+    // (a harness arm or the owner's shell), so only unset ones are pinned.
+    {
+        const auto pinUnset = [](const char* name, const char* value) {
+            if (std::getenv(name))
+                return;
+#ifdef _WIN32
+            _putenv_s(name, value);
+#else
+            setenv(name, value, 1);
+#endif
+        };
+        Poseidon::TreeSets::EnvPin pins[4];
+        const int n = Poseidon::TreeSets::EnvFor(cfg.treeSet, pins);
+        for (int i = 0; i < n; ++i)
+            pinUnset(pins[i].name, pins[i].value);
+        if (cfg.forestGround == 0 || cfg.forestGround == 1)
+            pinUnset("OP_FOREST_GROUND", cfg.forestGround ? "1" : "0");
+        if (cfg.undergrowth == 0 || cfg.undergrowth == 1)
+            pinUnset("OP_UNDERGROWTH", cfg.undergrowth ? "1" : "0");
+        if (cfg.fabForest == 0 || cfg.fabForest == 1)
+            pinUnset("OP_FAB_FOREST", cfg.fabForest ? "1" : "0");
+        // GROVE-SINGLES (@OP_GroveSingles, on by default): its own pin wins; otherwise a tree version other than
+        // Grove means the single trees go back to that version's (SWV / procedural / Fab) as well.
+        if (cfg.groveSingles == 0 || cfg.groveSingles == 1)
+            pinUnset("OP_GROVE_SINGLES", cfg.groveSingles ? "1" : "0");
+        else if (cfg.treeSet >= Poseidon::TreeSets::kStock && cfg.treeSet != Poseidon::TreeSets::kGrove)
+            pinUnset("OP_GROVE_SINGLES", "0");
+        if (cfg.barkPom == 0 || cfg.barkPom == 1)
+            pinUnset("WGR_BARK_POM", cfg.barkPom ? "1" : "0");
+        // FAR-FOREST-REFORGER haze + far canopy tint: on by default (the renderer's own defaults), so only
+        // "Off" needs a pin.
+        if (cfg.farForestHaze == 0)
+        {
+            pinUnset("WGR_OFP_AERIAL", "0");
+            pinUnset("WGR_FAR_FOREST_TINT", "0");
+        }
+        // Grove trees (the default since 2026-11-15) were measured and tuned with the prepass Hi-Z cull on; it
+        // follows them unless the variable is set (WGR_PREPASS_OCCLUSION=0 off).
+        if (Poseidon::ModelCache::OptInEnabled("OP_GROVE_TREES"))
+            pinUnset("WGR_PREPASS_OCCLUSION", "1");
+    }
     if (cfg.dlssSharpen == 0)
     {
 #ifdef _WIN32
@@ -1112,6 +1162,8 @@ void SeedRendererEnvFromGraphicsConfig()
             pct = cfg.upscalerQuality;
         else if (cfg.dlssMode == 2)
             pct = 67;
+        else if (cfg.dlssMode == 3)
+            pct = 75;   // TAA on Auto quality (GraphicsApply)
         if (pct != 0)
         {
             char buf[8];
@@ -1227,6 +1279,68 @@ static OLink<CameraVehicle> s_driftCamera;
 static Vector3 s_driftStep;
 static float s_driftYawRate = 0.0f;
 static int s_driftStartMs = -1;
+
+// POSEIDON_FREEFLY_POSES="X Z Y AZ EL;X Z Y AZ EL;..." (the development guidelines 1e2: batch poses into one launch): after
+// auto-screenshot k the freefly camera jumps to pose k (0-based in this list), so a comma list of
+// --auto-screenshot triggers captures the --test-world-freefly pose and then each listed one; --capture-metrics
+// then writes one file per shot (<name>_<k>.json, k = the shot index). POSEIDON_FREEFLY_AGL=1: every Y (the
+// --test-world-freefly one too) is metres above the ground under the camera, not absolute.
+static OLink<CameraVehicle> s_posesCamera;
+struct FreeFlyPose
+{
+    float x, z, y, az, el;
+    float hour = -1.0f; // optional sixth field: world time (hour of day) for this pose and the ones after it
+};
+static std::vector<FreeFlyPose> ParseFreeFlyPoses()
+{
+    std::vector<FreeFlyPose> out;
+    const char* v = std::getenv("POSEIDON_FREEFLY_POSES");
+    if (v == nullptr)
+        return out;
+    std::istringstream ss(v);
+    std::string token;
+    while (std::getline(ss, token, ';'))
+    {
+        FreeFlyPose p{};
+        if (std::sscanf(token.c_str(), "%f %f %f %f %f %f", &p.x, &p.z, &p.y, &p.az, &p.el, &p.hour) >= 5)
+            out.push_back(p);
+    }
+    return out;
+}
+static bool FreeFlyAgl()
+{
+    const char* v = std::getenv("POSEIDON_FREEFLY_AGL");
+    return v != nullptr && v[0] == '1';
+}
+static void PlaceFreeFlyCamera(CameraVehicle* camera, const FreeFlyPose& p)
+{
+    const float y = FreeFlyAgl() && GLandscape ? GLandscape->SurfaceY(p.x, p.z) + p.y : p.y;
+    const float azimuth = p.az * (H_PI / 180.0f), elevation = p.el * (H_PI / 180.0f);
+    const Vector3 direction(std::cos(elevation) * std::sin(azimuth), std::sin(elevation),
+                            std::cos(elevation) * std::cos(azimuth));
+    camera->SetDirectionAndUp(direction, VUp);
+    camera->Move(Vector3(p.x, y, p.z)); // Move, as the drift does: re-files the object in the landscape grid
+    // The manual camera looks at its virtual target (a point 100 km ahead, CameraVehicle::ResetTargets), not
+    // along its orientation: without re-aiming it, every pose kept the FIRST pose's view direction and its
+    // azimuth/elevation were ignored (GROVE-LOOK2 2026-11-14: a "look up" pose at elevation 25 looked level).
+    camera->ResetTargets();
+    LOG_INFO(Core, "POSEIDON_FREEFLY_POSES: camera at {}, {}, {}; azimuth {} elevation {}", p.x, y, p.z, p.az, p.el);
+    // Optional sixth field: the hour, so one launch covers noon and evening (same date as --test-world-hour).
+    if (p.hour >= 0.0f && GWorld)
+    {
+        const int hour = static_cast<int>(p.hour);
+        const int minute = static_cast<int>((p.hour - hour) * 60.0f + 0.5f);
+        int year = 1985, month = 5, day = 11;
+        if (const char* dateEnv = std::getenv("POSEIDON_TEST_DATE"); dateEnv != nullptr)
+        {
+            int yy = 0, mm = 0, dd = 0;
+            if (std::sscanf(dateEnv, "%d-%d-%d", &yy, &mm, &dd) == 3 && mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31)
+                year = yy, month = mm, day = dd;
+        }
+        GWorld->SetDate(year, month, day, hour, minute);
+        LOG_INFO(Core, "POSEIDON_FREEFLY_POSES: world time {:02d}:{:02d}", hour, minute);
+    }
+}
 
 struct TimedTrigger
 {
@@ -1961,6 +2075,7 @@ void GameApplication::RunMainLoop()
     const bool spawnTestModel = !testModelPaths.empty();
     bool testModelSpawned = false;
     bool testWorldRepositioned = false;
+    std::vector<float> testWorldFreeFlyOverride; // POSEIDON_SHOT_SWITCH_WORLD: the pose on the next world
     if (spawnTestModel && !screenshotTestMode)
         LOG_WARN(Core, "--test-model needs --test-mission to have a world to place the model in");
 
@@ -2133,7 +2248,8 @@ void GameApplication::RunMainLoop()
         // coordinates that mean nothing in another. The OFP training start is
         // open sea on Stratis, so without this the first A3 world render is a
         // picture of water.
-        const std::vector<float>& testWorldFreeFly = AppConfig::Instance().GetTestWorldFreeFly();
+        const std::vector<float>& testWorldFreeFly =
+            testWorldFreeFlyOverride.empty() ? AppConfig::Instance().GetTestWorldFreeFly() : testWorldFreeFlyOverride;
         const std::vector<float>& testWorldPos = AppConfig::Instance().GetTestWorldPos();
         if (!testWorldRepositioned && (!testWorldFreeFly.empty() || !testWorldPos.empty()) &&
             GWorld->GetMode() == GModeArcade)
@@ -2202,6 +2318,8 @@ void GameApplication::RunMainLoop()
                     // same native CameraVehicle as the developer's free-fly tool:
                     // it is an independent manual camera effect, so it preserves
                     // the captured pose without moving or disturbing the player.
+                    if (FreeFlyAgl() && GLandscape && !landStart)
+                        previewHeight += GLandscape->SurfaceY(x, z);
                     const Vector3 position(x, previewHeight, z);
                     Vector3 direction;
                     if (!lookAt.empty())
@@ -2255,6 +2373,7 @@ void GameApplication::RunMainLoop()
                                      vz, start);
                         }
                     }
+                    s_posesCamera = camera;
                     GWorld->AddAnimal(camera);
                     GWorld->SetCameraEffect(CreateCameraEffect(camera, "Internal", CamEffectTop, true));
                     // A camera effect is a cutscene as far as CameraEffect::Draw is
@@ -2371,17 +2490,50 @@ void GameApplication::RunMainLoop()
                     // A multi-model smoke scene is laid out perpendicular to the view
                     // direction.  This preserves the same distance/LOD selection for
                     // every fixture and makes a normal-map comparison one screenshot.
-                    const float lateralOffset =
+                    float lateralOffset =
                         (static_cast<float>(testModelIndex) - static_cast<float>(testModelPaths.size() - 1) * 0.5f) *
                         6.0f;
-                    const Vector3 positioned = ahead + view.DirectionAside() * lateralOffset;
+                    // POSEIDON_TEST_MODEL_ROW="spacing[,perRow[,x,z,azimuth]]" (owner, 2026-11-08: every tree side
+                    // by side): the models keep their own size and stand on the ground, `spacing` metres apart,
+                    // `perRow` to a row (default all), each further row `spacing` metres further on. With x,z the
+                    // first row is centred there and the rows run along `azimuth` (degrees, 0 = north) instead
+                    // of the camera's view.
+                    float rowSpacing = 0.0f, rowX = 0.0f, rowZ = 0.0f, rowAzimuth = 0.0f;
+                    int rowLength = 0, rowFields = 0;
+                    if (const char* row = std::getenv("POSEIDON_TEST_MODEL_ROW"); row && *row)
+                    {
+                        rowFields = std::sscanf(row, "%f,%d,%f,%f,%f", &rowSpacing, &rowLength, &rowX, &rowZ, &rowAzimuth);
+                        rowSpacing = std::clamp(rowSpacing, 0.0f, 200.0f);
+                    }
+                    const bool modelRow = rowFields >= 1 && rowSpacing > 0.0f;
+                    Vector3 rowAhead = ahead;
+                    Vector3 rowForward = view.Direction();
+                    Vector3 rowAside = view.DirectionAside();
+                    if (modelRow && rowFields >= 4)
+                    {
+                        const float a = rowAzimuth * (H_PI / 180.0f);
+                        rowForward = Vector3(std::sin(a), 0.0f, std::cos(a));
+                        rowAside = Vector3(std::cos(a), 0.0f, -std::sin(a));
+                        rowAhead = Vector3(rowX, 0.0f, rowZ);
+                    }
+                    if (modelRow)
+                    {
+                        const int perRow = rowLength > 0 ? rowLength : static_cast<int>(testModelPaths.size());
+                        const int inRow = static_cast<int>(testModelIndex) % perRow;
+                        const int rowIndex = static_cast<int>(testModelIndex) / perRow;
+                        const int rowCount = std::min<int>(perRow, static_cast<int>(testModelPaths.size()) - rowIndex * perRow);
+                        lateralOffset = (static_cast<float>(inRow) - static_cast<float>(rowCount - 1) * 0.5f) * rowSpacing;
+                        rowAhead = rowAhead + rowForward * (static_cast<float>(rowIndex) * rowSpacing);
+                    }
+                    const Vector3 positioned = rowAhead + (modelRow ? rowAside : view.DirectionAside()) * lateralOffset;
                     const float x = positioned.X();
                     const float z = positioned.Z();
                     // This is a render harness, not normal placement gameplay. Keep
                     // the test object on the camera's elevation: an empty dev scene
                     // can look out over water, where SurfaceY is the sea floor and
                     // would put a perfectly valid fixture tens of metres below view.
-                    const float y = view.Position().Y();
+                    // A model row (trees) stands on the ground instead.
+                    const float y = modelRow && GLandscape ? GLandscape->SurfaceY(x, z) : view.Position().Y();
                     // Match Landscape::ObjectCreate precisely up to the unique object
                     // id: Shapes.New is the production ModelCache/detector route and
                     // NewObject chooses the normal static-object class (ObjectPlain
@@ -2402,7 +2554,7 @@ void GameApplication::RunMainLoop()
                         // every other model.  A single requested model retains its
                         // exact caller-selected scale for reproduction work.
                         const float normalizedScale =
-                            testModelPaths.size() > 1 && shape->BoundingSphere() > 0.001f
+                            !modelRow && testModelPaths.size() > 1 && shape->BoundingSphere() > 0.001f
                                 ? std::max(0.05f, std::min(20.0f, 2.0f / shape->BoundingSphere()))
                                 : 1.0f;
                         const float effectiveScale = requestedScale * normalizedScale;
@@ -2414,6 +2566,42 @@ void GameApplication::RunMainLoop()
                         // Unlike the dynamic vehicle path, no CfgVehicles type or
                         // simulation list is involved for a normal static object.
                         GLandscape->AddObject(placed);
+                        // MESHLET stage 2 geometry bench: POSEIDON_TEST_MODEL_GRID="x0,z0,cols,rows,dx,dz[,yawDeg[,y]]"
+                        // adds cols x rows more copies of the model as plain static objects standing on the
+                        // terrain (or all at absolute height y, clear of hills that would bury or hide them), a
+                        // deterministic many-high-poly-meshes scene (same placement every run, so two model
+                        // variants compare like with like).
+                        if (const char* grid = std::getenv("POSEIDON_TEST_MODEL_GRID"); grid && testModelIndex == 0)
+                        {
+                            float x0 = 0, z0 = 0, dx = 0, dz = 0, yaw = 0, fixedY = 0;
+                            int cols = 0, rows = 0;
+                            const int fields =
+                                std::sscanf(grid, "%f,%f,%d,%d,%f,%f,%f,%f", &x0, &z0, &cols, &rows, &dx, &dz, &yaw, &fixedY);
+                            if (fields >= 6 &&
+                                cols > 0 && rows > 0 && cols * rows <= 4096)
+                            {
+                                const Matrix4 rotation(MRotationY, yaw * H_PI / 180.0f);
+                                float lowY = 1e9f, highY = -1e9f;
+                                for (int row = 0; row < rows; ++row)
+                                    for (int col = 0; col < cols; ++col)
+                                    {
+                                        const float gx = x0 + float(col) * dx;
+                                        const float gz = z0 + float(row) * dz;
+                                        Matrix4 at = rotation;
+                                        const float gy = fields >= 8 ? fixedY : GLandscape->SurfaceY(gx, gz);
+                                        lowY = std::min(lowY, gy);
+                                        highY = std::max(highY, gy);
+                                        at.SetPosition(Vector3(gx, gy, gz));
+                                        Object* copy = NewObject(shape, -1);
+                                        copy->SetTransform(at);
+                                        GLandscape->AddObject(copy);
+                                    }
+                                LOG_INFO(Core, "--test-model: grid of {} x {} copies at {} {} step {} {} yaw {}, ground {}..{}",
+                                         cols, rows, x0, z0, dx, dz, yaw, lowY, highY);
+                            }
+                            else
+                                LOG_ERROR(Core, "--test-model: POSEIDON_TEST_MODEL_GRID '{}' is not x0,z0,cols,rows,dx,dz", grid);
+                        }
                         // Report what actually loaded. Shapes.New hands back a
                         // usable object even when the model behind it is empty, so
                         // "placed" alone does not mean there is anything to draw.
@@ -2559,12 +2747,77 @@ void GameApplication::RunMainLoop()
             GEngine->Screenshot(as.path.c_str());
             m_forceRender = true;
             Poseidon::AppIdle();
-            const std::string& captureMetricsPath = AppConfig::Instance().GetCaptureMetricsPath();
+            static const std::vector<FreeFlyPose> poses = ParseFreeFlyPoses();
+            std::string captureMetricsPath = AppConfig::Instance().GetCaptureMetricsPath();
+            if (!poses.empty() && !captureMetricsPath.empty())
+            {
+                // one metrics file per shot of a pose list
+                const auto dot = captureMetricsPath.find_last_of('.');
+                const std::string suffix = "_" + std::to_string(nextAutoScreenshot);
+                captureMetricsPath = dot == std::string::npos ? captureMetricsPath + suffix
+                                                              : captureMetricsPath.substr(0, dot) + suffix +
+                                                                    captureMetricsPath.substr(dot);
+            }
             if (!captureMetricsPath.empty())
                 LOG_INFO(Core, "Capture metrics {}: {}", WriteCaptureMetrics(captureMetricsPath) ? "saved" : "failed",
                          captureMetricsPath);
             LOG_INFO(Core, "Auto-screenshot saved: frame={} t={:.1f}s -> {}", mainFrameCounter, elapsedMs / 1000.0f,
                      as.path);
+            if (nextAutoScreenshot < poses.size() && s_posesCamera)
+                PlaceFreeFlyCamera(s_posesCamera, poses[nextAutoScreenshot]);
+            // POSEIDON_SHOT_SETENV="k:NAME=VALUE": after shot k set an environment variable a renderer
+            // switch polls every frame (a before/after pair in one launch, the development guidelines 1e2)
+            // several assignments: "k:NAME=VALUE;k2:NAME2=VALUE2" (each applied after its own shot)
+            if (const char* se = std::getenv("POSEIDON_SHOT_SETENV"); se != nullptr)
+            {
+                const std::string all = se;
+                size_t begin = 0;
+                while (begin <= all.size())
+                {
+                    size_t end = all.find(';', begin);
+                    if (end == std::string::npos)
+                        end = all.size();
+                    const std::string spec = all.substr(begin, end - begin);
+                    begin = end + 1;
+                    const auto colon = spec.find(':');
+                    if (colon == std::string::npos || std::atoi(spec.c_str()) != static_cast<int>(nextAutoScreenshot))
+                        continue;
+                    const std::string assignment = spec.substr(colon + 1);
+                    const auto eq = assignment.find('=');
+                    if (eq == std::string::npos)
+                        continue;
+#ifdef _WIN32
+                    _putenv_s(assignment.substr(0, eq).c_str(), assignment.substr(eq + 1).c_str());
+#else
+                    setenv(assignment.substr(0, eq).c_str(), assignment.substr(eq + 1).c_str(), 1);
+#endif
+                    LOG_INFO(Core, "POSEIDON_SHOT_SETENV: {} after shot {}", assignment, nextAutoScreenshot);
+                }
+            }
+            // POSEIDON_SHOT_SWITCH_WORLD="k:World;k2:World2": after shot k switch the landscape to that CfgWorlds
+            // world (as the main menu does between missions) and fly a fresh freefly camera to pose k of
+            // POSEIDON_FREEFLY_POSES -- a world-switch repro in one launch (FLOAT-TREES, owner 2026-11-09).
+            if (const char* sw = std::getenv("POSEIDON_SHOT_SWITCH_WORLD"); sw != nullptr && GWorld)
+            {
+                std::istringstream ss(sw);
+                std::string spec;
+                while (std::getline(ss, spec, ';'))
+                {
+                    const auto colon = spec.find(':');
+                    if (colon == std::string::npos || std::atoi(spec.c_str()) != static_cast<int>(nextAutoScreenshot))
+                        continue;
+                    const std::string world = spec.substr(colon + 1);
+                    LOG_INFO(Core, "POSEIDON_SHOT_SWITCH_WORLD: switching to {} after shot {}", world, nextAutoScreenshot);
+                    GWorld->SwitchLandscape(GetWorldName(world.c_str()));
+                    if (nextAutoScreenshot < poses.size())
+                    {
+                        const FreeFlyPose& p = poses[nextAutoScreenshot];
+                        testWorldFreeFlyOverride = {p.x, p.z, p.y, p.az, p.el};
+                    }
+                    testWorldRepositioned = false; // re-create the freefly camera on the new world
+                    break;
+                }
+            }
             nextAutoScreenshot++;
             if (nextAutoScreenshot >= autoScreenshots.size())
                 screenshotCloseAfterFrame = mainFrameCounter + 2;
@@ -2617,6 +2870,18 @@ void GameApplication::RunMainLoop()
         mainFrameCounter++;
         if (screenshotCloseAfterFrame >= 0 && mainFrameCounter >= screenshotCloseAfterFrame)
             m_closeRequest = true;
+
+        // UMBAU-P5: --timeout N ends the game cleanly N seconds after the main loop started (0 = off,
+        // the default). The option was registered for every app but only Tetris honoured it, so a test
+        // mission that never calls endMission (the 21-Peugeot scene) ran until a watcher killed it --
+        // without the clean shutdown that saves the pipeline cache and flushes the log.
+        if (const float timeoutS = AppConfig::Instance().AppTimeoutSeconds();
+            timeoutS > 0.0f && !m_closeRequest &&
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - devCrashStart).count() >= timeoutS)
+        {
+            LOG_INFO(Core, "--timeout: {} s reached after {} frames, closing", timeoutS, mainFrameCounter);
+            m_closeRequest = true;
+        }
     }
     if (harnessServer)
     {
@@ -2861,6 +3126,7 @@ void GameApplication::ShutdownRuntime()
         m_exitCode = 3;
 
     LOG_INFO(Core, "Shutdown: begin (exit code {})", m_exitCode);
+    Poseidon::Threads::LogThreadCheckSummary();
 #if POSEIDON_DIAG
     Poseidon::Dev::OpDiag::Shutdown(); // DIAG-001: summary.json, close events.jsonl
 #endif
@@ -3088,6 +3354,46 @@ bool GameApplication::InitializeWorld()
     }
 
     ProgressStart_Wrapper(IDS_LOAD_INIT);
+
+    // GROVE-INGAME-GEN M2: the Grove trees are generated here on the first start (and after a generator, recipe or
+    // game-data change), into the player's cache, before any world model is loaded; then mounted, and ModelCache
+    // reads its redirects again. A failure (or OP_GROVE_GENERATE=0) keeps the staged pack or the stock trees.
+    if (!ENGINE_CONFIG.doCreateDedicatedServer && firstBoot)
+    {
+        const std::string gameDir = AppConfig::Instance().GetWorkingDirectory().empty()
+                                        ? std::string(".")
+                                        : std::string(AppConfig::Instance().GetWorkingDirectory());
+        const std::vector<std::string> pending = Poseidon::GroveCache::PendingFolders(gameDir);
+        if (!pending.empty())
+        {
+            Poseidon::ProgressFinish();
+            Poseidon::ProgressStart(RString("Growing the trees (first start only, a few minutes)"));
+            Poseidon::GroveCache::Progress progress;
+            progress.step = [](int done, int total, const std::string& what)
+            {
+                Poseidon::GetGProgress().Reset();
+                Poseidon::ProgressAdd(static_cast<float>(total));
+                Poseidon::ProgressSetPassed(static_cast<float>(done));
+                LOG_INFO(Core, "Grove: {}/{} {}", done, total, what.c_str());
+            };
+            progress.idle = [] { Poseidon::ProgressRefresh(); };
+            Poseidon::GroveCache::GenerateMissing(gameDir, progress);
+            // start-up mounted no copy of a pending pack: the generated one now, else the staged fallback, else none
+            for (const std::string& folder : pending)
+            {
+                std::string dir = Poseidon::GroveCache::CompletePackDir(gameDir, folder);
+                if (dir.empty())
+                    dir = Poseidon::GroveCache::FallbackPackDir(gameDir, folder);
+                if (!dir.empty())
+                    Poseidon::GroveCache::MountPack(dir);
+                else
+                    LOG_WARN(Core, "Grove: {} neither generated nor staged; the stock trees stay", folder.c_str());
+            }
+            Poseidon::ModelCache::ReloadRedirects();
+            Poseidon::ProgressFinish();
+            ProgressStart_Wrapper(IDS_LOAD_INIT);
+        }
+    }
 
     LOG_DEBUG(Core, "Creating landscape...");
     GLandscape = CreateLandscape(GEngine, GWorld, false);

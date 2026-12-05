@@ -43,6 +43,7 @@
 #include <Poseidon/World/Simulation/Animation/RtAnimation.hpp>
 #include <Poseidon/World/Terrain/Landscape.hpp>
 #include <Poseidon/World/Terrain/WaterBodies.hpp>
+#include <Poseidon/World/Terrain/WaterZones.hpp>
 #include <Poseidon/World/Terrain/WaterSurfaceQuery.hpp>
 #include <Poseidon/World/Entities/Vehicles/Misc/Ship.hpp>
 
@@ -107,6 +108,9 @@ constexpr float FallTumbleTime = 1.5f;
 constexpr float JumpFallAfter = 0.9f;
 // Put on the water: a man this close over a deep spot (m) starts swimming with no fall.
 constexpr float SwimPlacedAbove = 1.0f;
+// WASSER-ZONEN: leaving the water, a swimmer is stood on the bottom only when it is at most this far
+// under him (m); further down he falls (the water's edge in a room is not a beach).
+constexpr float SwimExitMaxDrop = 2.0f;
 // Splashes: only for swimmers this close to the camera (m).
 constexpr float SwimSplashRange = 150.0f;
 // The finger tips and toe tips in the men's rest (model) space -- the wrist and toe joints of the CWA
@@ -168,13 +172,26 @@ void SwimWaterLevel(float x, float z, float& level, float& waveScale)
     }
 }
 
+// WASSER-ZONEN (MrDudeX, 2026-12-02): the same for a point with a height -- inside a sealed dry
+// zone (WaterZones.hpp) the zone's level and wave scale, everywhere else exactly the lookup above.
+// A zone's water is reported with the wave scale SwimFlatWater: flat, and never the sea as it is
+// drawn (SwimSurface / SwimBodySurface) -- the drawn sea outside the room is not the pool's surface.
+constexpr float SwimFlatWater = -1.0f;
+
+void SwimWaterLevel(Vector3Par p, float& level, float& waveScale)
+{
+    const LocalWater water = LocalWaterAt(p.X(), p.Y(), p.Z(), GLandscape->SeaLevelAt(p.X(), p.Z()));
+    level = water.level;
+    waveScale = water.zoneId != 0 ? SwimFlatWater : water.waveScale;
+}
+
 // `queried`: the drawn surface's height here from the renderer's point queries (SwimBodySurface), used in
 // place of the predictor's; the drawn grid round the camera still has the last word.
 WaterSurfaceSample SwimSurface(float x, float z, float level, float waveScale, const float* queried = nullptr)
 {
     // WGR_WAVE_BUOYANCY=0 (Collisions.cpp): the flat sea, for A/B
     static const bool waves = EnvOn("WGR_WAVE_BUOYANCY");
-    if (!waves)
+    if (!waves || waveScale < 0.0f) // (SwimFlatWater: the water in a dry zone)
     {
         return WaterSurfaceSample{level, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     }
@@ -212,8 +229,8 @@ void SwimBodySurface(const void* key, const float (&xz)[SwimBodySamples][2], flo
                      WaterSurfaceSample (&out)[SwimBodySamples])
 {
     static const bool query = EnvOn("POSEIDON_SWIM_QUERY") && EnvOn("WGR_WAVE_BUOYANCY");
-    bool fromQuery = query;
-    if (query)
+    bool fromQuery = query && waveScale >= 0.0f; // (not in a dry zone: SwimFlatWater)
+    if (fromQuery)
     {
         const Camera* camera = GScene ? GScene->GetCamera() : nullptr;
         const float dx = camera ? camera->Position().X() - xz[0][0] : 0.0f;
@@ -244,11 +261,40 @@ float SwimMeanWaterLevel(float x, float z)
     return level;
 }
 
+// WASSER-ZONEN: the bottom under a swimmer. Out in the sea that is the terrain, as it always was.
+// In a room of a water zone (a dock standing over a 100 m deep sea bed) it is the room's floor --
+// its roadway faces under him: with the terrain the swimmer leaving the water in a dry corridor
+// was stood on the sea bed 100 m down (owner, 2026-12-03), and a diver in the moon pool dived
+// through the pool's floor. Outside every zone nothing changes (a boat deck next to a swimmer
+// stays a deck, not his bottom).
+float SwimFloorY(Vector3Par p)
+{
+    if (InsideAnyWaterZone(p.X(), p.Y(), p.Z()))
+    {
+        return GLandscape->RoadSurfaceY(p + VUp * 0.5f);
+    }
+    return GLandscape->SurfaceY(p.X(), p.Z());
+}
+
 float SwimWaterSurfaceY(float x, float z)
 {
     float level, waveScale;
     SwimWaterLevel(x, z, level, waveScale);
     return SwimSurface(x, z, level, waveScale).height;
+}
+
+float SwimMeanWaterLevel(Vector3Par p)
+{
+    float level, waveScale;
+    SwimWaterLevel(p, level, waveScale);
+    return level;
+}
+
+float SwimWaterSurfaceY(Vector3Par p)
+{
+    float level, waveScale;
+    SwimWaterLevel(p, level, waveScale);
+    return SwimSurface(p.X(), p.Z(), level, waveScale).height;
 }
 
 bool SwimmerDiving(const Object* obj)
@@ -265,7 +311,8 @@ bool SwimmerCameraWater(const Object* obj, float x, float z, float& waterY)
         return false;
     }
     float level, waveScale;
-    SwimWaterLevel(x, z, level, waveScale);
+    // (WASSER-ZONEN: the water the man swims in -- his height decides the zone, the camera's x, z the wave)
+    SwimWaterLevel(Vector3(x, man->Position().Y(), z), level, waveScale);
     waterY = SwimSurface(x, z, level, waveScale).height;
     return true;
 }
@@ -495,8 +542,8 @@ bool Man::UpdateSwimming()
     }
     Vector3Val pos = Position();
     float level, waveScale;
-    SwimWaterLevel(pos.X(), pos.Z(), level, waveScale);
-    const float ground = GLandscape->SurfaceY(pos.X(), pos.Z());
+    SwimWaterLevel(pos, level, waveScale); // WASSER-ZONEN: with his height
+    const float ground = SwimFloorY(pos); // WASSER-ZONEN: a room's floor, not the sea bed under it
     // the mean level, not the wave: a man wading in the surf does not start and stop with every crest
     const float depth = level - ground;
     if (!_swimming)
@@ -567,6 +614,10 @@ bool Man::UpdateSwimming()
         waterHere = std::max(waterHere, drawnY);
     }
     const bool liftedClear = pos.Y() > waterHere + SwimPlacedAbove + 0.5f;
+    // WASSER-ZONEN: out of the water with the bottom far under him (the water ends at a dry room's
+    // edge, not on a beach): never stood down metres -- he leaves the swim and the normal fall
+    // takes him to the floor
+    const bool dropOut = !liftedClear && pos.Y() - ground > SwimExitMaxDrop;
     if (liftedClear || (depth < SwimStopDepth && !IsDead()))
     {
         // Both a shallow-water exit and a scripted lift/relocation must leave the
@@ -582,14 +633,14 @@ bool Man::UpdateSwimming()
         {
             return false;
         }
-        BlendToMove(!liftedClear && _swimOut != MoveIdNone ? _swimOut : GetDefaultMove());
+        BlendToMove(!liftedClear && !dropOut && _swimOut != MoveIdNone ? _swimOut : GetDefaultMove());
         Matrix3 upright;
         Vector3 dir = Direction();
         dir[1] = 0;
         upright.SetUpAndDirection(VUp, dir.SquareSize() > 1e-4f ? dir : Vector3(VForward));
         Frame trans = *this;
         trans.SetOrientation(upright);
-        if (!liftedClear)
+        if (!liftedClear && !dropOut)
         {
             // Wading out: stand him on the bottom. The swimmer's body rides ~0.3 m under where his feet
             // stand at the 1.2 m exit depth, so the ground contact used to throw him up to 1.6 m out of
@@ -643,7 +694,7 @@ void Man::SimSwimMovement(float deltaT, SimulationImportance prec)
     // the water under the body: five samples over its length and width, so ripples shorter than a man
     // average out and the slope under him is the swell's
     float level, waveScale;
-    SwimWaterLevel(pos.X(), pos.Z(), level, waveScale);
+    SwimWaterLevel(pos, level, waveScale); // WASSER-ZONEN: with his height
     const float halfLength = 0.8f;
     const float halfWidth = 0.35f;
     const float bodyXz[SwimBodySamples][2] = {{pos.X(), pos.Z()},
@@ -676,7 +727,7 @@ void Man::SimSwimMovement(float deltaT, SimulationImportance prec)
         _swimTargetValid = false;
     }
     if (_diveRequest && (_diving || IsDead() || _swimDiveMove == MoveIdNone ||
-                         level - GLandscape->SurfaceY(pos.X(), pos.Z()) < DiveMinDepth))
+                         level - SwimFloorY(pos) < DiveMinDepth))
     {
         _diveRequest = false; // too shallow (or nothing to dive with): the press is dropped, not kept for later
     }
@@ -747,7 +798,7 @@ void Man::SimSwimMovement(float deltaT, SimulationImportance prec)
             y += _swimVy * h;
         }
         // never through the bed (a trough over shallow water)
-        const float bed = GLandscape->SurfaceY(pos.X(), pos.Z()) - 0.3f;
+        const float bed = SwimFloorY(pos) - 0.3f;
         if (y < bed)
         {
             y = bed;
@@ -963,7 +1014,7 @@ void Man::SimDive(float deltaT, float surface, Vector3& pos)
         _diveVy = std::min(_diveVy, 0.0f);
     }
     // off the bed: the flat body's underside is ~0.3 m under its middle
-    const float bed = GLandscape->SurfaceY(pos.X(), pos.Z()) + DiveBedClear + 0.3f - DiveBodyMid;
+    const float bed = SwimFloorY(pos) + DiveBedClear + 0.3f - DiveBodyMid;
     if (y < bed)
     {
         y = bed;
@@ -1035,7 +1086,7 @@ void Man::EmitSwimSplashes(float deltaT)
     const ManType* type = Type();
     type->FindSwimLimbs();
     float level, waveScale;
-    SwimWaterLevel(Position().X(), Position().Z(), level, waveScale);
+    SwimWaterLevel(Position(), level, waveScale); // WASSER-ZONEN: with his height
     for (int i = 0; i < 4; i++)
     {
         const int bone = type->_swimLimbBone[i];

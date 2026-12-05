@@ -1,0 +1,6 @@
+{
+  "name": "OpenPoseidon Retail HD",
+  "version": "0.5.0",
+  "defaultContentApi": "1",
+  "description": "The retail Cold War Assault roof textures (eight) with their original albedo plus a height and normal map derived from their own tile outlines, for parallax with self-shadow. Derived from Bohemia Interactive data, licensed APL-SA, free and non-commercial, for Arma games only. Built from the player's own retail install by scripts/Build-RetailHDPack.ps1 (Deploy.ps1 does it); mounted by default when present, WGR_ROOF_RELIEF=0 keeps the flat roofs. Since 0.4.0 also an AO / roughness / height map and a normal map for every retail ground texture of the OFP islands, derived from the texture itself (ground\\<retail path>_arh.paa / _nohq.paa); WGR_OFP_GROUND_PBR=0 leaves them unused. 0.5.0: ground maps v2 (rough dry tops, stronger relief normal, the cavity as an albedo factor in the ARH alpha)."
+}

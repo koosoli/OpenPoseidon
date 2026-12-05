@@ -1,0 +1,11 @@
+# GROVE-REEDS: common reed clump for Nogova's `o\tree\dd_rakosi02.p3d` (971 placements): a lower, younger stand.
+footprint = 3.23 1.87
+height = 2.35
+density = 32
+clumps = 3
+plumes = 0.4
+lean = 0.08
+dry = 0.32
+blades = 7 11
+blade_length = 0.26 0.42
+blade_width = 0.028

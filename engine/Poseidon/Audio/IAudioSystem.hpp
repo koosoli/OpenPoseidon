@@ -80,6 +80,8 @@ class IWave: public RefCountWithLinks
 	void SetName( RString name ) {_name=name;}
 	
 	~IWave() override;
+	// waves alive now (made and not yet destroyed); read by the POSEIDON_SOUND_COUNT_LOG line
+	static int LiveCount();
 	
 	virtual void Queue( IWave *wave, int repeat=1 )= 0; // queue playing
 	virtual void Repeat( int repeat=1 )= 0; // set repeat count (1 or infinity)
@@ -165,6 +167,14 @@ class IWave: public RefCountWithLinks
 	// equvalent distance of 2D sounds for position disabled sounds
 	// this is necessary for loudness calculation
 	virtual float Distance2D() const = 0;
+
+	// Voice management (audio::ApplyVoiceBudget3D, VBS1 Remastered 7aa1038). A looping wave is
+	// a lasting source - an engine, a rotor - and ranks above the one-shots. StopFaded takes a
+	// voice away over a few tens of ms instead of cutting it (a cut mid-waveform clicks); with
+	// `terminate` it ends the wave for good (an old tail of a gun's report whose voice went to a
+	// newer round). Backends without a fade stop at once.
+	virtual bool IsLooping() const { return false; }
+	virtual void StopFaded( float seconds, bool terminate ) { (void)seconds; (void)terminate; Stop(); }
 };
 
 // Per-frame audio diagnostic counters
@@ -246,6 +256,20 @@ class IAudioSystem // whole playing system
 		Vector3Par dir, Vector3Par up
 	) = 0;
 	virtual Vector3 GetListenerPosition() const = 0;
+	// The sound overlay (from Open Malprave G2, Dev/Debug/SoundOverlay): one entry per playing wave.
+	struct DiagSound
+	{
+		const void* id = nullptr; // the wave (stable while it lives; for the overlay's short memory)
+		RString name;
+		bool is3D = false;
+		Vector3 pos = VZero;      // world position (3D only)
+		WaveKind kind = WaveEffect;
+		//! its level in the mix, 1 = full scale, before the master volume. Open Malprave measures the mixer's
+		//! peak; here it is the source gain times the inverse-distance-clamped attenuation at the listener
+		float peak = 0;
+	};
+	virtual void DiagSounds(std::vector<DiagSound>& /*out*/, Vector3& /*listener*/) {}
+	virtual float DiagMasterGain() const { return 1; }
 	virtual void Commit() = 0;
 	virtual void Activate( bool active ) = 0;
 	virtual void SetSimulationRunning( bool running ) {}
@@ -255,6 +279,9 @@ class IAudioSystem // whole playing system
 	// ~260 Hz at 12 m) and loses level; sounds flagged SetUnmuffled and speech/music do not. Backends without a
 	// master filter ignore it.
 	virtual void SetUnderwater( float under, float depth ) {}
+	// (OP) A blast close by deafens the listener: `deaf` 0..1 dulls the whole output (BlastWaves,
+	// WGR_BLAST_OBSERVER_FX; VBS1 Remastered 60a1b09). Backends without it ignore it.
+	virtual void SetDeafen( float deaf ) {}
 	virtual bool IsReady() const { return true; }
 
 	// HRTF headphone rendering (ALC_SOFT_HRTF), roadmap Phase 1.4. `Auto` leaves the

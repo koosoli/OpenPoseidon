@@ -16,6 +16,7 @@
 #include <Poseidon/Foundation/Framework/DebugLog.hpp>
 #include <Poseidon/Foundation/Memory/FastAlloc.hpp>
 #include <Poseidon/Foundation/Framework/Log.hpp>
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <Poseidon/IO/Streams/QBStream.hpp>
@@ -184,8 +185,12 @@ IWave* BasicSpeaker::Say(RString id, float pitch, bool loop)
     RString dir = ENGINE_CONFIG.singleVoice ? _directories[1] : _directories[0];
     if (const RString a2 = A2Clip(id); a2.GetLength() > 0)
     {
+        // a silent word is a 1 s pause. It must come from the sound scene (SayPause), which advances
+        // its countdown every frame: a bare CreateEmptyWave is advanced by nobody, so it never ends,
+        // and the radio channel saying it waited forever -- Showcase_Combined_Arms' squad stood still
+        // until the radio watchdog released it (2026-11-25)
         if (strcmp(a2, A2Silent) == 0)
-            return GSoundsys ? GSoundsys->CreateEmptyWave(1) : nullptr;
+            return !GSoundsys ? nullptr : GSoundScene ? GSoundScene->SayPause(1) : GSoundsys->CreateEmptyWave(1);
         IWave* wave = GSoundScene->OpenAndPlayOnce2D(a2, 1, pitch, false);
         if (wave)
         {
@@ -259,7 +264,33 @@ void RadioChannel::Simulate(float deltaT)
     {
         if (!_saying->IsTerminated())
         {
-            return;
+            // a radio sentence lasts seconds; one whose wave has not ended after 30 s never will.
+            // Showcase_Combined_Arms' squad channel held one for minutes, and a group waits for its
+            // channel before it completes a waypoint, so the squad never went on to the extraction
+            // (2026-11-24). Release it as if it had been heard. OP_RADIO_WATCHDOG=0: wait forever.
+            static const bool watchdog = [] {
+                const char* v = std::getenv("OP_RADIO_WATCHDOG");
+                return !(v && v[0] == '0');
+            }();
+            // a head wave that was stopped without ending (state StoppedReplayable) never starts again by
+            // itself: every one of the stuck waves seen in Showcase_Combined_Arms was such an empty, muted
+            // wave, six in eight minutes -- so it waits 2 s, not 30
+            const float limit = _saying->State() == WaveState::StoppedReplayable ? 2.0f : 30.0f;
+            if (!watchdog || Glob.time.toFloat() - _sayingSince < limit)
+            {
+                return;
+            }
+            static int reported = 0;
+            if (reported++ < 20)
+            {
+                LOG_WARN(Audio,
+                         "Radio: wave '{}' did not end in {:.0f} s (state {}, offset {:.2f} of {:.2f} s, muted {}, "
+                         "volume {:.2f}, message {}) -- released",
+                         _saying->NameCStr(), Glob.time.toFloat() - _sayingSince, (int)_saying->State(),
+                         _saying->GetCurrentOffsetSeconds(), _saying->GetLength(), _saying->IsMuted(),
+                         _saying->GetVolume(), _actualMsg ? _actualMsg->GetPriorityClass() : "-");
+            }
+            _saying->Stop();
         }
         // release wave
         _saying.Free();
@@ -331,6 +362,7 @@ void RadioChannel::Say(Speaker* speaker, RString id, float pauseAfter, bool tran
         // start queue
         _speaker = *speaker;
         _saying = speaker->Say(id);
+        _sayingSince = Glob.time.toFloat();
         if (_saying)
         {
             if (transmit)

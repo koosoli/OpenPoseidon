@@ -1,0 +1,68 @@
+; Showcase: the tracks over obstacles at golden hour (generate_showcase.py obstacles). The T-72 (o1) and the M60 (o2)
+; side by side on the runway's asphalt (in the grass beside it the tracks were hidden), heading north, each held at a
+; walking pace (drive.sqs), over a concrete block, a steel pipe, a block and a pipe; back to the start at the end of the
+; course. Every shot waits for the tanks to reach its obstacle (owner, 2026-11-01: "do not miss the moment with the tank
+; obstacle", "a nice close up of a tank driving over obstacles so we can show how our chain works (maybe also an extrem
+; closeup of the chains)"), and the camera keeps to the west, the low sun's side, so what it sees is lit: beside the
+; T-72 on the way in, close at the first block as the track climbs it, beside the track over the pipe, the M60 over the
+; second block, the T-72 from ahead over the last pipe, then above both while they go back. (Heights are from the
+; ground: follow.sqs.)
+showCinemaBorder false
+[] exec "noborder.sqs"
+enableRadio false
+camUseNVG false
+setViewDistance 1500
+; the obstacles: rows across both lanes (x 4752 the T-72's, 4770 the M60's) at y 11005 (block), 11035 (pipe), 11065
+; (block), 11095 (pipe)
+{_b = "OP_TestBlock" createVehicle [_x select 0, _x select 1, 0]; _b setDir 0; _b setPos [_x select 0, _x select 1, 0]} forEach [[4752, 11005], [4770, 11005], [4752, 11065], [4770, 11065]]
+{_b = "OP_TestPipe" createVehicle [_x select 0, _x select 1, 0]; _b setDir 0; _b setPos [_x select 0, _x select 1, 0]} forEach [[4752, 11035], [4770, 11035], [4752, 11095], [4770, 11095]]
+o1 setPos [4752, 10965, 0]
+o2 setPos [4770, 10965, 0]
+[o1, 2.0] exec "drive.sqs"
+[o2, 2.0] exec "drive.sqs"
+_cam = "camera" camCreate [4735, 10960, 3]
+_cam cameraEffect ["internal", "back"]
+_cam camSetFov 0.7
+_cam camCommit 0
+titleCut ["", "BLACK IN", 3]
+#pass
+; (a tank's middle is 3.5 m behind its front: the front meets an obstacle at y = obstacle - 3.5)
+@ ((getPos o1) select 1) < 10990
+; beside the T-72 on the way in, its whole length and both rows of wheels
+[_cam, o1, [-12, 0, 2.0], [0, 0, 1.0], 60] exec "follow.sqs"
+@ ((getPos o1) select 1) > 10998
+
+; close at the first block as the track meets it and climbs: the camera low on the ground beside the block
+_cam camSetFov 0.55
+_cam camSetPos [4745.5, 11008, 1.0]
+_cam camSetTarget [4750.4, 11004, 0.6]
+_cam camCommit 0
+@ ((getPos o1) select 1) > 11012
+_cam camSetFov 0.7
+
+; beside the left track over the pipe, close: the links, the road wheels rising on their springs
+@ ((getPos o1) select 1) > 11027
+[_cam, o1, [-3.4, 0.5, 0.8], [-1.6, 1.5, 0.5], 60] exec "follow.sqs"
+@ ((getPos o1) select 1) > 11042
+
+; the M60 over the second block, from close on its left
+@ ((getPos o2) select 1) > 11054
+[_cam, o2, [-5.5, 1.5, 1.2], [-1.0, 1.0, 0.8], 60] exec "follow.sqs"
+@ ((getPos o2) select 1) > 11071
+
+; the T-72 from ahead over the last pipe, the camera backing away in front of it, far enough that the whole tank stays
+; in the picture as it rises
+@ ((getPos o1) select 1) > 11083
+[_cam, o1, [-4, 14, 1.6], [0, 0, 1.4], 60] exec "follow.sqs"
+@ ((getPos o1) select 1) > 11100
+
+; above both, from the west, while they finish and go back to the start
+_cam camSetPos [4718, 11090, 20]
+_cam camSetTarget [4762, 11040, 0]
+_cam camCommit 0
+~0.1
+_cam camSetPos [4722, 10990, 16]
+_cam camSetTarget [4762, 10990, 0]
+_cam camCommit 9
+~9
+goto "pass"

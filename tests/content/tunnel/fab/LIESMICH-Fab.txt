@@ -1,0 +1,56 @@
+Fab-Tunnel ("Underground Tunnel", MacKenzie Shirk) fuer Open Poseidon
+=====================================================================
+
+Prinzip: Die Funktion (Kollision, begehbarer Boden, KI-Pfade, Gelaendeloecher) kommt von unserem eigenen Tunnel-Kit
+(src\generate_tunnel_kit.py). Vom gekauften Asset wird alles Sichtbare uebernommen: jedes Modell in voller
+Aufloesung, jede Textur (auch die aus gemeinsamen Ordnern des Verkaeufers), die Anordnung der Demo-Karte, ihre
+Lichter (werden die Deckenleuchten) und ihre Farbparameter.
+Das Asset ist bei Fab als "NoAI" gekennzeichnet: alle Schritte unten laufen bei dir mit Skripten; keine KI bekommt
+Modelle, Texturen oder Bilder davon zu sehen. Bitte auch keine Screenshots davon an Claude schicken.
+
+Was du von Hand tust:
+ 0. Kaufen und im Epic Launcher / Fab "Zum Projekt hinzufuegen" (ein UE-5.3-Projekt, z. B. ein leeres).
+ 1. "1 Unreal-Export.cmd": die .uproject darauf ziehen. Vorher in der Datei OP_UE_SRC auf den Content-Ordner des
+    Pakets stellen (im Content Browser sichtbar, z. B. /Game/UndergroundTunnel). Die Demo-Karte des Pakets wird
+    selbst gesucht (OP_UE_MAP leer lassen; nur setzen, wenn export.log "keine im Paket gefunden" meldet). Ergebnis:
+    alle Modelle (FBX), alle Texturen (TGA), materials.json mit Textur-, Zahlen- und Farbparametern und
+    layout.json mit der Anordnung der Demo-Karte (auch Instanzen), ihren Lichtern und Abziehbildern.
+ 2. "2 Blender vorbereiten.cmd": Blender zeigt die Ziele OP_tunnel_straight, _cross, _t, _corner, _entrance, _cap
+    mit Hilfslinien (grau = Waende/Decke, gruen = Boden 5 m unter dem Gelaende, blau/rot = Gelaendeloch), die
+    importierten Fab-Teile (Sammlung "Fab Import", alle Karten schon an den Materialien) und -- aus layout.json --
+    den Tunnel so zusammengesetzt wie in der Demo-Karte (Sammlung "Fab Demo-Anordnung", 60 m daneben), mit seinen
+    Lichtern. Je Ziel die passenden Teile darauf setzen (Boden auf Gruen, Waende auf Grau; die Masse duerfen etwas
+    abweichen, die Kollision bleibt die des Kits). Am einfachsten ein ganzes Stueck aus der Demo-Anordnung samt
+    Lampen und Lichtern: alles auswaehlen, dann das Ziel, Strg+P. Lichter, die an einem Ziel haengen, werden die
+    Deckenleuchten dieses Teils (Ort und Farbe). Ein Ziel ohne Fab-Teil bekommt die eigene Betonoptik, damit das
+    Paket vollstaendig ist (z. B. Abschlusswand, Einfahrt). Speichern.
+ 3. "3 Blender bauen.cmd": die .blend darauf ziehen. Alles bleibt vollstaendig: keine Reduktion der Dreiecke,
+    Texturen in voller Aufloesung (bis 4096, mit Alpha), Normalenkarten. Was die Engine nicht als eigene Karte hat,
+    wird in die Farbe eingerechnet: Leuchtkarten (Lampenscheiben hell), Umgebungsverdeckung (auch aus ORM-Karten),
+    Farbton-Parameter (*Tint*). bericht.txt nennt je Teil Dreiecke und Lichter, je Material, was eingerechnet wurde
+    und was die Engine noch nicht nutzt (Rauheit, Metall, Hoehe, unbekannte Karten), und die Abziehbilder der
+    Demo-Karte (noch nicht uebernommen).
+ 4. "4 Fab-Paket bauen.cmd": ODOL + PBO -> @OP_TunnelFab (nur kompiliert, mit LICENSE-FAB.md).
+ 5. "5 Fab-Test starten.cmd": der gleiche KI- und Kameratest wie mit dem Kit (ohne Bilder): mit Abschlusswaenden
+    und Deckenleuchten (\op_tunfab\lights.sqs).
+ Zum Selberspielen: in einer Mission die Teile OP_TunnelFab* setzen (Editor: Klasse "Tunnel (Fab)") und die
+ Leuchten mit  [teil1, teil2, ...] exec "\op_tunfab\lights.sqs"  einschalten.
+
+Rohdaten (Unreal-Export, .blend, fab-stage, fab-pack-src) gehoeren nach H:\OpenPoseidonAssets\fab\ bzw. bleiben
+hier lokal -- nie in git und nicht weitergeben. Weitergegeben werden darf nur @OP_TunnelFab (kompiliert) mit
+LICENSE-FAB.md (the development guidelines Regel 1g). Offen: PoseidonTools verweigert das Entpacken dieses Pakets noch nicht
+(Regel 1g verlangt das) -- das ist eine Code-Aenderung fuer spaeter.
+
+Die ganze Demo-Karte des Pakets 1:1 (09.11.2026)
+ Statt einzelne Fab-Teile auf die Kit-Ziele zu setzen, wird die Demo-Karte "Demonstration" als Ganzes uebernommen:
+ Bahntunnel, Ziegelgaenge, die runde Halle mit Treppenturm und Aufzug, alle Rohre, Kabel, Lampen, Zuege, Kisten, an
+ ihrem Platz und mit ihren Texturen (2K). Die Oberkante des Schachts liegt auf Gelaendehoehe, die Tunnel ~38 m tief.
+  a. Unreal-Export wie oben (Schritt 1).
+  b. src\fab_extract.py (Blender) liest die FBX in npz-Dateien, src\fab_demo.py baut daraus Zellen zu 16 x 16 m:
+     sichtbar alle Modelle, dazu erzeugt: Kollision (Voxel), begehbare Boeden, verdeckte Gelaendeloecher, ein rundes
+     sichtbares Loch ueber dem Schacht, Leuchten aus den 45 Lichtern, KI-Wege. Ergebnis im Ordner fab-stage plus
+     @OP_TunnelFab\AddOns\op_tunfab.pbo (MLOD) zum Ausprobieren; "4 Fab-Paket bauen.cmd" macht daraus ODOL.
+  c. "6 Fab-Demo testen.cmd": baut die Anlage auf Everon auf (Schachtmitte 4870, 11305), prueft Stehen im Tunnel,
+     in der Halle und im Ziegelgang, einen KI-Lauf durch den Bahntunnel und macht Bilder.
+     "7 Fab-Demo selbst spielen.cmd": baut auf, stellt dich in den Bahntunnel, das Spiel bleibt offen.
+  In eigenen Missionen:  [x, y, gelaendehoeheASL] exec "\op_tunfab\aufbau.sqs"  (x, y = Mitte des Schachts).

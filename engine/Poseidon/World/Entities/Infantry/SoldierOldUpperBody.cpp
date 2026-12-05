@@ -13,6 +13,7 @@
 // arms move.
 
 #include <Poseidon/World/Entities/Infantry/SoldierOldCommon.hpp>
+#include <Poseidon/World/Entities/Infantry/ManAnimSets.hpp>
 
 #include <algorithm>
 #include <vector>
@@ -26,8 +27,11 @@ constexpr float UpperBlendIn = 0.15f;  // s
 constexpr float UpperBlendOut = 0.2f;  // s
 // The bones the layer takes from the action: everything above the pelvis. The pelvis anchors it.
 const char* const UpperBones[] = {"bricho", "zebra",  "hrudnik", "krk",    "hlava",  "prameno", "lrameno", "pbiceps",
-                                  "lbiceps", "ploket", "lloket",  "pruka",  "lruka",  "zbran",   "roura"};
+                                  "lbiceps", "ploket", "lloket",  "pruka",  "lruka",  "zbran",   "roura",
+                                  "vbs1r_mag"};
 constexpr const char* AnchorBone = "pzadek";
+// the magazine bone of a weapon's reload RTM (ManAnimSets.hpp)
+constexpr const char* MagazineBone = "vbs1r_mag";
 // The landing layer: the hips and legs go toward the absorb pose and back over LandTime (s), the upper body riding on
 // the hips; LandPeak* say how far, from a gentle step (a hop) to a deeper give (a ~4 m/s touchdown). Halved after the
 // owner's smoke test (2026-10-20: "the feathering with the knees is a bit strong"; was 0.3..0.7).
@@ -96,7 +100,8 @@ template <class F> void ForLowerBones(const Skeleton* skeleton, F&& f)
 // player, standing or crouched, every reload now plays on the upper body, so he can start or keep
 // moving. Prone, swimming and AI soldiers reload as before. POSEIDON_RELOAD_UPPER_ALWAYS=0 = only
 // the reload key while moving (the first rule).
-bool Man::StartReloadOnUpperBody(const MagazineType* type, ActionContextBase* context, bool requireMoving, bool moving)
+bool Man::StartReloadOnUpperBody(const MagazineType* type, ActionContextBase* context, bool requireMoving, bool moving,
+                                 const WeaponType* weapon)
 {
     static const bool always = [] {
         const char* v = std::getenv("POSEIDON_RELOAD_UPPER_ALWAYS");
@@ -107,13 +112,25 @@ bool Man::StartReloadOnUpperBody(const MagazineType* type, ActionContextBase* co
     if ((requireMoving || !always) && !moving)
         return false;
     const ActionMap* actions = Type()->GetActionMap(_primaryMove.id);
-    const MoveId upper = actions ? actions->GetAction(type->_reloadAction) : MoveIdNone;
+    MoveId upper = actions ? actions->GetAction(type->_reloadAction) : MoveIdNone;
+    // a weapon that names its own reload move (VBS1R vbs1rReloadMove; an Arma 2/3 weapon's reloadAction given as a
+    // move name) plays it, where this soldier has that move with an animation; otherwise the magazine's reloadAction
+    // (the magazine's own vbs1rReloadMove comes first: the M203's round slides the barrel open)
+    const RString& reloadName = type->_vbs1rReloadMove.GetLength() > 0 ? type->_vbs1rReloadMove
+                            : weapon                               ? weapon->_reloadMove
+                                                                   : type->_vbs1rReloadMove;
+    if (reloadName.GetLength() > 0)
+    {
+        const MoveId named = Type()->GetMoveId(RStringB(reloadName));
+        if (named != MoveIdNone && MoveAnimation(named))
+            upper = named;
+    }
     return upper != MoveIdNone && StartUpperBodyAction(upper, context);
 }
 
 bool Man::StartUpperBodyAction(MoveId move, ActionContextBase* context)
 {
-    if (move == MoveIdNone || !Type()->GetAnimation(move) || _upperMove != MoveIdNone)
+    if (move == MoveIdNone || !MoveAnimation(move) || _upperMove != MoveIdNone)
         return false;
     _upperMove = move;
     _upperTime = 0;
@@ -164,7 +181,7 @@ void Man::ApplyUpperBodyLayer(Matrix4Array& matrices) const
 {
     if (!UpperBodyLayerActive())
         return;
-    AnimationRT* anim = Type()->GetAnimation(_upperMove);
+    AnimationRT* anim = MoveAnimation(_upperMove);
     const Skeleton* skeleton = Type()->GetSkeleton();
     if (!anim || !skeleton)
         return;
@@ -187,6 +204,55 @@ void Man::ApplyUpperBodyLayer(Matrix4Array& matrices) const
         out.InlineAddMultiply(layered, f);
         matrices[i] = out;
     });
+    // the magazine bone follows the weapon bone through the blend: the action's magazine relative to its weapon, put
+    // on this pose's weapon (blended alone, a bone the base pose lacks would drift from the rifle while f < 1)
+    const int magBone = skeleton->FindBone(MagazineBone);
+    const int gunBone = Type()->_gunMatIndex;
+    if (magBone >= 0 && magBone < matrices.Size() && magBone < action.Size() && gunBone >= 0 &&
+        gunBone < matrices.Size() && gunBone < action.Size())
+    {
+        const ManAnimSets::MagBoneState state = ManAnimSets::ClassifyMagazineBone(action[magBone], action[gunBone]);
+        if (state == ManAnimSets::MagBoneState::Absent)
+            matrices[magBone] = MIdentity;
+        else
+            matrices[magBone] = matrices[gunBone] * (Matrix4(MInverseGeneral, action[gunBone]) * action[magBone]);
+    }
+}
+
+// SoldierOldSimProxy.cpp: is a reload animating that may carry the magazine bone? The upper-body layer is only ever
+// a reload; the full-body path is a move whose animation is named for one
+bool Man::ReloadAnimating() const
+{
+    if (UpperBodyLayerActive())
+        return true;
+    for (const MoveId id : {_primaryMove.id, _secondaryMove.id})
+    {
+        const AnimationRT* anim = MoveAnimation(id);
+        const char* name = anim ? anim->Name() : nullptr;
+        if (!name)
+            continue;
+        for (const char* p = name; *p; p++)
+            if (strnicmp(p, "reload", 6) == 0)
+                return true;
+    }
+    return false;
+}
+
+bool Man::MagazineBoneRelative(Matrix4& rel, int& state, int weaponBone) const
+{
+    const ManType* type = Type();
+    const Skeleton* skeleton = type->GetSkeleton();
+    const int magBone = skeleton ? skeleton->FindBone(MagazineBone) : -1;
+    const int gunBone = weaponBone >= 0 ? weaponBone : type->_gunMatIndex;
+    if (magBone < 0 || gunBone < 0)
+        return false;
+    MATRIX_4_ARRAY(pose, 128);
+    PrepareBasePose(pose);
+    if (magBone >= pose.Size() || gunBone >= pose.Size())
+        return false;
+    state = static_cast<int>(ManAnimSets::ClassifyMagazineBone(pose[magBone], pose[gunBone]));
+    rel = Matrix4(MInverseGeneral, pose[gunBone]) * pose[magBone];
+    return true;
 }
 
 void Man::StartLandingLayer(float touchdownSpeed)

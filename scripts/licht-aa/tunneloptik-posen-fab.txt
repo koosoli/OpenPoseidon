@@ -1,0 +1,9 @@
+# Fab-Vergleichsposen (aus _OpenPoseidon-Tunnel\vergleich-posen.txt der Tunnel-Sitzung, 12.11., Massstab 1,2):
+# Fab-Bild;Auge x;y;z;Ziel x;y;z;Sichtfeld(Grad horizontal). Dazu die alten Posen fuer Halle/Schacht (Massstab 1, werden skaliert).
+23;-14;-43.0;0.1;22;-47.0;-0.6;80
+02;-55.5;-42.3;1.0;-30;-45.5;-9.0;62
+21;-6;-43.5;15.2;8;-43.7;13.9;64
+22;-8.3;-43.3;2.6;-3.0;-43.6;11.0;64
+09;-51.8;-43.2;23.5;-65.9;-43.6;37.6;70
+halle             -6  -7  -36.9    5   5  -32     0
+halle-nach-oben   -8   2  -37      0   0   -5     3

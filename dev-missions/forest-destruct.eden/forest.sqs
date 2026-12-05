@@ -1,0 +1,67 @@
+; FOREST-DESTRUCT harness (scripts/Capture-ForestDestruct.ps1): trees inside an Everon forest block fall.
+; The forest's south edge runs along z 4200 at x 5050..5200. An empty M1 is pushed north into it (vehicle
+; collision), then 120 mm shells land inside the forest (explosions), an AI M113 drives along the edge past
+; the felled trees (AI routing), and the state is saved (triSaveGame "fd") for the load run
+; (forest-destruct-load.eden). Fixed positions, no random: every arm sees the same events. Frames f<k> make
+; the clip (one every 0.2 s of mission time).
+player setPos [5300, 4000, 0]
+~6
+triForestLog "start"
+; two satchels (TimeBomb: 700 hit, 7 m, fuse 20 s) inside the forest; they go off during the shells below
+_b1 = "TimeBomb" camCreate [5160, 4250, 0.3]
+_b2 = "TimeBomb" camCreate [5185, 4236, 0.3]
+_t = "M1Abrams" createVehicle [5110, 4168, 0]
+_t setDir 0
+~2
+apc1 doMove [5260, 4160, 0]
+_k = 100
+_n = 0
+; the empty M1 is pushed north at 5 m/s (a velocity set every 0.1 s wins over a trunk's push-back, so this one
+; shows the trees it knocks over, not whether a forest stops it); the crewed tank1 is ORDERED into the forest
+; (doMove 65 m in) and has to drive there on its own engine: the stock forest stops it at the first trunk
+tank1 doMove [5160, 4265, 0]
+#push
+_t setVelocity [0, 5, 0]
+~0.1
+_t setVelocity [0, 5, 0]
+~0.1
+triScreenshot ("f" + str _k)
+_k = _k + 1
+_n = _n + 1
+? _n < 60 : goto "push"
+triForestLog ("tank at " + str (getPos _t) + " tank1 at " + str (getPos tank1))
+; 120 mm (150 indirect hit, 8 m): two shells per spot -- one leaves a tree at 0.75 of what fells it, as a stock tree
+_o = [[5140,4235],[5140,4235],[5128,4252],[5128,4252],[5100,4245],[5100,4245],[5145,4265],[5145,4265]]
+_i = 0
+#shells
+_s = "Shell120" camCreate [(_o select _i) select 0, (_o select _i) select 1, 80]
+_s setVelocity [0, 0, -300]
+~0.2
+triScreenshot ("f" + str _k)
+_k = _k + 1
+~0.2
+triScreenshot ("f" + str _k)
+_k = _k + 1
+_i = _i + 1
+? _i < 8 : goto "shells"
+_n = 0
+#tail
+~0.2
+triScreenshot ("f" + str _k)
+_k = _k + 1
+_n = _n + 1
+? _n < 40 : goto "tail"
+triForestLog "shells"
+~4
+triForestLog ("apc at " + str (getPos apc1) + " tank1 at " + str (getPos tank1))
+triScreenshot "04_apc"
+_r = triSaveGame "fd"
+triForestLog ("save " + _r)
+; the load run (forest-destruct-load.eden) resumes HERE: a load puts the camera back on the player, so fly the
+; harness camera over the felled trees again (ASL, the harness pose's look)
+_c = triFreeFlyPose "[5135,4165,155] az 0 el -55"
+~2
+triScreenshot "05_saved"
+triForestLog "after save"
+~1
+triEndTest

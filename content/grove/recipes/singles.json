@@ -1,0 +1,826 @@
+{
+ "comment": "GROVE-SINGLES: every OFP single tree, bush, hedge and snag as a Grove tree (pack s10 = s9 recipe + conifer card tilt). Built by Asset/Formats/Procedural/GrovePack.cpp; was scripts/default-content/build_grove_singles.py. Seed of variant k: seedBase + crc32(source) % seedMod + seedStep * k. Height: kind 'stock' grows at the stock model's height clamped to heightClamp; a preset in presetHeight takes its own value instead. Reeds (kind 'reed', preset grove-reed): grove-gen's own reed-bed generator (src/reed.rs), described by species/singles/reed-*.species; no photo bark.",
+ "kind": "singles",
+ "folder": "@OP_GroveSingles",
+ "prefix": "op_grove_singles",
+ "archive": "op_grove_singles.pbo",
+ "optin": "OP_GROVE_SINGLES",
+ "mod": {
+  "name": "OpenPoseidon Grove Singles",
+  "version": "0.1.0",
+  "defaultContentApi": "1",
+  "description": "OFP's single trees and bushes as Grove Studio trees (GROVE-SINGLES), stock collision, view and fire geometry kept. OP_GROVE_SINGLES=0 turns it off."
+ },
+ "readme": "# @OP_GroveSingles\n\nOFP's single trees and bushes rebuilt from Grove Studio trees (https://github.com/koosoli/Grove-Studio, GPL-3.0-or-later; Solstice trees, leaves and barks, MIT; CC0 photo barks). Built by scripts/default-content/build_grove_singles.py.\n",
+ "manifestIndent": 1,
+ "maxManifestBytes": 65536,
+ "seedBase": 7000,
+ "seedMod": 90000,
+ "seedStep": 7919,
+ "heightClamp": [
+  3.0,
+  40.0
+ ],
+ "presetHeight": {
+  "solstice-bush": {
+   "atLeast": 3.5,
+   "above": "0.65",
+   "below": "0.45"
+  }
+ },
+ "resolutions": [
+  0.2,
+  0.8,
+  2.0,
+  6.0
+ ],
+ "kinds": {
+  "tree": {
+   "budgets": "8000,3000,900,250",
+   "near": 150000,
+   "groveArgs": [],
+   "single": {
+    "fitWidth": true,
+    "fitIso": true,
+    "maxWidthRatio": 1.15
+   },
+   "treeLods": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "twigFull": false,
+   "groveEnv": {
+    "GROVE_CARD_TILT_DEG": "0"
+   },
+   "height": "stock"
+  },
+  "conifer": {
+   "budgets": "8000,2500,600,200",
+   "near": 0,
+   "groveArgs": [],
+   "single": {
+    "fitWidth": false
+   },
+   "treeLods": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "twigFull": true,
+   "groveEnv": {
+    "GROVE_CARD_TILT_DEG": "40",
+    "GROVE_NEEDLE_WOOD_ALBEDO": "0.1"
+   },
+   "height": "stock"
+  },
+  "small": {
+   "budgets": "6000,2000,500,150",
+   "near": 0,
+   "groveArgs": [],
+   "single": {
+    "fitWidth": false
+   },
+   "treeLods": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "twigFull": true,
+   "groveEnv": {
+    "GROVE_CARD_TILT_DEG": "40",
+    "GROVE_NEEDLE_WOOD_ALBEDO": "0.1"
+   },
+   "height": "stock"
+  },
+  "shrub": {
+   "budgets": "5000,1800,600,150",
+   "near": 40000,
+   "groveArgs": [
+    "--density",
+    "1.6"
+   ],
+   "single": {
+    "fitWidth": true
+   },
+   "treeLods": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "twigFull": false,
+   "groveEnv": {
+    "GROVE_CARD_TILT_DEG": "0",
+    "GROVE_TWIG_SHOOT_ALBEDO": "0.05"
+   },
+   "height": "preset"
+  },
+  "bush": {
+   "budgets": "3000,1200,400,100",
+   "near": 30000,
+   "groveArgs": [
+    "--density",
+    "1.6"
+   ],
+   "single": {
+    "fitWidth": true
+   },
+   "treeLods": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "twigFull": false,
+   "groveEnv": {
+    "GROVE_CARD_TILT_DEG": "0",
+    "GROVE_TWIG_SHOOT_ALBEDO": "0.05"
+   },
+   "height": "stock"
+  },
+  "hedge": {
+   "budgets": "3000,1200,400,100",
+   "near": 30000,
+   "groveArgs": [
+    "--density",
+    "1.6"
+   ],
+   "single": {
+    "fitWidth": true,
+    "row": "auto"
+   },
+   "treeLods": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "twigFull": false,
+   "groveEnv": {
+    "GROVE_CARD_TILT_DEG": "0",
+    "GROVE_TWIG_SHOOT_ALBEDO": "0.05"
+   },
+   "height": "stock"
+  },
+  "bare": {
+   "budgets": "6000,2000,400,200",
+   "near": 20000,
+   "groveArgs": [],
+   "single": {
+    "fitWidth": true,
+    "fitIso": true,
+    "maxWidthRatio": 1.15,
+    "bare": true
+   },
+   "treeLods": [
+    0,
+    1,
+    2,
+    2
+   ],
+   "twigFull": false,
+   "groveEnv": {
+    "GROVE_CARD_TILT_DEG": "0"
+   },
+   "height": "stock"
+  },
+  "reed": {
+   "budgets": "16000,1600",
+   "near": 0,
+   "groveArgs": [],
+   "single": {
+    "fitWidth": true,
+    "maxWidthRatio": 1.25
+   },
+   "treeLods": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "twigFull": true,
+   "groveEnv": {},
+   "height": "preset"
+  }
+ },
+ "familyBark": {
+  "spruce": "fir_bark",
+  "fir": "fir_bark",
+  "pine": "pine_bark",
+  "hazel": "beech_bark",
+  "fig": "beech_bark",
+  "beech": "beech_bark",
+  "oak": "oak_bark",
+  "birch": "birch_bark",
+  "hornbeam": "hornbeam_bark",
+  "lime": "oak_bark",
+  "maple": "oak_bark",
+  "aspen": "birch_bark",
+  "willow": "oak_bark",
+  "fruit": "oak_bark",
+  "juniper": "pine_bark",
+  "shrub": "beech_bark",
+  "acacia": "oak_bark"
+ },
+ "models": [
+  {
+   "source": "data3d\\str smrk.p3d",
+   "preset": "solstice-cwa-smrk",
+   "family": "spruce",
+   "kind": "conifer",
+   "seeds": 3
+  },
+  {
+   "source": "data3d\\str smrk ridky.p3d",
+   "preset": "solstice-cwa-smrk-ridky@single-spruce-sparse",
+   "family": "spruce",
+   "kind": "conifer",
+   "seeds": 3
+  },
+  {
+   "source": "data3d\\str smrk_medium.p3d",
+   "preset": "solstice-cwa-smrk-medium",
+   "family": "spruce",
+   "kind": "conifer",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\str smrk dvoj.p3d",
+   "preset": "solstice-cwa-smrk-dvoj",
+   "family": "spruce",
+   "kind": "conifer",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\str smrk vysoky.p3d",
+   "preset": "solstice-cwa-smrk-vysoky",
+   "family": "spruce",
+   "kind": "conifer",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\afstr smrk.p3d",
+   "preset": "solstice-cwa-alp-smrk",
+   "family": "spruce",
+   "kind": "conifer",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\afstr smrk ridky.p3d",
+   "preset": "solstice-cwa-alp-smrk-ridky@single-spruce-sparse",
+   "family": "spruce",
+   "kind": "conifer",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\str borovice.p3d",
+   "preset": "solstice-cwa-borovice@single-pine-open",
+   "family": "pine",
+   "kind": "conifer",
+   "seeds": 3
+  },
+  {
+   "source": "data3d\\str borovice horska.p3d",
+   "preset": "solstice-cwa-borovice-horska@single-pine-open",
+   "family": "pine",
+   "kind": "conifer",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\str_pinie.p3d",
+   "preset": "solstice-cwa-jalovec@single-cypress",
+   "family": "pine",
+   "kind": "conifer",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\afstr borovice.p3d",
+   "preset": "solstice-cwa-alp-borovice@single-pine-open",
+   "family": "pine",
+   "kind": "conifer",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\afstr borovice horska.p3d",
+   "preset": "solstice-cwa-alp-borovice-horska@single-pine-open",
+   "family": "pine",
+   "kind": "conifer",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\str_smrcicicek.p3d",
+   "preset": "solstice-fir",
+   "family": "spruce",
+   "kind": "small",
+   "seeds": 3
+  },
+  {
+   "source": "data3d\\str_liskac.p3d",
+   "preset": "solstice-bush",
+   "family": "hazel",
+   "kind": "shrub",
+   "seeds": 3
+  },
+  {
+   "source": "data3d\\str_fikovnik_ker.p3d",
+   "preset": "solstice-bush",
+   "family": "fig",
+   "kind": "shrub",
+   "seeds": 3
+  },
+  {
+   "source": "data3d\\str_fikovnik.p3d",
+   "preset": "solstice-cwa-lipa",
+   "family": "fig",
+   "kind": "tree",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\str_fikovnik2.p3d",
+   "preset": "solstice-oak",
+   "family": "fig",
+   "kind": "tree",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\str jedle.p3d",
+   "preset": "solstice-cwa-jedle",
+   "family": "fir",
+   "kind": "conifer",
+   "seeds": 3
+  },
+  {
+   "source": "data3d\\afstr jedle.p3d",
+   "preset": "solstice-cwa-alp-jedle",
+   "family": "fir",
+   "kind": "conifer",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\str habr.p3d",
+   "preset": "solstice-cwa-habr",
+   "family": "hornbeam",
+   "kind": "tree",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\str osika.p3d",
+   "preset": "solstice-cwa-osika",
+   "family": "aspen",
+   "kind": "tree",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\str jalovec.p3d",
+   "preset": "solstice-cwa-jalovec",
+   "family": "juniper",
+   "kind": "small",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\oliva.p3d",
+   "preset": "solstice-oak",
+   "family": "fruit",
+   "kind": "tree",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\str briza.p3d",
+   "preset": "solstice-cwa-briza",
+   "family": "birch",
+   "kind": "tree",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\str krovisko vysoke.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "shrub",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\str buk.p3d",
+   "preset": "solstice-cwa-buk",
+   "family": "beech",
+   "kind": "tree",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\str_jablon.p3d",
+   "preset": "solstice-oak",
+   "family": "fruit",
+   "kind": "tree",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\str_briza_rovna.p3d",
+   "preset": "solstice-cwa-briza-rovna",
+   "family": "birch",
+   "kind": "tree",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\str trnka.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "shrub",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\jablon.p3d",
+   "preset": "solstice-cwa-dub-v1",
+   "family": "fruit",
+   "kind": "tree",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\str dub.p3d",
+   "preset": "solstice-old_oak",
+   "family": "oak",
+   "kind": "tree",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\str_briza_kriva.p3d",
+   "preset": "solstice-cwa-briza-kriva",
+   "family": "birch",
+   "kind": "tree",
+   "seeds": 1
+  },
+  {
+   "source": "data3d\\str kastan.p3d",
+   "preset": "solstice-cwa-kastan",
+   "family": "oak",
+   "kind": "tree",
+   "seeds": 1
+  },
+  {
+   "source": "data3d\\str javor.p3d",
+   "preset": "solstice-cwa-javor",
+   "family": "maple",
+   "kind": "tree",
+   "seeds": 1
+  },
+  {
+   "source": "data3d\\str dub jiny.p3d",
+   "preset": "solstice-old_oak",
+   "family": "oak",
+   "kind": "tree",
+   "seeds": 1
+  },
+  {
+   "source": "data3d\\str vrba.p3d",
+   "preset": "solstice-willow",
+   "family": "willow",
+   "kind": "tree",
+   "seeds": 1
+  },
+  {
+   "source": "data3d\\sakura.p3d",
+   "preset": "solstice-cwa-lipa-v1",
+   "family": "fruit",
+   "kind": "tree",
+   "seeds": 1
+  },
+  {
+   "source": "data3d\\str jerabina.p3d",
+   "preset": "solstice-cwa-jerabina",
+   "family": "beech",
+   "kind": "tree",
+   "seeds": 1
+  },
+  {
+   "source": "data3d\\str_topol.p3d",
+   "preset": "solstice-cwa-topol",
+   "family": "oak",
+   "kind": "tree",
+   "seeds": 1
+  },
+  {
+   "source": "data3d\\str_topol2.p3d",
+   "preset": "solstice-cwa-topol2",
+   "family": "oak",
+   "kind": "tree",
+   "seeds": 1
+  },
+  {
+   "source": "data3d\\str lipa.p3d",
+   "preset": "solstice-cwa-lipa",
+   "family": "lime",
+   "kind": "tree",
+   "seeds": 1
+  },
+  {
+   "source": "data3d\\hrusen.p3d",
+   "preset": "solstice-cwa-lipa",
+   "family": "fruit",
+   "kind": "tree",
+   "seeds": 1
+  },
+  {
+   "source": "data3d\\hrusen2.p3d",
+   "preset": "solstice-cwa-lipa-v1",
+   "family": "fruit",
+   "kind": "tree",
+   "seeds": 1
+  },
+  {
+   "source": "data3d\\ker listnac.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "bush",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\ker pichlavej.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "bush",
+   "seeds": 1
+  },
+  {
+   "source": "data3d\\ker buxus.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "bush",
+   "seeds": 1
+  },
+  {
+   "source": "data3d\\ker s bobulema.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "bush",
+   "seeds": 1
+  },
+  {
+   "source": "data3d\\ker deravej.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "bush",
+   "seeds": 1
+  },
+  {
+   "source": "data3d\\pahejl borovice.p3d",
+   "preset": "solstice-cwa-borovice",
+   "family": "pine",
+   "kind": "bare",
+   "seeds": 1
+  },
+  {
+   "source": "data3d\\pahejl borovice2.p3d",
+   "preset": "solstice-cwa-borovice-v1",
+   "family": "pine",
+   "kind": "bare",
+   "seeds": 1
+  },
+  {
+   "source": "data3d\\pahejl smrk.p3d",
+   "preset": "solstice-cwa-smrk-ridky",
+   "family": "spruce",
+   "kind": "bare",
+   "seeds": 1
+  },
+  {
+   "source": "data3d\\krovi3.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "hedge",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\krovi2.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "hedge",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\krovi_bigest.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "hedge",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\krovi4.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "hedge",
+   "seeds": 2
+  },
+  {
+   "source": "data3d\\krovi.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "hedge",
+   "seeds": 1
+  },
+  {
+   "source": "data3d\\krovi_long.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "hedge",
+   "seeds": 1
+  },
+  {
+   "source": "o\\tree\\smrk_maly.p3d",
+   "preset": "solstice-cwa-smrk-medium",
+   "family": "spruce",
+   "kind": "conifer",
+   "seeds": 3
+  },
+  {
+   "source": "o\\tree\\smrk_siroky.p3d",
+   "preset": "solstice-cwa-smrk",
+   "family": "spruce",
+   "kind": "conifer",
+   "seeds": 2
+  },
+  {
+   "source": "o\\tree\\smrk_velky.p3d",
+   "preset": "solstice-cwa-smrk-vysoky",
+   "family": "spruce",
+   "kind": "conifer",
+   "seeds": 2
+  },
+  {
+   "source": "o\\tree\\javor02.p3d",
+   "preset": "solstice-cwa-javor-v1",
+   "family": "maple",
+   "kind": "tree",
+   "seeds": 2
+  },
+  {
+   "source": "o\\tree\\javor01.p3d",
+   "preset": "solstice-cwa-javor",
+   "family": "maple",
+   "kind": "tree",
+   "seeds": 2
+  },
+  {
+   "source": "o\\tree\\dubfx.p3d",
+   "preset": "solstice-cwa-dub",
+   "family": "oak",
+   "kind": "tree",
+   "seeds": 2
+  },
+  {
+   "source": "o\\tree\\akat02.p3d",
+   "preset": "solstice-cwa-jerabina",
+   "family": "acacia",
+   "kind": "tree",
+   "seeds": 2
+  },
+  {
+   "source": "o\\tree\\akat03.p3d",
+   "preset": "solstice-cwa-jerabina-v1",
+   "family": "acacia",
+   "kind": "tree",
+   "seeds": 1
+  },
+  {
+   "source": "o\\tree\\akat01.p3d",
+   "preset": "solstice-cwa-jerabina",
+   "family": "acacia",
+   "kind": "tree",
+   "seeds": 1
+  },
+  {
+   "source": "o\\tree\\akat02_kvety.p3d",
+   "preset": "solstice-cwa-jerabina-v1",
+   "family": "acacia",
+   "kind": "tree",
+   "seeds": 1
+  },
+  {
+   "source": "o\\tree\\akat02s.p3d",
+   "preset": "solstice-cwa-jerabina",
+   "family": "acacia",
+   "kind": "tree",
+   "seeds": 1
+  },
+  {
+   "source": "o\\tree\\dd_borovice02.p3d",
+   "preset": "solstice-cwa-borovice@single-pine-open",
+   "family": "pine",
+   "kind": "conifer",
+   "seeds": 1
+  },
+  {
+   "source": "o\\tree\\dd_borovice.p3d",
+   "preset": "solstice-cwa-borovice-v1",
+   "family": "pine",
+   "kind": "conifer",
+   "seeds": 1
+  },
+  {
+   "source": "o\\tree\\les_singlestrom.p3d",
+   "preset": "solstice-cwa-smrk",
+   "family": "spruce",
+   "kind": "conifer",
+   "seeds": 1
+  },
+  {
+   "source": "o\\tree\\dd_bush02d.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "bush",
+   "seeds": 2
+  },
+  {
+   "source": "o\\tree\\dd_bush01c.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "bush",
+   "seeds": 2
+  },
+  {
+   "source": "o\\tree\\dd_bush01b.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "bush",
+   "seeds": 1
+  },
+  {
+   "source": "o\\tree\\dd_bush02.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "bush",
+   "seeds": 1
+  },
+  {
+   "source": "o\\tree\\dd_bush03.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "bush",
+   "seeds": 1
+  },
+  {
+   "source": "o\\tree\\dd_bush02b.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "bush",
+   "seeds": 1
+  },
+  {
+   "source": "o\\tree\\dd_bush01.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "bush",
+   "seeds": 1
+  },
+  {
+   "source": "o\\tree\\dd_bush02c.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "bush",
+   "seeds": 1
+  },
+  {
+   "source": "o\\tree\\dd_bush02_s.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "bush",
+   "seeds": 1
+  },
+  {
+   "source": "o\\tree\\dd_bush01d_s.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "bush",
+   "seeds": 1
+  },
+  {
+   "source": "o\\tree\\dd_bush03b_s.p3d",
+   "preset": "solstice-bush",
+   "family": "shrub",
+   "kind": "bush",
+   "seeds": 1
+  },
+  {
+   "source": "data3d\\ker rakosi.p3d",
+   "preset": "grove-reed@reed-ker-rakosi",
+   "family": "reed",
+   "kind": "reed",
+   "seeds": 2
+  },
+  {
+   "source": "o\\tree\\dd_rakosi.p3d",
+   "preset": "grove-reed@reed-dd-rakosi",
+   "family": "reed",
+   "kind": "reed",
+   "seeds": 2
+  },
+  {
+   "source": "o\\tree\\dd_rakosi02.p3d",
+   "preset": "grove-reed@reed-dd-rakosi02",
+   "family": "reed",
+   "kind": "reed",
+   "seeds": 2
+  }
+ ]
+}

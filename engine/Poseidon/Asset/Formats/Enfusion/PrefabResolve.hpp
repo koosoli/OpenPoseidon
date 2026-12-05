@@ -59,11 +59,32 @@ inline bool EndsWith(const std::string& s, const char* suffix)
 //! (`components { MeshObject "{..}" { Object "{..}path.xob" } }`) and the property
 //! parser folds sub-level tokens into the enclosing property's value list, so
 //! `Object` stops being a key.
-inline std::string FindObjectReference(const std::vector<uint8_t>& blob)
+//!
+//! RFG-HOUSE: ROOT ENTITY ONLY (`rootOnly`, the default). A prefab body can declare child
+//! entities inline -- an anonymous `{ GenericEntity { components { MeshObject { Object ... } } } }`
+//! block after the root's own properties -- and the first `Object` line in the file is then a
+//! CHILD's mesh. `Greenhouse_01.et` is exactly that: one glass pane as an inline child, the frame
+//! inherited from `Greenhouse_01_Base.et`. Read first-match, every greenhouse on Everon drew as
+//! that one pane: the shell never resolved, its slot glass hung off the pane's (absent) bones,
+//! and the chain walk never reached the parent that names the real model. Only an `Object`
+//! inside the root's own `components { MeshObject { ... } }` (brace depths 1, 2, 3) counts now;
+//! `rootOnly = false` is the old first-match read, kept for the load census and the A/B
+//! (POSEIDON_PREFAB_ROOT_MESH=0).
+inline std::string FindObjectReference(const std::vector<uint8_t>& blob, bool rootOnly = true)
 {
     const char* data = reinterpret_cast<const char*>(blob.data());
     const size_t size = blob.size();
     size_t at = 0;
+    int depth = 0;          // brace depth at the start of the current line
+    bool inComponents = false; // inside the root's own `components {` (opened at depth 1)
+    bool inMesh = false;       // inside a `MeshObject ... {` of it (opened at depth 2)
+    const auto keywordAt = [&](size_t cursor, size_t lineEnd, const char* key)
+    {
+        const size_t n = std::strlen(key);
+        return cursor + n <= lineEnd && std::memcmp(data + cursor, key, n) == 0 &&
+               (cursor + n == lineEnd || static_cast<unsigned char>(data[cursor + n]) <= ' ' ||
+                data[cursor + n] == '{');
+    };
     while (at < size)
     {
         size_t lineEnd = at;
@@ -72,7 +93,28 @@ inline std::string FindObjectReference(const std::vector<uint8_t>& blob)
         size_t cursor = at;
         while (cursor < lineEnd && static_cast<unsigned char>(data[cursor]) <= ' ')
             ++cursor;
-        if (cursor + 7 <= lineEnd && std::memcmp(data + cursor, "Object", 6) == 0 &&
+        int net = 0;
+        {
+            bool quoted = false;
+            for (size_t c = cursor; c < lineEnd; ++c)
+            {
+                if (data[c] == '"')
+                    quoted = !quoted;
+                else if (!quoted && data[c] == '{')
+                    ++net;
+                else if (!quoted && data[c] == '}')
+                    --net;
+            }
+        }
+        if (rootOnly)
+        {
+            if (depth == 1 && net > 0 && keywordAt(cursor, lineEnd, "components"))
+                inComponents = true;
+            else if (depth == 2 && inComponents && net > 0 && keywordAt(cursor, lineEnd, "MeshObject"))
+                inMesh = true;
+        }
+        const bool eligible = !rootOnly || (inMesh && depth == 3);
+        if (eligible && cursor + 7 <= lineEnd && std::memcmp(data + cursor, "Object", 6) == 0 &&
             static_cast<unsigned char>(data[cursor + 6]) <= ' ')
         {
             const size_t open = std::string_view(data + cursor, lineEnd - cursor).find('"');
@@ -88,6 +130,11 @@ inline std::string FindObjectReference(const std::vector<uint8_t>& blob)
                     return path;
             }
         }
+        depth += net;
+        if (depth <= 2)
+            inMesh = false;
+        if (depth <= 1)
+            inComponents = false;
         at = lineEnd + 1;
     }
     return {};
@@ -215,6 +262,9 @@ struct PrefabResolution
     //! Override). Empty = all 1. Everon's conifers carry e.g. `200 70 15 25 1`: the detailed levels
     //! leave early and the atlas billboard holds the distance.
     std::vector<float> lodFactors;
+    //! RFG-HOUSE census: what the pre-fix first-match read (any `Object` line, a child entity's
+    //! included) would have answered, when that differs from `xobPath`; empty when they agree.
+    std::string legacyXob;
 
     //! The mesh key the loader lists: the `.xob` itself, or `enfm|slot=emat;...|<xob>` when the
     //! prefab remaps materials, so each colour variant is its own model and the key still ends
@@ -335,6 +385,8 @@ inline PrefabResolution ResolvePrefabModel(const EnfusionMount& mount, const std
     PrefabResolution out;
     std::string current = etPath;
     std::vector<std::string> seen;
+    bool legacySeen = false; // RFG-HOUSE census: the first-match read's answer, once found
+    std::string legacyFirst;
     for (int depth = 0; depth <= depthLimit; ++depth)
     {
         for (const std::string& before : seen)
@@ -384,9 +436,27 @@ inline PrefabResolution ResolvePrefabModel(const EnfusionMount& mount, const std
         }();
         if (lodFactorsOn && out.lodFactors.empty())
             FindLodFactors(blob, out.lodFactors);
-        const std::string object = FindObjectReference(blob);
+        // RFG-HOUSE: the root entity's own mesh only (see FindObjectReference).
+        // POSEIDON_PREFAB_ROOT_MESH=0 restores the first-match read for an A/B.
+        static const bool rootMesh = []
+        {
+            const char* env = std::getenv("POSEIDON_PREFAB_ROOT_MESH");
+            return !(env && env[0] == '0');
+        }();
+        if (rootMesh && !legacySeen)
+        {
+            const std::string anyObject = FindObjectReference(blob, false);
+            if (!anyObject.empty())
+            {
+                legacySeen = true;
+                legacyFirst = anyObject;
+            }
+        }
+        const std::string object = FindObjectReference(blob, rootMesh);
         if (!object.empty())
         {
+            if (legacySeen && PrefabDetail::LowerCopy(legacyFirst) != PrefabDetail::LowerCopy(object))
+                out.legacyXob = legacyFirst;
             out.xobPath = object;
             out.via = current;
             out.depth = depth;
@@ -403,6 +473,17 @@ inline PrefabResolution ResolvePrefabModel(const EnfusionMount& mount, const std
         }
         const auto parsed = Poseidon::Asset::Material::ParseEmat(
             std::string_view(reinterpret_cast<const char*>(blob.data()), blob.size()));
+        if (parsed.parentPath.empty() && legacySeen)
+        {
+            // RFG-HOUSE: no root in the chain names a mesh, only a child entity does. Keep the
+            // old answer (that child's mesh at the root's transform) rather than dropping the
+            // placement: nothing that drew before may vanish. Marked for the census.
+            out.xobPath = legacyFirst;
+            out.via = current;
+            out.depth = depth;
+            out.legacyXob = "(root has none) " + legacyFirst;
+            return out;
+        }
         if (parsed.parentPath.empty())
         {
             out.reason = parsed.valid() ? "prefab declares no MeshObject and no parent: " + current

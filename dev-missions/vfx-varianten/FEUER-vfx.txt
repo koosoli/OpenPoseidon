@@ -1,0 +1,13 @@
+# FEUER-vfx (FIRE-ORIGINAL, 30.11.2026): holt die VFX-Flammenoptik von 5a97d3b45 per Datei zurueck -- das helle, deckende
+# Feuer mit Farbkurve, Farbhalten und weissem Kern, auf JEDEM Kasten (auch brennende Wracks, Lagerfeuer, Krater).
+# Seit FIRE-ORIGINAL brennt Feuer ohne diese Datei wie vor VFX (Urteil des Nutzers 30.11.: "sehr hell und weiss ...
+# komplett rueckgaengig"). Gleichwertig: Umgebungsvariable WGR_DUDEX_FIRE=1 (oder die Zeile WGR_DUDEX_FIRE = 1).
+# Laden: WGR_FX_FILE auf diese Datei setzen, oder die Zeilen in die eigene Variante kopieren.
+WGR_FIRE_HOLDHUE = 0.22          # Feuerfarbe halten (0 = aus = vor VFX)
+WGR_FIRE_COLOR_CURVE = 1         # Farbkurve Rot-Orange-Gelb-Weiss (0 = Schwarzkoerper wie vor VFX)
+WGR_FIRE_BODY = 4                # Flammen deckend (0 = vor VFX)
+WGR_FIRE_CORE = 2                # gelb-weisser Kern (0 = vor VFX)
+WGR_FIRE_SOOT_EDGE_GLOW = 1      # Russ glueht nur wo noch heiss (Schnitt von SOOT_EDGE auf das Gluehen; 0 = vor VFX)
+WGR_FIRE_FOLDS_FLAME = 1         # Zungen von FIRE-FOLDS auch an der Flamme (wirkt nur mit WGR_FIRE_FOLDS > 0)
+WGR_FIRE_BLAST_GLOW = 1          # Feuerball der Explosion heller (5 / Russgluehen 1 / 3000 K statt 3 / 3 / 2630 K)
+WGR_FIRE_VFX_ALL_BOXES = 1       # Rauch-Hebel (EDGE, RELIEF, SOOT_EDGE, DUST_OPACITY, MS, SCATTER, Falten, Staub kalt) auch auf brennenden Kaesten

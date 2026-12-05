@@ -45,6 +45,9 @@ void CaptureMainThread();
 // been captured AND nothing has adopted ownership yet.
 bool IsMainThread();
 
+// True once a main thread is on record (captured, or adopted by NoteMainThreadOnly).
+bool MainThreadCaptured();
+
 // Per-site latch. Construct one `static` beside the call and pass it in, so each
 // guarded site reports independently instead of the first one silencing the rest.
 struct MainThreadOnlySite

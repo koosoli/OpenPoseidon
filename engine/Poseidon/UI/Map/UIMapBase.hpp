@@ -125,6 +125,11 @@ Display* CurrentDisplay();
 class CStaticMap : public CStatic
 {
 public:
+	// A mission's own mouse handlers on the map control (Arma 2's ((findDisplay 12) displayCtrl
+	// 51) ctrlAddEventHandler ["MouseButtonDown", ...]): asked first on every button press and
+	// release; true keeps the map's own handling from running. Null when none is installed.
+	static inline bool (*s_scriptMouseHook)(CStaticMap* map, int button, bool down, float x, float y) = nullptr;
+
 	float _mapX;
 	float _mapY;
 
@@ -365,6 +370,7 @@ protected:
 	void DrawForestBorders(int i, int j, float x, float y, float w, float h);
 
 	void DrawRoads(int i, int j);
+	void DrawGeneratedRoads();
 	void DrawGrid();
 
 	void DrawEllipse(Vector3Val position, float a, float b, float angle, PackedColor color);

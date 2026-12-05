@@ -48,10 +48,32 @@ bool Listed(const char* name, const char* const* begin, const char* const* end)
     return false;
 }
 
+// A class `name` of `parent` itself. ParamClass::AddClass looks the name up WITH inheritance: where
+// the base defines it, it hands back the base's class (to be patched for everyone) or, for an
+// array -- a CWA display's inherited `controls[]` -- no class at all. Arma 1 with the original UI
+// then died in CopyClass on that null (owner, 2026-11-04: Start-Arma1.cmd "startet gar nicht";
+// 0xC0000005 in CopyClass <- ListToClass <- Scrub <- MergeTop). Here the base is set aside for the
+// lookup, so the class is always the scope's own.
+ParamClass* OwnClass(ParamClass& parent, const RStringB& name)
+{
+    if (ParamEntry* own = parent.FindEntryNoInheritance(name))
+        return own->IsClass() ? own->GetClassInterface() : nullptr;
+    const ParamClass* base = parent.GetBase();
+    parent.SetBase(nullptr);
+    ParamClass* added = parent.AddClass(name);
+    parent.SetBase(base);
+    return added;
+}
+
 // A copy of `source`'s own members (and its base) as class `name` of `parent`.
 ParamClass* CopyClass(ParamClass& parent, const char* name, const ParamClass& source)
 {
-    ParamClass* copy = parent.AddClass(name);
+    ParamClass* copy = OwnClass(parent, name);
+    if (!copy)
+    {
+        LOG_WARN(Mission, "Original UI: cannot make class {} in {}", name, (const char*)parent.GetContext());
+        return nullptr;
+    }
     if (const ParamClass* base = source.GetBase())
         copy->SetBase(base);
     copy->Update(source);
@@ -107,7 +129,13 @@ void ListToClass(ParamClass& display, const ParamEntry& list, const ParamClass& 
     for (int k = 0; k < list.GetSize(); k++)
         cwaNames.push_back(list[k].GetValue());
     display.Delete(listName);
-    ParamClass* nested = display.AddClass(listName);
+    ParamClass* nested = OwnClass(display, listName);
+    if (!nested)
+    {
+        LOG_WARN(Mission, "Original UI: cannot make class {} in {}", (const char*)listName,
+                 (const char*)display.GetContext());
+        return;
+    }
     const auto sibling = [&](const RStringB& name) -> const ParamClass*
     {
         const ParamEntry* e = display.FindEntryNoInheritance(name);
@@ -118,7 +146,8 @@ void ListToClass(ParamClass& display, const ParamEntry& list, const ParamClass& 
         const ParamEntry& child = armaList.GetEntry(i);
         if (child.IsClass())
             if (const ParamClass* cwa = sibling(child.GetName()))
-                Copies().emplace_back(CopyClass(*nested, child.GetName(), *cwa), child.GetClassInterface());
+                if (ParamClass* copy = CopyClass(*nested, child.GetName(), *cwa))
+                    Copies().emplace_back(copy, child.GetClassInterface());
     }
     if (_stricmp(listName, "objects") == 0)
         for (const RStringB& name : cwaNames)

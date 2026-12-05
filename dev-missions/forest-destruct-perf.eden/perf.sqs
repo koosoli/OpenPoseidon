@@ -1,0 +1,40 @@
+; FOREST-DESTRUCT cost: frame times (triPerfStats) at a fixed freefly pose over the forest's south edge with
+; nothing destroyed, then after 40 satchels (TimeBomb, 20 s fuse) on a 20 m grid have felled a few hundred
+; trees. Run it once per arm (OP_FOREST_DESTRUCT=0 / default); both arms have the same explosions and smoke.
+; Saves "fdperf" for the far-view load run.
+player setPos [5300, 4000, 0]
+~8
+triScreenshot "p0_idle"
+triPerfReset 0
+~12
+triPerfStats 0
+triForestLog "idle measured"
+_x = 5060
+#gx
+_z = 4215
+#gz
+_b = "TimeBomb" camCreate [_x, _z, 0.3]
+_z = _z + 20
+? _z < 4300 : goto "gz"
+_x = _x + 20
+? _x < 5220 : goto "gx"
+triForestLog "bombs placed"
+~28
+triForestLog "felled"
+triScreenshot "p1_fallen"
+triPerfReset 0
+~12
+triPerfStats 0
+triForestLog "fallen measured"
+_r = triSaveGame "fdperf"
+triForestLog ("save " + _r)
+; the load run (forest-destruct-loadperf.eden) resumes HERE after loading this save. Both measure the FAR view
+; (~400 m, past the FOREST-VOX band) from here on: a load puts the camera back on the player.
+_c = triFreeFlyPose "[5140,3960,320] az 0 el -40"
+~3
+triScreenshot "p2_after_save"
+triPerfReset 0
+~10
+triPerfStats 0
+triForestLog "after save measured"
+triEndTest

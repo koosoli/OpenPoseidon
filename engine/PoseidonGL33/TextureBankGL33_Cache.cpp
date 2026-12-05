@@ -16,7 +16,7 @@ extern ParamFile Remaster;
 namespace
 {
 
-bool HasGlExtension(const char* extensionName)
+bool HasGlExtensionUncached(const char* extensionName)
 {
     if (!extensionName || !*extensionName)
         return false;
@@ -34,6 +34,20 @@ bool HasGlExtension(const char* extensionName)
     }
 
     return false;
+}
+
+// FreeTextureMemory runs every frame (CheckTextureMemory) and walked all ~400 GL extension strings
+// once or twice each time. The extension list cannot change within a context, so ask once.
+// Ported from VBS1 Remastered (GPLv3) 4345451.
+bool HasGlExtension(const char* extensionName)
+{
+    static const bool nvx = HasGlExtensionUncached("GL_NVX_gpu_memory_info");
+    static const bool ati = HasGlExtensionUncached("GL_ATI_meminfo");
+    if (extensionName && strcmp(extensionName, "GL_NVX_gpu_memory_info") == 0)
+        return nvx;
+    if (extensionName && strcmp(extensionName, "GL_ATI_meminfo") == 0)
+        return ati;
+    return HasGlExtensionUncached(extensionName);
 }
 
 } // namespace

@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -132,7 +134,9 @@ HttpRequest BuildLlmRequest(const Settings& s, const std::string& key, const std
     // Thinking models (Gemini 2.5+/3, Nemotron, o-series...) count their hidden reasoning against
     // max_tokens: without headroom the budget goes on thinking and the reply is cut off -- seen as an
     // empty reply, or JSON that stops before its "orders". Anthropic does not think unless asked.
-    cJSON_AddNumberToObject(root, "max_tokens", s.llm == LlmProvider::Anthropic ? s.maxTokens : s.maxTokens + 2000);
+    // (owner, 2026-10-28: "nowadays almost every AI reasons, that must work all the same": 3000 tokens to think in on
+    // top of the answer's own budget, and the thinking itself held to about a third of that below)
+    cJSON_AddNumberToObject(root, "max_tokens", s.llm == LlmProvider::Anthropic ? s.maxTokens : s.maxTokens + LlmThinkingAllowance);
     cJSON_AddNumberToObject(root, "temperature", s.temperature);
 
     if (IsOpenAiCompatible(s.llm))
@@ -147,8 +151,10 @@ HttpRequest BuildLlmRequest(const Settings& s, const std::string& key, const std
             req.headers.emplace_back("X-Title", "OpenPoseidon NPC chat");
             // A soldier's radio reply needs no long chain of thought: thinking models otherwise reason
             // for a minute before the first word. Models without reasoning ignore this.
+            // An explicit budget rather than "effort": some free models ignored effort "low" and thought through all
+            // 2500 tokens (2026-10-28); OpenRouter turns the budget into an effort for the models that take one.
             cJSON* reasoning = cJSON_AddObjectToObject(root, "reasoning");
-            cJSON_AddStringToObject(reasoning, "effort", "low");
+            cJSON_AddNumberToObject(reasoning, "max_tokens", LlmThinkingBudget);
             cJSON_AddBoolToObject(reasoning, "exclude", true);
         }
         cJSON* msgs = cJSON_AddArrayToObject(root, "messages");
@@ -293,6 +299,44 @@ bool ParseLlmResponse(LlmProvider provider, const std::string& body, std::string
     return ok;
 }
 
+// ---------------------------------------------------------------- Azure AI Speech
+
+// The Speech resource's endpoint: the base URL field holds its region ("westeurope") or a full https:// endpoint.
+// `service` is "tts" or "stt".
+std::string AzureEndpoint(const std::string& base, const char* service)
+{
+    std::string b = base.empty() ? std::string("westeurope") : base;
+    while (!b.empty() && (b.back() == '/' || b.back() == ' '))
+        b.pop_back();
+    // The resource's general endpoint, as the Azure portal shows it ("https://westeurope.api.cognitive.microsoft.com/"),
+    // or another service's speech host: its first label is the region (owner, 2026-10-28, who pasted the former).
+    if (const size_t scheme = b.find("://"); scheme != std::string::npos)
+    {
+        const std::string host = b.substr(scheme + 3, b.find('/', scheme + 3) - (scheme + 3));
+        for (const char* tail : {".api.cognitive.microsoft.com", ".stt.speech.microsoft.com", ".tts.speech.microsoft.com"})
+            if (host.size() > std::strlen(tail) && host.compare(host.size() - std::strlen(tail), std::strlen(tail), tail) == 0)
+                return "https://" + host.substr(0, host.find('.')) + "." + service + ".speech.microsoft.com";
+        return b; // a custom endpoint, as it is
+    }
+    return "https://" + b + "." + service + ".speech.microsoft.com";
+}
+
+std::string XmlEscape(const std::string& text)
+{
+    std::string out;
+    for (const char c : text)
+        switch (c)
+        {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '"': out += "&quot;"; break;
+            case '\'': out += "&apos;"; break;
+            default: out += c;
+        }
+    return out;
+}
+
 // ---------------------------------------------------------------- STT
 
 HttpRequest BuildSttRequest(const Settings& s, const std::string& key, const std::string& wav, int sampleRate)
@@ -351,6 +395,46 @@ HttpRequest BuildSttRequest(const Settings& s, const std::string& key, const std
         req.body = Print(root);
         return req;
     }
+    if (s.stt == SttProvider::OpenRouter)
+    {
+        // A chat completion with the clip as an input_audio part, to a model that hears audio.
+        req.url = JoinUrl(s.EffectiveSttBaseUrl(), "chat/completions");
+        req.headers.emplace_back("Authorization", "Bearer " + key);
+        cJSON* root = cJSON_CreateObject();
+        cJSON_AddStringToObject(root, "model", s.EffectiveSttModel().c_str());
+        cJSON_AddNumberToObject(root, "temperature", 0);
+        cJSON* messages = cJSON_AddArrayToObject(root, "messages");
+        cJSON* turn = cJSON_CreateObject();
+        cJSON_AddItemToArray(messages, turn);
+        cJSON_AddStringToObject(turn, "role", "user");
+        cJSON* content = cJSON_AddArrayToObject(turn, "content");
+        cJSON* instruction = cJSON_CreateObject();
+        cJSON_AddStringToObject(instruction, "type", "text");
+        cJSON_AddStringToObject(instruction, "text",
+                                "Transcribe this radio message from a soldier exactly as spoken. Military terms: "
+                                "tangos, contact, Papa Bear, HQ, roger, wilco. Reply with the transcript only, no "
+                                "quotes or commentary. If nothing is said, reply with nothing.");
+        cJSON_AddItemToArray(content, instruction);
+        cJSON* audio = cJSON_CreateObject();
+        cJSON_AddStringToObject(audio, "type", "input_audio");
+        cJSON* clip = cJSON_AddObjectToObject(audio, "input_audio");
+        cJSON_AddStringToObject(clip, "data", Base64Encode(wav).c_str());
+        cJSON_AddStringToObject(clip, "format", "wav");
+        cJSON_AddItemToArray(content, audio);
+        req.body = Print(root);
+        return req;
+    }
+    if (s.stt == SttProvider::Azure)
+    {
+        const std::string lang = s.sttLanguage.empty() ? std::string("en-US") : s.sttLanguage.size() == 2 ? s.sttLanguage + "-US" : s.sttLanguage;
+        req.url = AzureEndpoint(s.EffectiveSttBaseUrl(), "stt") +
+                  "/speech/recognition/conversation/cognitiveservices/v1?language=" + lang + "&format=simple";
+        req.headers.emplace_back("Ocp-Apim-Subscription-Key", key);
+        req.headers.emplace_back("Content-Type", "audio/wav; codecs=audio/pcm; samplerate=" + std::to_string(sampleRate));
+        req.headers.emplace_back("Accept", "application/json");
+        req.body = wav;
+        return req;
+    }
     if (s.stt == SttProvider::ElevenLabs)
     {
         req.url = JoinUrl(s.EffectiveSttBaseUrl(), "speech-to-text");
@@ -407,6 +491,18 @@ bool ParseSttResponse(SttProvider provider, const std::string& body, std::string
         cJSON_ArrayForEach(part, GeminiParts(root))
             if (const char* t = StringField(part, "text"))
                 text += t;
+    }
+    else if (provider == SttProvider::OpenRouter)
+    {
+        const cJSON* choice = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(root, "choices"), 0);
+        if (const char* t = StringField(cJSON_GetObjectItemCaseSensitive(choice, "message"), "content"))
+            text = t;
+    }
+    else if (provider == SttProvider::Azure)
+    {
+        // {"RecognitionStatus": "Success", "DisplayText": "..."}; "NoMatch" / "InitialSilenceTimeout": nothing said
+        if (const char* t = StringField(root, "DisplayText"))
+            text = t;
     }
     else if (const char* t = StringField(root, "text"))
     {
@@ -470,6 +566,49 @@ HttpRequest BuildTtsRequest(const Settings& s, const std::string& key, const std
         cJSON* prebuilt = cJSON_AddObjectToObject(voiceConfig, "prebuiltVoiceConfig");
         cJSON_AddStringToObject(prebuilt, "voiceName", voice.empty() ? "Charon" : voice.c_str());
     }
+    else if (s.tts == TtsProvider::OpenRouter)
+    {
+        // An audio model reads the line: streamed (OpenRouter's audio output must stream), 16-bit PCM at 24 kHz
+        // in base64 chunks; ParseTtsResponse joins them and puts the WAV header on.
+        req.url = JoinUrl(s.EffectiveTtsBaseUrl(), "chat/completions");
+        req.headers.emplace_back("Authorization", "Bearer " + key);
+        cJSON_AddStringToObject(root, "model", s.EffectiveTtsModel().c_str());
+        cJSON_AddBoolToObject(root, "stream", true);
+        cJSON* modalities = cJSON_AddArrayToObject(root, "modalities");
+        cJSON_AddItemToArray(modalities, cJSON_CreateString("text"));
+        cJSON_AddItemToArray(modalities, cJSON_CreateString("audio"));
+        cJSON* audio = cJSON_AddObjectToObject(root, "audio");
+        cJSON_AddStringToObject(audio, "voice", voice.empty() ? "onyx" : voice.c_str());
+        cJSON_AddStringToObject(audio, "format", "pcm16");
+        cJSON* messages = cJSON_AddArrayToObject(root, "messages");
+        cJSON* system = cJSON_CreateObject();
+        cJSON_AddStringToObject(system, "role", "system");
+        cJSON_AddStringToObject(system, "content",
+                                ("Read the user's line aloud exactly as written, word for word, and say nothing else." +
+                                 (instructions.empty() ? std::string() : " Delivery: " + instructions))
+                                    .c_str());
+        cJSON_AddItemToArray(messages, system);
+        cJSON* line = cJSON_CreateObject();
+        cJSON_AddStringToObject(line, "role", "user");
+        cJSON_AddStringToObject(line, "content", text.c_str());
+        cJSON_AddItemToArray(messages, line);
+    }
+    else if (s.tts == TtsProvider::Azure)
+    {
+        // SSML in, a 24 kHz WAV out (riff: it comes with its header). The language is the voice name's prefix.
+        const std::string v = voice.empty() ? std::string("en-US-GuyNeural") : voice;
+        std::string lang = s.ttsLanguage.empty() ? "en-US" : s.ttsLanguage;
+        if (v.size() > 5 && v[2] == '-' && v[5] == '-')
+            lang = v.substr(0, 5);
+        req.url = AzureEndpoint(s.EffectiveTtsBaseUrl(), "tts") + "/cognitiveservices/v1";
+        req.headers.emplace_back("Ocp-Apim-Subscription-Key", key);
+        req.headers.emplace_back("Content-Type", "application/ssml+xml");
+        req.headers.emplace_back("X-Microsoft-OutputFormat", "riff-24khz-16bit-mono-pcm");
+        cJSON_Delete(root);
+        req.body = "<speak version='1.0' xml:lang='" + lang + "'><voice name='" + XmlEscape(v) + "'>" + XmlEscape(text) +
+                   "</voice></speak>";
+        return req;
+    }
     else if (s.tts == TtsProvider::ElevenLabs)
     {
         // Raw PCM: no decoder needed; ParseTtsResponse puts the WAV header on.
@@ -531,6 +670,39 @@ bool ParseTtsResponse(TtsProvider provider, const HttpResponse& response, std::s
                 error = msg;
         }
         cJSON_Delete(root);
+    }
+    else if (provider == TtsProvider::OpenRouter)
+    {
+        // Server-sent events: "data: {...}" lines, each chunk's choices[0].delta.audio.data base64 PCM.
+        std::string pcm;
+        size_t at = 0;
+        while (at < response.body.size())
+        {
+            size_t end = response.body.find('\n', at);
+            if (end == std::string::npos)
+                end = response.body.size();
+            std::string line = response.body.substr(at, end - at);
+            at = end + 1;
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            if (line.rfind("data:", 0) != 0)
+                continue;
+            line.erase(0, line.size() > 5 && line[5] == ' ' ? 6 : 5);
+            if (line == "[DONE]")
+                break;
+            cJSON* chunk = cJSON_Parse(line.c_str());
+            const cJSON* choice = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(chunk, "choices"), 0);
+            const cJSON* delta = cJSON_GetObjectItemCaseSensitive(choice, "delta");
+            if (const char* data = StringField(cJSON_GetObjectItemCaseSensitive(delta, "audio"), "data"))
+                pcm += Base64Decode(data);
+            if (const char* msg = StringField(cJSON_GetObjectItemCaseSensitive(chunk, "error"), "message"))
+                error = msg;
+            cJSON_Delete(chunk);
+        }
+        if (pcm.size() >= 2)
+            wav = MakeWav(reinterpret_cast<const int16_t*>(pcm.data()), pcm.size() / 2, 24000);
+        else if (error.empty())
+            error = "the model sent no audio (pick one that speaks: openai/gpt-4o-audio-preview)";
     }
     else if (provider == TtsProvider::ElevenLabs)
     {
@@ -668,8 +840,11 @@ bool ParseModelList(LlmProvider provider, const std::string& body, std::vector<M
 bool IsChatModelId(const std::string& id)
 {
     const std::string l = LowerAscii(id);
+    // "-live" / "native-audio" / "realtime": streaming voice models, reachable only over a WebSocket
+    // (Gemini's bidiGenerateContent): a chat request to one is refused (HTTP 400) every time.
     for (const char* not_chat : {"safety", "guard", "shield", "moderation", "embed", "rerank", "whisper", "tts",
-                                 "transcribe", "image", "imagen", "dall-e", "veo", "lyria"})
+                                 "transcribe", "image", "imagen", "dall-e", "veo", "lyria", "-live", "live-",
+                                 "native-audio", "realtime", "audio-preview"})
         if (l.find(not_chat) != std::string::npos)
             return false;
     return true;
@@ -768,6 +943,10 @@ bool BuildVoiceListRequest(const Settings& s, const std::string& key, HttpReques
             out.url = JoinUrl(s.EffectiveTtsBaseUrl(), "voices");
             out.headers.emplace_back("xi-api-key", key);
             return true;
+        case TtsProvider::Azure:
+            out.url = AzureEndpoint(s.EffectiveTtsBaseUrl(), "tts") + "/cognitiveservices/voices/list";
+            out.headers.emplace_back("Ocp-Apim-Subscription-Key", key);
+            return true;
         case TtsProvider::Custom:
             out.url = JoinUrl(s.EffectiveTtsBaseUrl(), "audio/voices"); // Kokoro-FastAPI and friends
             if (!key.empty())
@@ -782,6 +961,30 @@ bool ParseVoiceList(TtsProvider provider, const std::string& body, std::vector<V
 {
     voices.clear();
     cJSON* root = cJSON_Parse(body.c_str());
+    if (provider == TtsProvider::Azure && cJSON_IsArray(root))
+    {
+        // A bare array of {"ShortName", "Gender", "Locale", "LocalName"}: the English ones.
+        const cJSON* item = nullptr;
+        cJSON_ArrayForEach(item, root)
+        {
+            const char* id = StringField(item, "ShortName");
+            const char* locale = StringField(item, "Locale");
+            if (!id || !locale || std::strncmp(locale, "en-", 3) != 0)
+                continue;
+            VoiceInfo v;
+            v.id = id;
+            v.name = id;
+            if (const char* g = StringField(item, "Gender"))
+                v.detail = LowerAscii(g);
+            v.detail += (v.detail.empty() ? "" : ", ") + std::string(locale);
+            voices.push_back(std::move(v));
+        }
+        cJSON_Delete(root);
+        std::sort(voices.begin(), voices.end(), [](const VoiceInfo& a, const VoiceInfo& b) { return a.name < b.name; });
+        if (voices.empty())
+            error = "the provider returned no English voices";
+        return !voices.empty();
+    }
     const cJSON* list = cJSON_GetObjectItemCaseSensitive(root, "voices");
     if (!cJSON_IsArray(list))
     {
@@ -790,6 +993,7 @@ bool ParseVoiceList(TtsProvider provider, const std::string& body, std::vector<V
         return false;
     }
     const cJSON* item = nullptr;
+    int paidSkipped = 0;
     cJSON_ArrayForEach(item, list)
     {
         VoiceInfo v;
@@ -803,7 +1007,16 @@ bool ParseVoiceList(TtsProvider provider, const std::string& body, std::vector<V
                 v.id = id;
             if (const char* n = StringField(item, "name"))
                 v.name = n;
-            if (const char* category = StringField(item, "category"); category && category[0])
+            // Only ElevenLabs' own premade voices: they are the ones a free account may use (owner, 2026-10-27:
+            // "make sure for ElevenLabs that it will only use free voices"); a library or professional voice
+            // answers 402 "paid plan required", and auto-assign must never pick one.
+            const char* category = StringField(item, "category");
+            if (category && category[0] && std::string(category) != "premade")
+            {
+                ++paidSkipped;
+                continue;
+            }
+            if (category && category[0])
                 v.detail = category;
             if (const cJSON* labels = cJSON_GetObjectItemCaseSensitive(item, "labels"); cJSON_IsObject(labels))
             {
@@ -830,7 +1043,8 @@ bool ParseVoiceList(TtsProvider provider, const std::string& body, std::vector<V
     cJSON_Delete(root);
     std::sort(voices.begin(), voices.end(), [](const VoiceInfo& a, const VoiceInfo& b) { return a.name < b.name; });
     if (voices.empty())
-        error = "the provider returned no voices";
+        error = paidSkipped > 0 ? "the account has only paid voices (" + std::to_string(paidSkipped) + "), and only free ones are used"
+                                : "the provider returned no voices";
     return !voices.empty();
 }
 
@@ -867,7 +1081,7 @@ std::vector<VoiceInfo> StaticVoices(TtsProvider provider)
             out.push_back({v.name, v.name, v.gender[0] ? std::string(v.gender) + ", " + v.character : v.character});
         return out;
     }
-    if (provider == TtsProvider::OpenAI)
+    if (provider == TtsProvider::OpenAI || provider == TtsProvider::OpenRouter)
     {
         static const std::pair<const char*, const char*> openai[] = {
             {"alloy", "neutral"}, {"ash", "male"},      {"ballad", "male"},  {"coral", "female"},
@@ -903,7 +1117,7 @@ bool BuildTtsKeyCheckRequest(const Settings& s, const std::string& key, HttpRequ
         out.headers.emplace_back("x-goog-api-key", key);
         return true;
     }
-    if (s.tts != TtsProvider::OpenAI)
+    if (s.tts != TtsProvider::OpenAI && s.tts != TtsProvider::OpenRouter)
         return false;
     out = HttpRequest{};
     out.get = true;
@@ -917,7 +1131,7 @@ HttpRequest BuildSttCheckRequest(const Settings& s, const std::string& key)
 {
     HttpRequest req;
     req.timeoutSeconds = 20;
-    if (s.stt == SttProvider::OpenAI || s.stt == SttProvider::Groq)
+    if (s.stt == SttProvider::OpenAI || s.stt == SttProvider::Groq || s.stt == SttProvider::OpenRouter)
     {
         req.get = true;
         req.url = JoinUrl(s.EffectiveSttBaseUrl(), "models");
@@ -991,6 +1205,35 @@ std::vector<ModelInfo> Fixed(std::initializer_list<const char*> ids)
 }
 } // namespace
 
+// OpenRouter's models that hear audio (`hears`) or speak it, from its /models list: their architecture's input or
+// output modalities name "audio".
+std::vector<ModelInfo> OpenRouterAudioModels(const std::string& body, bool hears)
+{
+    std::vector<ModelInfo> out;
+    cJSON* root = cJSON_Parse(body.c_str());
+    const cJSON* item = nullptr;
+    cJSON_ArrayForEach(item, cJSON_GetObjectItemCaseSensitive(root, "data"))
+    {
+        const char* id = StringField(item, "id");
+        const cJSON* arch = cJSON_GetObjectItemCaseSensitive(item, "architecture");
+        const cJSON* modalities = cJSON_GetObjectItemCaseSensitive(arch, hears ? "input_modalities" : "output_modalities");
+        bool audio = false;
+        const cJSON* m = nullptr;
+        cJSON_ArrayForEach(m, modalities)
+            audio = audio || (cJSON_IsString(m) && std::string(m->valuestring) == "audio");
+        if (!id || !audio)
+            continue;
+        ModelInfo info;
+        info.id = id;
+        if (const char* n = StringField(item, "name"))
+            info.name = n;
+        out.push_back(std::move(info));
+    }
+    cJSON_Delete(root);
+    std::sort(out.begin(), out.end(), [](const ModelInfo& a, const ModelInfo& b) { return a.id < b.id; });
+    return out;
+}
+
 std::vector<ModelInfo> SttModelChoices(SttProvider provider, const std::string& body)
 {
     switch (provider)
@@ -998,6 +1241,8 @@ std::vector<ModelInfo> SttModelChoices(SttProvider provider, const std::string& 
         case SttProvider::Google:
             return Fixed({"latest_short", "latest_long", "command_and_search", "default", "phone_call", "video"});
         case SttProvider::ElevenLabs: return Fixed({"scribe_v1"});
+        case SttProvider::Azure: return {}; // no model to choose: the region's recogniser
+        case SttProvider::OpenRouter: return OpenRouterAudioModels(body, true);
         default: break;
     }
     std::vector<ModelInfo> out;
@@ -1017,7 +1262,9 @@ std::vector<ModelInfo> SttModelChoices(SttProvider provider, const std::string& 
 
 std::vector<ModelInfo> TtsModelChoices(TtsProvider provider, const std::string& body)
 {
-    if (provider == TtsProvider::WindowsSapi || provider == TtsProvider::Google || provider == TtsProvider::Off)
+    if (provider == TtsProvider::OpenRouter)
+        return OpenRouterAudioModels(body, false);
+    if (provider == TtsProvider::WindowsSapi || provider == TtsProvider::Google || provider == TtsProvider::Azure || provider == TtsProvider::Off)
         return {}; // the voice is the whole choice there
     std::vector<ModelInfo> out;
     for (const ModelInfo& m : AnyModelList(body))
@@ -1228,4 +1475,156 @@ std::string MakeWav(const int16_t* samples, size_t count, int sampleRate)
     return wav;
 }
 
+} // namespace Poseidon::NpcChat
+
+namespace Poseidon::NpcChat
+{
+bool LlmThoughtInstead(const std::string& body)
+{
+    cJSON* root = cJSON_Parse(body.c_str());
+    if (!root)
+        return false;
+    const cJSON* first = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(root, "choices"), 0);
+    const cJSON* message = cJSON_GetObjectItemCaseSensitive(first, "message");
+    const cJSON* content = cJSON_GetObjectItemCaseSensitive(message, "content");
+    const bool empty = !cJSON_IsString(content) || !content->valuestring ||
+                       std::string(content->valuestring).find_first_not_of(" \t\r\n") == std::string::npos;
+    const cJSON* finish = cJSON_GetObjectItemCaseSensitive(first, "finish_reason");
+    const bool length = cJSON_IsString(finish) && finish->valuestring && std::string(finish->valuestring) == "length";
+    const bool thought = cJSON_GetObjectItemCaseSensitive(message, "reasoning") != nullptr ||
+                         cJSON_GetObjectItemCaseSensitive(message, "reasoning_details") != nullptr;
+    cJSON_Delete(root);
+    return message && empty && (length || thought);
+}
+
+HttpRequest WithoutReasoning(const HttpRequest& request)
+{
+    HttpRequest again = request;
+    cJSON* root = cJSON_Parse(request.body.c_str());
+    if (!root)
+        return again;
+    cJSON_DeleteItemFromObjectCaseSensitive(root, "reasoning");
+    cJSON* reasoning = cJSON_AddObjectToObject(root, "reasoning");
+    cJSON_AddBoolToObject(reasoning, "enabled", false);
+    cJSON_AddBoolToObject(reasoning, "exclude", true);
+    if (const cJSON* max = cJSON_GetObjectItemCaseSensitive(root, "max_tokens"); cJSON_IsNumber(max))
+        cJSON_ReplaceItemInObjectCaseSensitive(root, "max_tokens", cJSON_CreateNumber(max->valuedouble * 2.0));
+    char* text = cJSON_PrintUnformatted(root);
+    if (text)
+    {
+        again.body = text;
+        cJSON_free(text);
+    }
+    cJSON_Delete(root);
+    return again;
+}
+
+// The same request with four times the thinking budget and room for it: for a model that must reason (OpenRouter
+// 400 "Reasoning is mandatory for this endpoint and cannot be disabled", the owner's EAST commander, 2026-10-31) and
+// spent the first budget on thinking alone.
+HttpRequest WithMoreThinking(const HttpRequest& request)
+{
+    HttpRequest again = request;
+    cJSON* root = cJSON_Parse(request.body.c_str());
+    if (!root)
+        return again;
+    cJSON_DeleteItemFromObjectCaseSensitive(root, "reasoning");
+    cJSON* reasoning = cJSON_AddObjectToObject(root, "reasoning");
+    cJSON_AddNumberToObject(reasoning, "max_tokens", LlmThinkingBudget * 4);
+    cJSON_AddBoolToObject(reasoning, "exclude", true);
+    if (const cJSON* max = cJSON_GetObjectItemCaseSensitive(root, "max_tokens"); cJSON_IsNumber(max))
+        cJSON_ReplaceItemInObjectCaseSensitive(root, "max_tokens", cJSON_CreateNumber(max->valuedouble + LlmThinkingBudget * 4));
+    char* text = cJSON_PrintUnformatted(root);
+    if (text)
+    {
+        again.body = text;
+        cJSON_free(text);
+    }
+    cJSON_Delete(root);
+    return again;
+}
+
+bool IsBusy(const HttpResponse& response)
+{
+    return response.error.empty() && (response.status == 429 || (response.status >= 502 && response.status <= 504));
+}
+
+double BusyWaitSeconds(const HttpResponse& response, double fallback, double cap)
+{
+    double wait = -1.0;
+    if (cJSON* root = cJSON_Parse(response.body.c_str()))
+    {
+        const cJSON* meta = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root, "error"), "metadata");
+        if (const cJSON* s = cJSON_GetObjectItemCaseSensitive(meta, "retry_after_seconds"); cJSON_IsNumber(s))
+            wait = s->valuedouble;
+        else if (const cJSON* h = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(meta, "headers"), "Retry-After");
+                 cJSON_IsString(h) && h->valuestring)
+            wait = std::atof(h->valuestring);
+        else if (cJSON_IsNumber(h))
+            wait = h->valuedouble;
+        cJSON_Delete(root);
+    }
+    if (wait < 0.0)
+        return std::min(fallback, cap);
+    return std::clamp(wait, 0.5, cap);
+}
+
+bool RetryFits(double elapsed, double wait, double deadline)
+{
+    return deadline <= 0.0 || elapsed + wait < deadline;
+}
+
+HttpResponse PostLlm(LlmProvider provider, const HttpRequest& request, const std::atomic<bool>* cancel, bool* retried,
+                     double deadlineSeconds)
+{
+    if (retried)
+        *retried = false;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto elapsed = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    HttpResponse response = HttpPost(request, cancel);
+    // A model or provider that refuses the thinking controls (400 naming "reasoning"): once more without them.
+    if (response.error.empty() && response.status == 400 &&
+        (response.body.find("reasoning") != std::string::npos || response.body.find("thinking") != std::string::npos))
+    {
+        HttpRequest plain = request;
+        if (cJSON* root = cJSON_Parse(request.body.c_str()))
+        {
+            cJSON_DeleteItemFromObjectCaseSensitive(root, "reasoning");
+            cJSON_DeleteItemFromObjectCaseSensitive(root, "reasoning_effort");
+            if (char* text = cJSON_PrintUnformatted(root))
+            {
+                plain.body = text;
+                cJSON_free(text);
+            }
+            cJSON_Delete(root);
+        }
+        response = HttpPost(plain, cancel);
+    }
+    // A busy free tier (429 "Provider returned error", 502-504): waited out twice (owner, 2026-10-28: every free model
+    // answered 429 in half a second for a minute). The wait is the one the provider names, at most 3 s -- OpenRouter's
+    // shared free pool says 1 s, and the fixed 3 s and 6 s before let most radio lines miss their moment (2026-11-02:
+    // 7 of 9 rewordings fell back to the script) -- else 3 s, then 6 s capped to 3.
+    for (double fallback : {3.0, 6.0})
+    {
+        if (!IsBusy(response) || (cancel && cancel->load()))
+            break;
+        const double wait = BusyWaitSeconds(response, fallback, 3.0);
+        if (!RetryFits(elapsed(), wait, deadlineSeconds))
+            break;
+        for (int i = 0; i < static_cast<int>(wait * 10.0) && !(cancel && cancel->load()); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        response = HttpPost(request, cancel);
+    }
+    if (response.Ok() && IsOpenAiCompatible(provider) && LlmThoughtInstead(response.body) && !(cancel && cancel->load()))
+    {
+        if (retried)
+            *retried = true;
+        response = HttpPost(WithoutReasoning(request), cancel);
+        // a model that cannot be told not to reason: once more, reasoning, with room to finish its thought
+        if (response.error.empty() && response.status == 400 && response.body.find("easoning") != std::string::npos &&
+            !(cancel && cancel->load()))
+            response = HttpPost(WithMoreThinking(request), cancel);
+    }
+    return response;
+}
 } // namespace Poseidon::NpcChat

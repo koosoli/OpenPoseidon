@@ -11,9 +11,13 @@
 namespace Poseidon::Arma3Rsc
 {
 std::string LayerKey(GameValuePar layer);
-void Open(const std::string& layer, GameValuePar resource);
+// true when the resource's controls became the stand-in display's script controls (Arma 2; Arma 3 when all can be):
+// the caller then leaves CWA's title effect out, which would draw them a second time.
+bool Open(const std::string& layer, GameValuePar resource);
 void CloseLayer(const std::string& layer);
 bool IsClosedDisplay(float value);
+// opA3RscClose display: what a stand-in display's timer calls (registered for Arma 2 as well)
+GameValue RscClose(const GameState* state, GameValuePar oper1);
 void Register();
 
 // Arma 3's safe zone (safezoneX/Y/W/H) for this screen: 0..1 is a 4:3 box, as tall as the

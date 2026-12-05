@@ -2,6 +2,7 @@
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/World/Entities/Vehicles/Vehicle.hpp>
 #include <Poseidon/World/Scene/ObjectClasses.hpp>
+#include <Poseidon/World/Scene/ForestTreeDestruct.hpp> // FOREST-DESTRUCT: ForestPlain::_trees
 
 #include <Poseidon/AI/AI.hpp>
 #include <Poseidon/Graphics/Rendering/Lighting/Lights.hpp>
@@ -21,6 +22,7 @@
 #include <Poseidon/Foundation/Framework/Log.hpp>
 #include <Poseidon/Foundation/Math/MathDefs.hpp>
 #include <Poseidon/Foundation/Math/MathOpt.hpp>
+#include <Poseidon/World/Model/ModelCache.hpp>
 
 namespace Poseidon::Foundation
 {
@@ -193,6 +195,8 @@ void StreetLampType::Load(const ParamEntry& par)
     _colorDiffuse = GetColor(par >> "colorDiffuse");
     _colorAmbient = GetColor(par >> "colorAmbient");
     _brightness = par >> "brightness";
+    if (const ParamEntry* byDay = par.FindEntry("lightByDay"))
+        _lightByDay = static_cast<int>(*byDay) != 0;
 
     // LAMP-003: the config numbers that decide the pool size. `brightness` is not an
     // intensity -- LightPoint::SetBrightness turns it into _startAtten = 50*brightness,
@@ -280,13 +284,34 @@ void StreetLampDiagReport()
     // one report that mattered: --test-world-hour applies the clock ~17 ms after the lamps
     // first evaluate, so the re-decision landed inside the throttle window and the log kept
     // showing the stale noon verdict. Always print when the counters move.
+    //
+    // But "the counters move" must not mean the cumulative ones: s_lampsLit grows on EVERY
+    // simulation of a lit lamp, so at night the edge fired once per lamp per frame. On
+    // 2026-11-08 a Nogova night session logged ~4,300 lines a second (525 lit lamps, 226 MB
+    // of log in 45 minutes) -- synchronous logging on the simulation thread, one of the
+    // reasons night ran at 38 fps against 58 by day. The verdict that matters (lamps came
+    // on / went off, lights added or freed) is in the live light count and in whether the
+    // lit count moved at all since the last report; edge-trigger on those, at most every
+    // half second, and keep the 5-second heartbeat.
     static float next = 0.0f;
+    static float edgeNext = 0.0f;
     static long long lastSeen = -1, lastLit = -1, lastAdded = -1;
-    const bool changed = (s_lampsLit != lastLit) || (s_lampsAdded != lastAdded);
+    static bool lastAnyLit = false;
+    const bool anyLit = s_lampsLit != lastLit;
+    const bool changed = (s_lampsAdded != lastAdded) || (anyLit != lastAnyLit);
     const float now = Glob.time.toFloat();
-    if (!changed && now < next)
+    // Glob.time restarts at 0 with every world/mission load; without this a reload after 45
+    // minutes silenced every LAMP-001 line until the new clock caught up with the old one.
+    if (now + 0.5f < edgeNext - 0.5f)
+    {
+        next = 0.0f;
+        edgeNext = 0.0f;
+    }
+    if (!(changed && now >= edgeNext) && now < next)
         return;
     next = now + 5.0f;
+    edgeNext = now + 0.5f;
+    lastAnyLit = anyLit;
     lastSeen = s_lampsSeen;
     lastLit = s_lampsLit;
     lastAdded = s_lampsAdded;
@@ -402,6 +427,13 @@ void StreetLamp::CreateLight(Matrix4Par pos)
                                      (10.0f / std::max(lampSet.radiusScale * lampSet.spillRadius, 0.02f)));
                     }
                 }
+            }
+            // LAMP-DAY: interior lamps (config lightByDay) pass the renderer's night gate by day as well.
+            if (Type()->_lightByDay)
+            {
+                _light->SetDaylightVisible(true);
+                if (_spill)
+                    _spill->SetDaylightVisible(true);
             }
             _lightGeneration = lampSet.generation;
             GLOB_SCENE->AddLight(_light);
@@ -551,6 +583,12 @@ ForestPlain::ForestPlain(LODShapeWithShadow* shape, int id) : base(shape, id)
 }
 
 DEFINE_FAST_ALLOCATOR(Forest)
+
+Forest::Forest(BuildingType* type, LODShapeWithShadow* shape, int id) : base(shape, id)
+{
+    _type = type;
+    _type->VehicleAddRef();
+}
 
 Forest::Forest(BuildingType* type, int id) : base(type->GetShape(), id)
 {
@@ -994,6 +1032,42 @@ RoadType::RoadType() = default;
 // `WGR_GPU_CONFORM=0` — keep the established CPU-split behaviour bit for bit. The escape
 // hatch is `WGR_ROAD_LEGACY_SURFACE=1`, which restores the old flags exactly; the fixed
 // behaviour is the default, matching WGR_SHADOW_LEGACY_GATE's convention.
+// ROAD-LOAD (owner, Everon 5258/4035: "the road does not load completely"): the GPU conform pins
+// each road VERTEX to the terrain, and an OFP road piece has very few -- the Everon set draws 4 to
+// 12 vertices per piece (WGR_ROAD_TRACE: nv=4 on most), i.e. one quad over 12-25 m of road. Between
+// its vertices the ribbon is a flat chord while the ground curves, and on a convex rise seen from
+// below the chord runs metres under the drawn terrain. The per-pixel depth re-seat cannot rescue
+// it: the camera ray through such a fragment meets the bulge long before the chord, so the road
+// pixels that should be visible are pixels the chord never rasterises. A whole piece vanished at
+// the owner's pose for good; WGR_ROAD_PIXEL_LIFT=1 brought it back (it is drawn, just buried), and
+// so did WGR_GPU_CONFORM=0 (the per-placement CPU split, which cuts the road along every terrain
+// cell). The fix gives the GPU what the CPU split gave the old engine, once per MODEL instead of
+// once per placement: each visual LOD of a road is cut, in its own space, along a grid no coarser
+// than the terrain's, so a pinned vertex sits at least every cell and the chord error is the
+// terrain's own. Cost on Everon: <= a few dozen triangles per road model, nothing per placement.
+//
+// The grid is 3 m, or the terrain's grid where that is finer. Not the terrain grid alone: road
+// models are built while the world loads, BEFORE the heightfield is refined -- on Everon the grid
+// reads 50 m (the OFP land grid) here and 3.125 m once the world is up, and a 50 m cut left
+// slivers of grass across the road at the crest. 3 m matches the refined OFP heightfield.
+//
+// WGR_ROAD_DENSIFY_M: the grid in metres instead; 0 = off (the old, sparse road meshes).
+static float RoadDensifyGridMetres()
+{
+    constexpr float DefaultGrid = 3.0f;
+    static const float configured = []
+    {
+        const char* v = std::getenv("WGR_ROAD_DENSIFY_M");
+        return v && *v ? static_cast<float>(std::atof(v)) : -1.0f;
+    }();
+    if (configured >= 0.0f)
+    {
+        return configured;
+    }
+    const float terrain = GLandscape ? GLandscape->GetTerrainGrid() : 0.0f;
+    return terrain > 0.0f ? std::min(terrain, DefaultGrid) : DefaultGrid;
+}
+
 static bool RoadConformsOnGpu()
 {
     if (!GGpuTerrainConform)
@@ -1052,6 +1126,8 @@ RoadType::RoadType(const char* name)
         }
         // no occlusions on roads
         _shape->SetCanBeOccluded(false);
+        const float densifyGrid = gpuConform ? RoadDensifyGridMetres() : 0.0f;
+        int densifiedFaces = 0;
         for_each_alpha for (int level = 0; level < _shape->NLevels(); level++)
         {
             Shape* shape = _shape->Level(level);
@@ -1091,6 +1167,20 @@ RoadType::RoadType(const char* name)
                 // pattern was traced elsewhere -- see WLD-021 and the RoadConformsOnGpu
                 // comment above.
                 shape->SetClip(i, (shape->Clip(i) & ~ClipLandMask) | ClipLandOn);
+            }
+            // ROAD-LOAD: visual LODs only (resolution < 900); the special LODs (memory, roadway,
+            // view geometry) keep their authored faces.
+            if (gpuConform && densifyGrid > 0.0f && _shape->Resolution(level) < 900.0f && shape->NFaces() > 0)
+            {
+                const int facesBefore = shape->NFaces();
+                const int vertsBefore = shape->NVertex();
+                shape->SplitFacesToGrid(MIdentity, std::max(densifyGrid, 0.5f));
+                densifiedFaces += shape->NFaces() - facesBefore;
+                if (level == 0)
+                {
+                    LOG_DEBUG(Graphics, "ROAD-LOAD densify: {} lod0 {} -> {} faces, {} -> {} vertices", name,
+                              facesBefore, shape->NFaces(), vertsBefore, shape->NVertex());
+                }
             }
             shape->CalculateHints();
             if (gpuConform)
@@ -1152,8 +1242,15 @@ RoadType::RoadType(const char* name)
             }
             Shapes.OptimizeOneShape(_shape);
         }
+        // ROAD-LOAD: one line per world load says the cut ran and at what grid, so a capture whose
+        // road has gaps can tell "densify off / grid unknown" from "densified and still buried".
+        GRoadDensifyStats.models += 1;
+        GRoadDensifyStats.addedFaces += densifiedFaces;
+        GRoadDensifyStats.gridMetres = densifyGrid;
     }
 }
+
+RoadDensifyStats GRoadDensifyStats;
 
 RoadType::~RoadType() = default;
 
@@ -1228,11 +1325,15 @@ Object* NewObject(LODShapeWithShadow* shape, int id)
     {
         if (className == RSB(forest))
         {
-            BuildingType* type = dynamic_cast<BuildingType*>(VehicleTypes.FindShape(shape->Name()));
+            // FOREST-MIX: a stand variant (`<block>_op<k>`) is still the stock block's config class, drawn with
+            // its own shape
+            const std::string stockName = ModelCache::StockNameOf(shape->Name());
+            const bool standVariant = stockName != static_cast<const char*>(shape->Name());
+            BuildingType* type = dynamic_cast<BuildingType*>(VehicleTypes.FindShape(stockName.c_str()));
             if (type)
             {
                 type->VehicleAddRef();
-                Object* obj = new Forest(type, id);
+                Object* obj = standVariant ? new Forest(type, shape, id) : new Forest(type, id);
                 type->VehicleRelease();
                 return obj;
             }

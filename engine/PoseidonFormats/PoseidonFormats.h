@@ -40,6 +40,8 @@ PF_API int         pf_model_lod_count(PF_HANDLE model);
 PF_API float       pf_model_lod_resolution(PF_HANDLE model, int lod);
 PF_API void        pf_model_bounding_center(PF_HANDLE model, float* xyz);
 PF_API int         pf_model_autocenter(PF_HANDLE model);
+PF_API int         pf_model_mass_count(PF_HANDLE model);          // ODOL: mass per point of the geometry LOD
+PF_API void        pf_model_get_mass(PF_HANDLE model, float* mass);
 
 // Geometry
 PF_API int  pf_lod_vertex_count(PF_HANDLE model, int lod);

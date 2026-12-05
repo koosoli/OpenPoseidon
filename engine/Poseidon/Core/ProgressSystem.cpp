@@ -336,6 +336,11 @@ void ProgressSystem::Frame()
     // no progress drawing on dedicated server
     if (GEngine->InitDrawDone())
     {
+        // The splash is all 2D (text, the loading display, title/cut effects): draw it after the
+        // scene->UI seam, display-referred. Without the marker the HDR renderer resolves at the end
+        // of the frame and its post chain -- depth of field included, with whatever settings the
+        // last world frame left -- runs over the text (the blurred "Get ready", DOF-GAMEPLAY).
+        GEngine->ResolveSceneToDisplay();
         Draw();
         GEngine->FinishDraw();
         GEngine->NextFrame();

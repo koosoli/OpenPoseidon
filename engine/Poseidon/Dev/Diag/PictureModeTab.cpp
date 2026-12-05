@@ -14,6 +14,7 @@
 #include <Poseidon/World/Entities/Infantry/Person.hpp>
 #include <Poseidon/World/Scene/Scene.hpp>
 #include <Poseidon/World/Scene/Camera/Camera.hpp>
+#include <Poseidon/World/Scene/Camera/GameplayDof.hpp>
 #include <Poseidon/World/Scene/ObjLine.hpp>
 #include <Poseidon/World/Terrain/Landscape.hpp>
 #include <algorithm>
@@ -265,6 +266,24 @@ void DrawDepthOfFieldSection()
     }
 }
 
+// DOF-GAMEPLAY: the same switch as Options -> Graphics -> Depth of Field (not saved from here).
+void DrawGameplayDofSection()
+{
+    ImGui::SeparatorText("Gameplay depth of field");
+    int mode = GetGameplayDofMode();
+    bool changed = ImGui::RadioButton("Off##gdof", &mode, 0);
+    ImGui::SameLine();
+    changed |= ImGui::RadioButton("Subtle##gdof", &mode, 1);
+    ImGui::SameLine();
+    changed |= ImGui::RadioButton("Cinematic##gdof", &mode, 2);
+    if (changed)
+        SetGameplayDofMode(mode);
+    Dev::PanelTooltip("While playing: soft weapon and near grass, focus pull to the crosshair. Distant terrain and "
+                      "units stay sharp; scopes and binoculars get none. Picture Mode above wins while it is on. "
+                      "POSEIDON_DOF_GAMEPLAY=0/1/2 overrides this, POSEIDON_DOF_DEBUG=1 paints the CoC.");
+    ImGui::TextDisabled("Situation: %s", GameplayDofSituationName(LastGameplayDofSituation()));
+}
+
 void DrawCaptureSection()
 {
     ImGui::SeparatorText("Composing");
@@ -368,6 +387,7 @@ void ResetPictureModeSettings()
 void DrawPictureModeTab()
 {
     DrawDepthOfFieldSection();
+    DrawGameplayDofSection();
     DrawCaptureSection();
 }
 

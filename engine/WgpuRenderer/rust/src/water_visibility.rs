@@ -23,6 +23,8 @@ enum SlotState {
 struct Slot {
     buffer: wgpu::Buffer,
     state: SlotState,
+    // PERF-WATER-HIDE: the frame this slot's query was resolved in (keep the newest result, measure latency)
+    seq: u64,
 }
 
 pub struct WaterVisibility {
@@ -33,6 +35,14 @@ pub struct WaterVisibility {
     latest_samples: Option<u64>,
     // PERF-TW-CAUSTICS-GATE: consecutive harvested results that saw no water sample at all.
     zero_streak: u32,
+    // PERF-WATER-HIDE: how many results have been harvested (a new one = this number moved), the
+    // frame counter, and the result latency in frames for the log line.
+    results: u64,
+    frame: u64,
+    newest_seq: u64,
+    lat_sum: u64,
+    lat_n: u64,
+    lat_max: u64,
 }
 
 impl WaterVisibility {
@@ -57,6 +67,7 @@ impl WaterVisibility {
                     mapped_at_creation: false,
                 }),
                 state: SlotState::Idle,
+                seq: 0,
             })
             .collect();
         Self {
@@ -66,11 +77,35 @@ impl WaterVisibility {
             written: Cell::new(false),
             latest_samples: None,
             zero_streak: 0,
+            results: 0,
+            frame: 0,
+            newest_seq: 0,
+            lat_sum: 0,
+            lat_n: 0,
+            lat_max: 0,
         }
     }
 
-    pub fn begin_frame(&self) {
+    pub fn begin_frame(&mut self) {
         self.written.set(false);
+        self.frame += 1;
+    }
+
+    /// PERF-WATER-HIDE: average / max frames between a query's frame and its harvested result.
+    pub fn latency_avg(&self) -> String {
+        if self.lat_n == 0 {
+            "-".to_string()
+        } else {
+            format!("{:.1}", self.lat_sum as f64 / self.lat_n as f64)
+        }
+    }
+    pub fn latency_max(&self) -> u64 {
+        self.lat_max
+    }
+    pub fn reset_latency(&mut self) {
+        self.lat_sum = 0;
+        self.lat_n = 0;
+        self.lat_max = 0;
     }
 
     pub fn query_set(&self) -> &wgpu::QuerySet {
@@ -100,6 +135,7 @@ impl WaterVisibility {
         encoder.resolve_query_set(&self.query_set, 0..1, &self.resolve, 0);
         encoder.copy_buffer_to_buffer(&self.resolve, 0, &slot.buffer, 0, QUERY_BYTES);
         slot.state = SlotState::Pending;
+        slot.seq = self.frame;
     }
 
     pub fn harvest(&mut self, device: &wgpu::Device) {
@@ -126,8 +162,17 @@ impl WaterVisibility {
                         let samples = u64::from_le_bytes(
                             bytes[..8].try_into().expect("one occlusion query"),
                         );
-                        self.latest_samples = Some(samples);
-                        self.zero_streak = if samples == 0 { self.zero_streak.saturating_add(1) } else { 0 };
+                        // several slots can land in one poll: never let an older one overwrite a newer
+                        if slot.seq >= self.newest_seq {
+                            self.newest_seq = slot.seq;
+                            self.latest_samples = Some(samples);
+                            self.zero_streak = if samples == 0 { self.zero_streak.saturating_add(1) } else { 0 };
+                            self.results += 1;
+                        }
+                        let lat = self.frame.saturating_sub(slot.seq);
+                        self.lat_sum += lat;
+                        self.lat_n += 1;
+                        self.lat_max = self.lat_max.max(lat);
                     }
                     slot.buffer.unmap();
                     slot.state = SlotState::Idle;
@@ -144,6 +189,11 @@ impl WaterVisibility {
     /// has arrived yet).
     pub fn zero_streak(&self) -> u32 {
         self.zero_streak
+    }
+
+    /// PERF-WATER-HIDE: the latest harvested sample count and the running result number.
+    pub fn latest(&self) -> Option<(u64, u64)> {
+        self.latest_samples.map(|v| (v, self.results))
     }
 
     pub fn coverage(&self, width: u32, height: u32, samples: u32) -> Option<f32> {

@@ -34,6 +34,7 @@
 // OFP's sea is near (no authored bay, pier or perches -- they fly, they do not land yet).
 
 #include "BirdFlocks.hpp"
+#include "RendererOwnerCheck.hpp" // thread-role check on direct wgr_* calls
 #include "EngineWgpu.hpp"
 #include "WildlifeWorld.hpp"
 #include <Poseidon/Core/Global.hpp>
@@ -882,7 +883,7 @@ void BirdFlocks::EnsureMeshes()
             const WingPose wp = p < Phases ? FlapWings(g, Tau * p / Phases, g.amp) : FlapWings(g, Pi / 2, 0);
             const MeshOut m = Pose(rest, wp, s == Frigate ? 1.6f : 1.15f);
             const size_t i = size_t(s) * (Phases + 1) + p;
-            _meshes[i] = wgr_mesh_create(_renderer, WgrSlice<WgrMeshVertex>(m.v), WgrSlice<uint32_t>(m.idx));
+            _meshes[i] = wgr_mesh_create(WGR_OWNED(_renderer), WgrSlice<WgrMeshVertex>(m.v), WgrSlice<uint32_t>(m.idx));
             _indexCounts[i] = uint32_t(m.idx.size());
         }
         if (s == Sanderling)
@@ -892,7 +893,7 @@ void BirdFlocks::EnsureMeshes()
             {
                 const BodyPose bp = SanderlingGround(g);
                 const MeshOut m = Pose(rest, FlapWings(FlightTable[s], Pi / 2, 0), 1.0f, &SpeciesTable[s], &bp);
-                _groundMeshes.push_back(wgr_mesh_create(_renderer, WgrSlice<WgrMeshVertex>(m.v), WgrSlice<uint32_t>(m.idx)));
+                _groundMeshes.push_back(wgr_mesh_create(WGR_OWNED(_renderer), WgrSlice<WgrMeshVertex>(m.v), WgrSlice<uint32_t>(m.idx)));
                 _groundCounts.push_back(uint32_t(m.idx.size()));
             }
         }
@@ -909,7 +910,7 @@ void BirdFlocks::EnsureMeshes()
                 q[3] = 255;
             }
         _textures.push_back(
-            wgr_texture_create(_renderer, TW, TH, WGR_TEXTURE_RGBA8, 1, WGR_TEXTURE_GEN_MIPS, px.data(), uint32_t(px.size())));
+            wgr_texture_create(WGR_OWNED(_renderer), TW, TH, WGR_TEXTURE_RGBA8, 1, WGR_TEXTURE_GEN_MIPS, px.data(), uint32_t(px.size())));
     }
     LOG_INFO(Graphics, "Birds: {} species x {} flap phases + glide baked", int(SpeciesCount), Phases);
 }

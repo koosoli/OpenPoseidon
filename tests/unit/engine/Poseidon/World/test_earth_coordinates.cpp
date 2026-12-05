@@ -148,6 +148,10 @@ int main()
         assert(NearBlendWidth(grid)==40*grid);
         assert(CenterCell(-.01f,stride)==-1 && CenterCell(stride-.01f,stride)==0);
         assert(CenterCell(stride,stride)==1);
+        // the recenter's hysteresis: a camera wobbling on a cell edge keeps its cell; a quarter stride past it moves
+        assert(StickyCell(stride-.01f,stride,1)==1 && StickyCell(stride+.01f,stride,0)==0);
+        assert(StickyCell(1.2f*stride,stride,0)==0 && StickyCell(1.3f*stride,stride,0)==1);
+        assert(StickyCell(-.3f*stride,stride,0)==-1 && StickyCell(5.5f*stride,stride,0)==5);
         // Same absolute world point is the same geographic sample across a
         // recenter and across the fine/coarse source zooms. The zoom only scales
         // the tile address; neither the map origin nor curvature follows it.

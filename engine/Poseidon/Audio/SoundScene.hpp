@@ -51,6 +51,11 @@ class SoundScene
 	enum {MaxEnvSounds=8};
 	Ref<IWave> _envSounds[MaxEnvSounds]; // four corners of environment, two stages
 	bool _envSoundRenewed[MaxEnvSounds];
+	// The beds glide to their level: a new one fades in, a dropped one fades out before it is
+	// freed - no jumps when the land, the time of day or the rain under the camera changes, or
+	// when a scene starts (VBS1 Remastered 7aa1038; POSEIDON_ENV_GLIDE=0: the stock jumps)
+	float _envTarget[MaxEnvSounds];
+	float _envLevel[MaxEnvSounds];
 
 	float _earAccommodation;
 	
@@ -91,7 +96,7 @@ class SoundScene
 
 	// environmental sounds
 	void SetEnvSound( const char *name, float volume );
-	void AdvanceEnvSounds();
+	void AdvanceEnvSounds( float deltaT=0.0f );
 	void StartMusicTrack(const SoundPars &pars, float from=0);
 	void StopMusicTrack();
 	// A music track was started and has not finished.

@@ -1,6 +1,8 @@
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
+#include <Poseidon/Game/Scripting/ScriptGame.hpp>
 #include <vector>
 #include <algorithm>
+#include <functional>
 #include <unordered_map>
 #include <Poseidon/Network/NetworkImpl.hpp>
 #include <Poseidon/Network/NetworkImplServer.hpp>
@@ -148,9 +150,15 @@ GameValue ObjAllowDammage(const GameState* state, GameValuePar oper1, GameValueP
     return NOTHING;
 }
 
+bool ArmaIsGameLogic(const Object* obj); // GameStateExtObj.cpp
+
 GameValue ObjCanStand(const GameState* state, GameValuePar oper1)
 {
     Object* obj = GetObject(oper1);
+    if (ArmaIsGameLogic(obj))
+    {
+        return true;
+    }
     Man* man = dyn_cast<Man>(obj);
     if (!man)
     {
@@ -452,6 +460,9 @@ GameValue ObjSetTexture(const GameState* state, GameValuePar oper1, GameValuePar
         state->SetError(EvalDim, array.Size(), 2);
         return NOTHING;
     }
+    // Arma 3's named hidden selection ("insignia"): see ObjSetMaterial
+    if (array[0].GetType() == GameString)
+        return NOTHING;
     if (array[0].GetType() != GameScalar)
     {
         state->TypeError(GameScalar, array[0].GetType());
@@ -494,6 +505,10 @@ GameValue ObjSetMaterial(const GameState* state, GameValuePar oper1, GameValuePa
         state->SetError(EvalDim, array.Size(), 2);
         return NOTHING;
     }
+    // Arma 3 also names the hidden selection ("insignia", "camo"); this engine knows its materials by
+    // index only, so a named one is left as it is (BIS_fnc_setUnitInsignia on every soldier)
+    if (array[0].GetType() == GameString)
+        return NOTHING;
     if (array[0].GetType() != GameScalar)
     {
         state->TypeError(GameScalar, array[0].GetType());
@@ -565,30 +580,73 @@ GameValue ObjGetNearestBuilding(const GameState* state, GameValuePar oper1)
     return GameValueExt(house);
 }
 
+// The building positions of an object, in world space. A building has them through its type;
+// under Arma 3 a map building streamed in as a plain object (no class, so no BuildingType) is
+// read from its model's Paths LOD directly: the points "Pos1", "Pos2"... that BuildingType takes.
+static void BuildingPositions(const Object* obj, std::vector<Vector3>& out)
+{
+    out.clear();
+    if (!obj)
+        return;
+    if (const IPaths* house = obj->GetIPaths())
+    {
+        for (int i = 0; i < house->NPos(); i++)
+            out.push_back(house->GetPosition(house->GetPos(i)));
+        return;
+    }
+    if (ScriptDialectGame() < 3)
+        return;
+    const LODShapeWithShadow* shape = obj->GetShape();
+    const int level = shape ? shape->FindPaths() : -1;
+    Shape* paths = level >= 0 ? shape->PathsLevel() : nullptr;
+    if (!paths)
+        return;
+    char name[32];
+    for (int i = 1; i < 256; i++)
+    {
+        snprintf(name, sizeof(name), "Pos%d", i);
+        const int index = paths->PointIndex(name);
+        if (index < 0)
+            break;
+        const int point = paths->VertexToPoint(index);
+        const int vertex = point >= 0 ? paths->PointToVertex(point) : -1;
+        if (vertex >= 0)
+            out.push_back(obj->AnimatePoint(level, vertex));
+    }
+}
+
 GameValue ObjGetBuildingPos(const GameState* state, GameValuePar oper1, GameValuePar oper2)
 {
     GameValue value = state->CreateGameValue(GameArray);
     GameArrayType& array = value;
+    std::vector<Vector3> positions;
+    BuildingPositions(GetObject(oper1), positions);
+    // Arma 3: buildingPos -1 lists every position (a site garrisons its towers and barracks from
+    // it; one [0,0,0] made its soldiers' positions plain numbers)
+    if (ScriptDialectGame() >= 3 && static_cast<float>(oper2) < 0)
+    {
+        for (Vector3Val pos : positions)
+        {
+            GameValue p = state->CreateGameValue(GameArray);
+            GameArrayType& a = p;
+            a.Add(GameValue(pos.X()));
+            a.Add(GameValue(pos.Z()));
+            a.Add(GameValue(pos.Y() - GLandscape->SurfaceYAboveWater(pos.X(), pos.Z())));
+            array.Add(p);
+        }
+        return value;
+    }
     array.Resize(3);
     array[0] = 0.0f;
     array[1] = 0.0f;
     array[2] = 0.0f;
-
-    Object* obj = GetObject(oper1);
-    if (obj)
+    const int housePos = toInt((float)oper2);
+    if (housePos >= 0 && housePos < static_cast<int>(positions.size()))
     {
-        const IPaths* house = obj->GetIPaths();
-        if (house)
-        {
-            int housePos = toInt((float)oper2);
-            if (housePos >= 0 && housePos < house->NPos())
-            {
-                Vector3Val pos = house->GetPosition(house->GetPos(housePos));
-                array[0] = pos.X();
-                array[1] = pos.Z();
-                array[2] = pos.Y() - GLandscape->SurfaceYAboveWater(pos.X(), pos.Z());
-            }
-        }
+        Vector3Val pos = positions[housePos];
+        array[0] = pos.X();
+        array[1] = pos.Z();
+        array[2] = pos.Y() - GLandscape->SurfaceYAboveWater(pos.X(), pos.Z());
     }
     return value;
 }
@@ -597,6 +655,8 @@ namespace
 {
 GameValue nearestObject(const Vector3& pos, const RString& typeName, const float limit = 50);
 }
+bool A1TypeIsKindOf(const RString& type, const RString& base, bool className); // GameStateExt.cpp
+RString ObjTypeName(const Object* obj); // GameStateExtGrp.cpp: entity type, else its model's Land_ class
 
 GameValue GetNearestObject(const GameState* state, GameValuePar oper1)
 {
@@ -651,11 +711,13 @@ GameValue nearestObject(const Vector3& pos, const RString& typeName, const float
                 if (typeName.GetLength() > 0)
                 {
                     Vehicle* veh = dyn_cast<Vehicle>(obj);
-                    if (!veh)
+                    if (Poseidon::Arma1Compat::Active())
                     {
-                        continue;
+                        // Arma 1/2/3: a class of that kind, a streamed map object by its model's class
+                        if (!A1TypeIsKindOf(ObjTypeName(obj), typeName, false))
+                            continue;
                     }
-                    if (stricmp(veh->GetName(), typeName) != 0)
+                    else if (!veh || stricmp(veh->GetName(), typeName) != 0)
                     {
                         continue;
                     }
@@ -673,7 +735,8 @@ GameValue nearestObject(const Vector3& pos, const RString& typeName, const float
 
 // Arma 1: position nearObjects radius | position nearObjects ["type", radius]
 // -> the objects in range (of that class or derived from it), nearest first
-bool A1TypeIsKindOf(const RString& type, const RString& base, bool className); // GameStateExt.cpp
+// a streamed world's map objects in range made resident first (GameStateExtA3World.cpp)
+void ArmaResolveMapObjects(Vector3Par pos, float radius, const std::function<bool(Object*)>& wanted);
 
 GameValue A1NearObjects(const GameState* state, GameValuePar oper1, GameValuePar oper2)
 {
@@ -716,29 +779,32 @@ GameValue A1NearObjects(const GameState* state, GameValuePar oper1, GameValuePar
                     kinds.end());
     }
 
-    // isKindOf as scripts see it (Arma 1/2/3 classes too), asked once per class
-    std::unordered_map<const EntityType*, bool> ofKind;
+    // isKindOf as scripts see it (Arma 1/2/3 classes too), asked once per class; a streamed
+    // map object made from its model alone has the class its model names
+    std::unordered_map<std::string, bool> ofKind;
     const auto wanted = [&](Object* obj)
     {
         if (kinds.empty())
             return true;
-        const Entity* entity = dyn_cast<Entity>(obj);
-        const EntityType* type = entity ? entity->GetNonAIType() : nullptr;
-        if (!type)
+        const RString type = ObjTypeName(obj);
+        if (type.GetLength() == 0)
             return false;
-        auto it = ofKind.find(type);
+        auto it = ofKind.find(static_cast<const char*>(type));
         if (it == ofKind.end())
         {
             bool any = false;
             for (const RString& kind : kinds)
-                if ((any = A1TypeIsKindOf(type->GetName(), kind, false)))
+                if ((any = A1TypeIsKindOf(type, kind, false)))
                     break;
-            it = ofKind.emplace(type, any).first;
+            it = ofKind.emplace(static_cast<const char*>(type), any).first;
         }
         return it->second;
     };
 
     std::vector<std::pair<float, Object*>> found;
+    // Arma 2/3 worlds stream their map objects with the camera: the ones in range, resident or
+    // not (a site's buildings, garrisoned at mission start far from the player)
+    ArmaResolveMapObjects(pos, radius, wanted);
     int xMin, xMax, zMin, zMax;
     ObjRadiusRectangle(xMin, xMax, zMin, zMax, pos, pos, radius);
     for (int x = xMin; x <= xMax; x++)
@@ -1184,6 +1250,13 @@ GameValue VoiceLanguage(const GameState* /*state*/)
 
 const ParamEntry* FindMusic(RString name, SoundPars& pars);
 
+namespace Poseidon
+{
+// The CfgMusic class the last playMusic started ("" after it stopped the music by script). Arma 3's music event
+// handlers pass it (GameStateExtA3.cpp); nothing else reads it.
+RString GLastMusicClass;
+} // namespace Poseidon
+
 GameValue PlayMusic(const GameState* state, GameValuePar oper1)
 {
     if (oper1.GetType() == GameArray)
@@ -1210,6 +1283,7 @@ GameValue PlayMusic(const GameState* state, GameValuePar oper1)
         if (voice.GetLength() <= 0)
         {
             GSoundScene->StopMusicTrack();
+            Poseidon::GLastMusicClass = RString("");
             return NOTHING;
         }
 
@@ -1218,6 +1292,7 @@ GameValue PlayMusic(const GameState* state, GameValuePar oper1)
         if (found)
         {
             GSoundScene->StartMusicTrack(sound, pos);
+            Poseidon::GLastMusicClass = voice;
         }
         if (Poseidon::Arma1Compat::Active())
             LOG_INFO(Audio, "playMusic ['{}', {}]: {}", (const char*)voice, (float)pos,
@@ -1230,6 +1305,7 @@ GameValue PlayMusic(const GameState* state, GameValuePar oper1)
     if (voice.GetLength() <= 0)
     {
         GSoundScene->StopMusicTrack();
+        Poseidon::GLastMusicClass = RString("");
         return NOTHING;
     }
 
@@ -1238,6 +1314,7 @@ GameValue PlayMusic(const GameState* state, GameValuePar oper1)
     if (found)
     {
         GSoundScene->StartMusicTrack(sound);
+        Poseidon::GLastMusicClass = voice;
     }
     if (Poseidon::Arma1Compat::Active())
         LOG_INFO(Audio, "playMusic '{}': {}", (const char*)voice,
@@ -1598,6 +1675,21 @@ GameValue ObjCameraEffect(const GameState* state, GameValuePar oper1, GameValueP
     }
 
     const GameArrayType& array = oper2;
+    // Arma 2/3: camera cameraEffect [name, position, renderTarget] sends the camera to a render-to-texture
+    // target (picture in picture, e.g. Showcase_Infantry's mortar spotter live feed), not to the screen.
+    // This engine has no render targets yet: accept it and leave the player's view alone -- taking the
+    // screen with it would hand the player's view to a PiP camera.
+    if (array.Size() == 3 && array[2].GetType() == GameString)
+    {
+        static int logged = 0;
+        if (logged < 5)
+        {
+            ++logged;
+            GameStringType target = array[2];
+            LOG_INFO(Script, "cameraEffect to render target '{}' ignored (no render targets)", (const char*)target);
+        }
+        return NOTHING;
+    }
     if (array.Size() != 2)
     {
         state->SetError(EvalDim, array.Size(), 2);
@@ -1737,6 +1829,28 @@ GameValue CamSetRelPos(const GameState* state, GameValuePar oper1, GameValuePar 
     }
     cam->SetPos(cam->GetTarget().PositionRelToAbs(pos));
 
+    return NOTHING;
+}
+
+// (OP) cam camAttach [object, [right, ahead, up], [right, ahead, up] aim]: the camera held at that offset in the
+// object's heading frame and aimed at the point in it, every simulation step (CameraVehicle::Attach); camAttach
+// [objNull] lets go. A smooth chase of a fast plane or a tank, where a script moving the camera by steps shook.
+GameValue CamAttach(const GameState* state, GameValuePar oper1, GameValuePar oper2)
+{
+    CameraVehicle* cam = dyn_cast<CameraVehicle>(GetObject(oper1));
+    const GameArrayType& array = oper2;
+    if (!cam || array.Size() < 1)
+    {
+        return NOTHING;
+    }
+    Object* obj = GetObject(array[0]);
+    Vector3 rel(VZero), aim(VZero);
+    if (obj && (array.Size() < 3 || !GetVector(rel, array[1]) || !GetVector(aim, array[2])))
+    {
+        state->SetError(EvalGen);
+        return NOTHING;
+    }
+    cam->Attach(obj, rel, aim);
     return NOTHING;
 }
 
@@ -1880,7 +1994,7 @@ bool ParseEffect(const GameState* state, GameStringType& effect, GameStringType&
     const GameArrayType& array = oper1;
     // Arma 2/3 add trailing fields (speed, showInMap, structured text / drawOverHUD) that
     // have no counterpart here; the first three are what CWA reads
-    const bool armaTail = Poseidon::Arma1Compat::Active() && Poseidon::Arma1Compat::Generation() >= 2;
+    const bool armaTail = Poseidon::Arma1Compat::Active() && ScriptDialectGame() >= 2;
     if (array.Size() < 2 || (array.Size() > 3 && !armaTail))
     {
         state->SetError(EvalDim, array.Size(), 2);
@@ -1951,7 +2065,11 @@ GameValue GameTitleText(const GameState* state, GameValuePar oper1)
 
 GameValue GameTitleRsc(const GameState* state, GameValuePar oper1)
 {
-    Poseidon::Arma3Rsc::Open("title", oper1);
+    if (Poseidon::Arma3Rsc::Open("title", oper1))
+    {
+        GWorld->SetTitleEffect(nullptr); // Arma 2: drawn as script controls, as cutRsc
+        return NOTHING;
+    }
     TITLE_PREFIX
 
     const ParamEntry* cls = FindRscTitle(effect);
@@ -2002,7 +2120,13 @@ GameValue CutText(const GameState* state, GameValuePar oper1)
 
 GameValue CutRsc(const GameState* state, GameValuePar oper1)
 {
-    Poseidon::Arma3Rsc::Open("0", oper1);
+    if (Poseidon::Arma3Rsc::Open("0", oper1))
+    {
+        // Arma 2: its controls are the stand-in display's script controls; the resource takes
+        // the layer's place as CWA's effect would have
+        GWorld->SetCutEffect(nullptr);
+        return NOTHING;
+    }
     return CutRscEffect(state, oper1);
 }
 
@@ -2090,6 +2214,8 @@ GameValue SetTerrainGrid(const GameState* state, GameValuePar oper1)
 GameValue SetViewDistance(const GameState* state, GameValuePar oper1)
 {
     float distance = oper1;
+    // AI-DESIGN-RANGE: what the mission asked for is what a stock mission's AI sees with, whatever is drawn.
+    AIDesignRange::OnScriptViewDistance(distance);
     SetVisibility(distance);
     GLandscape->FillCache(*GScene->GetCamera());
     return NOTHING;
@@ -2326,12 +2452,25 @@ GameValue IsGPSShown(const GameState* state)
 
 GameValue ObjSide(const GameState* state, GameValuePar oper1)
 {
+    // Arma 3: `side group` is the group's own side, whatever its leader is doing; a captive
+    // leader does not turn it civilian (Showcase_Infantry in the original: 37 units in East
+    // groups, 3 of them captive; ours reported none once the leaders were captive).
+    if (ScriptDialectGame() >= 3 && oper1.GetType() == GameGroup)
+        if (AIGroup* grp = GetGroup(oper1); grp && grp->GetCenter())
+            return CreateGameSide(grp->GetCenter()->GetSide());
     Object* obj1 = GetObject(oper1);
     EntityAI* ai = dyn_cast<EntityAI>(obj1);
     if (!ai)
     {
         return CreateGameSide(TSideUnknown);
     }
+    // Arma 2 reports a captive unit as civilian: capt (original 1.64, SP_EyeForEye) -- `side _pilot`
+    // after `_pilot setCaptive true` gives CIV, without it WEST; ours gave WEST both times.
+    // A vehicle goes by its effective commander the same way: eye (SP_EyeForEye) -- the Mi-17
+    // whose pilot runs `this setCaptive TRUE` is not East in the original; ours listed it as East.
+    if (ScriptDialectGame() >= 2)
+        if (AIUnit* unit = ai->CommanderUnit(); unit && unit->GetCaptive())
+            return CreateGameSide(TCivilian);
     return CreateGameSide(ai->GetTargetSide());
 }
 
@@ -2619,16 +2758,29 @@ GameValue PublicVariable(const GameState* state, GameValuePar oper1)
 GameValue ObjLocked(const GameState* state, GameValuePar oper1)
 {
     Object* obj = GetObject(oper1);
-    if (!obj)
-    {
-        return false;
-    }
-    Transport* veh = dyn_cast<Transport>(obj);
+    Transport* veh = obj ? dyn_cast<Transport>(obj) : nullptr;
+    // Arma 3: a number, 0 unlocked, 1 default, 2 locked (3, locked for players, is 2 here),
+    // -1 for no object; scripts compare it (`locked _veh > 1`)
+    if (ScriptDialectGame() >= 3)
+        return GameValue(!obj ? -1.0f : veh ? static_cast<float>(veh->GetLock()) : 1.0f);
     if (!veh)
     {
         return false;
     }
     return veh->GetLock() == LSLocked;
+}
+
+// Arma 3's `vehicle lock number`: 0 unlocked, 1 default, 2 and 3 locked
+GameValue A3LockNumber(const GameState*, GameValuePar oper1, GameValuePar oper2)
+{
+    Object* obj = GetObject(oper1);
+    Transport* veh = obj ? dyn_cast<Transport>(obj) : nullptr;
+    if (veh)
+    {
+        const int mode = toInt(static_cast<float>(oper2));
+        veh->SetLock(mode <= 0 ? LSUnlocked : mode == 1 ? LSDefault : LSLocked);
+    }
+    return NOTHING;
 }
 
 GameValue ObjLock(const GameState* state, GameValuePar oper1, GameValuePar oper2)

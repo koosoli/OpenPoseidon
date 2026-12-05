@@ -1,4 +1,6 @@
 
+#include <Poseidon/AI/AIDesignRange.hpp>
+#include <Poseidon/Game/Scripting/MissionDialect.hpp>
 #include <Poseidon/UI/Arma3Menu.hpp>
 #include <Poseidon/UI/Options/OptionsShell.hpp>
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
@@ -979,6 +981,20 @@ void SetMission(RString world, RString mission, RString subdir)
     {
         ExtParsMission.Parse(filename);
     }
+
+    // AI-DESIGN-RANGE: stock missions keep the 2001 AI view distance; others may ask for one.
+    float aiDesignRequest = 0.0f;
+    if (ExtParsMission.FindEntry("aiDesignViewDistance"))
+        aiDesignRequest = ExtParsMission >> "aiDesignViewDistance";
+    AIDesignRange::OnMissionSelected((const char*)GetMissionDirectory(), aiDesignRequest);
+
+    // Menu switch P1-5: the mission's script dialect (OP_SCRIPT_DIALECT=1; mission.sqm's
+    // opScriptDialect, read with the mission, overrides this)
+    RString dialectName;
+    if (const ParamEntry* d = ExtParsMission.FindEntry("opScriptDialect"))
+        dialectName = *d;
+    ::Poseidon::MissionDialect::OnMissionSelected((const char*)GetMissionDirectory(),
+                                      dialectName.GetLength() > 0 ? (const char*)dialectName : nullptr);
 
     UpdateCurrentMissionViewDistance();
 }

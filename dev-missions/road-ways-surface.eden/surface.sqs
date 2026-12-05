@@ -1,0 +1,13 @@
+; ROAD-WAYS surface check (scripts/Capture-RoadWays.ps1 -Mission road-ways-surface, run with
+; POSEIDON_SURFACE_TRACE=1): the jeep starts on grass west of way 100, drives onto it and along it.
+; engine.log carries "[surface-trace]" lines with the contact texture under the jeep once a second.
+player setPos [4900, 3800, 0]
+~6
+_t = 0
+#loop
+_p = getPos car1
+triScreenshot format ["s_%1_%2_%3", _t, _p select 0, _p select 1]
+~4
+_t = _t + 4
+? _t < 56 : goto "loop"
+triEndTest

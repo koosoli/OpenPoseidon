@@ -130,4 +130,15 @@ inline float Terrarium(unsigned char r, unsigned char g, unsigned char b)
 }
 
 inline int CenterCell(float coordinate, float stride = RecenterMetres) { return int(std::floor(coordinate / stride)); }
+// The same cell with hysteresis: a camera keeps its current cell until it is a quarter stride past the cell's edge.
+// Plain floor() flipped between two cells on every float wobble of a camera standing on a boundary -- the whole world
+// starts exactly on one (CameraAnchor 6400 over a 200 m stride), and each flip rebuilt the near patch, its imagery,
+// grass, trees and buildings every 2-5 s: the Earth's building flicker (2026-11-21).
+inline int StickyCell(float coordinate, float stride, int current)
+{
+    const float margin = 0.25f * stride;
+    if (coordinate >= float(current) * stride - margin && coordinate < float(current + 1) * stride + margin)
+        return current;
+    return CenterCell(coordinate, stride);
+}
 }

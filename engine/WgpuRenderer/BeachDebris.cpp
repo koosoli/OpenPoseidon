@@ -17,6 +17,7 @@
 // coral, litter) are left out: OFP's coasts are temperate. WGR_BEACH_DEBRIS=0 turns it off.
 
 #include "BeachDebris.hpp"
+#include "RendererOwnerCheck.hpp" // thread-role check on direct wgr_* calls
 #include "EngineWgpu.hpp"
 #include "WildlifeWorld.hpp"
 #include <Poseidon/Core/Global.hpp>
@@ -312,7 +313,7 @@ void BeachDebris::EnsureMeshes()
             const MeshOut m = k == Scallop ? BuildScallop(v) : k == Whelk ? BuildWhelk(v) : k == Pebble ? BuildPebble(v)
                               : k == Driftwood ? BuildDriftwood(v) : BuildWrack(v);
             const size_t i = size_t(k) * Variants + v;
-            _meshes[i] = wgr_mesh_create(_renderer, WgrSlice<WgrMeshVertex>(m.v), WgrSlice<uint32_t>(m.idx));
+            _meshes[i] = wgr_mesh_create(WGR_OWNED(_renderer), WgrSlice<WgrMeshVertex>(m.v), WgrSlice<uint32_t>(m.idx));
             _indexCounts[i] = uint32_t(m.idx.size());
             constexpr int TW = 64, TH = 64;
             std::vector<uint8_t> px(TW * TH * 4);
@@ -324,7 +325,7 @@ void BeachDebris::EnsureMeshes()
                     q[0] = uint8_t(Clamp(c.r, 0, 1) * 255), q[1] = uint8_t(Clamp(c.g, 0, 1) * 255), q[2] = uint8_t(Clamp(c.b, 0, 1) * 255);
                     q[3] = 255;
                 }
-            _textures.push_back(wgr_texture_create(_renderer, TW, TH, WGR_TEXTURE_RGBA8, 1, 0, px.data(), uint32_t(px.size())));
+            _textures.push_back(wgr_texture_create(WGR_OWNED(_renderer), TW, TH, WGR_TEXTURE_RGBA8, 1, 0, px.data(), uint32_t(px.size())));
         }
     LOG_INFO(Graphics, "Beach debris: shells, pebbles, driftwood and wrack baked ({} variants each)", Variants);
 }

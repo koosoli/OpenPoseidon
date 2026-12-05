@@ -1,0 +1,71 @@
+; VBS1R-THERMAL / VBS1R-THAW A/B in one run (scripts/Capture-Vbs1rThermalSnow.ps1). Everon's cafe street,
+; a fixed freefly camera; men (a squad, a corpse), a jeep and an M113 with engines running, a cold T72,
+; a burning BMP wreck; 15 cm of snow lying (POSEIDON_SNOW_TEST_DEPTH). Marks (triRenderTune mark_*) put
+; the GPU-trace windows on the same clock.
+; ~0.5 after each triScreenshot: the frame is grabbed on a later frame, so a command in the same tick
+; would already be in the picture (2026-11-29: every label was one step late).
+player setPos [5300, 4300, 0]
+~10
+_r = triRenderTune ["mark_day_off", 1]
+~5
+triScreenshot "day_visible"
+~0.5
+setThermalView 1
+~1
+_r = triRenderTune ["mark_day_on", 1]
+~5
+triScreenshot "day_thermal_white"
+~0.5
+setThermalView 2
+~2
+triScreenshot "day_thermal_black"
+~0.5
+setThermalView 0
+skipTime 10
+~3
+_r = triRenderTune ["mark_night_off", 1]
+~5
+triScreenshot "night_visible"
+~0.5
+setThermalView 1
+~1
+_r = triRenderTune ["mark_night_on", 1]
+~5
+triScreenshot "night_thermal_white"
+~0.5
+setThermalView 2
+~2
+triScreenshot "night_thermal_black"
+~0.5
+setThermalView 0
+skipTime 14
+~3
+_r = triRenderTune ["mark_snow_dry", 1]
+~5
+triScreenshot "snow_dry_t0"
+~0.5
+0 setThaw 1
+0 setOvercast 0.9
+0 setRain 1
+60 setSnowMelt 0.25
+~1
+triScreenshot "snow_melt_t0"
+~0.5
+~29
+triScreenshot "snow_melt_t30"
+~0.5
+~24
+_r = triRenderTune ["mark_melt_on", 1]
+~5
+triScreenshot "snow_melt_t60"
+~0.5
+_r = triRenderTune ["WGR_SNOW_MELT", 0]
+~1
+_r = triRenderTune ["mark_melt_off", 1]
+~5
+triScreenshot "snow_rain_nomelt_t66"
+~0.5
+_r = triRenderTune ["WGR_SNOW_MELT"]
+_r = triRenderTune ["mark_end", 1]
+~2
+triEndTest

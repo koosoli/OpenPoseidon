@@ -1,4 +1,5 @@
 #include <Poseidon/Core/Application.hpp>
+#include <Poseidon/Foundation/Threads/ThreadRole.hpp> // thread-role checks (VBS1R c600e3d)
 #include <Poseidon/IO/FileServer.hpp>
 #include <string.h>
 #include <Poseidon/Foundation/Containers/Array.hpp>
@@ -173,6 +174,7 @@ int FileCache::Load(const char* name)
 
 bool FileCache::IsLoaded(const char* name)
 {
+    POSEIDON_ASSERT_MAIN(); // thread-role check (VBS1R c600e3d)
     int index = Find(name);
     return (index >= 0);
 }
@@ -339,6 +341,7 @@ void FileServerST::CancelRequest(const char* name, int from, int to) {}
 
 void FileServerST::Update()
 {
+    POSEIDON_ASSERT_MAIN(); // thread-role check (VBS1R c600e3d)
     // check if current operation is terminated
     // if it is, process next request
     while (_queue.Size() > 0)

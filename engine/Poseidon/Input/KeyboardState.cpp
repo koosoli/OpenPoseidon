@@ -83,6 +83,8 @@ void KeyboardState::Update(DWORD sysTime, DWORD timeDelta, bool userInputEnabled
     {
         const KeyEvent& ev = keyBuffer_[i];
         int k = ev.dik;
+        if (s_missionKeyHook && s_missionKeyHook(k, ev.down, *this) && ev.down && keyPressed[k] == 0)
+            continue; // the mission's handler took the key (a held key's release still goes through)
 
         if (ev.down)
         {

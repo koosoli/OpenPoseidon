@@ -1,0 +1,19 @@
+; A crewed tank on the night test ground (mission.sqm): it drives between random points in its own lane, turns its gun
+; out to the north -- away from the player and the other tanks -- and fires, its ammunition topped up and its lights
+; kept on (owner, 2026-11-01: "have them drive around, and shoot around... (not at each other)").
+; [tank, lane centre x, lane start y] exec "tankloop.sqs"
+_t = _this select 0
+_cx = _this select 1
+_cy = _this select 2
+_w = (weapons _t) select 0
+~2
+#loop
+? !(alive _t) : exit
+(driver _t) action ["LIGHT ON", _t]
+(driver _t) doMove [_cx + (random 16) - 8, _cy + (random 60), 0]
+(gunner _t) doWatch [_cx + (random 300) - 150, _cy + 600 + (random 400), 10]
+~7
+_t setVehicleAmmo 1
+_t fire _w
+~5
+goto "loop"

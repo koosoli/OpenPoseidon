@@ -199,7 +199,7 @@ TEST_CASE("ModelBlob: the stable base form of two fixtures is pinned by digest",
     // Regenerate by running this case and reading the failure's expansion.
     const Case cases[] = {
         {kMlod, "bd19e9e0d812713eb8ef7ac76e5bea960f8900ae4649fd9c0238d0c155664a98"},
-        {kOdol, "129cab0041e0a81fef2698ece68a8a1d3fa5b822a2835510ab64d7ad8cf61f26"},
+        {kOdol, "15888fbe0505aa8733ee95db99b64745dce73ae9ee442afdb1d9fbaf61b154e1"},
     };
 
     for (const Case& c : cases)
@@ -512,13 +512,13 @@ TEST_CASE("Model DDC: changing an option changes the key and misses", "[ast004]"
     // wrong-data hit the design is for, so the real key is compared against a
     // written-out expectation of it.
     //
-    // "1" is `kModelProducerVersion`, which is file-local to the cache. Bumping it
+    // "3" is `kModelProducerVersion`, which is file-local to the cache. Bumping it
     // must fail here: that bump means every cached model is stale, and it should
     // not be possible to make it without this test saying so.
     {
         Asset::Cache::DerivedAssetKey expected;
         expected.AddInput("model", Asset::VirtualPath::Parse("ca\\air\\x.p3d"), sha);
-        expected.AddOption("modelProducer", "1");
+        expected.AddOption("modelProducer", "3");
         expected.AddOption("blobFormat", std::to_string(ModelBlob::kFormatVersion));
         REQUIRE(base.Compute() == expected.Compute());
         REQUIRE(base.compilerVersion() == Asset::Cache::DerivedAssetKey::kCompilerVersion);

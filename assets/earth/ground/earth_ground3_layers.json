@@ -1,0 +1,91 @@
+{
+ "tile": 512,
+ "columns": 4,
+ "first_layer": 8,
+ "layers": [
+  {
+   "layer": 8,
+   "name": "moss",
+   "source": "polyhaven/sparse_grass (CC0)",
+   "mean_linear": [
+    0.081,
+    0.0483,
+    0.0081
+   ],
+   "fab": "Quixel Megascans 'Mossy Grass' (Fab Standard License, @OP_FabGround only)"
+  },
+  {
+   "layer": 9,
+   "name": "dry_grass",
+   "source": "polyhaven/withered_grass (CC0)",
+   "mean_linear": [
+    0.4226,
+    0.3011,
+    0.1985
+   ],
+   "fab": "Quixel Megascans 'Dried Grass' (Fab Standard License, @OP_FabGround only)"
+  },
+  {
+   "layer": 10,
+   "name": "cliff",
+   "source": "polyhaven/cliff_side (CC0)",
+   "mean_linear": [
+    0.2126,
+    0.091,
+    0.0334
+   ]
+  },
+  {
+   "layer": 11,
+   "name": "snow",
+   "source": "polyhaven/snow_02 (CC0)",
+   "mean_linear": [
+    0.3785,
+    0.3784,
+    0.3899
+   ]
+  },
+  {
+   "layer": 12,
+   "name": "scree",
+   "source": "polyhaven/rock_ground (CC0)",
+   "mean_linear": [
+    0.1888,
+    0.1604,
+    0.1299
+   ]
+  },
+  {
+   "layer": 13,
+   "name": "lichen_rock",
+   "source": "polyhaven/lichen_rock (CC0)",
+   "mean_linear": [
+    0.0673,
+    0.0528,
+    0.0374
+   ]
+  },
+  {
+   "layer": 14,
+   "name": "pebbles",
+   "source": "polyhaven/river_small_rocks (CC0)",
+   "mean_linear": [
+    0.1953,
+    0.1544,
+    0.1086
+   ],
+   "fab": "Quixel Megascans 'Beach Pebbles' (Fab Standard License, @OP_FabGround only)"
+  },
+  {
+   "layer": 15,
+   "name": "wet_grass",
+   "source": "polyhaven/grass_ground (CC0)",
+   "mean_linear": [
+    0.1576,
+    0.1182,
+    0.0484
+   ],
+   "fab": "Quixel Megascans 'Wet Grass Ground' (Fab Standard License, @OP_FabGround only)"
+  }
+ ]
+}

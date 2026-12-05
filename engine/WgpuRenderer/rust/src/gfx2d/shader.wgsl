@@ -78,6 +78,21 @@ fn shade_2d(in: VsOut) -> vec4<f32> {
     return vec4<f32>(rgb, base.a);
 }
 
+// Blended batches that also WRITE depth (WGR_DEPTH_TEST_WRITE with alpha or additive blend):
+// fs_main, minus the fragments that are fully transparent. GL33 alpha-tests these batches
+// (IsAlphaFog -> AlphaMode::Test, alphaRef 1 of 255), so an invisible quad never occludes
+// there. Here it used to write depth across its whole area and hide coplanar draws behind it
+// (the debriefing notebook's transparent page background hid lines of its own text).
+// Colour is unaffected: at alpha < 1/255 both blends add nothing visible.
+@fragment
+fn fs_write_blended(in: VsOut) -> @location(0) vec4<f32> {
+    let out = shade_2d(in);
+    if (out.a < 0.00392) {
+        discard;
+    }
+    return out;
+}
+
 // WGR_DEPTH_TEST_WRITE_CUTOUT: fs_main, but the faint rim is discarded so only the
 // sprite's solid middle writes depth (underwater bubbles: the underwater compositor
 // fogs each pixel by its depth, and a sprite without depth takes the murk behind it).

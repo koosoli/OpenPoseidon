@@ -52,6 +52,9 @@ class AnimationRTWeights
 
 	void Init( Shape *shape );
 	void AddSelection( Shape *shape, int selIndex, int matrixIndex );
+	// PERF-GPU-PARTS: every vertex of the selection moves with `matrixIndex` alone, replacing
+	// what it had -- the last call for a vertex wins, as the last Animation::Transform does.
+	void SetSoleSelection( Shape *shape, int selIndex, int matrixIndex );
 	// FACE-002: move every vertex of a named selection ONTO `matrixIndex`: a vertex bound to
 	// one bone moves at full weight; a blended vertex moves only its parent bone's share and
 	// keeps its other bones (so a lip skinned to torso + neck still follows the neck). Returns the matrix index those
@@ -283,6 +286,8 @@ class AnimationRT: public RefCount, public CLDLink
 	(
 		Matrix4Array &matrices, float time, float factor
 	) const;
+	// phases of the loaded animation (0 when it has none or failed to load)
+	int GetNPhases() const {return _nPhases;}
 	static void ApplyMatrices
 	(
 		const WeightInfo &lWeights, LODShape *lShape, int level,

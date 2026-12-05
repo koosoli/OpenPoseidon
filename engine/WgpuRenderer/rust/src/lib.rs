@@ -25,14 +25,32 @@ mod dlss;
 mod dlss_device;
 mod dlss_status;
 mod dof;
+mod dof_v2;
+mod earth_city; // EARTH-CITIES: procedural towns on the Whole World ground (WGR_EARTH_CITIES=1)
+mod motion_blur; // MOTION-BLUR (visual-gap audit item 9)
 mod exposure;
 mod far;
+mod forest_vox;
+mod leaf_fall;
+mod lightning;
+mod debris;
 mod ffi;
 mod gfx2d;
 mod gfx3d;
 mod godrays;
+mod froxel_fog;
+mod tunnel_haze;
+mod heat_haze;
+mod shock;
+mod jet_fx;
+mod thermal;
+mod moss;
+mod tunnel_grade;
+mod tunables;
 mod gpu_timers;
+mod rt; // HW-RT phase 1
 mod grass;
+mod lawn;
 mod handles;
 mod log;
 mod main_camera_tuple;
@@ -42,13 +60,17 @@ mod demand_view_snapshot;
 mod planar_mips;
 mod shaders;
 mod fire;
+mod frame_clock;
+mod fx_tuning;
 mod mud;
 mod smoke_volume;
 mod soft_particles;
 mod sky;
 mod layered_fog;
+mod taau;
 mod temporal;
 mod pipeline_cache;
+mod pso_parallel;
 mod terrain;
 mod textures;
 mod tonemap;
@@ -93,6 +115,177 @@ use crate::textures::{SharedTextures, TextureData, TextureFormat};
 use crate::tonemap::Tonemap;
 use crate::water_backend::WaterBackend;
 use crate::water_visibility::WaterVisibility;
+
+/// PERF-WATER-HIDE (2026-11-15): the Tidewater sea is a CDLOD quadtree
+/// over the whole map square at sea level, so on an inland view it lies under the land everywhere and
+/// the water pass pays its full fragment cost for no visible pixel (inland meadow bench, low island: 5.2 ms water
+/// of a 39.5 ms frame, 0 water pixels on screen). The occlusion query that already wraps the water
+/// pass (water_visibility.rs) counts the samples that pass the depth test; after `WGR_WATER_HIDE_AFTER`
+/// (default 6) consecutive results under `WGR_WATER_HIDE_SCREEN` percent of the screen, the surface is
+/// replaced by a write-masked probe with the same vertex stage (Tidewater::draw_probe), the scene
+/// snapshot the surface samples is not copied, the water z-buffer is not prepared or merged, and the
+/// FFT and caustics are skipped (PERF-OCEAN-HIDDEN). The query keeps measuring the probe: a result
+/// with a clear rise over the level it hid at, a rise of the CPU coverage estimate, or the camera
+/// coming within `WGR_WATER_HIDE_NEAR` m of real water brings the surface back.
+/// `WGR_WATER_HIDE=0` = the old behaviour (always draw).
+#[derive(Default)]
+struct WaterHide {
+    zero_run: u32,
+    last_result: u64,
+    hidden: bool,
+    // the CPU quadtree coverage when the surface was hidden; a clear rise (camera turned back toward
+    // the water) shows the surface at once, without waiting for the late query
+    hide_cpu_cov: f32,
+    // query samples around the moment of hiding (the 'nothing worth drawing' level) and the most
+    // recent run of results; a hidden surface comes back on the first clear rise above it
+    hide_ref: u64,
+    run_max: u64,
+    reveal_by_rise: u32,
+    near_frames: u32,
+    hidden_run: u32,
+    reveal_events: u32,
+    reveal_by_cpu: u32,
+    reveal_max_frames: u32,
+    // for the periodic log line
+    frames: u32,
+    hidden_frames: u32,
+    switches: u32,
+    max_samples: u64,
+}
+
+/// PERF-VEG-VEL-DIST (2026-11-15): the retained vegetation's sway motion
+/// vectors are drawn only for trees within this many metres (gpu_driven.wgsl vs_gpu_velocity). Per frame a
+/// tree's sway is a few centimetres -- under a pixel well before this range -- while redrawing every visible
+/// tree into the velocity target cost ~1.9 ms on an inland forest bench. WGR_VEG_VELOCITY_DIST=0 = every tree (old).
+///
+/// OFF by default since the in-game A/B on this tree (verify/inland-water, 2026-11-15, DLSS Quality, wind 8 m/s,
+/// Grove trees): with a still camera the swaying crowns at 150-260 m lost 8-16% of their fine detail (Laplacian
+/// energy, 3 reps per arm, 0% change on sky and grass), i.e. DLSS accumulates the sway it is not told about;
+/// the GPU saving was not separable from frame-total noise on our poses. WGR_VEG_VELOCITY_DIST=150 = the cap.
+fn veg_velocity_dist() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("WGR_VEG_VELOCITY_DIST")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0)
+    })
+}
+
+fn water_hide_cfg() -> (bool, u32) {
+    static V: std::sync::OnceLock<(bool, u32)> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        // OFF by default since the in-game A/B (verify/inland-water, 2026-11-15): turning from an inland view
+        // toward the sea, the frame in which a small patch of sea first enters at the screen edge showed the
+        // bare sand seabed instead of water (Everon turn, step 15; boat turn, step 21 in both reps) -- the CPU
+        // estimate does not rise for a sliver and the query is a frame late -- while the saving on our poses was
+        // ~0.25 ms (water draw 0.06 vs 0.11 + FFT 0.19). WGR_WATER_HIDE=1 = on.
+        let on = std::env::var("WGR_WATER_HIDE").map(|v| v.trim() == "1").unwrap_or(false);
+        let after = std::env::var("WGR_WATER_HIDE_AFTER")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|v| *v >= 1)
+            .unwrap_or(6);
+        (on, after)
+    })
+}
+
+/// PERF-WATER-HIDE: the share of the screen, in percent, that still counts as "no water". Waiting for
+/// exactly 0 samples never fired on an inland bench: 80-150 samples (0.006%) of distant sea stayed
+/// visible at the horizon, behind the fog. Default 0.02% (about 500 pixels at 2514x1063).
+/// WGR_WATER_HIDE_SCREEN=0 = only a truly empty water pass hides.
+fn water_hide_screen_pct() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("WGR_WATER_HIDE_SCREEN")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.02)
+    })
+}
+
+/// PERF-WATER-HIDE: a hidden surface comes back at once when the CPU water coverage estimate rises this
+/// much (fraction of the screen) above its value at the moment of hiding.
+/// WGR_WATER_HIDE_CPU_REVEAL=0 = off (reveal only on the query, 1-3+ frames late).
+fn water_hide_cpu_reveal() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("WGR_WATER_HIDE_CPU_REVEAL")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.005)
+    })
+}
+
+/// PERF-WATER-HIDE: samples above twice the hide level that bring a hidden surface back.
+/// WGR_WATER_HIDE_RISE (default 48 samples).
+fn water_hide_rise() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("WGR_WATER_HIDE_RISE").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(48)
+    })
+}
+
+/// PERF-WATER-HIDE: the surface is never hidden while the camera is within this many metres (3D, to
+/// the nearest water quad at its level) of water. WGR_WATER_HIDE_NEAR=0 = off. Default 50 m.
+fn water_hide_near() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("WGR_WATER_HIDE_NEAR")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(50.0)
+    })
+}
+
+/// PERF-WATER-HIDE: is any terrain sample within `radius` metres (horizontally) of (x, z) below `level`?
+/// `h` = heights row by row (z * w + x), `origin` + `grid` place them in the world. Off the map counts
+/// as water (the sea round the island). At most ~33 x 33 samples: the step grows with the radius.
+/// The ocean's nodes cover the whole map square (the sea plane runs under the land), so on a low
+/// island every camera below ~50 m would otherwise be "near water" and the surface never hidden.
+#[allow(clippy::too_many_arguments)]
+fn water_wet_within(
+    h: &[f32],
+    w: u32,
+    ht: u32,
+    ox: f32,
+    oz: f32,
+    grid: f32,
+    x: f32,
+    z: f32,
+    radius: f32,
+    level: f32,
+) -> bool {
+    if w == 0 || ht == 0 || h.len() < (w as usize) * (ht as usize) || !(grid > 0.0) || !x.is_finite() || !z.is_finite() {
+        return true;
+    }
+    let r = (radius / grid).ceil().max(1.0) as i64;
+    let step = (r / 16).max(1);
+    let cx = ((x - ox) / grid).round() as i64;
+    let cz = ((z - oz) / grid).round() as i64;
+    let mut dz = -r;
+    while dz <= r {
+        let mut dx = -r;
+        while dx <= r {
+            if dx * dx + dz * dz <= r * r {
+                let (ix, iz) = (cx + dx, cz + dz);
+                if ix < 0 || iz < 0 || ix >= w as i64 || iz >= ht as i64 {
+                    return true;
+                }
+                if h[iz as usize * w as usize + ix as usize] < level {
+                    return true;
+                }
+            }
+            dx += step;
+        }
+        dz += step;
+    }
+    false
+}
 
 // Offscreen HDR scene target format (see docs/hdr-pipeline-plan.md §0.2). Alpha kept
 // for blending; full float precision to avoid banding in dark skies at night.
@@ -952,6 +1145,12 @@ pub struct Renderer {
     grass: Grass,
     // FAR INSTANCE TIER — one proxy per authored placement, beyond where real objects live.
     far: Far,
+    // FOREST-VOX (WGR_FOREST_VOX=1): far forest blocks as a ray-marched voxel volume.
+    forest_vox: Option<forest_vox::ForestVox>,
+    // LEAFFALL-001 (WGR_LEAF_FALL=0 off): leaves the wind tears off the crowns around the camera.
+    leaf_fall: Option<leaf_fall::LeafFall>,
+    // IMPACT-001 (WGR_DEBRIS=0 off): chips, splinters and sparks knocked out of surfaces.
+    debris: Option<debris::Debris>,
     // RFG-162: a native world's rivers, drawn as water in the water pass (river/mod.rs).
     river: river::River,
     // TW-WATER W1 — the active water backend. Owns the surface AND the underwater compositor
@@ -961,6 +1160,8 @@ pub struct Renderer {
     // Actual depth-tested water coverage from the previous completed frame. This corrects the
     // world-sized sea quadtree's conservative CPU bounds before paying for a planar reflection.
     water_visibility: WaterVisibility,
+    // PERF-WATER-HIDE: the visible-water gate, see `water_hide_update`.
+    water_hide: WaterHide,
     // WTR-002 — GPU timestamp brackets around the water-pipeline passes (inert when the
     // adapter lacks TIMESTAMP_QUERY + TIMESTAMP_QUERY_INSIDE_ENCODERS).
     gpu_timers: GpuTimers,
@@ -1074,10 +1275,19 @@ pub struct Renderer {
     // settings are all created lazily, so a session that never opens Picture Mode pays nothing
     // beyond one Option check per frame.
     dof: Option<DepthOfField>,
+    dof_v2: Option<dof_v2::DofV2>,
+    motion_blur: Option<motion_blur::MotionBlur>,
     dof_target: Option<(wgpu::Texture, wgpu::TextureView)>,
     dof_size: (u32, u32),
     dof_settings: DofSettings,
     dof_depth_warned: bool,
+    // DOF-GAMEPLAY: this frame has no world in it (the progress splash, a UI-only frame) or never
+    // reached the scene->UI seam, so whatever the HDR target holds is 2D -- the post chain must not
+    // blur it. Recomputed every frame in render_frame.
+    dof_no_world: bool,
+    // Last logged count of 2D draws recorded BEFORE the Resolve marker while depth of field was on
+    // (they are blurred with the scene). Logged on change so a new offender shows up once.
+    dof_pre_resolve_2d_logged: usize,
     underwater_size: (u32, u32),
     // Last logged underwater-compositor engage state, so the transition is reported once
     // rather than every frame. The pass has had two independent triggers and a toggle that
@@ -1101,7 +1311,39 @@ pub struct Renderer {
     // only — there is nothing sensible to add light to after a tonemap). `godrays_frame` carries
     // the camera the SKY pass chose, captured at the sky upload and consumed in run_tonemap.
     godrays: Option<GodRays>,
+    /// FROXEL-FOG (WGR_FROXEL_FOG, default off): the lit mist/haze volume (froxel_fog.rs), HDR only.
+    /// Built only when switched on; composited right after the god rays, which then start where it ends.
+    froxel_fog: Option<froxel_fog::FroxelFog>,
+    /// TUNNEL-HAZE: underground haze and lamp veils (tunnel_haze.rs), HDR path only.
+    tunnel_haze: Option<tunnel_haze::TunnelHaze>,
+    /// HEAT-HAZE: the shimmer mask over fires and hot ground (heat_haze.rs), HDR path only,
+    /// created the first frame WGR_HEAT_HAZE is on.
+    heat_haze: Option<heat_haze::HeatHaze>,
+    /// SHOCKWAVE (WGR_SHOCKWAVE): blast-shell offset field (shock.rs), created the first frame a
+    /// shell arrives with the lever on.
+    shock: Option<shock::Shock>,
+    /// SHOCKWAVE: the engine's latest shells (wgr_set_shock_waves), kept until replaced
+    shock_input: shock::ShockInput,
+    /// JET-FX (WGR_JET_FX): the afterburner / vapour / contrail pass (jet_fx.rs), created the first
+    /// frame a jet has something to show; the engine's latest jets (wgr_set_jet_fx), kept until replaced
+    jet_fx: Option<jet_fx::JetFx>,
+    jet_input: jet_fx::JetInput,
+    /// VBS1R-THERMAL: the engine's heat state (wgr_set_thermal) and the imager's passes (thermal.rs),
+    /// created the first time the view is selected.
+    thermal_scene: thermal::ThermalScene,
+    thermal: Option<thermal::Thermal>,
+    /// MOSS: fibres + tint on stone and trunk bases (moss.rs), created the first frame WGR_MOSS
+    /// is on; `moss_exclusions` = this frame's moving things (wgr_moss_set_exclusions).
+    moss: Option<moss::Moss>,
+    moss_exclusions: Vec<f32>,
+    /// WGR_MOSS: the engine's habitat grid (origin x, z, cell, size) + bytes, and whether it is new
+    moss_grid: Option<([f32; 4], Vec<u8>)>,
+    moss_grid_dirty: bool,
+    moss_msaa_warned: bool,
     godrays_frame: Option<GodRayFrame>,
+    /// TUNNEL-OPTIK A8: (inv_view_proj, cam_pos) of the main camera for the tunnel haze, set
+    /// whether or not the procedural sky ran this frame.
+    haze_frame: Option<([[f32; 4]; 4], [f32; 4])>,
     // Sinkhole W1b: camera underground factor (0 open air .. 1 deep in a cave), wgr_set_camera_underground.
     cam_underground: f32,
     // SMK-037 SOFT PARTICLES. The scene-depth snapshot the cloudlet billboards fade against,
@@ -1113,6 +1355,8 @@ pub struct Renderer {
     pub(crate) smoke_volume: smoke_volume::SmokeVolume,
     // FIRE-001: volumetric fire (fire/mod.rs)
     pub(crate) fire: fire::FireSystem,
+    // LIGHTNING-002: the storm's channel, cloud light, ground light, exposure hold (lightning.rs)
+    pub(crate) lightning: lightning::Lightning,
     // MUD-001: thrown mud as a viscous particle fluid (mud/mod.rs)
     pub(crate) mud: mud::MudSystem,
     smoke_sun_dir: [f32; 3],
@@ -1238,6 +1482,11 @@ impl FrameLap {
 impl Drop for Renderer {
     fn drop(&mut self) {
         // LOAD-004: keep what was compiled since start-up (object variants are built lazily).
+        // A start-up save still running finishes first (PERF-PIPELINE-SAVE-ASYNC).
+        pipeline_cache::join_background();
+        for line in pipeline_cache::take_background_lines() {
+            self.log.log(log_level::INFO, &line);
+        }
         if let Some(line) = pipeline_cache::save() {
             self.log.log(log_level::INFO, &line);
         }
@@ -1577,6 +1826,13 @@ impl Renderer {
                 info.name, info.backend, info.device_type
             ),
         );
+        // Driver version on its own line: scripts/write_preview0_manifest.py reads the rest of
+        // the "wgpu adapter:" line, and a driver-specific crash (older Intel igvk64 on wgpu 30)
+        // can only be told apart in a log that names the driver.
+        log.log(
+            log_level::INFO,
+            &format!("wgpu driver: {} ({})", info.driver, info.driver_info),
+        );
         // The adapter is chosen with PowerPreference::HighPerformance, so a laptop's
         // discrete GPU wins when the driver exposes it. When it does not (iGPU only,
         // or the DX12 fallback), say so BEFORE building a device for NGX.
@@ -1713,7 +1969,8 @@ impl Renderer {
             max_binding_array_sampler_elements_per_shader_stage: 8,
             // The lit mesh pipelines take a 5th bind group (group 4) for the terrain
             // heightmap used to conform vegetation on the GPU. Ample on desktop.
-            max_bind_groups: 5,
+            // UMBAU-B1: the per-draw object group sits at group 5 (crate::shaders::obj_group_last).
+            max_bind_groups: if crate::shaders::obj_group_last() { 6 } else { 5 },
             // REN-GI-001: the camera group carries 8 sampled textures now (the probe volume
             // joined the dome maps, GTAO, froxel, masks); with water's own group that passes
             // the default 16 per stage and the water pipeline layout silently became invalid.
@@ -1747,13 +2004,26 @@ impl Renderer {
                 .max(wgpu::Limits::default().max_storage_buffer_binding_size),
             ..Default::default()
         };
+        // REN-GI-012: decided before any shader is composed (shader_defs may run before the device
+        // exists); the device below is asked for exactly this limit.
+        crate::gfx3d::ssgi::set_device_limit(required_limits.max_sampled_textures_per_shader_stage);
+        crate::gfx3d::ssr_all::set_device_limit(required_limits.max_sampled_textures_per_shader_stage);
+        // SSS-BEND-001: one more sampled texture, decided the same way and after SSGI.
+        crate::gfx3d::sss_bend::set_device_limit(required_limits.max_sampled_textures_per_shader_stage);
 
         // REN-OBJ-004: forced early depth test for the prepassed cutout colour entries.
         // Adapter-gated like the others; absent means the early entries are not even compiled
         // (shaders::early_depth_supported) and WGR_OBJECT_EARLY_Z is inert.
         let early_depth = adapter.features() & wgpu::Features::SHADER_EARLY_DEPTH_TEST;
         shaders::set_early_depth_supported(!early_depth.is_empty());
-        let requested_features = bc_features
+        // HW-RT phase 1 (rt/mod.rs): inline ray queries, requested only when the adapter has them and
+        // WGR_RAYTRACING is not 0. Empty otherwise, which leaves the device exactly as before.
+        let (rt_features, rt_avail) = crate::rt::device_request(&adapter);
+        let required_limits = crate::rt::limits(required_limits, &adapter, rt_features);
+        let requested_features = rt_features
+            | bc_features
+            // FOREST-VOX-BC: BC3 on the voxel atlas, a sliced 3D texture
+            | (adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D)
             | bindless
             | partially_bound
             | indirect_avail
@@ -1762,6 +2032,8 @@ impl Renderer {
             | ts_request
             | early_depth
             | pipeline_cache::feature(&adapter)
+            // PERF-GRASS-MID-CRASTER: 64-bit atomics unless WGR_GRASS_MID_CRASTER=0 (and only where the adapter has them).
+            | (if crate::grass::craster_requested() { adapter.features() & crate::grass::CRASTER_FEATURES } else { wgpu::Features::empty() })
             | (adapter.features()
                 & (wgpu::Features::DEPTH32FLOAT_STENCIL8
                     | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES));
@@ -1841,10 +2113,18 @@ impl Renderer {
                 required_features: requested_features,
                 required_limits,
                 memory_hints: device_memory_hints(),
+                experimental_features: crate::rt::experimental_token(requested_features),
                 ..Default::default()
             }))
             .map_err(|e| format!("request_device failed: {e}"))?
         };
+        {
+            let rt_on = crate::rt::set_device(&device);
+            let line = crate::rt::startup_line(&rt_avail, rt_on);
+            log.log(log_level::INFO, &line);
+            eprintln!("{line}");
+            crate::rt::set_status(line);
+        }
 
         // Keep GPU failures diagnosable at the FFI boundary. Preview-0 does not
         // attempt in-process device recovery, but it must report why a restart
@@ -1880,6 +2160,16 @@ impl Renderer {
         // explicitly request COPY_SRC so that copy is a real operation rather
         // than a backend-dependent black readback.
         config.usage |= wgpu::TextureUsages::COPY_SRC;
+        // INPUT-LATENCY (WGR_FRAME_LATENCY=<1..3>, default unset = wgpu's own, 2): how many frames
+        // may queue behind the one on screen. 1 takes a frame of lag off the mouse at some cost in
+        // throughput on a GPU-bound frame (VBS1 Remastered 2ffa947 did the same for GL with a
+        // fence). Off by default until it is measured against render overlap.
+        if let Some(n) = std::env::var("WGR_FRAME_LATENCY").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+            if (1..=3).contains(&n) {
+                config.desired_maximum_frame_latency = n;
+                log.log(log_level::INFO, &format!("input latency: desired maximum frame latency {n} (WGR_FRAME_LATENCY)"));
+            }
+        }
 
         init_timer.mark("device");
         // LOAD-004: before the first pipeline is built.
@@ -2229,6 +2519,39 @@ impl Renderer {
                 })
                 .ok()
         };
+        // KALTSTART-001: the far tier, the river, the tonemap and the rain water need only the
+        // device and the camera layout too, so they also build beside terrain and grass, each with
+        // its own composer. With a cold driver cache they cost an Intel Iris Xe ~5 s one after
+        // another. WGR_INIT_PARALLEL_PSO=0 (or WGR_PARALLEL_PSO=0) builds them here inline again.
+        // The init timer's "far", "tonemap" and "rain_water+" marks then measure the wait for them.
+        let init_parallel = crate::pso_parallel::enabled("INIT");
+        let side_init = |name: &str| (device.clone(), gfx3d.camera_layout().clone(), name.to_string());
+        let far_init = {
+            let (device, camera_layout, name) = side_init("wgr-far-init");
+            crate::pso_parallel::spawn_detached(init_parallel, &name, move || {
+                Far::new(&device, &camera_layout, color_format, sample_count, &mut shaders::build_composer())
+            })
+        };
+        let river_init = {
+            let (device, camera_layout, name) = side_init("wgr-river-init");
+            crate::pso_parallel::spawn_detached(init_parallel, &name, move || {
+                river::River::new(&device, &camera_layout, color_format, sample_count, &mut shaders::build_composer())
+            })
+        };
+        let swapchain_format = config.format;
+        let tonemap_init = {
+            let device = device.clone();
+            crate::pso_parallel::spawn_detached(init_parallel && hdr_enabled, "wgr-tonemap-init", move || {
+                Tonemap::new(&device, swapchain_format)
+            })
+        };
+        let rain_water_init = {
+            let (device, camera_layout, name) = side_init("wgr-rain-water-init");
+            crate::pso_parallel::spawn_detached(init_parallel, &name, move || {
+                rain_water::RainWater::new(&device, &camera_layout, color_format, sample_count,
+                    &mut shaders::build_composer())
+            })
+        };
         let terrain = Terrain::new(
             &device,
             &queue,
@@ -2254,22 +2577,22 @@ impl Renderer {
         // placements, so a world with no far tier and a build launched with WGR_FAR_TIER=0
         // pay nothing but three shader compiles.
         init_timer.mark("grass");
-        let far = Far::new(
-            &device,
-            gfx3d.camera_layout(),
-            color_format,
-            sample_count,
-            &mut composer,
-        );
+        let far = crate::pso_parallel::join_or(far_init, || {
+            Far::new(&device, gfx3d.camera_layout(), color_format, sample_count, &mut composer)
+        });
         init_timer.mark("far");
-        let river = river::River::new(
-            &device,
-            gfx3d.camera_layout(),
-            color_format,
-            sample_count,
-            &mut composer,
-        );
-        let tonemap = hdr_enabled.then(|| Tonemap::new(&device, config.format));
+        let forest_vox = forest_vox::enabled_from_env().then(|| {
+            forest_vox::ForestVox::new(&device, gfx3d.camera_layout(), color_format, sample_count, &mut composer)
+        });
+        let leaf_fall = leaf_fall::enabled_from_env()
+            .then(|| leaf_fall::LeafFall::new(&device, gfx3d.camera_layout(), color_format, sample_count));
+        let debris = debris::enabled_from_env()
+            .then(|| debris::Debris::new(&device, gfx3d.camera_layout(), color_format, sample_count));
+        let river = crate::pso_parallel::join_or(river_init, || {
+            river::River::new(&device, gfx3d.camera_layout(), color_format, sample_count, &mut composer)
+        });
+        let tonemap = hdr_enabled
+            .then(|| crate::pso_parallel::join_or(tonemap_init, || Tonemap::new(&device, swapchain_format)));
         init_timer.mark("tonemap");
         let water = match water_init {
             Some(handle) => handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
@@ -2279,7 +2602,9 @@ impl Renderer {
             ),
         };
         init_timer.mark("water");
-        let rain_water = rain_water::RainWater::new(&device, gfx3d.camera_layout(), color_format, sample_count, &mut composer);
+        let rain_water = crate::pso_parallel::join_or(rain_water_init, || {
+            rain_water::RainWater::new(&device, gfx3d.camera_layout(), color_format, sample_count, &mut composer)
+        });
         log.log(log_level::INFO, &format!("Water backend: initial {}", water.kind().label()));
         if let Some(op) = water.current_op() {
             if op.water.fft_enabled() {
@@ -2297,6 +2622,12 @@ impl Renderer {
         // HDR path. Default ON; `WGR_GODRAYS=0` ablates it for an A/B capture.
         init_timer.mark("bloom");
         let godrays = hdr_enabled.then(|| GodRays::new(&device, HDR_FORMAT, sample_count));
+        let froxel_settings = froxel_fog::settings_from(std::env::var("WGR_FROXEL_FOG").ok().as_deref());
+        // Built on every HDR start (pipelines only; the volume is allocated on first use) so
+        // POSEIDON_SHOT_SETENV can switch it on mid-launch for a same-pose A/B.
+        let froxel_fog = hdr_enabled
+            .then(|| froxel_fog::FroxelFog::new(&device, HDR_FORMAT, sample_count, froxel_settings));
+        let tunnel_haze = hdr_enabled.then(|| tunnel_haze::TunnelHaze::new(&device, HDR_FORMAT, sample_count));
         // SMK-037: created unconditionally (one pipeline, no target until a frame asks).
         init_timer.mark("godrays");
         let soft_particles = soft_particles::SoftParticles::new(&device);
@@ -2307,6 +2638,7 @@ impl Renderer {
         init_timer.mark("smoke_volume");
         let fire = fire::FireSystem::new(&device, &queue, color_format, sample_count);
         init_timer.mark("fire");
+        let lightning = lightning::Lightning::new(&device, color_format, sample_count);
         let mud = mud::MudSystem::new(&device, color_format, sample_count);
         init_timer.mark("mud");
         let planar_mips = PlanarMips::new(&device, HDR_FORMAT);
@@ -2405,9 +2737,13 @@ impl Renderer {
         let mut temporal_auto = false;
         init_timer.mark("rest of new()");
         log.log(log_level::INFO, &init_timer.summary());
-        if let Some(line) = pipeline_cache::save() {
+        // PERF-PIPELINE-SAVE-ASYNC: on its own thread (pipeline_cache.rs has the why).
+        if let Some(line) = pipeline_cache::save_in_background() {
             log.log(log_level::INFO, &line);
         }
+        // KALTSTART-001: the terrain variants a dry start does not draw (wet colour set, planar)
+        // build from here on in the background; they reach the disk cache with the save in Drop.
+        terrain.start_deferred_pipelines();
         Ok(Self {
             // 1.35 by default: enough to push the reflection-target edge outside a normal
             // grazing view, without giving away more angular resolution than the mip-filtered
@@ -2433,10 +2769,14 @@ impl Renderer {
             terrain,
             grass,
             far,
+            forest_vox,
+            leaf_fall,
+            debris,
             river,
             water,
             rain_water,
             water_visibility,
+            water_hide: WaterHide::default(),
             gpu_timers,
             direct_draws: std::cell::Cell::new(DirectDrawStats::default()),
             runtime_capabilities,
@@ -2497,6 +2837,9 @@ impl Renderer {
                 if let Some((raw, ngx)) = ngx_raw {
                     v.push(Box::new(upscaler::DlssUpscaler::new(raw, ngx)));
                 }
+                // The engine's own temporal AA + upscaler (Options > Upscaler "TAA"), after DLSS: it
+                // takes the frame whenever the temporal path is on and DLSS does not run.
+                v.push(Box::new(taau::TaauUpscaler::new()));
                 v.push(Box::new(upscaler::FsrUpscaler::new()));
                 v.push(Box::new(upscaler::BilinearUpscaler::new()));
                 v
@@ -2547,10 +2890,14 @@ impl Renderer {
             tonemap,
             underwater_target: None,
             dof: None,
+            dof_v2: None,
+            motion_blur: None,
             dof_target: None,
             dof_size: (0, 0),
             dof_settings: DofSettings::default(),
             dof_depth_warned: false,
+            dof_no_world: false,
+            dof_pre_resolve_2d_logged: 0,
             underwater_size: (0, 0),
             underwater_engaged_logged: None,
             submerged_view: false,
@@ -2579,10 +2926,26 @@ impl Renderer {
                 caustic_gain: 1.0,
             },
             godrays,
+            froxel_fog,
+            tunnel_haze,
+            heat_haze: None,
+            shock: None,
+            shock_input: shock::ShockInput::default(),
+            jet_fx: None,
+            jet_input: jet_fx::JetInput::default(),
+            thermal_scene: thermal::ThermalScene::default(),
+            thermal: None,
+            moss: None,
+            moss_exclusions: Vec::new(),
+            moss_grid: None,
+            moss_grid_dirty: false,
+            moss_msaa_warned: false,
             godrays_frame: None,
+            haze_frame: None,
             cam_underground: 0.0,
             smoke_volume,
             fire,
+            lightning,
             mud,
             smoke_sun_dir: [0.0, 1.0, 0.0],
             smoke_sun_radiance: [1.0, 1.0, 1.0],
@@ -2675,6 +3038,18 @@ impl Renderer {
             bokeh_boost: d.bokeh_boost,
             bokeh_threshold: d.bokeh_threshold,
             aperture_blades: d.aperture_blades,
+            mode: d.mode,
+            autofocus: d.autofocus != 0,
+            focus_uv: [d.focus_u, d.focus_v],
+            min_focus: d.min_focus,
+            near_k: d.near_k,
+            far_k: d.far_k,
+            near_max: d.near_max,
+            far_max: d.far_max,
+            sharp_diopters: d.sharp_diopters,
+            rate_in: d.rate_in,
+            rate_out: d.rate_out,
+            snap: d.snap != 0,
         };
 
         // Write the LOOK half of the sky UBO, leaving the runtime slots set_sky_runtime owns
@@ -2764,6 +3139,10 @@ impl Renderer {
         self.sky.set_star_intensity(intensity);
     }
 
+    fn set_leaf_season(&mut self, loss: f32, turn: f32) {
+        self.gfx3d.set_leaf_season(loss, turn);
+    }
+
     fn set_lens_flare(&mut self, intensity: f32) {
         self.sky.set_lens_flare(intensity);
     }
@@ -2805,6 +3184,14 @@ impl Renderer {
 
     fn set_cirrus_softness(&mut self, softness: f32) {
         self.sky.set_cirrus_softness(softness);
+    }
+
+    fn set_cloud_base_shade(&mut self, strength: f32) {
+        self.sky.set_cloud_base_shade(strength);
+    }
+
+    fn set_overcast_gloom(&mut self, gloom: f32) {
+        self.sky.set_overcast_gloom(gloom);
     }
 
     fn set_road_conform(&mut self, flat: f32, per_m: f32, max_frac: f32) {
@@ -3031,6 +3418,73 @@ impl Renderer {
     // the sky's CLD-020 cloud transmittance map, the terrain sun-shadow ceiling mask, the cascade
     // shadow array, and the resolved scene depth. No new geometry pass, no new shadow render.
     fn render_god_rays(&mut self, encoder: &mut wgpu::CommandEncoder, scene: &wgpu::TextureView) {
+        // FROXEL-FOG: the march covers only what lies beyond the volume; the volume is composited
+        // after it so its transmittance dims the far shafts (S = S_near + T_near * S_far).
+        if let Some(ff) = self.froxel_fog.as_mut() {
+            ff.refresh();
+        }
+        let near = self.froxel_fog.as_ref().map(|f| f.length()).unwrap_or(0.0);
+        if let Some(gr) = self.godrays.as_mut() {
+            gr.near_start = near;
+        }
+        self.render_god_rays_march(encoder, scene);
+        self.render_froxel_fog(encoder, scene);
+    }
+
+    fn render_froxel_fog(&mut self, encoder: &mut wgpu::CommandEncoder, scene: &wgpu::TextureView) {
+        if !self.froxel_fog.as_ref().is_some_and(|f| f.settings.enabled) {
+            return;
+        }
+        let Some(frame) = self.godrays_frame else {
+            return;
+        };
+        if !self.frame_depth_final_resolved {
+            self.ensure_far_depth_resolve(encoder);
+            self.frame_depth_final_resolved = true;
+        }
+        let Some(depth) = self.gfx3d.water_depth_view().cloned() else {
+            return;
+        };
+        let cloud = self.sky.cloud_shadow_view().clone();
+        let cloud_map = self.sky.cloud_shadow_mapping_current();
+        let mask = self.terrain.shadow_mask_view();
+        let csm = self.gfx3d.shadow_sample_view().clone();
+        let heightmap = self.terrain.heightmap_view();
+        let conform = self.terrain.conform_params();
+        let sky_sh = self.sky.sh_buffer().clone();
+        let (width, height) = self.render_size();
+        let (gsettings, open_air) = match self.godrays.as_ref() {
+            Some(g) => (g.settings(), g.open_air()),
+            None => (GodRaySettings { enabled: false, ..Default::default() }, 1.0),
+        };
+        let sky = self.sky_params;
+        let input = froxel_fog::FroxelInputs {
+            inv_view_proj: frame.inv_view_proj,
+            cam_pos: frame.cam_pos,
+            csm: &frame.csm,
+            terrain_shadow: &frame.terrain,
+            conform: &conform,
+            sky: &sky,
+            godrays: gsettings,
+            open_air,
+            cloud_map,
+            depth: &depth,
+            cloud: &cloud,
+            terrain_mask: &mask,
+            csm_view: &csm,
+            heightmap: &heightmap,
+            sky_sh: &sky_sh,
+            width,
+            height,
+        };
+        let device = &self.device;
+        let queue = &self.queue;
+        if let Some(ff) = self.froxel_fog.as_mut() {
+            ff.render(device, queue, encoder, scene, &input);
+        }
+    }
+
+    fn render_god_rays_march(&mut self, encoder: &mut wgpu::CommandEncoder, scene: &wgpu::TextureView) {
         let Some(frame) = self.godrays_frame else {
             return; // the sky pass did not run this frame, so there is no camera to march with
         };
@@ -3069,6 +3523,391 @@ impl Renderer {
             device, queue, encoder, scene, &depth, &cloud, &mask, &csm, &frame, sky, cloud_map,
             width, height,
         );
+    }
+
+    /// MOSS: scatter, tint and draw (moss.rs). 1x MSAA only; says so once otherwise.
+    fn render_moss(&mut self, encoder: &mut wgpu::CommandEncoder, scene: &wgpu::TextureView) {
+        if !self.hdr_enabled || !moss::enabled() {
+            return;
+        }
+        if self.sample_count != 1 {
+            if !self.moss_msaa_warned {
+                self.moss_msaa_warned = true;
+                self.log.log(log_level::WARN, "moss: WGR_MOSS needs MSAA 1x (the scatter reads the scene single-sampled) -- off");
+            }
+            return;
+        }
+        let Some((inv_view_proj, cam_pos)) = self.haze_frame else {
+            return;
+        };
+        let Some(scene_read) = self.hdr.as_ref().map(|(_, v)| v.clone()) else {
+            return;
+        };
+        self.ensure_far_depth_resolve(encoder);
+        let (Some(depth_sample), Some(depth_attach)) =
+            (self.gfx3d.water_depth_view().cloned(), self.gfx3d.depth_view().cloned())
+        else {
+            return;
+        };
+        if self.moss.is_none() {
+            self.log.log(log_level::INFO, "moss: passes created (WGR_MOSS)");
+            self.moss = Some(moss::Moss::new(&self.device, HDR_FORMAT, gfx3d::depth_format(&self.device)));
+        }
+        let c = self.terrain.conform_params();
+        let terrain = moss::MossTerrain {
+            origin: [c.origin.x, c.origin.y],
+            grid: c.terrain_grid,
+            hm_size: (c.hm_width, c.hm_height),
+            present: c.enabled > 0.5,
+        };
+        let heightmap = self.terrain.heightmap_view();
+        let canopy = self.terrain.skyvis_view();
+        let render = self.render_size();
+        let time = self.terrain.ground_weather_params()[3];
+        let exclusions = std::mem::take(&mut self.moss_exclusions);
+        if let Some(m) = self.moss.as_mut() {
+            if self.moss_grid_dirty {
+                if let Some((o, cells)) = self.moss_grid.as_ref() {
+                    m.set_grid(&self.device, &self.queue, *o, cells);
+                }
+                self.moss_grid_dirty = false;
+            }
+            m.set_exclusions(&exclusions);
+            m.render(&self.device, &self.queue, encoder, scene, &scene_read, &depth_sample, &depth_attach,
+                &heightmap, &canopy, &terrain, render, inv_view_proj, cam_pos, time);
+        }
+        self.moss_exclusions = exclusions;
+        // the fibres wrote depth
+        self.far_depth_resolve_current = false;
+    }
+
+    /// HEAT-HAZE: the weather and light the hot-ground band is gated by.
+    fn heat_weather(&self, underwater: bool) -> heat_haze::HeatWeather {
+        let ground = self.terrain.ground_weather_params();
+        heat_haze::HeatWeather {
+            sun_y: self.sky_params.sun_dir[1],
+            rain: ground[1],
+            wetness: ground[0],
+            snow: self.terrain.snow_surface_params()[0],
+            cloud_cover: self.sky_params.cloud0[0],
+            underground: self.cam_underground,
+            underwater,
+        }
+    }
+
+    /// VBS1R-THERMAL: write the heat target (thermal_heat.wgsl) from the world depth and the engine's
+    /// heat state. Nothing runs (and nothing is allocated) while the view is off.
+    fn render_thermal_heat(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if let Some(t) = self.thermal.as_mut() {
+            t.written = false;
+        }
+        let mode = self.thermal_scene.view_mode();
+        if mode == 0 || !self.hdr_enabled || self.tonemap.is_none() {
+            return;
+        }
+        let Some((inv_view_proj, cam_pos)) = self.haze_frame else {
+            return;
+        };
+        if self.thermal.is_none() {
+            self.log.log(log_level::INFO, "thermal: imager passes created (WGR_THERMAL)");
+            self.thermal = Some(thermal::Thermal::new(&self.device, self.config.format));
+        }
+        {
+            static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+            if let Ok(mut l) = LAST.lock() {
+                if l.is_none_or(|t| t.elapsed().as_secs_f32() > 5.0) {
+                    *l = Some(std::time::Instant::now());
+                    self.log.log(log_level::INFO, &format!(
+                        "thermal: mode {} ({}), {} bodies, {} spots, ambient {:.2}, day {:.2}",
+                        mode, if mode == 2 { "black hot" } else { "white hot" }, self.thermal_scene.bodies.len(),
+                        self.thermal_scene.spots.len(), self.thermal_scene.ambient, self.thermal_scene.day));
+                }
+            }
+        }
+        self.ensure_far_depth_resolve(encoder);
+        let Some(depth) = self.gfx3d.water_depth_view().cloned() else {
+            return;
+        };
+        let cam = [cam_pos[0], cam_pos[1], cam_pos[2]];
+        let fires = thermal::select_fires(self.fire.sources(), cam);
+        let render = self.render_size();
+        let sun = [self.sky_params.sun_dir[0], self.sky_params.sun_dir[1], self.sky_params.sun_dir[2]];
+        if !(self.thermal_scene.ambient > 0.0) {
+            // forced live (WGR_THERMAL_VIEW) before the engine has sent a scene: a neutral ambient
+            self.thermal_scene.ambient = 0.41;
+            self.thermal_scene.day = 0.5;
+        }
+        let scene = std::mem::take(&mut self.thermal_scene);
+        if let Some(t) = self.thermal.as_mut() {
+            t.render_heat(&self.device, &self.queue, encoder, &depth, render, inv_view_proj, cam, sun, &scene, &fires);
+        }
+        self.thermal_scene = scene;
+    }
+
+    /// VBS1R-THERMAL: draw the imager's picture over the tonemapped frame.
+    fn render_thermal_display(&mut self, encoder: &mut wgpu::CommandEncoder, dst: &wgpu::TextureView,
+                              hdr: &wgpu::TextureView, underwater: bool) {
+        let mode = self.thermal_scene.view_mode();
+        if mode == 0 || underwater || !self.thermal.as_ref().is_some_and(|t| t.written) {
+            return;
+        }
+        self.ensure_far_depth_resolve(encoder);
+        let Some(depth) = self.gfx3d.water_depth_view().cloned() else {
+            return;
+        };
+        let Some(scale) = self.exposure.as_ref().map(|e| e.scale_view().clone()) else {
+            return;
+        };
+        let (ivp, _) = self.haze_frame.unwrap_or(([[0.0; 4]; 4], [0.0; 4]));
+        let time = self.terrain.ground_weather_params()[3];
+        let output = (self.config.width, self.config.height);
+        let exposure = self.tonemap_params.exposure;
+        let scene = std::mem::take(&mut self.thermal_scene);
+        if let Some(t) = self.thermal.as_mut() {
+            t.render_display(&self.device, &self.queue, encoder, dst, output, hdr, &depth, &scale, ivp, mode, &scene,
+                             time, exposure);
+        }
+        self.thermal_scene = scene;
+    }
+
+    /// HEAT-HAZE: write the shimmer mask (heat_haze_mask.wgsl) from the world depth. Called once,
+    /// in the world segment after the opaque world; the tonemap reads it.
+    fn render_heat_haze_mask(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if !self.hdr_enabled || !heat_haze::enabled() || self.tonemap.is_none() {
+            return;
+        }
+        let Some((inv_view_proj, cam_pos)) = self.haze_frame else {
+            return;
+        };
+        // only called from the above-water world segment (the underwater look has its own compositor)
+        let underwater = false;
+        let gain = crate::tunables::tune_nonneg("WGR_HEAT_HAZE_STRENGTH", 1.0).min(4.0);
+        let fire_distance = crate::tunables::tune_nonneg("WGR_HEAT_HAZE_FIRE_DISTANCE", 250.0).clamp(10.0, 2000.0);
+        let sources = if underwater {
+            Vec::new()
+        } else {
+            heat_haze::select_sources(self.fire.sources(), [cam_pos[0], cam_pos[1], cam_pos[2]], fire_distance)
+        };
+        let band = heat_haze::band_gate(&self.heat_weather(underwater));
+        // WGR_MIRAGE (default off): an inferior mirage over far hot ground, from the same mask pass
+        let mirage_gate = if heat_haze::mirage_enabled() { heat_haze::mirage_gate(&self.heat_weather(underwater)) } else { 0.0 };
+        let mirage_scale = crate::tunables::tune_nonneg("WGR_MIRAGE_SCALE", 5.0).clamp(1.0, 12.0);
+        let mirage = [mirage_gate, mirage_scale, crate::tunables::tune_nonneg("WGR_MIRAGE_NEAR", 25.0).clamp(5.0, 200.0), 0.0];
+        let live = gain > 0.0 && (!sources.is_empty() || band > 0.0 || mirage_gate > 0.0);
+        {
+            // a line every ~5 s, so a capture can say the mask ran (and with what)
+            static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+            if let Ok(mut l) = LAST.lock() {
+                if l.is_none_or(|t| t.elapsed().as_secs_f32() > 5.0) {
+                    *l = Some(std::time::Instant::now());
+                    self.log.log(log_level::INFO, &format!(
+                        "heat haze: {} source(s) of {} fires, band {:.2}, gain {:.2}, live {}",
+                        sources.len(), self.fire.sources().len(), band, gain, live));
+                }
+            }
+        }
+        if self.heat_haze.is_none() {
+            self.log.log(log_level::INFO, "heat haze: mask pass created (WGR_HEAT_HAZE)");
+            self.heat_haze = Some(heat_haze::HeatHaze::new(&self.device));
+        }
+        if !live {
+            if let Some(h) = self.heat_haze.as_mut() {
+                h.live = false;
+            }
+            return;
+        }
+        self.ensure_far_depth_resolve(encoder);
+        let Some(depth) = self.gfx3d.water_depth_view().cloned() else {
+            return;
+        };
+        let render = self.render_size();
+        let Some(h) = self.heat_haze.as_mut() else {
+            return;
+        };
+        h.live = true;
+        h.render_mask(&self.device, &self.queue, encoder, &depth, render, inv_view_proj, cam_pos, &sources, band, fire_distance, mirage);
+    }
+
+    /// SHOCKWAVE: write the blast shells' offset field (shock_mask.wgsl) from the world depth, in
+    /// the world segment next to the heat-haze mask. Records nothing while no shell is alive.
+    fn render_shock_mask(&mut self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        if !self.hdr_enabled || !shock::enabled() || self.tonemap.is_none() || self.shock_input.waves.is_empty() {
+            return;
+        }
+        let Some((inv_view_proj, _)) = self.haze_frame else {
+            return;
+        };
+        if self.shock.is_none() {
+            self.log.log(log_level::INFO, "shockwave: offset pass created (WGR_SHOCKWAVE)");
+            self.shock = Some(shock::Shock::new(&self.device));
+        }
+        self.ensure_far_depth_resolve(encoder);
+        let Some(depth) = self.gfx3d.water_depth_view().cloned() else {
+            return;
+        };
+        let render = self.render_size();
+        // WGR_SHOCKWAVE_STRENGTH (live through triRenderTune): 3 = the default since 2026-11-28 (a 0.65 kg
+        // shell's ring ~15-20 px at 35 m); 1 = the fork's own, which read as nothing at 35 m
+        let gain = crate::tunables::tune_nonneg("WGR_SHOCKWAVE_STRENGTH", 3.0).min(8.0);
+        let input = self.shock_input.clone();
+        let Some(s) = self.shock.as_mut() else {
+            return;
+        };
+        s.input = input;
+        s.render_mask(&self.device, &self.queue, encoder, &depth, render, inv_view_proj, gain);
+        // bend the OPAQUE scene now, before the smoke and the transparents are drawn over it (the
+        // tonemap used to bend the finished frame and pulled sky through the smoke: blue blobs)
+        if let Some((hdr_tex, _)) = self.hdr.as_ref() {
+            let debug = crate::tunables::tune_flag("WGR_SHOCKWAVE_DEBUG", false);
+            s.warp_scene(&self.device, &self.queue, encoder, hdr_tex, target, self.hdr_size, debug);
+        }
+        {
+            // a line every ~2 s while shells are alive, so a capture can say what the pass saw
+            static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+            if let Ok(mut l) = LAST.lock() {
+                if l.is_none_or(|t| t.elapsed().as_secs_f32() > 2.0) {
+                    *l = Some(std::time::Instant::now());
+                    let w0 = s.input.waves.first().copied().unwrap_or_default();
+                    self.log.log(log_level::INFO, &format!(
+                        "shockwave: {} shell(s) written {}, first at ({:.1}, {:.1}, {:.1}) R {:.1} shell {:.2} strength {:.2}, thump {:.2}",
+                        s.input.waves.len(), s.written, w0[0][0], w0[0][1], w0[0][2], w0[0][3], w0[1][0], w0[1][1], s.input.thump));
+                }
+            }
+        }
+    }
+
+    /// HEAT-HAZE: hand the tonemap this frame's mask, the final depth (weapon / cockpit guard) and
+    /// the bend's parameters -- or the dummies with the bend off. SHOCKWAVE rides the same uniform
+    /// and the same depth guard.
+    fn prepare_heat_haze_tone(&mut self, encoder: &mut wgpu::CommandEncoder, underwater: bool) {
+        let heat_on = !underwater
+            && heat_haze::enabled()
+            && self.heat_haze.as_ref().is_some_and(|h| h.written && h.live);
+        // SHOCKWAVE: the bend itself is done on the opaque scene (Shock::warp_scene); the tonemap
+        // only applies the observer's thump now, with the zero dummy bound as the offset field
+        let shock_on = !underwater && shock::enabled() && self.shock_input.thump > 0.01;
+        if let Some(t) = self.tonemap.as_mut() {
+            t.set_shock(&self.device, None);
+        }
+        let on = heat_on || shock_on;
+        let mut tone = heat_haze::HeatTone::default();
+        // SUPPRESSION-FX: rides in the tone uniform whether or not anything else is on
+        tone.shock[3] = if self.shock_input.suppression.is_finite() { self.shock_input.suppression.clamp(0.0, 1.0) } else { 0.0 };
+        if shock_on {
+            tone.shock[0] = 1.0;
+            tone.shock[1] = self.shock_input.thump;
+            tone.shock[2] = if crate::tunables::tune_flag("WGR_SHOCKWAVE_DEBUG", false) { 1.0 } else { 0.0 };
+        }
+        {
+            static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+            if heat_haze::enabled() {
+                if let Ok(mut l) = LAST.lock() {
+                    if l.is_none_or(|t| t.elapsed().as_secs_f32() > 5.0) {
+                        *l = Some(std::time::Instant::now());
+                        let (w, lv) = self.heat_haze.as_ref().map_or((false, false), |h| (h.written, h.live));
+                        self.log.log(log_level::INFO, &format!(
+                            "heat haze: tonemap bend {} (written {w}, live {lv}, underwater {underwater})", if on { "on" } else { "off" }));
+                    }
+                }
+            }
+        }
+        if !on {
+            if let Some(t) = self.tonemap.as_mut() {
+                t.set_heat(&self.device, &self.queue, None, &tone);
+            }
+            return;
+        }
+        // The FINAL depth: after the first-person segment it holds only the weapon / cockpit.
+        self.ensure_far_depth_resolve(encoder);
+        let depth = self.gfx3d.water_depth_view().cloned();
+        let mask = self
+            .heat_haze
+            .as_ref()
+            .and_then(|h| h.mask_view().cloned())
+            // with the heat shimmer off, the shock field stands in as the (then unread) heat mask
+            // so the final depth -- the weapon guard -- is still bound
+            .or_else(|| self.shock.as_ref().and_then(|s| s.mask_view().cloned()));
+        let gain = crate::tunables::tune_nonneg("WGR_HEAT_HAZE_STRENGTH", 1.0).min(4.0);
+        let (ivp, _) = self.haze_frame.unwrap_or(([[0.0; 4]; 4], [0.0; 4]));
+        let time = self.terrain.ground_weather_params()[3];
+        tone.inv_view_proj = ivp;
+        if heat_haze::mirage_enabled() {
+            if let Some(vp) = heat_haze::invert4(&ivp) {
+                tone.view_proj = vp;
+                tone.mirage[0] = crate::tunables::tune_nonneg("WGR_MIRAGE_STRENGTH", 1.0).min(1.0);
+            }
+        }
+        tone.params = [
+            if heat_on { 1.0 } else { 0.0 },
+            gain * crate::tunables::tune_nonneg("WGR_HEAT_HAZE_FIRE", 1.0).min(4.0),
+            gain * crate::tunables::tune_nonneg("WGR_HEAT_HAZE_BAND", 0.045).min(4.0),
+            if time.is_finite() { time % 4096.0 } else { 0.0 },
+        ];
+        let (w, h) = (self.config.width.max(1), self.config.height.max(1));
+        tone.extra = [
+            crate::tunables::tune_nonneg("WGR_HEAT_HAZE_NEAR", 2.0).clamp(0.0, 20.0),
+            if crate::tunables::tune_flag("WGR_HEAT_HAZE_DEBUG", false) { 1.0 } else { 0.0 },
+            w as f32 / h as f32,
+            0.0,
+        ];
+        if let (Some(m), Some(d), Some(t)) = (mask, depth, self.tonemap.as_mut()) {
+            t.set_heat(&self.device, &self.queue, Some((&m, &d)), &tone);
+        } else if let Some(t) = self.tonemap.as_mut() {
+            tone.params[0] = 0.0;
+            t.set_heat(&self.device, &self.queue, None, &tone);
+        }
+    }
+
+    /// TUNNEL-HAZE: the underground medium and lamp veils, composited into the world target after
+    /// the god rays and before the transparent draws (same reasons as the shafts: volumetrics
+    /// belong behind glass). Uses the main camera (`haze_frame`, TUNNEL-OPTIK A8), which is set
+    /// with or without the procedural sky.
+    /// JET-FX (WGR_JET_FX): one pass over the HDR scene for the jets the engine sent (jet_fx.rs).
+    /// Records nothing while no jet has anything to show.
+    fn render_jet_fx(&mut self, encoder: &mut wgpu::CommandEncoder, scene: &wgpu::TextureView) {
+        if !self.hdr_enabled || !jet_fx::enabled() || !self.jet_input.live() {
+            return;
+        }
+        let Some((inv_view_proj, _)) = self.haze_frame else {
+            return;
+        };
+        self.ensure_far_depth_resolve(encoder);
+        let Some(depth) = self.gfx3d.water_depth_view().cloned() else {
+            return;
+        };
+        if self.jet_fx.is_none() {
+            self.log.log(log_level::INFO, "jet fx: pass created (WGR_JET_FX)");
+            self.jet_fx = Some(jet_fx::JetFx::new(&self.device, HDR_FORMAT, self.sample_count));
+        }
+        let sky = &self.sky_params;
+        let fade = godrays::sun_elevation_fade(sky.sun_dir[1]);
+        let sun_rgb = godrays::sun_radiance(sky);
+        let ref_scale = sky.sun_dir[3] * sky.params[1];
+        let (sun_light, sky_light) = jet_fx::JetFx::light(sun_rgb, ref_scale, fade);
+        let sun_dir = [sky.sun_dir[0], sky.sun_dir[1], sky.sun_dir[2]];
+        if let Some(j) = self.jet_fx.as_ref() {
+            j.render(&self.device, &self.queue, encoder, scene, &depth, &self.jet_input, inv_view_proj, sun_dir, sun_light, sky_light);
+        }
+    }
+
+    fn render_tunnel_haze(&mut self, encoder: &mut wgpu::CommandEncoder, scene: &wgpu::TextureView, lights: &[WgrLight]) {
+        let u = self.cam_underground;
+        if !self.tunnel_haze.as_ref().is_some_and(|h| h.active(u)) {
+            return;
+        }
+        let Some((inv_view_proj, cam_pos)) = self.haze_frame else {
+            return;
+        };
+        // Only the far resolve, NOT the frame-final claim: the transparent replay after this
+        // still writes depth, and later readers (TAAU velocity, SSGI) must not reuse this one.
+        self.ensure_far_depth_resolve(encoder);
+        let Some(depth) = self.gfx3d.water_depth_view().cloned() else {
+            return;
+        };
+        let Some(haze) = self.tunnel_haze.as_ref() else {
+            return;
+        };
+        haze.render(&self.device, &self.queue, encoder, scene, &depth, inv_view_proj, cam_pos, u, lights);
     }
 
     // Tonemap the HDR scene target onto `dst` (the swapchain). No-op if the tonemap
@@ -3169,6 +4008,18 @@ impl Renderer {
                     if let Some(mask) = self.temporal.history_control_view() {
                         self.fire.draw_mask(encoder, mask);
                     }
+                    // LEAFFALL-001: the falling leaves have none either
+                    if let (Some(leaves), Some(mask), Some(cam)) =
+                        (self.leaf_fall.as_mut(), self.temporal.history_control_view(), self.gfx3d.camera_bind())
+                    {
+                        leaves.draw_mask(encoder, mask, cam);
+                    }
+                    // IMPACT-001: nor do the debris pieces
+                    if let (Some(debris), Some(mask), Some(cam)) =
+                        (self.debris.as_mut(), self.temporal.history_control_view(), self.gfx3d.camera_bind())
+                    {
+                        debris.draw_mask(encoder, mask, cam);
+                    }
                 }
                 // REN-TEMP-001H: moving rigid objects overwrite their camera-only
                 // reprojection with true per-object motion.
@@ -3207,7 +4058,8 @@ impl Renderer {
                         VEG_GPU_LIVE.call_once(|| {
                             eprintln!("[wgr] retained vegetation velocity twin active");
                         });
-                        let gpu_params = temporal::gpu_veg_velocity_params(&obj_uniform, veg_u);
+                        let mut gpu_params = temporal::gpu_veg_velocity_params(&obj_uniform, veg_u);
+                        gpu_params.sway_prev2[3] = veg_velocity_dist(); // PERF-VEG-VEL-DIST
                         self.gfx3d.render_gpu_driven_velocity(
                             &self.device,
                             &self.queue,
@@ -3282,7 +4134,11 @@ impl Renderer {
         }
         // REFLECT-001 phase E: keep the finished lit scene (single-sample: the resolve under
         // MSAA, the target itself at 1x) for the next frame's screen-space reflections.
-        if crate::sky::env_prefilter::enabled() {
+        if (crate::gfx3d::reflect_ssr::ssr_level_marches(crate::sky::env_prefilter::level()) && crate::gfx3d::reflect_ssr::ssr_enabled_by_env())
+            // REN-GI-012: the screen-space GI's hits read the same image.
+            || self.gfx3d.ssgi.enabled
+            // SSR-ALL: so do its reflections.
+            || self.gfx3d.ssr_all.enabled {
             let src = self
                 .hdr_resolve
                 .as_ref()
@@ -3509,6 +4365,10 @@ impl Renderer {
             self.last_upscaler = winner
                 .map(|(caps, _)| caps.info_id)
                 .unwrap_or(upscaler::ID_NATIVE);
+            // DOF-GAMEPLAY: after the upscaler (and its sharpen), before bloom.
+            self.run_depth_of_field_after_upscale(encoder);
+            // MOTION-BLUR: after the upscaler and DOF, before bloom/exposure/tonemap.
+            self.run_motion_blur_after_upscale(encoder);
             up_view
         } else {
             post_source
@@ -3564,20 +4424,24 @@ impl Renderer {
             self.post_source_dof = dof_applied;
         }
         // Live params from the ImGui Tonemap tab (seeded from WGR_* at startup).
+        // CAVE-LOOK: underground bloom blended in by the camera's depth (unchanged above ground).
+        let tone_params = cave_tonemap(self.tonemap_params, self.cam_underground);
         self.tonemap
             .as_ref()
             .expect("tonemap")
-            .upload_params(&self.queue, &self.tonemap_params, self.cam_underground);
+            .upload_params(&self.queue, &tone_params, self.cam_underground);
         // Build the bloom pyramid from the finished HDR scene (already includes aerial
         // perspective) so the resolve can add it. Skipped when intensity is 0 (the
         // resolve then adds bloom*0, so stale mip contents are harmless).
-        if self.tonemap_params.bloom_intensity > 0.0 {
+        if tone_params.bloom_intensity > 0.0 {
             if let Some(bloom) = self.bloom.as_ref() {
+                // TUNNEL-OPTIK A9: the upsample tent radius in texels (WGR_BLOOM_RADIUS, 1 = today).
+                let radius = tunables::tune("WGR_BLOOM_RADIUS", 1.0);
                 bloom.upload_params(
                     &self.queue,
-                    self.tonemap_params.bloom_threshold,
-                    self.tonemap_params.bloom_knee,
-                    1.0,
+                    tone_params.bloom_threshold,
+                    tone_params.bloom_knee,
+                    if radius.is_finite() { radius.clamp(0.25, 4.0) } else { 1.0 },
                 );
                 self.gpu_timers.begin(encoder, TimerRegion::Bloom);
                 bloom.render(encoder);
@@ -3589,7 +4453,12 @@ impl Renderer {
         // when disabled it just eases to 1.0 — the reduction is a few cheap passes.
         let mut exposure_published=false;
         if let Some(exposure) = self.exposure.as_ref() {
-            exposure.upload_params(&self.queue, &cave_exposure(self.exposure_params, self.cam_underground));
+            let mut ep = cave_exposure(self.exposure_params, self.cam_underground);
+            // LIGHTNING-002: the iris holds while a flash is alive (and briefly after)
+            if self.lightning.hold_exposure() {
+                ep.rate = 0.0;
+            }
+            exposure.upload_params(&self.queue, &ep);
             self.gpu_timers.begin(encoder, TimerRegion::ExposureAdapt);
             exposure_published=exposure.render(encoder);
             self.gpu_timers.end(encoder, TimerRegion::ExposureAdapt);
@@ -3602,7 +4471,13 @@ impl Renderer {
                 if let Err(reason)=result{state.pending=None;state.valid=false;self.log.log(log_level::WARN,&format!("PostOptics refused: {}",reason));}
             }
         }
+        // HEAT-HAZE: bind the shimmer mask + final depth (or the dummies) before the resolve.
+        self.prepare_heat_haze_tone(encoder, underwater_time.is_some());
         self.gpu_timers.begin(encoder, TimerRegion::TonemapResolve);
+        // LOCAL-EXPOSURE (WGR_LOCAL_EXPOSURE): the bilateral grid the resolve slices, after the
+        // exposure pass so it meters with this frame's scale; timed inside the resolve's row (no
+        // new timer region, so the C ABI's region count is unchanged). A no-op while off.
+        self.tonemap.as_ref().expect("tonemap").render_local_exposure(&self.device, encoder);
         encoder.push_debug_group("wgr_tonemap");
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("wgr_tonemap"),
@@ -3623,6 +4498,8 @@ impl Renderer {
         self.tonemap.as_ref().expect("tonemap").render(&mut pass);
         drop(pass);
         encoder.pop_debug_group();
+        // VBS1R-THERMAL: the imager's picture over the tonemapped frame (timed in the resolve's row)
+        self.render_thermal_display(encoder, dst, &post_source, underwater_time.is_some());
         self.gpu_timers.end(encoder, TimerRegion::TonemapResolve);
         // REN-TEMP-001G: velocity debug overlay (WGR_TEMPORAL_DEBUG=1), over the tonemapped
         // frame and under the UI phase, at output resolution.
@@ -3680,8 +4557,24 @@ impl Renderer {
         self.mud.set_emitters(emitters);
     }
 
+    fn add_debris_bursts(&mut self, bursts: &[debris::DebrisBurst]) {
+        if let Some(d) = self.debris.as_mut() {
+            d.add_bursts(bursts);
+        }
+    }
+
+    fn debris_emitted(&self) -> u64 {
+        self.debris.as_ref().map_or(0, |d| d.emitted())
+    }
+
     fn set_fire_sources(&mut self, sources: &[fire::FireSource]) {
         self.fire.set_sources(sources);
+    }
+
+    /// SMOKE-WIND: the weather's wind now, for smoke whose source has gone (`wgr_set_fire_wind`).
+    fn set_fire_wind(&mut self, wind: [f32; 3]) {
+        self.fire.set_wind(wind);
+        self.smoke_volume.set_wind(wind);
     }
 
     fn set_smoke_volume_blobs(&mut self, blobs: &[smoke_volume::SmokeBlob]) {
@@ -3752,6 +4645,113 @@ impl Renderer {
     // config.width/height. LOD metrics also stay on config — LOD is about perceived size on
     // the DISPLAY, and letting it follow render scale would coarsen geometry on top of the
     // resolution drop and corrupt every A/B.
+    /// PERF-WATER-HIDE: once per frame, before the water pass is recorded (see `WaterHide`).
+    fn water_hide_update(&mut self, cpu_cov: f32, near_water: bool) {
+        let (on, after) = water_hide_cfg();
+        let cpu_reveal = water_hide_cpu_reveal();
+        let (w, ht) = self.render_size();
+        let px = w as f64 * ht as f64 * self.sample_count.max(1) as f64;
+        let limit = (px * water_hide_screen_pct() / 100.0) as u64;
+        let h = &mut self.water_hide;
+        if let Some((samples, n)) = self.water_visibility.latest() {
+            if n != h.last_result {
+                h.last_result = n;
+                h.max_samples = h.max_samples.max(samples);
+                if h.hidden {
+                    // hysteresis: while hidden, ANY clear rise above the level we hid at brings the
+                    // surface back on this result, not only crossing the screen limit (turning back to
+                    // a river near the camera grows from a few samples at the screen edge)
+                    if samples > h.hide_ref.saturating_mul(2).saturating_add(water_hide_rise()) {
+                        h.zero_run = 0;
+                        h.reveal_by_rise += 1;
+                    } else {
+                        h.hide_ref = h.hide_ref.min(samples.max(1)).max(1);
+                    }
+                } else if samples <= limit {
+                    h.zero_run = h.zero_run.saturating_add(1);
+                    h.run_max = if h.zero_run == 1 { samples } else { h.run_max.max(samples) };
+                } else {
+                    h.zero_run = 0;
+                }
+            }
+        }
+        let mut by_cpu = false;
+        if h.hidden && cpu_reveal > 0.0 && cpu_cov > h.hide_cpu_cov + cpu_reveal {
+            // turned back toward the water: show it now, the query confirms (or re-hides) later
+            h.zero_run = 0;
+            by_cpu = true;
+        }
+        if near_water {
+            h.zero_run = 0;
+            h.near_frames += 1;
+        }
+        let hidden = on && self.water.has_probe() && h.zero_run >= after;
+        if hidden != h.hidden {
+            h.switches += 1;
+            if hidden {
+                h.hide_cpu_cov = cpu_cov;
+                h.hidden_run = 0;
+                h.hide_ref = h.run_max;
+            } else {
+                h.reveal_events += 1;
+                if by_cpu {
+                    h.reveal_by_cpu += 1;
+                }
+                h.reveal_max_frames = h.reveal_max_frames.max(h.hidden_run);
+            }
+        }
+        if hidden {
+            h.hidden_run = h.hidden_run.saturating_add(1);
+            // keep the reference at the lowest coverage seen while hidden (camera still turning away)
+            h.hide_cpu_cov = h.hide_cpu_cov.min(cpu_cov);
+            h.hidden_frames += 1;
+        }
+        h.hidden = hidden;
+        h.frames += 1;
+    }
+
+    /// PERF-WATER-HIDE: the periodic log line, then reset its counters.
+    fn take_water_hide_stats(&mut self) -> String {
+        let (on, after) = water_hide_cfg();
+        let (w, ht) = self.render_size();
+        let px = (w as u64 * ht as u64 * self.sample_count.max(1) as u64).max(1);
+        let latest = self.water_visibility.latest().map(|(v, _)| v);
+        let h = &mut self.water_hide;
+        let line = format!(
+            "Water hide (PERF-WATER-HIDE): {} -- surface replaced by the probe in {} of {} frames, {} switches; kept drawn near water (WGR_WATER_HIDE_NEAR={} m) in {} frames; {} reveals ({} by a rise over the hide level, {} by the CPU estimate, longest hide {} frames), query result {} frames late (max {}); most visible samples {} ({:.3}% of the screen); latest {:?}; WGR_WATER_HIDE={} after {} results under WGR_WATER_HIDE_SCREEN={}%, WGR_WATER_HIDE_CPU_REVEAL={}",
+            if h.hidden { "HIDDEN" } else { "drawn" },
+            h.hidden_frames,
+            h.frames,
+            h.switches,
+            water_hide_near(),
+            h.near_frames,
+            h.reveal_events,
+            h.reveal_by_rise,
+            h.reveal_by_cpu,
+            h.reveal_max_frames,
+            self.water_visibility.latency_avg(),
+            self.water_visibility.latency_max(),
+            h.max_samples,
+            h.max_samples as f64 / px as f64 * 100.0,
+            latest,
+            if on { 1 } else { 0 },
+            after,
+            water_hide_screen_pct(),
+            water_hide_cpu_reveal(),
+        );
+        h.reveal_events = 0;
+        h.reveal_by_cpu = 0;
+        h.reveal_by_rise = 0;
+        h.near_frames = 0;
+        h.reveal_max_frames = 0;
+        h.frames = 0;
+        h.hidden_frames = 0;
+        h.switches = 0;
+        h.max_samples = 0;
+        self.water_visibility.reset_latency();
+        line
+    }
+
     fn render_size(&self) -> (u32, u32) {
         (
             ((self.config.width as f32 * self.render_scale).round() as u32).max(1),
@@ -3808,6 +4808,12 @@ impl Renderer {
         self.ngx_route && self.dlss_runtime_on && self.temporal.enabled
     }
 
+    // TAAU takes the frame when the temporal path is on and DLSS will not -- at 100 % too, where it
+    // is plain TAA and, like DLAA, needs the output target to write into.
+    fn taau_wanted(&self) -> bool {
+        self.temporal.enabled && taau::taau_enabled() && !self.fsr_runtime_on && !(self.ngx_route && self.dlss_runtime_on)
+    }
+
     fn ensure_hdr(&mut self, width: u32, height: u32) {
         if !self.hdr_enabled || width == 0 || height == 0 {
             return;
@@ -3820,7 +4826,7 @@ impl Renderer {
         // REN-TEMP-001N: at 100% scale the upscale target normally does not exist — except
         // for DLAA, where DLSS runs at render == output purely as a temporal AA pass and
         // still needs its own storage-image output to write into.
-        let want_upscaled = (width, height) != out || self.dlaa_active();
+        let want_upscaled = (width, height) != out || self.dlaa_active() || self.taau_wanted();
         let upscaled_current = match self.hdr_upscaled.as_ref() {
             Some((t, _)) => want_upscaled && (t.width(), t.height()) == out,
             None => !want_upscaled,
@@ -4018,7 +5024,11 @@ impl Renderer {
             } else {
                 self.config.format
             },
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            // COPY_DST: after the upscaler the gameplay chain copies the output aside here and
+            // composites back into `hdr_upscaled` (see run_depth_of_field_after_upscale).
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -4034,7 +5044,15 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         source: &wgpu::TextureView,
     ) -> (wgpu::TextureView, bool) {
-        if !self.dof_settings.enabled {
+        let tuned = dof_tuned(self.dof_settings);
+        if !tuned.enabled || self.dof_no_world {
+            return (source.clone(), false);
+        }
+        // DOF-GAMEPLAY: with an upscaler running, the gameplay chain goes AFTER it (DLSS wants
+        // un-blurred jittered input, and a blurred foreground drawn before it would be carried
+        // along the background's motion vectors -- a smear trail). See
+        // run_depth_of_field_after_upscale. WGR_DOF_AFTER_UPSCALE=0 keeps it here for A/B.
+        if tuned.mode == 1 && self.hdr_upscaled.is_some() && self.hdr_enabled && dof_after_upscale() {
             return (source.clone(), false);
         }
         // The gather reads a SINGLE-SAMPLE depth, which under MSAA is the far-reduce resolve --
@@ -4070,14 +5088,92 @@ impl Renderer {
         let Some((_, target)) = self.dof_target.as_ref().map(|(t, v)| (t, v.clone())) else {
             return (source.clone(), false);
         };
-        let settings = self.dof_settings;
+        let settings = tuned;
         // CoC scaling is in pixels of the pass' own target, which is render-resolution.
         let height = rh;
-        if let Some(dof) = self.dof.as_ref() {
+        self.gpu_timers.begin(encoder, TimerRegion::DepthOfField);
+        if settings.mode == 1 {
+            let format = if self.hdr_enabled { HDR_FORMAT } else { self.config.format };
+            let device = &self.device;
+            let v2 = self.dof_v2.get_or_insert_with(|| dof_v2::DofV2::new(device, format));
+            v2.render(&self.device, &self.queue, encoder, &settings, source, (rw, rh), &depth, &target);
+            self.dof_settings.snap = false; // one-shot: the params block is only re-pushed on change
+        } else if let Some(dof) = self.dof.as_ref() {
             dof.upload(&self.queue, &settings, height);
             dof.render(&self.device, encoder, source, &depth, &target);
         }
+        self.gpu_timers.end(encoder, TimerRegion::DepthOfField);
         (target, true)
+    }
+
+    /// DOF-GAMEPLAY: the gameplay chain at OUTPUT resolution, after the upscaler. The upscaled
+    /// frame is copied aside into `dof_target` and the composite writes back into
+    /// `hdr_upscaled`, so bloom/exposure/tonemap (permanently bound to it) need no rebind.
+    /// Returns true when it ran.
+    fn run_depth_of_field_after_upscale(&mut self, encoder: &mut wgpu::CommandEncoder) -> bool {
+        let tuned = dof_tuned(self.dof_settings);
+        if !tuned.enabled || self.dof_no_world || tuned.mode != 1 || !self.hdr_enabled || !dof_after_upscale() {
+            return false;
+        }
+        let Some((up_tex, up_view)) = self.hdr_upscaled.as_ref().map(|(t, v)| (t.clone(), v.clone())) else {
+            return false;
+        };
+        if !self.frame_depth_final_resolved {
+            self.ensure_far_depth_resolve(encoder);
+            self.frame_depth_final_resolved = true;
+        }
+        let Some(depth) = self.gfx3d.water_depth_view().cloned() else {
+            return false;
+        };
+        let (ow, oh) = (up_tex.width(), up_tex.height());
+        self.ensure_dof_target(ow, oh);
+        let Some((copy_tex, copy_view)) = self.dof_target.as_ref().map(|(t, v)| (t.clone(), v.clone())) else {
+            return false;
+        };
+        self.gpu_timers.begin(encoder, TimerRegion::DepthOfField);
+        encoder.copy_texture_to_texture(
+            up_tex.as_image_copy(),
+            copy_tex.as_image_copy(),
+            wgpu::Extent3d {
+                width: ow,
+                height: oh,
+                depth_or_array_layers: 1,
+            },
+        );
+        let device = &self.device;
+        let v2 = self.dof_v2.get_or_insert_with(|| dof_v2::DofV2::new(device, HDR_FORMAT));
+        v2.render(&self.device, &self.queue, encoder, &tuned, &copy_view, (ow, oh), &depth, &up_view);
+        self.dof_settings.snap = false; // one-shot: the params block is only re-pushed on change
+        self.gpu_timers.end(encoder, TimerRegion::DepthOfField);
+        true
+    }
+
+    /// MOTION-BLUR (motion_blur.rs): blur `hdr_upscaled` in place along the temporal velocity.
+    /// WGR_MOTION_BLUR=<strength>; off (and free) by default.
+    fn run_motion_blur_after_upscale(&mut self, encoder: &mut wgpu::CommandEncoder) -> bool {
+        let Some(strength) = motion_blur::strength_by_env() else {
+            return false;
+        };
+        if !self.hdr_enabled || !self.temporal.enabled {
+            return false;
+        }
+        let Some((up_tex, up_view)) = self.hdr_upscaled.as_ref().map(|(t, v)| (t.clone(), v.clone())) else {
+            return false;
+        };
+        let (Some(vel), Some(proj)) = (self.temporal.velocity_view().cloned(), self.temporal.cur_proj()) else {
+            return false;
+        };
+        if !self.frame_depth_final_resolved {
+            self.ensure_far_depth_resolve(encoder);
+            self.frame_depth_final_resolved = true;
+        }
+        let Some(depth) = self.gfx3d.water_depth_view().cloned() else {
+            return false;
+        };
+        let device = &self.device;
+        let mb = self.motion_blur.get_or_insert_with(|| motion_blur::MotionBlur::new(device, HDR_FORMAT));
+        mb.render(&self.device, &self.queue, encoder, strength, &up_tex, &up_view, &vel, &depth, &proj);
+        true
     }
 
     fn ensure_planar_target(&mut self) {
@@ -4257,6 +5353,71 @@ impl Renderer {
         }
     }
 
+    /// The over-scene cloud march and its composite onto `target` (render_frame: before the water
+    /// from below the deck, after it from in or above the deck).
+    fn record_cloud_composite(&mut self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        // Ensure a resolved single-sample scene depth exists (genuinely idempotent now: the
+        // water pass above already recorded it and attaches depth read-only, so the flag
+        // makes this a no-op instead of a second full-res resolve). Farthest-sample, as
+        // water uses.
+        self.ensure_far_depth_resolve(encoder);
+        // All 3D depth is written by now, so this resolve is the FINAL one: the god-ray
+        // march in the post chain can reuse it rather than recording its own.
+        self.frame_depth_final_resolved = true;
+        if let Some(depth_view) = self.gfx3d.water_depth_view().cloned() {
+            // Encoder-level brackets: render_cloud records its own passes, and the
+            // composite below opens one here. Both were unmeasured and both sit inside
+            // the colour sub-pass whose 9 ms gap this is chasing.
+            self.gpu_timers.begin(encoder, TimerRegion::CloudMarch);
+            self.sky.render_cloud(
+                &self.device,
+                &self.queue,
+                encoder,
+                &depth_view,
+                self.render_size().0,
+                self.render_size().1,
+                false,
+                true,
+            );
+            self.gpu_timers.end(encoder, TimerRegion::CloudMarch);
+            self.gpu_timers
+                .begin(encoder, TimerRegion::CloudComposite);
+            // AA-HORIZON: the per-sample split needs the multisampled depth (None at 1x).
+            let msaa_depth = self.gfx3d.msaa_depth_view().cloned();
+            self.sky.prepare_composite_ms(&self.device, msaa_depth.as_ref());
+            encoder.push_debug_group("wgr_cloud_composite");
+            let mut cpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("wgr_cloud_composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.sky.composite_cloud(&mut cpass);
+            drop(cpass);
+            encoder.pop_debug_group();
+            // LIGHTNING-002: the channel, in front of the deck it hangs from, depth-tested against
+            // the same resolved depth the composite used (timed with the composite)
+            if self.lightning.wants_draw() {
+                let (w, h) = self.render_size();
+                let (ivp, cam) = self.sky.last_camera();
+                self.lightning
+                    .draw(&self.device, &self.queue, encoder, target, &depth_view, (w, h), ivp, cam);
+            }
+            self.gpu_timers
+                .end(encoder, TimerRegion::CloudComposite);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_frame(
         &mut self,
@@ -4282,6 +5443,44 @@ impl Renderer {
         mut call_timings: Option<&mut crate::gpu_timers::RenderCallCpuTimings>,
         main_count_request: Option<(u64, u32, u64)>,
     ) -> Result<bool, String> {
+        // PERF-PIPELINE-SAVE-ASYNC: the start-up save's line, once its thread has written it
+        for line in pipeline_cache::take_background_lines() {
+            self.log.log(log_level::INFO, &line);
+        }
+        // LIGHTNING-002: this frame's packet (or none) becomes the frame's lightning state
+        self.lightning.begin_frame();
+        // FIRE-SCENE-LIGHT: the flames light the scene with the engine's own lamps
+        let fire_lights = self.fire.scene_lights();
+        // LIGHTNING-002: and a flash lights it from the strike
+        let flash_lights = self.lightning.scene_lights();
+        let merged_lights: Vec<WgrLight>;
+        // LIGHTNING-002: the GPU reads only the first cam_pos.w lights -- the engine's count -- so a
+        // light merged in here must also be counted. The flash goes straight after the engine's
+        // lights and every camera whose count covers them all is raised by one. (The fire's lights,
+        // merged after it, are still not counted; that is FIRE-SCENE-LIGHT's own business.)
+        let engine_lights = lights.len();
+        let counted_cameras: Vec<WgrCamera>;
+        let cameras: &[WgrCamera] = if flash_lights.is_empty() || engine_lights >= 256 {
+            cameras
+        } else {
+            counted_cameras = cameras
+                .iter()
+                .map(|c| {
+                    let mut c = *c;
+                    if c.cam_pos[3] as usize == engine_lights {
+                        c.cam_pos[3] += flash_lights.len() as f32;
+                    }
+                    c
+                })
+                .collect();
+            &counted_cameras
+        };
+        let lights: &[WgrLight] = if fire_lights.is_empty() && flash_lights.is_empty() {
+            lights
+        } else {
+            merged_lights = [lights, flash_lights.as_slice(), fire_lights.as_slice()].concat();
+            &merged_lights
+        };
         self.drain_texture_ingress();
         if let Some(probe)=self.post_optics_probe.as_mut(){probe.begin();}
         if let Some(tuple)=self.main_camera_tuple.as_mut(){tuple.begin();} // Failed calls invalidate old completion.
@@ -4292,6 +5491,8 @@ impl Renderer {
         // background: the island "goes black and all objects float" for a moment (owner report). A frame that
         // submitted no terrain and no 3D draws has no world in it, so its resident objects stay hidden too.
         let suppress_world_objects = self.suppress_world_objects || (terrain_batches.is_empty() && draws3d.is_empty());
+        // DOF-GAMEPLAY: no world, no depth of field -- the target holds a splash or UI, not a scene.
+        self.dof_no_world = suppress_world_objects;
         self.gfx3d.begin_geometry_pass_facts(shadow);
         let mut frame_lap = FrameLap::new(); // STREAM-HITCH probe (WGR_FRAME_LAP_MS)
         let setup_t0 = std::time::Instant::now();
@@ -4350,6 +5551,8 @@ impl Renderer {
             .prepare_overlay(&self.device, &self.queue, overlay_verts, overlay_indices);
         self.gfx3d
             .ensure_depth(&self.device, self.render_size().0, self.render_size().1);
+        self.sky.release_stale_composite_ms(self.gfx3d.msaa_depth_view());
+        self.fire.set_msaa_depth(self.gfx3d.msaa_depth_view());
         // The post-tonemap UI composites to the swapchain, so its 1x depth is OUTPUT-sized.
         self.gfx3d
             .ensure_ui_depth(&self.device, self.config.width, self.config.height);
@@ -4366,6 +5569,11 @@ impl Renderer {
         // since last frame (no-op on churn-free frames), so this frame's draws index a
         // current array.
         self.textures.ensure_bindless(&self.device);
+        // FAR-FOREST-SI: bake the plant impostors whose textures and geometry are now resident. The
+        // bake samples through the array built just above; a newly adopted atlas changes it again.
+        if self.gfx3d.process_si_impostor_bakes(&self.device, &self.queue, &mut self.textures) {
+            self.textures.ensure_bindless(&self.device);
+        }
         // Compute skin bake (docs/compute-skin-bake-plan.md): plan + upload BEFORE both
         // prepare_shadows and prepare so those pack an identity world for every baked
         // draw/caster. Spans both draws and casters (one bake per skinned mesh+pose).
@@ -4587,7 +5795,15 @@ impl Renderer {
         if let Some(line) = self.gfx3d.set_snow_surface(self.terrain.snow_surface_params()) {
             self.log.log(log_level::INFO, &line);
         }
-        self.gfx3d.set_ground_weather(self.terrain.ground_weather_params());
+        let ground_weather = self.terrain.ground_weather_params();
+        self.gfx3d.set_ground_weather(ground_weather);
+        self.gfx3d.set_cave_lane(cave_lane(self.cam_underground));
+        if let Some(tw) = self.water.tidewater_mut() {
+            tw.set_rain(ground_weather[1]);
+            // (OP, WATER-LAB) the sky's night factor, for the bioluminescence
+            tw.set_night(self.sky_params.ground_albedo[3]);
+        }
+        self.sky.set_rain(ground_weather[1]);
         let bounds = self.terrain.native_height_bounds();
         // Unknown on a streamed Earth patch: its mountains are not in the island's heightmap.
         self.gfx3d.set_world_max_height(if bounds[1] > bounds[0] && !self.grass.earth_active() { bounds[1] }
@@ -4604,6 +5820,15 @@ impl Renderer {
         // mip-blurred reflection; jitter there is pure shimmer).
         if let Some(cam) = prepared_cameras.get_mut(main_scene_cam) {
             self.temporal.set_output_width(self.config.width);
+            self.temporal.taa_native = self.taau_wanted();
+            // AA-JITTER-GATE: jitter only when a temporal backend will average it (DLSS/DLAA or
+            // TAAU). FSR 1 / bilinear / native are spatial and would show it as edge crawl.
+            // dlaa_active() stays true after the DLSS backend latched itself off (its own comment):
+            // trust it only while DLSS really produced the previous frame. last_upscaler still
+            // holds that frame's winner here (it is reset to native just below); the first DLSS
+            // frame therefore runs unjittered once and the cycle starts with the next one.
+            let dlss_consumes = self.dlaa_active() && self.last_upscaler == upscaler::ID_DLSS;
+            self.temporal.jitter_consumer = dlss_consumes || self.taau_wanted();
             self.temporal.begin_frame(cam, self.render_size());
             self.temporal.apply_jitter(&mut cam.proj);
         }
@@ -4697,6 +5922,14 @@ impl Renderer {
         frame_lap.mark("setup:pre");
         // REFLECT-001 phase E: this frame's reprojection into last frame's lit image.
         self.gfx3d.reflect_ssr.upload(&self.queue, self.temporal.reflection_reprojection());
+        self.gfx3d.ssgi.set_reprojection(self.temporal.reflection_reprojection());
+        self.gfx3d.ssr_all.set_reprojection(self.temporal.reflection_reprojection());
+        // FIRE-VEIL: the fire march's veil for the blended draws, made the first time a fire burns
+        // (before `prepare`, which rebinds group 1 when it appears).
+        if self.fire.wants_frame(self.smoke_volume.has_puffs()) {
+            let size = self.render_size();
+            self.gfx3d.reflect_ssr.ensure_veil(&self.device, size);
+        }
         self.gfx3d.begin_lod_demand(); // before model-table upload; disabled/no request is a no-op
         self.gfx3d.prepare(
             &self.device,
@@ -4724,7 +5957,8 @@ impl Renderer {
             // DZ-003: the same equirect reflection env map water already reflects, lent to
             // the object paths so a material declaring itself reflective (DayZ's CalmWater
             // family) samples the real sky instead of drawing as a flat near-black quad.
-            self.sky.env_view(),
+            // REFLECT-001 R.1: with reflections on, the objects' own 1024x512 bake instead.
+            self.sky.object_env_view(),
             &self.foliage_params,
             reflected_camera.zip(planar_sea),
             main_scene_cam,
@@ -4758,6 +5992,8 @@ impl Renderer {
                 if let Some(prep) = self.water.tidewater_mut().map(|tw| tw.take_prepare_stats()) {
                     self.log.log(log_level::INFO, &prep);
                 }
+                let hide = self.take_water_hide_stats();
+                self.log.log(log_level::INFO, &hide);
                 // W6j.1: the bow-spray diagnostics windows (WGR_TW_SPRAY_DIAG=1)
                 for line in self.water.tidewater_mut().map(|tw| tw.take_spray_diag()).unwrap_or_default() {
                     self.log.log(log_level::INFO, &line);
@@ -4794,6 +6030,10 @@ impl Renderer {
             prepared_cameras.get(water_camera),
         );
         frame_lap.mark("water.prepare");
+        // PERF-TERRAIN-DEEP-SEA: the sea floor Tidewater's water hides is not shaded (terrain.wgsl),
+        // only in a frame that draws the sea over it.
+        let deep_sea = if self.water_camera_slot.is_some() { self.water.deep_sea_cut() } else { None };
+        self.terrain.set_deep_sea(&self.queue, deep_sea);
         // TW-WATER W3b: Tidewater's wet sand on the terrain (None: OP's own coast wet band).
         {
             let wet = self.water.shore_wetness();
@@ -4805,7 +6045,7 @@ impl Renderer {
                         w.state,
                         w.lace,
                         w.generation,
-                        crate::terrain::TwWetParams { regions: w.regions, p: [1.0, w.sea_level, 0.0, 0.0], rain: [0.0; 4] },
+                        crate::terrain::TwWetParams { regions: w.regions, p: [1.0, w.sea_level, 0.0, 0.0], rain: [0.0; 4], gloss: [0.0; 4] },
                     )
                 }),
             );
@@ -5125,6 +6365,12 @@ impl Renderer {
         // so the god-ray march can reuse it (see render_god_rays).
         self.frame_depth_final_resolved = false;
         self.godrays_composited = false;
+        if let Some(h) = self.heat_haze.as_mut() {
+            h.written = false;
+        }
+        if let Some(s) = self.shock.as_mut() {
+            s.written = false;
+        }
         // New encoder, and the depth target is about to be cleared and rewritten: nothing
         // resolved on a previous frame's encoder can be reused.
         self.far_depth_resolve_current = false;
@@ -5141,6 +6387,51 @@ impl Renderer {
             .cpu_begin(crate::gpu_timers::Region::WorkerEncEarly);
         self.direct_draws.set(DirectDrawStats::default());
         self.water_visibility.begin_frame();
+        // PERF-WATER-HIDE: is the camera within WGR_WATER_HIDE_NEAR metres of any water quad? For the
+        // ocean (whose nodes run under the land) it also needs real water round the camera: a terrain
+        // sample under the sea level within that radius (a river bed below 0, the shore). Lakes /
+        // bodies keep the plain distance test; no height source = the plain test.
+        let near_water = {
+            let near = water_hide_near();
+            near > 0.0
+                && cameras.get(water_camera).is_some_and(|cam| {
+                    let (ex, ey, ez) = (cam.cam_pos[0], cam.cam_pos[1], cam.cam_pos[2]);
+                    let ocean = self.water.ocean_level();
+                    let ocean_wet_near = |lvl: f32| -> bool {
+                        let Some((h, p)) = self.terrain.shore_height_source() else { return true };
+                        water_wet_within(
+                            h,
+                            p.hm_width,
+                            p.hm_height,
+                            p.world_origin.x,
+                            p.world_origin.y,
+                            p.terrain_grid,
+                            ex,
+                            ez,
+                            near,
+                            lvl,
+                        )
+                    };
+                    let mut ocean_checked: Option<bool> = None;
+                    water_nodes.iter().any(|n| {
+                        let lvl = if n.body <= 0.0 { ocean } else { self.water.body_level(n.body as usize - 1) };
+                        let Some(lvl) = lvl else { return false };
+                        let dx = (n.origin[0] - ex).max(0.0).max(ex - (n.origin[0] + n.size));
+                        let dz = (n.origin[1] - ez).max(0.0).max(ez - (n.origin[1] + n.size));
+                        let dy = ey - lvl;
+                        if dx * dx + dy * dy + dz * dz >= near * near {
+                            return false;
+                        }
+                        if n.body > 0.0 {
+                            return true;
+                        }
+                        *ocean_checked.get_or_insert_with(|| ocean_wet_near(lvl))
+                    })
+                })
+        };
+        self.water_hide_update(cpu_water_coverage, near_water);
+        // PERF-OCEAN-HIDDEN: decided above, read by the Tidewater compute.
+        self.water.set_surface_hidden(self.water_hide.hidden);
         // Envelope every submitted pass so the Performance tab can distinguish
         // GPU completion from acquire/present pacing without summing overlapping
         // individual pass timers.
@@ -5159,6 +6450,24 @@ impl Renderer {
         // state as the terrain draw later in this frame.
         self.grass
             .prepare_terrain(&self.device, &self.queue, &self.terrain);
+        // LAWN (lawn/mod.rs): the terrain's parallax grass layer takes the grass's geography, rings and wind;
+        // once its atlas is resident the mid ring may hand over to it (Grass::set_params, next frame).
+        if let Some(lawn) = self.terrain.lawn.as_mut() {
+            let inputs = self.grass.lawn_inputs();
+            let earth = self.grass.lawn_earth_inputs();
+            let lines = lawn.prepare(&self.device, &self.queue, inputs.as_ref(), earth.as_ref());
+            self.grass.set_lawn_ready(lawn.baked());
+            if crate::lawn::earth_compiled() {
+                self.gfx3d.set_lawn_earth(Some(lawn.earth_bind()));
+            }
+            for line in lines {
+                self.log.log(log_level::INFO, &line);
+            }
+        }
+        // LAWN-FOLD: the terrain's colour pipelines carry the lawn march only while the layer draws
+        if let Some(line) = self.terrain.poll_folds(crate::lawn::on_now()) {
+            self.log.log(log_level::INFO, &line);
+        }
         // Pixels per radian for the main scene camera: (viewport_height / 2) * proj[1][1].
         // `proj` is column-major so [1][1] is element 5, and that element is
         // 1/tan(fov_y/2) by construction: Camera.cpp sets _projectionNormal(1,1) = 1/cTop,
@@ -5187,9 +6496,13 @@ impl Renderer {
         //     self.grass
         //         .set_screen_metrics(&self.queue, self.config.height as f32 * 0.5 * cam.proj[5]);
         // }
+        // WGPU-036 stays inert: its mid-ring screen-density LOD thins the grass, and the owner
+        // rules out any visual change for performance (2026-10-23). It would be enabled by
+        // feeding `self.grass.set_lod_screen_metrics(..)` the main camera's pixels per radian here.
         if let (Some(batch), Some(camera_bind)) = (grass_batches.first(), self.gfx3d.camera_bind())
         {
             self.grass.reset_indirect(&self.queue);
+            self.grass.prepare_mid_craster(&self.device, &self.queue, self.gfx3d.render_size());
             let offset = (batch.camera as u64 * self.gfx3d.camera_stride()) as u32;
             self.grass
                 .dispatch(&mut encoder, camera_bind, offset, &self.gpu_timers);
@@ -5393,6 +6706,7 @@ impl Renderer {
                 &self.device,
                 &self.queue,
                 &planar.sampled_view,
+                &planar.depth_sample_view,
                 generation,
                 reflected_vp,
                 planar_fade,
@@ -5436,7 +6750,7 @@ impl Renderer {
             let reflection_count_ready = reflection_count_copied &&
                 main_count_request.is_some_and(|(token, _, _)|
                     self.gfx3d.reflection_target_count_before_submit(token));
-            self.queue.submit(std::iter::once(planar_commands));
+            self.queue.submit(with_early_command_buffers(planar_commands)); // UMBAU-B2
             if reflection_count_ready {
                 if let Some((token, _, _)) = main_count_request {
                     self.gfx3d.reflection_target_count_submitted(token);
@@ -5475,6 +6789,14 @@ impl Renderer {
         // wgpu barriers its storage writes -> the indirect reads. No-op when disabled.
         frame_lap.mark("skin_bake");
         self.gfx3d.cull_dispatch(&mut encoder, &self.gpu_timers);
+        // FOREST-VOX: the main view's voxel-forest set, from the same classify as the cull above
+        // (the instances it now rejects at a vox-flagged level). Inert unless WGR_FOREST_VOX=1.
+        if let Some(vox) = self.forest_vox.as_mut() {
+            if let Some(line) = vox.prepare(&self.device, &self.queue, self.gfx3d.vox_cull_inputs()) {
+                self.log.log(log_level::INFO, &line);
+            }
+            vox.dispatch(&mut encoder);
+        }
         // One extra cull dispatch per shadow cascade (§6 multi-view): each produces that
         // cascade's depth-pass indirect args, consumed by the GPU-driven shadow draw inside
         // render_shadow_passes. No-op when GPU-driven / shadows are off.
@@ -5622,7 +6944,7 @@ impl Renderer {
                         label: Some("wgr_frame_main"),
                     }),
             );
-            self.queue.submit(std::iter::once(early.finish()));
+            self.queue.submit(with_early_command_buffers(early.finish())); // UMBAU-B2
         }
 
         // Cascade shadow depth passes run first so every segment's draws can
@@ -5645,6 +6967,9 @@ impl Renderer {
             &self.gpu_timers,
         );
         encoder.pop_debug_group();
+        // UMBAU-B2: the early computes and shadow views are recorded; a worker translates them
+        // while this thread records the rest of the frame.
+        finish_in_background(&self.device, &mut encoder);
         self.gpu_timers
             .cpu_end(crate::gpu_timers::Region::WorkerEncShadow);
         self.gpu_timers
@@ -5703,7 +7028,15 @@ impl Renderer {
         // (e.g. flying: main view + cockpit/optics), cameras[0] can be a stale or
         // secondary view, which makes the sky (and thus the sun disc + horizon haze)
         // stutter against the terrain as the player moves. None = disabled / no camera.
-        let sky_ivp = if self.sky_params.control[0] != 0.0 {
+        // TUNNEL-OPTIK A8: the tunnel haze needs the same camera even with the procedural sky
+        // off, so the camera is reconstructed when either wants it; the sky still only gets it
+        // when it is on (sky_ivp below), which leaves every sky-on frame exactly as before.
+        let sky_on = self.sky_params.control[0] != 0.0;
+        // Opt-in (WGR_TUNNEL_HAZE_WITHOUT_SKY=1) so the default image stays today's: before
+        // this the haze simply did not draw on a sky-off frame.
+        let haze_wants_cam = tunables::tune_flag("WGR_TUNNEL_HAZE_WITHOUT_SKY", false)
+            && self.tunnel_haze.as_ref().is_some_and(|h| h.active(self.cam_underground));
+        let main_ivp = if sky_on || haze_wants_cam {
             let main_cam = terrain_batches
                 .first()
                 .map(|b| b.camera as usize)
@@ -5752,6 +7085,8 @@ impl Renderer {
         } else {
             None
         };
+        self.haze_frame = main_ivp.map(|(ivp, cam_pos, _)| (ivp, cam_pos));
+        let sky_ivp = if sky_on { main_ivp } else { None };
         let sky_drawn = sky_ivp.is_some();
         // The god-ray march runs in the post chain, long after this block, but it must march with
         // the SAME camera the sky drew with — re-picking one down there is how the shafts end up
@@ -5795,6 +7130,7 @@ impl Renderer {
         let mut sky_deferred = false;
         if let Some((ivp, cam_pos, cam_shadow)) = sky_ivp {
             self.sky.set_ocean_level(self.water.ocean_level());
+            self.sky.set_lightning(self.lightning.sky_lanes(), self.lightning.hold_exposure());
             self.sky.upload(
                 &self.queue,
                 &self.sky_params,
@@ -5847,6 +7183,9 @@ impl Renderer {
                 let fog_ocean=if water_nodes.iter().any(|n|n.body==0.0){self.water.ocean_level()}else{None};
                 self.gpu_timers.begin(&mut encoder,TimerRegion::LayeredFog);
                 self.sky.fog.upload_local_lights(&self.queue, lights, camera);
+                if let Some(ff) = self.froxel_fog.as_mut() {
+                    ff.upload_local_lights(&self.queue, lights, camera.cam_pos);
+                }
                 self.sky.fog.render(&self.device,&self.queue,&mut encoder,&self.layer_fog_settings,
                     self.layer_fog_weather,self.hdr_enabled,self.cam_underground,camera,ivp,
                     &conform_params,&heightmap_view,heightmap_gen,&shadow_mapping,&shadow_mask_view,
@@ -5955,6 +7294,8 @@ impl Renderer {
         // If the sky filled the target, segments load over it; else the first clears.
         let mut clear_color_next = !sky_drawn;
         let mut resolved = false;
+        // the clouds went in before the water this frame (camera below the deck)
+        let mut clouds_done = false;
         let mut start = 0usize;
         let mut seg_idx = 0usize;
         // Only the opt-in COUNT request consumes this witness. A cull dispatch alone
@@ -6167,6 +7508,27 @@ impl Renderer {
                 eprintln!("[wgr] PLAN: {desc}");
             }
         }
+        // DOF-GAMEPLAY: 2D drawn before the Resolve marker lands in the HDR scene and goes through
+        // the post chain with it. Text and UI never may (they are drawn after the seam); say what
+        // is there, once per change, so a new offender is a log line and not a blurred menu.
+        if dof_tuned(self.dof_settings).enabled {
+            let seam = ops.iter().position(|o| matches!(o, Plan3dOp::Resolve));
+            let pre = ops[..seam.unwrap_or(ops.len())]
+                .iter()
+                .filter(|o| matches!(o, Plan3dOp::Draw2D(_)))
+                .count();
+            if pre != self.dof_pre_resolve_2d_logged {
+                self.dof_pre_resolve_2d_logged = pre;
+                self.log.log(
+                    log_level::INFO,
+                    &format!(
+                        "depth of field: {pre} 2D draws before the scene->UI seam (resolve marker {}, world {}) --                          these are blurred with the scene; UI and text must be drawn after it",
+                        if seam.is_some() { "present" } else { "ABSENT" },
+                        if self.dof_no_world { "no" } else { "yes" }
+                    ),
+                );
+            }
+        }
         loop {
             let end = ops[start..]
                 .iter()
@@ -6291,6 +7653,23 @@ impl Renderer {
                                         &mut st3d,
                                         mode,
                                     );
+                                } else if let (true, crate::gfx3d::DrawKind::DirectBatch { arg_offset, draws }) =
+                                    (crate::gfx3d::prepass_batch(), kind)
+                                {
+                                    // UMBAU-U1b: the WGPU-033 run as one multi-draw here too.
+                                    self.gfx3d.draw_direct_batch(
+                                        &mut pp,
+                                        &self.textures,
+                                        d,
+                                        *arg_offset,
+                                        *draws,
+                                        &mut st3d,
+                                        mode,
+                                    );
+                                } else if crate::gfx3d::prepass_batch()
+                                    && matches!(kind, crate::gfx3d::DrawKind::Batched)
+                                {
+                                    // drawn by its run's DirectBatch op above
                                 } else {
                                     self.gfx3d.draw_one(
                                         &mut pp,
@@ -6423,6 +7802,33 @@ impl Renderer {
                 self.gfx3d.cull_dispatch_color(&mut encoder);
                 self.gpu_timers.end(&mut encoder, TimerRegion::ObjCullColor);
                 self.gpu_timers.cpu_end(TimerRegion::ObjCullColor);
+                // OBJ-DEPTH-EQUAL: the colour draw of the retained set tests depth EQUAL, so every
+                // instance it draws needs the prepass depth -- including those PREPASS-OCCL kept out
+                // of the prepass (last frame's Hi-Z) that this frame's colour cull admits. The refill
+                // writes exactly those (compare Greater: prepassed fragments are equal and fail).
+                if !suppress_world_objects && self.gfx3d.depth_refill_needed() {
+                    if let Some(normal_view) = normal.as_ref() {
+                        let cam_off = (main_scene_cam as u64 * self.gfx3d.camera_stride()) as u32;
+                        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("wgr_depth_refill"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: normal_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                            })],
+                            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                                view: &depth,
+                                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                                stencil_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                            }),
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        self.gfx3d.draw_gpu_driven_refill(&mut rp, &self.textures, cam_off);
+                    }
+                }
                 // Screen-space AO (docs/screen-space-ao-plan.md): the normal resolve, the GTAO
                 // compute and its bilateral denoise, all off the prepass depth+normal. Recorded
                 // here — after the prepass has completed the depth buffer, before the colour
@@ -6473,13 +7879,21 @@ impl Renderer {
                         self.gtao_dbg_logged = true;
                     }
                 }
+                // HW-RT: lend the terrain heightfield to the RT scene (copies a window only when its patch moves).
+                self.gfx3d.rt_note_terrain(self.terrain.shore_height_source(), main_scene_cam);
                 self.gfx3d.render_gtao(
                     &self.device,
                     &self.queue,
                     &mut encoder,
                     main_scene_cam,
                     &self.gpu_timers,
+                    &mut self.textures,
                 );
+            }
+            // UMBAU-B2: sky, prepass, Hi-Z and GTAO of the world segment are recorded; a worker
+            // translates them while this thread records the colour sub-pass.
+            if do_prepass {
+                finish_in_background(&self.device, &mut encoder);
             }
 
             // Depth attachment for this segment's sub-passes. Post-tonemap (resolved) the target is
@@ -6671,6 +8085,12 @@ impl Renderer {
                     if let Some(camera_bind) = self.gfx3d.camera_bind() {
                         self.far
                             .draw(&mut pass, camera_bind, cam_off, &self.gpu_timers);
+                        if let Some(vox) = self.forest_vox.as_ref() {
+                            // COLOUR-UNTIMED: the voxel forest had no row of its own.
+                            self.gpu_timers.begin_pass(&mut pass, TimerRegion::ForestVoxDraw);
+                            vox.draw(&mut pass, camera_bind, cam_off);
+                            self.gpu_timers.end_pass(&mut pass, TimerRegion::ForestVoxDraw);
+                        }
                     }
                 }
                 // CONTAINER: this replay also draws terrain and grass, which have their own
@@ -6778,6 +8198,22 @@ impl Renderer {
                 if let Some(dv) = self.gfx3d.water_depth_view() {
                     self.water.set_depth_view(&self.device, dv, dgen);
                 }
+                // From below the deck every cloud lies behind the sea's surface, so the clouds go
+                // in first and the water draws over them and refracts them. Composited after the
+                // water (as from in or above the deck, where a cloud can lie between the eye and
+                // the sea) a wave writes no depth, so the deck behind a crest standing above eye
+                // level was painted over its face and the face below eye level was not: a line
+                // across the screen at eye level under big waves (owner, 2026-10-26).
+                if start == 0
+                    && sky_drawn
+                    && !ablate.clouds
+                    && self.sky.clouds_active(&self.sky_params)
+                    && !self.submerged_view
+                    && self.sky.clouds_behind_water(&self.sky_params)
+                {
+                    self.record_cloud_composite(&mut encoder, &target);
+                    clouds_done = true;
+                }
                 // Freeze the completed scene before water writes `target`. Sampling this
                 // separate texture is legal; sampling the active colour attachment is not.
                 if let (
@@ -6785,7 +8221,8 @@ impl Renderer {
                     Some((hdr_texture, hdr_view)),
                     Some((snapshot_texture, snapshot_view)),
                 ) = (
-                    self.hdr_enabled,
+                    // PERF-WATER-HIDE: the probe samples nothing, so no snapshot for it (rivers still do)
+                    self.hdr_enabled && (!self.water_hide.hidden || rivers_now),
                     self.hdr.as_ref(),
                     self.water_scene.as_ref(),
                 ) {
@@ -6870,8 +8307,9 @@ impl Renderer {
                     let visibility_query = has_water && self.water_visibility.claim();
                     // (OP) the water tests and writes a depth buffer of its own, initialised from the
                     // scene depth (water_zbuf.rs): read-only, the far sea painted over the near sea
+                    // PERF-WATER-HIDE: the probe writes no depth, so no water z-buffer (and no merge)
                     let water_zview: Option<wgpu::TextureView> = match (
-                        water_zbuf::enabled() && has_water,
+                        water_zbuf::enabled() && has_water && !self.water_hide.hidden,
                         self.gfx3d.depth_texture().cloned(),
                         self.gfx3d.water_depth_view().cloned(),
                     ) {
@@ -6921,8 +8359,11 @@ impl Renderer {
                         if let Plan3dOp::Water(arg) = op {
                             if let Some(b) = water_batches.get(*arg as usize) {
                                 let off = (b.camera as u64 * self.gfx3d.camera_stride()) as u32;
-                                self.water
-                                    .draw(&mut wpass, cam, off, b.first_node, b.node_count);
+                                if self.water_hide.hidden {
+                                    self.water.draw_probe(&mut wpass, cam, off, b.first_node, b.node_count);
+                                } else {
+                                    self.water.draw(&mut wpass, cam, off, b.first_node, b.node_count);
+                                }
                             }
                         }
                     }
@@ -7007,56 +8448,9 @@ impl Renderer {
                 // clouds hung in front of Snell's window and showed through total internal
                 // reflection. (The refracted sky inside the window is the water shader's own.)
                 && !self.submerged_view
+                && !clouds_done
             {
-                // Ensure a resolved single-sample scene depth exists (genuinely idempotent now: the
-                // water pass above already recorded it and attaches depth read-only, so the flag
-                // makes this a no-op instead of a second full-res resolve). Farthest-sample, as
-                // water uses.
-                self.ensure_far_depth_resolve(&mut encoder);
-                // All 3D depth is written by now, so this resolve is the FINAL one: the god-ray
-                // march in the post chain can reuse it rather than recording its own.
-                self.frame_depth_final_resolved = true;
-                if let Some(depth_view) = self.gfx3d.water_depth_view().cloned() {
-                    // Encoder-level brackets: render_cloud records its own passes, and the
-                    // composite below opens one here. Both were unmeasured and both sit inside
-                    // the colour sub-pass whose 9 ms gap this is chasing.
-                    self.gpu_timers.begin(&mut encoder, TimerRegion::CloudMarch);
-                    self.sky.render_cloud(
-                        &self.device,
-                        &self.queue,
-                        &mut encoder,
-                        &depth_view,
-                        self.render_size().0,
-                        self.render_size().1,
-                        false,
-                        true,
-                    );
-                    self.gpu_timers.end(&mut encoder, TimerRegion::CloudMarch);
-                    self.gpu_timers
-                        .begin(&mut encoder, TimerRegion::CloudComposite);
-                    encoder.push_debug_group("wgr_cloud_composite");
-                    let mut cpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("wgr_cloud_composite"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &target,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    self.sky.composite_cloud(&mut cpass);
-                    drop(cpass);
-                    encoder.pop_debug_group();
-                    self.gpu_timers
-                        .end(&mut encoder, TimerRegion::CloudComposite);
-                }
+                self.record_cloud_composite(&mut encoder, &target);
             }
 
             if early_opaque {
@@ -7120,6 +8514,21 @@ impl Renderer {
                 self.render_god_rays(&mut encoder, &target);
                 self.gpu_timers.end(&mut encoder, TimerRegion::GodRays);
             }
+            // TUNNEL-HAZE: right behind the shafts, for the same ordering reason. Once per frame.
+            if start == 0 && underwater_time.is_none() {
+                self.render_tunnel_haze(&mut encoder, &target, lights);
+                // JET-FX: afterburner, vapour cone, vortices, contrail; nothing recorded with no jet in range
+                self.render_jet_fx(&mut encoder, &target);
+                // HEAT-HAZE: the shimmer mask, from the world depth, before the first-person
+                // segment clears it. The tonemap bends by it later.
+                self.render_heat_haze_mask(&mut encoder);
+                // SHOCKWAVE: the blast shells' offset field, from the same world depth.
+                self.render_shock_mask(&mut encoder, &target);
+                // VBS1R-THERMAL: the heat target, from the same world depth (only while the view is on)
+                self.render_thermal_heat(&mut encoder);
+                // MOSS: tint + fibres onto the opaque world, before the transparents.
+                self.render_moss(&mut encoder, &target);
+            }
 
             // SMK-037: freeze the scene depth for the soft-particle fade, HERE -- after the
             // opaque world, water and clouds have all written depth, and before the
@@ -7134,6 +8543,7 @@ impl Renderer {
             // paint smoke straight over every window, fence and iron sight in front of it.
             // After the opaque world, water and clouds; before the transparent replay.
             if start == 0 && !resolved && self.smoke_volume.active() {
+                let smoke_draw = !self.fire.froxel_on();
                 self.ensure_far_depth_resolve(&mut encoder);
                 if let (Some(depth_view), Some(frame)) = (
                     self.gfx3d.water_depth_view().cloned(),
@@ -7149,26 +8559,33 @@ impl Renderer {
                             ivp[c * 4 + r] = m[c][r];
                         }
                     }
+                    self.gpu_timers.begin(&mut encoder, TimerRegion::SmokeVolume);
+                    let smoke_depth_ms = self.gfx3d.msaa_depth_view().cloned();
                     self.smoke_volume.record(
                         &self.device,
                         &self.queue,
                         &mut encoder,
                         &target,
                         &depth_view,
+                        smoke_depth_ms.as_ref(),
                         (rw, rh),
                         cam,
                         ivp,
                         self.smoke_sun_dir,
                         self.smoke_sun_radiance,
                         self.smoke_ambient,
+                        smoke_draw,
                     );
+                    self.gpu_timers.end(&mut encoder, TimerRegion::SmokeVolume);
                 }
             }
 
             // FIRE-001: the fire volumes, at the smoke's slot and for the smoke's reasons (the
             // march stops at the scene depth; the transparents after it would be painted over).
-            if start == 0 && !resolved && self.fire.active() {
+            if start == 0 && !resolved && self.fire.wants_frame(self.smoke_volume.has_puffs()) {
                 self.ensure_far_depth_resolve(&mut encoder);
+                // FIRE-FROXEL: the puff smoke's field goes into the fire's grid
+                let smoke_in = if self.fire.froxel_on() { self.smoke_volume.froxel_input() } else { None };
                 if let (Some(depth_view), Some(frame)) = (
                     self.gfx3d.water_depth_view().cloned(),
                     self.godrays_frame,
@@ -7182,7 +8599,7 @@ impl Renderer {
                             ivp[c * 4 + r] = m[c][r];
                         }
                     }
-                    self.fire.record(
+                    let veiled = self.fire.record(
                         &self.device,
                         &self.queue,
                         &mut encoder,
@@ -7194,7 +8611,19 @@ impl Renderer {
                         self.smoke_sun_dir,
                         self.smoke_sun_radiance,
                         self.smoke_ambient,
+                        self.gfx3d.reflect_ssr.veil_targets(),
+                        &self.gpu_timers,
+                        smoke_in.as_ref(),
+                        self.smoke_volume.ghost_sink(),
                     );
+                    // FIRE-GHOSTS: the puff field carries the handed-over smoke from next frame
+                    for r in self.fire.take_ghosts() {
+                        self.smoke_volume.start_ghost(r);
+                    }
+                    // FIRE-VEIL: the blended draws below read it this frame.
+                    if veiled {
+                        self.gfx3d.reflect_ssr.mark_veil(&self.queue);
+                    }
                 }
             }
 
@@ -7258,6 +8687,33 @@ impl Renderer {
                 }
             }
 
+            // LEAFFALL-001: the falling leaves -- opaque blades with a dithered fade, tested against
+            // the scene depth and writing none, so they go in before the blended transparents. Once
+            // per frame (the first world segment), main camera only.
+            if start == 0 && !suppress_world_objects {
+                // one depth snapshot for the leaves and the debris (a resolve pass under MSAA)
+                let mut shared_sdepth: Option<Option<wgpu::TextureView>> = None;
+                if let (Some(leaves), Some(cam)) = (self.leaf_fall.as_mut(), self.gfx3d.camera_bind()) {
+                    let off = (main_scene_cam as u64 * self.gfx3d.camera_stride()) as u32;
+                    static REF_SWAY: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+                    let reference = *REF_SWAY.get_or_init(|| {
+                        std::env::var("WGR_LEAF_FALL_REF").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.6)
+                    });
+                    let sdepth = self.gfx3d.scene_depth_snapshot(&mut encoder).cloned();
+                    leaves.record(&self.device, &self.queue, &mut encoder, &target, seg_depth, sdepth.as_ref(), cam, off, &self.terrain, reference);
+                    shared_sdepth = Some(sdepth);
+                }
+                // IMPACT-001: the debris pieces, the same way (opaque, dithered, depth read only)
+                if let (Some(debris), Some(cam)) = (self.debris.as_mut(), self.gfx3d.camera_bind()) {
+                    let off = (main_scene_cam as u64 * self.gfx3d.camera_stride()) as u32;
+                    let sdepth = match shared_sdepth.take() {
+                        Some(s) => s,
+                        None if debris.wants_frame() => self.gfx3d.scene_depth_snapshot(&mut encoder).cloned(),
+                        None => None,
+                    };
+                    debris.record(&self.device, &self.queue, &mut encoder, &target, seg_depth, sdepth.as_ref(), cam, off, &self.terrain);
+                }
+            }
             // The rest of the plan's world draws, now that water and clouds are down.
             // This is where Scene::ObjectsDrawn's output lands: the depth-sorted
             // transparent objects, the cloudlets, the rain streaks. They blend
@@ -7492,6 +8948,9 @@ impl Renderer {
                 .as_ref()
                 .map(|(_, v)| v.clone())
                 .unwrap_or_else(|| scene_view.clone());
+            // No seam this frame: every 2D draw went into the HDR target with the scene, so the
+            // depth of field (which would blur that text) is skipped.
+            self.dof_no_world = true;
             self.run_tonemap(&mut encoder, &hdr_source, &color, underwater_time, draws3d);
         } else if underwater_time.is_some() && !resolved {
             self.ensure_far_depth_resolve(&mut encoder);
@@ -7610,7 +9069,10 @@ impl Renderer {
             .cpu_end(crate::gpu_timers::Region::WorkerEncTail);
         self.gpu_timers
             .cpu_begin(crate::gpu_timers::Region::WorkerSubmit);
+        // UMBAU-A1: Zeitmessung nur mit WGR_SUBMIT_SPLIT=1 (siehe submit_split_trace).
+        let split_t0 = submit_split_trace().then(std::time::Instant::now);
         let main_commands = encoder.finish();
+        let split_finish_ms = split_t0.map(|t| t.elapsed().as_secs_f32() * 1000.0);
         let main_count_ready = main_count_copied && main_count_request.is_some_and(|(token, _, _)|
             self.gfx3d.main_target_count_before_submit(token));
         let mut shadow_count_ready = [false; 4];
@@ -7634,7 +9096,32 @@ impl Renderer {
         let batch_count_ready = batch_count_copied && main_count_ready &&
             main_count_request.is_some_and(|(token, _, _)|
                 self.gfx3d.batch_target_count_before_submit(token));
-        self.queue.submit(std::iter::once(main_commands));
+        let split_t1 = split_finish_ms.map(|_| std::time::Instant::now());
+        self.queue.submit(with_early_command_buffers(main_commands)); // UMBAU-B2
+        if let (Some(fin), Some(t1)) = (split_finish_ms, split_t1) {
+            if let Some(line) = submit_split_record(fin, t1.elapsed().as_secs_f32() * 1000.0) {
+                self.log.log(log_level::INFO, &line);
+            }
+        }
+        // UMBAU-A3: bind counts per frame (gfx3d::BIND_STATS), means every 300 frames.
+        if crate::gfx3d::bind_stats_on() {
+            static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n >= 300 {
+                FRAMES.store(0, std::sync::atomic::Ordering::Relaxed);
+                let take = |i: usize| {
+                    crate::gfx3d::BIND_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / n as f32
+                };
+                let (direct, gpu, obj, weather) = (take(0), take(1), take(2), take(3));
+                let (_, textures) = self.textures.residency();
+                self.log.log(
+                    log_level::INFO,
+                    &format!(
+                        "UMBAU-A3 bind stats ({n} frames, per frame): bindless sets direct {direct:.1} gpu-driven {gpu:.1} weather {weather:.1} | object-group sets {obj:.1} | object textures {textures}"
+                    ),
+                );
+            }
+        }
         // Same Vulkan queue submission precedes ReShade's presentation callback.
         // Publication exposes only an owned snapshot in explicit shader-read state.
         if let Some(depth) = self.scene_depth.as_mut() { depth.submitted(&self.device); }
@@ -7739,6 +9226,7 @@ impl Renderer {
         self.gpu_timers
             .cpu_begin(crate::gpu_timers::Region::WorkerHarvest);
         self.gpu_timers.harvest(&self.device);
+        self.fire.harvest(&self.device);
         self.gfx3d.harvest_object_stats(&self.device);
         self.gfx3d.harvest_lod_demand(&self.device);
         self.gfx3d.harvest_mip_feedback(&self.device);
@@ -7985,6 +9473,24 @@ impl Renderer {
         )
     }
 
+    /// FOREST-VOX: a forest model's baked brick; its levels from `far_level` up then draw as
+    /// voxels in the main view. 1 = accepted, 0 = refused (the model keeps its mesh).
+    fn forest_vox_set(&mut self, model: u32, far_level: u32, bounds: &[f32], texels: &[u32], name: &str) -> u32 {
+        let Some(vox) = self.forest_vox.as_mut() else { return 0 };
+        if vox.set_brick(&self.queue, model, bounds, texels, name).is_none() {
+            return 0;
+        }
+        match self.gfx3d.set_vox_levels(model, far_level) {
+            Some(r_far) => {
+                if let Some(vox) = self.forest_vox.as_mut() {
+                    vox.set_band_resolution(&self.queue, model, r_far);
+                }
+                1
+            }
+            None => 0,
+        }
+    }
+
     fn register_crown_centres(&mut self, centres: &[WgrVec4]) -> u32 {
         self.gfx3d.register_crown_centres(centres)
     }
@@ -8134,6 +9640,8 @@ impl Renderer {
 
     fn water_set_params(&mut self, params: WgrWaterParams) {
         self.water.set_params(&self.queue, params);
+        // WASSER-ZONEN: the same dry zones close the rooms to the sky (conform.wgsl cave_zone_dark)
+        self.terrain.set_cave_zones(&self.queue, &water_tw::zone_lanes(&params));
     }
 
     fn rain_water_set_grid(&mut self, params: ffi::WgrRainWaterParams, cells: &[WgrVec4], revision: u64) {
@@ -8220,6 +9728,14 @@ impl Renderer {
 
     fn terrain_set_ground_layers(&mut self, handles: &[u64]) {
         self.drain_texture_ingress();
+        // Layer 0 is the white pad by contract; any OTHER layer whose handle is no longer live
+        // would silently bind the white texel too, which is the ground flashing white. Say so.
+        let dead = handles.iter().skip(1).filter(|&&h| !self.textures.is_live(h)).count();
+        if dead != 0 {
+            self.log.log(log_level::WARN, &format!(
+                "Wgpu terrain ground layers: {dead} of {} bound handles are not live -- those layers sample white",
+                handles.len().saturating_sub(1)));
+        }
         let views: Vec<wgpu::TextureView> = handles
             .iter()
             .map(|&h| self.textures.texture_view(h).clone())
@@ -8325,6 +9841,9 @@ impl Renderer {
     // launcher, which is how the card-spacing lever went unannounced).
     fn drain_grass_log(&mut self) {
         for line in self.grass.drain_log() {
+            self.log.log(log_level::INFO, &line);
+        }
+        for line in pipeline_cache::take_background_lines() {
             self.log.log(log_level::INFO, &line);
         }
     }
@@ -8496,6 +10015,99 @@ fn tw_early_submit() -> bool {
     *V.get_or_init(|| std::env::var("WGR_TW_EARLY_SUBMIT").map_or(true, |v| v.trim() != "0"))
 }
 
+/// UMBAU-B2: `WGR_PARALLEL_FINISH=1` cuts the frame's main encoder after the shadow views and
+/// after the world segment's prepass/Hi-Z/GTAO. Each finished part is translated by wgpu-core
+/// (`CommandEncoder::finish`, the cost UMBAU-A1 measured) on its own worker thread while the
+/// render thread records on; every submit then sends the parts first, in recording order, in the
+/// SAME `queue.submit` as what follows -- commands, their order and every `write_buffer`'s effect
+/// are unchanged (bit-identical). On by default since the 04.11. measurement (Big Shell
+/// render-thread-bound: 108-118 -> 145 fps; GPU-bound scenes unchanged);
+/// `WGR_PARALLEL_FINISH=0` = one encoder as before.
+fn parallel_finish() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WGR_PARALLEL_FINISH").map_or(true, |v| v.trim() != "0"))
+}
+
+thread_local! {
+    /// UMBAU-B2: parts of this frame translating on workers, in recording order.
+    static EARLY_COMMAND_BUFFERS: std::cell::RefCell<Vec<std::thread::JoinHandle<wgpu::CommandBuffer>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// UMBAU-B2: hand everything recorded into `encoder` so far to a worker for `finish()` and give
+/// the caller a fresh encoder. No pass and no debug group may be open. No-op when switched off.
+fn finish_in_background(device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
+    if parallel_finish() {
+        finish_in_background_now(device, encoder);
+    }
+}
+
+/// UMBAU-B2: the hand-over itself, whatever the switch says (tests call it directly).
+fn finish_in_background_now(device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
+    let done = std::mem::replace(
+        encoder,
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("wgr_frame_main") }),
+    );
+    let worker = std::thread::Builder::new()
+        .name("wgr-finish".into())
+        .spawn(move || done.finish())
+        .expect("UMBAU-B2: could not start a finish worker");
+    EARLY_COMMAND_BUFFERS.with(|v| v.borrow_mut().push(worker));
+}
+
+/// UMBAU-B2: the parts still translating, joined in recording order, followed by `last`. Every
+/// `queue.submit` of the frame goes through this so the GPU never sees them out of order.
+pub(crate) fn with_early_command_buffers(last: wgpu::CommandBuffer) -> Vec<wgpu::CommandBuffer> {
+    let mut out: Vec<wgpu::CommandBuffer> = EARLY_COMMAND_BUFFERS.with(|v| {
+        v.borrow_mut()
+            .drain(..)
+            .map(|w| w.join().expect("UMBAU-B2: a finish worker panicked"))
+            .collect()
+    });
+    out.push(last);
+    out
+}
+
+/// UMBAU-A1 (Messwerkzeug): `WGR_SUBMIT_SPLIT=1` teilt die Worker-Zeit "submit" in
+/// `encoder.finish()` (wgpu-core übersetzt die aufgezeichneten Befehle, je Encoder auf seinem
+/// Thread möglich) und `queue.submit()` (Treiber-Submit, nicht parallelisierbar) und loggt
+/// alle 300 Bilder Mittel und p95. Aus = keine Zeitmessung, Bild und Befehle unverändert.
+fn submit_split_trace() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WGR_SUBMIT_SPLIT").is_ok_and(|v| v.trim() == "1"))
+}
+
+thread_local! {
+    /// UMBAU-A1: (finish ms, submit ms) je Bild seit dem letzten Log.
+    static SUBMIT_SPLIT: std::cell::RefCell<Vec<(f32, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// UMBAU-A1: ein Bild eintragen; liefert alle 300 Bilder die fertige Logzeile.
+fn submit_split_record(finish_ms: f32, submit_ms: f32) -> Option<String> {
+    SUBMIT_SPLIT.with(|cell| {
+        let mut v = cell.borrow_mut();
+        v.push((finish_ms, submit_ms));
+        if v.len() < 300 {
+            return None;
+        }
+        let n = v.len() as f32;
+        let p95 = |mut xs: Vec<f32>| {
+            xs.sort_by(f32::total_cmp);
+            xs[((xs.len() - 1) as f32 * 0.95).round() as usize]
+        };
+        let (fin, sub): (Vec<f32>, Vec<f32>) = v.drain(..).unzip();
+        let line = format!(
+            "UMBAU-A1 submit split ({} frames): finish mean {:.3} p95 {:.3} ms | queue.submit mean {:.3} p95 {:.3} ms",
+            n as u32,
+            fin.iter().sum::<f32>() / n,
+            p95(fin.clone()),
+            sub.iter().sum::<f32>() / n,
+            p95(sub.clone()),
+        );
+        Some(line)
+    })
+}
+
 /// TW-WATER W7h: `WGR_WATER_SOAK=<frames>[,<switches>]` (the backend-switch soak).
 fn water_soak() -> Option<(u64, u32)> {
     static V: std::sync::OnceLock<Option<(u64, u32)>> = std::sync::OnceLock::new();
@@ -8515,14 +10127,9 @@ static WATER_SOAK_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 // toward WGR_CAVE_EXPOSURE_MAX (default 6) -- the eye opens in the dark and closes again at the
 // mouth, at the profile's own adaptation rate. Above ground the params are untouched.
 pub(crate) fn cave_exposure_max() -> f32 {
-    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("WGR_CAVE_EXPOSURE_MAX")
-            .ok()
-            .and_then(|v| v.parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(6.0)
-    })
+    // TUNNEL-OPTIK A1: a runtime tunable (tunables.rs), read every frame.
+    let v = tunables::tune("WGR_CAVE_EXPOSURE_MAX", 6.0);
+    if v.is_finite() && v > 0.0 { v } else { 6.0 }
 }
 
 pub(crate) fn cave_exposure(mut ep: ffi::WgrExposure, underground: f32) -> ffi::WgrExposure {
@@ -8530,13 +10137,163 @@ pub(crate) fn cave_exposure(mut ep: ffi::WgrExposure, underground: f32) -> ffi::
     if u > 0.0 {
         let cave_max = cave_exposure_max().max(ep.max_scale);
         ep.max_scale += (cave_max - ep.max_scale) * u;
+        // CAVE-LOOK: a tunnel is meant to be dark -- the Unreal reference shots of the Fab tunnel
+        // average 35-45/255 -- but a mid-grey key opened the iris until the lamp islands read
+        // as an evenly lit room. Underground the eye aims for a much darker key.
+        let look = cave_look();
+        if look.on {
+            ep.key += (look.key.min(ep.key) - ep.key) * u;
+        }
+        // TUNNEL-OPTIK A6: the cave FLOOR of the exposure multiplier (how far the iris may close
+        // underground). Unset (default) = the profile's own min_scale, i.e. today. Never above
+        // the ceiling.
+        let cave_min = tunables::tune("WGR_CAVE_EXPOSURE_MIN", -1.0);
+        if cave_min.is_finite() && cave_min > 0.0 {
+            ep.min_scale += (cave_min.min(ep.max_scale) - ep.min_scale) * u;
+        }
+        // licht-aa plan 18.11., phase 2.4: a real CEILING underground. WGR_CAVE_EXPOSURE_MAX only
+        // ever raises the profile's ceiling (by design: the eye opens in the dark), so it cannot
+        // make a too-bright tunnel darker. WGR_CAVE_EXPOSURE_CAP (unset/-1 = off, today) caps the
+        // multiplier below whatever the profile and the cave lift allow; the floor follows it down.
+        let cave_cap = tunables::tune("WGR_CAVE_EXPOSURE_CAP", -1.0);
+        if cave_cap.is_finite() && cave_cap > 0.0 {
+            ep = cap_exposure(ep, cave_cap, u);
+        }
     }
     ep
+}
+
+/// Phase 2.4: blend the exposure multiplier's ceiling toward `cap` by `u` (0 = above ground,
+/// 1 = deep underground); the floor never ends above the ceiling. Only lowers, never raises.
+pub(crate) fn cap_exposure(mut ep: ffi::WgrExposure, cap: f32, u: f32) -> ffi::WgrExposure {
+    let u = u.clamp(0.0, 1.0);
+    let target = cap.min(ep.max_scale);
+    ep.max_scale += (target - ep.max_scale) * u;
+    ep.min_scale = ep.min_scale.min(ep.max_scale);
+    ep
+}
+
+/// CAVE-LOOK (owner 2026-11-09: the Fab tunnel should look like its Unreal shots -- dark, warm
+/// 2500 K lamp islands, glowing lamp glass and red signals, teal shadows, desaturated). Applies
+/// only with the camera underground (`cam_underground`, the terrain-hole rule of the C++ side):
+/// a darker exposure key, bloom that lamp glass can actually reach, and a split-tone grade.
+/// WGR_CAVE_LOOK=0 turns all of it off; each value has its own WGR_CAVE_* override.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CaveLook {
+    pub on: bool,
+    pub key: f32,
+    pub bloom_intensity: f32,
+    pub bloom_threshold: f32,
+    pub bloom_knee: f32,
+    pub grade: f32,
+    pub desat: f32,
+}
+
+pub(crate) fn cave_look() -> CaveLook {
+    // TUNNEL-OPTIK A1: every value is a runtime tunable (tunables.rs) -- set value, else the env
+    // var of the same name, else the default -- read every frame, so one launch can sweep them.
+    let f = tunables::tune_nonneg;
+    CaveLook {
+        on: tunables::tune_flag("WGR_CAVE_LOOK", true),
+        key: f("WGR_CAVE_EXPOSURE_KEY", 0.05),
+        bloom_intensity: f("WGR_CAVE_BLOOM_INTENSITY", 0.12),
+        bloom_threshold: f("WGR_CAVE_BLOOM_THRESHOLD", 0.35),
+        bloom_knee: f("WGR_CAVE_BLOOM_KNEE", 0.3),
+        grade: f("WGR_CAVE_GRADE", 1.0).min(2.0),
+        // TUNNEL-HAZE-OPTION (owner 12.11.: "satte Farben"): negative values down to -1 SATURATE
+        // instead (the shader extrapolates away from grey), so the haze's lifted blacks can be
+        // paid back. NaN keeps the default.
+        desat: {
+            let v = tunables::tune("WGR_CAVE_DESAT", 0.25);
+            if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.25 }
+        },
+    }
+}
+
+/// DOF-GAMEPLAY: the gameplay chain runs after the upscaler unless WGR_DOF_AFTER_UPSCALE=0.
+pub(crate) fn dof_after_upscale() -> bool {
+    tunables::tune("WGR_DOF_AFTER_UPSCALE", 1.0) > 0.5
+}
+
+/// TUNNEL-OPTIK A9: Picture Mode depth of field with runtime overrides. WGR_DOF_FORCE=1 turns
+/// it on regardless of the Picture Mode tick; WGR_DOF_FOCUS / WGR_DOF_RANGE / WGR_DOF_MAX_BLUR
+/// (metres, metres, pixels) replace those values when > 0. All unset = the Picture Mode settings.
+pub(crate) fn dof_tuned(mut d: DofSettings) -> DofSettings {
+    if tunables::tune("WGR_DOF_FORCE", 0.0) > 0.5 {
+        d.enabled = true;
+    }
+    let pos = |name: &str| Some(tunables::tune(name, -1.0)).filter(|v| v.is_finite() && *v > 0.0);
+    if let Some(v) = pos("WGR_DOF_FOCUS") {
+        d.focus_distance = v;
+    }
+    if let Some(v) = pos("WGR_DOF_RANGE") {
+        d.focus_range = v;
+    }
+    if let Some(v) = pos("WGR_DOF_MAX_BLUR") {
+        d.max_blur_pixels = v.min(64.0);
+    }
+    d
+}
+
+/// TUNNEL-OPTIK A3-A5: frame.wgsl `cave` for a camera `underground` (0..1). Every gain is
+/// multiplied by the underground factor, so the lane is all zero above ground; all gains default
+/// to 0, which is today's image exactly (the shaders branch on > 0).
+pub(crate) fn cave_lane(underground: f32) -> [f32; 4] {
+    let u = if underground.is_finite() { underground.clamp(0.0, 1.0) } else { 0.0 };
+    let g = |name: &str, max: f32| tunables::tune_nonneg(name, 0.0).min(max) * u;
+    let radius = tunables::tune_nonneg("WGR_CAVE_FILL_RADIUS", 1.0).clamp(0.05, 8.0);
+    [g("WGR_CAVE_FILL", 10.0), radius, g("WGR_CAVE_LOCAL_AO", 1.0), g("WGR_CAVE_SSGI", 1.0)]
+}
+
+/// The tonemap parameters with CAVE-LOOK's bloom blended in by the underground factor. Bloom
+/// thresholds act on scene light BEFORE exposure; in a tunnel lit at 0.01-0.3 the lamp glass
+/// (shining, emissive ~1) never passed a threshold of 1.0 at weight 0.04, so nothing glowed.
+pub(crate) fn cave_tonemap(mut tp: ffi::WgrTonemap, underground: f32) -> ffi::WgrTonemap {
+    let u = underground.clamp(0.0, 1.0);
+    let look = cave_look();
+    // TUNNEL-OPTIK A7: cave white balance on the existing temperature/tint path, added by the
+    // underground factor. Defaults 0 = neutral = today.
+    if u > 0.0 {
+        let wt = tunables::tune("WGR_CAVE_WHITE_TEMP", 0.0);
+        let wn = tunables::tune("WGR_CAVE_WHITE_TINT", 0.0);
+        if wt != 0.0 && wt.is_finite() {
+            tp.temperature += wt.clamp(-2.0, 2.0) * u;
+        }
+        if wn != 0.0 && wn.is_finite() {
+            tp.tint += wn.clamp(-2.0, 2.0) * u;
+        }
+    }
+    if look.on && u > 0.0 && tp.bloom_intensity > 0.0 {
+        tp.bloom_intensity += (look.bloom_intensity.max(tp.bloom_intensity) - tp.bloom_intensity) * u;
+        tp.bloom_threshold += (look.bloom_threshold.min(tp.bloom_threshold) - tp.bloom_threshold) * u;
+        tp.bloom_knee += (look.bloom_knee - tp.bloom_knee) * u;
+    }
+    tp
 }
 
 #[cfg(test)]
 mod cave_exposure_tests {
     use super::*;
+
+    #[test]
+    fn cap_exposure_lowers_the_ceiling_only_underground() {
+        let mut ep = ffi::WgrExposure::default();
+        ep.min_scale = 0.5;
+        ep.max_scale = 6.0;
+        // above ground nothing changes
+        let above = cap_exposure(ep, 1.0, 0.0);
+        assert_eq!(above.max_scale, 6.0);
+        assert_eq!(above.min_scale, 0.5);
+        // deep underground the ceiling is the cap, and the floor follows it down
+        let deep = cap_exposure(ep, 0.3, 1.0);
+        assert!((deep.max_scale - 0.3).abs() < 1e-6);
+        assert!((deep.min_scale - 0.3).abs() < 1e-6);
+        // halfway it blends
+        let half = cap_exposure(ep, 1.0, 0.5);
+        assert!((half.max_scale - 3.5).abs() < 1e-6);
+        // a cap above the ceiling never raises it
+        assert_eq!(cap_exposure(ep, 9.0, 1.0).max_scale, 6.0);
+    }
 
     #[test]
     fn cave_exposure_only_lifts_the_ceiling_underground() {
@@ -8550,5 +10307,69 @@ mod cave_exposure_tests {
         // a profile already above the cave ceiling is never lowered
         ep.max_scale = 10.0;
         assert_eq!(cave_exposure(ep, 1.0).max_scale, 10.0);
+    }
+
+    #[test]
+    fn cave_lane_is_zero_above_ground_and_by_default() {
+        let above = cave_lane(0.0);
+        assert_eq!([above[0], above[2], above[3]], [0.0, 0.0, 0.0]);
+        if std::env::var("WGR_CAVE_FILL").is_err() {
+            assert_eq!(cave_lane(1.0)[0], 0.0, "fill ships off");
+        }
+        assert_eq!(cave_lane(f32::NAN)[0], 0.0);
+    }
+
+    #[test]
+    fn cave_look_changes_nothing_above_ground() {
+        let ep = ffi::WgrExposure::default();
+        assert_eq!(cave_exposure(ep, 0.0).key, ep.key);
+        let tp = ffi::WgrTonemap::default();
+        let t0 = cave_tonemap(tp, 0.0);
+        assert_eq!(t0.bloom_intensity, tp.bloom_intensity);
+        assert_eq!(t0.bloom_threshold, tp.bloom_threshold);
+        assert_eq!(t0.bloom_knee, tp.bloom_knee);
+        if cave_look().on {
+            assert!(cave_exposure(ep, 1.0).key <= ep.key);
+            let t1 = cave_tonemap(tp, 1.0);
+            assert!(t1.bloom_threshold <= tp.bloom_threshold && t1.bloom_intensity >= tp.bloom_intensity);
+        }
+    }
+}
+
+// UMBAU-B2 on a real device (any Vulkan adapter, lavapipe included; skipped without one): a part
+// finished on a worker and the encoder recorded after it reach the GPU in recording order, in one
+// submit, so the later write wins exactly as with a single encoder.
+#[cfg(test)]
+mod umbau_b2_tests {
+    #[test]
+    fn early_parts_reach_the_gpu_in_recording_order() {
+        let Some((device, queue)) = crate::gfx3d::cull::tests::headless() else {
+            return;
+        };
+        let buf = |usage, label| {
+            device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: 16, usage, mapped_at_creation: false })
+        };
+        let src_a = buf(wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, "a");
+        let src_b = buf(wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, "b");
+        let dst = buf(wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, "dst");
+        let read = buf(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, "read");
+        queue.write_buffer(&src_a, 0, &[1u8; 16]);
+        queue.write_buffer(&src_b, 0, &[2u8; 16]);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&src_a, 0, &dst, 0, 16);
+        super::finish_in_background_now(&device, &mut encoder);
+        encoder.copy_buffer_to_buffer(&src_b, 0, &dst, 0, 8);
+        super::finish_in_background_now(&device, &mut encoder);
+        encoder.copy_buffer_to_buffer(&dst, 0, &read, 0, 16);
+        let cbs = super::with_early_command_buffers(encoder.finish());
+        assert_eq!(cbs.len(), 3, "two worker parts and the last encoder");
+        queue.submit(cbs);
+        read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let bytes = read.slice(..).get_mapped_range().expect("mapped").to_vec();
+        assert_eq!(&bytes[..8], &[2u8; 8], "the copy recorded later must land later");
+        assert_eq!(&bytes[8..], &[1u8; 8], "the first part's copy must have run");
+        assert!(super::with_early_command_buffers(device.create_command_encoder(&Default::default()).finish()).len() == 1,
+                "nothing may stay pending after a submit");
     }
 }

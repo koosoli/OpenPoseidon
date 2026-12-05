@@ -1,0 +1,36 @@
+; SSS-ALL A/B poses on Everon (scripts/Capture-SssAll.ps1), 16:00 sun from the west-south-west (mission.sqm):
+; the building nearest the soldier from all four sides (facades, sills), the soldier sol1 standing on the road (freefly
+; grounds the PLAYER under the camera, so the subject is a second, stopped unit), the jeep, a Grove tree near and mid.
+; Entries: [name, x, z, height, absolute (1) or above the terrain (0), azimuth, elevation, shots]; shots > 1 takes that
+; many frames while the camera drifts 4 cm a shot sideways (halo / smear in motion).
+~8
+_b = nearestBuilding sol1
+_bp = getPos _b
+_bd = getDir _b
+_poses = []
+_k = 0
+#walls
+_a = _bd + 90 * _k
+_poses = _poses + [[format ["wall%1", _k], (_bp select 0) + 12 * sin _a, (_bp select 1) + 12 * cos _a, 2.5, 0, _a + 180, 4, 1]]
+_k = _k + 1
+? _k < 4 : goto "walls"
+_poses = _poses + [["soldier", 5037.9, 3933.9, 1.6, 0, 45, -10, 4], ["vehicle", 5012.5, 3931.5, 1.8, 0, 45, -12, 1], ["tree_near", 6038, 5812.5, 90, 1, 0, 20, 4], ["tree_mid", 6038, 5788, 93, 1, 0, 4, 1]]
+_i = 0
+#pose
+_p = _poses select _i
+_h = _p select 3
+? (_p select 4) == 0 : _h = (triTerrainHeight [_p select 1, _p select 2]) + _h
+_c = triFreeFlyPose format ["[%1,%2,%3] az %4 el %5", _p select 1, _p select 2, _h, _p select 5, _p select 6]
+~4
+_k = 0
+#shot
+_c = triFreeFlyPose format ["[%1,%2,%3] az %4 el %5", (_p select 1) + 0.04 * _k, _p select 2, _h, _p select 5, _p select 6]
+~0.15
+triScreenshot format ["%1_%2", _p select 0, _k]
+_k = _k + 1
+? _k < (_p select 7) : goto "shot"
+~0.6
+_i = _i + 1
+? _i < count _poses : goto "pose"
+~1
+triEndTest

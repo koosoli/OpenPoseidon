@@ -1,0 +1,55 @@
+; TREE-FALL harness (scripts/Capture-TreeFall.ps1): trees break and fall (docs/handover/TREE-FALL.md).
+; Everon forest south edge, z 4200, x 5050..5200. The harness camera starts at the CLI pose A (edge, tank side).
+; One run: before shots, an empty M1 pushed into the edge, the same pose after; then 120 mm shells inside the forest
+; (pose B), mid-fall shots, after; then the far view (pose C, 400 m south) standing -> fallen is shot at the start and end.
+; Fixed positions, no random: every arm sees the same events.
+player setPos [5300, 4000, 0]
+~6
+triForestLog "start"
+triScreenshot "00_before_near"
+_c = triFreeFlyPose "[5135,3800,115] az 0 el -8"
+~1.5
+triScreenshot "01_before_far"
+_c = triFreeFlyPose "[5090,4150,52] az 34 el -4"
+~1.5
+_t = "M1Abrams" createVehicle [5110, 4168, 0]
+_t setDir 0
+~2
+_n = 0
+#push
+_t setVelocity [0, 5, 0]
+~0.2
+_n = _n + 1
+? (_n mod 5) == 0 : triScreenshot ("02_tank_" + str _n)
+? _n < 60 : goto "push"
+triForestLog ("tank at " + str (getPos _t))
+~1
+triScreenshot "03_after_tank"
+; pose B: from outside the south edge, looking north at the shell spots
+_c = triFreeFlyPose "[5128,4182,52] az 0 el 2"
+~1.5
+triScreenshot "04_before_blast"
+_o = [[5140,4235],[5140,4235],[5128,4252],[5128,4252],[5100,4245],[5100,4245],[5145,4265],[5145,4265]]
+_i = 0
+#shells
+_s = "Shell120" camCreate [(_o select _i) select 0, (_o select _i) select 1, 80]
+_s setVelocity [0, 0, -300]
+~0.5
+? _i == 1 : triScreenshot "05_blast_mid_a"
+~0.3
+? _i == 1 : triScreenshot "05_blast_mid_b"
+~0.3
+_i = _i + 1
+? _i < 8 : goto "shells"
+~6
+triForestLog "shells"
+triScreenshot "06_after_blast"
+; closer look at one felled tree and its stump
+_c = triFreeFlyPose "[5122,4215,49] az 10 el -6"
+~1.5
+triScreenshot "07_close_felled"
+_c = triFreeFlyPose "[5135,3800,115] az 0 el -8"
+~2
+triScreenshot "08_after_far"
+triForestLog "done"
+triEndTest

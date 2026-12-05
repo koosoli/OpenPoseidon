@@ -2,6 +2,7 @@
 #include <Poseidon/World/Weather/SnowField.hpp>
 
 #include <Poseidon/World/Entities/Vehicles/Tracks.hpp>
+#include <Poseidon/World/Terrain/GroundDents.hpp>
 #include <Poseidon/Core/Global.hpp>
 #include <Poseidon/World/Scene/Scene.hpp>
 #include <Poseidon/World/Terrain/Landscape.hpp>
@@ -153,7 +154,7 @@ void TrackStep::Simulate(float deltaT, SimulationImportance prec)
 
 void TrackStep::UpdateAlpha()
 {
-    int alpha = toIntFloor(_alpha * 255);
+    int alpha = toIntFloor(GroundDents::DecalAlpha(_alpha, _overDent) * 255);
     if (alpha < 0)
     {
         alpha = 0;
@@ -289,6 +290,13 @@ TrackStep* TrackDraw::Update(const Frame& pos, bool force)
             if (maxDist2 > minStartTrackStep2 || maxDist2 > 1e-2 && force)
             {
                 _lastPart = new TrackStep(_alpha, _texture);
+                // FOOTPRINT-POM-DECAL: off the road the segment also presses a rut: its decal goes faint
+                if (GroundDents::Compiled())
+                {
+                    const Vector3 c = (lod._lastL + lod._lastR) * 0.5f;
+                    _lastPart->SetOverDent(GLOB_LAND->RoadSurfaceY(c.X(), c.Z()) <=
+                                           GLOB_LAND->SurfaceY(c.X(), c.Z()) + 0.05f);
+                }
                 _lastPart->SetPosition((lod._lastL + lod._lastR) * 0.5);
                 GLOB_LAND->AddObject(_lastPart);
                 // one ref in landscape, one in this
@@ -322,6 +330,16 @@ TrackStep* TrackDraw::Update(const Frame& pos, bool force)
                 lod._lastV = v;
             }
             _lastPart.Free();
+            // FOOTPRINT-POM: the finished segment presses into the parallax relief while it lives
+            // (TrackStep fades by invTrackTimeToLive from _alpha and goes at 0.05)
+            if (GroundDents::Compiled() && ret->OverDent())
+            {
+                const Vector3 from = (lod._lastL + lod._lastR) * 0.5f, to = (left + right) * 0.5f;
+                const float ttl = GroundDents::Lifetime();
+                GGroundDents().AddTrack(from.X(), from.Z(), to.X(), to.Z(), left.Distance(right) * 0.5f,
+                                        _dentPhase, Glob.time.toFloat(), ttl);
+                _dentPhase = std::fmod(_dentPhase + from.Distance(to), 600.0f);
+            }
             // one ref in landscape
             lod._lastL = left, lod._lastR = right;
             return ret;
@@ -730,7 +748,7 @@ Mark::~Mark() = default;
 
 void Mark::UpdateAlpha()
 {
-    int alpha = toIntFloor(_alpha * 255);
+    int alpha = toIntFloor(GroundDents::DecalAlpha(_alpha, _overDent) * 255);
     if (alpha < 0)
     {
         alpha = 0;

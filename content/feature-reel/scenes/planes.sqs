@@ -1,0 +1,121 @@
+; Showcase: the A-10 strike at golden hour (generate_showcase.py planes). An armoured column on the runway, four A-10s
+; attacking it, a fifth (s1) flying the show (owner, 2026-11-01: "make interesting camera movements, and lots of
+; different shots"): a crane up off the column, a chase, round a flying A-10, along its wing, the cockpit rolling,
+; barrel rolls past the camera, the canopy's glass, an A-10 low over the camera, a strafing run, a bomb barrage along the
+; column with the camera shaking, the burning column.
+showCinemaBorder false
+[] exec "noborder.sqs"
+enableRadio false
+camUseNVG false
+setViewDistance 2200
+{a1 reveal _x; a2 reveal _x; a3 reveal _x; a4 reveal _x} forEach [e1, e2, e3, e4, zsu]
+_cam = "camera" camCreate [4700, 10600, 25]
+_cam cameraEffect ["internal", "back"]
+_cam camSetFov 0.7
+_cam camCommit 0
+titleCut ["", "BLACK IN", 3]
+_a = [a1, a2, a3, a4]
+_k = 0
+#shots
+_p = _a select (_k mod 4)
+_q = _a select ((_k + 1) mod 4)
+_k = _k + 1
+{_x setVehicleAmmo 1} forEach _a
+
+; a crane up off the column into the low sun, the A-10s coming in
+_cam camSetFov 0.7
+_cam camSetPos [4752, 10930, 1.5]
+_cam camSetTarget [4766, 11000, 2]
+_cam camCommit 0
+~0.1
+_cam camSetPos [4700, 10860, 35]
+_cam camSetTarget [4800, 11100, 40]
+_cam camCommit 8
+~8
+
+; the chase
+[_cam, _p, [3, -30, 6], [0, 60, 0], 6] exec "follow.sqs"
+~6
+
+; round a flying A-10
+[_cam, _p, [26, 20], [4, -3], 210, 160, 8, 0] exec "orbit.sqs"
+~8
+
+; along its wing
+[_cam, _p, [-9.5, -1.5, 0.6], [0, 25, 0], 5] exec "follow.sqs"
+~5
+
+; the cockpit: the pilot's seat, a roll, then out
+_cam cameraEffect ["terminate", "back"]
+(driver _q) switchCamera "INTERNAL"
+~2
+_ok = _q planeRoll 1
+~4
+_cam cameraEffect ["internal", "back"]
+camUseNVG false
+
+; barrel rolls past the camera: the show plane put on a line north at 160 m
+s1 setPos [4520, 10300, 160]
+s1 setDir 0
+s1 setVelocity [0, 115, 0]
+_cam camSetFov 0.6
+_cam camSetPos [4585, 10900, 150]
+_cam camSetTarget s1
+_cam camCommit 0
+~1.5
+_ok = s1 planeRoll 2
+~3
+[_cam, s1, [-12, -35, 6], [0, 30, 0], 4] exec "follow.sqs"
+~4
+_ok = s1 planeRoll -1
+[_cam, s1, [14, 10, 2], [0, 0, 0], 3.5] exec "follow.sqs"
+~3.5
+
+; the canopy close up, its glass catching the sky
+[_cam, _p, [-4.5, 6.5, 1.6], [0, 4.3, 1.1], 5] exec "follow.sqs"
+~5
+
+; an A-10 low over the camera
+s1 setPos [4600, 10500, 45]
+s1 setDir 20
+s1 setVelocity [40, 110, 0]
+_cam camSetFov 0.8
+_cam camSetPos [4690, 10760, 1.2]
+_cam camSetTarget s1
+_cam camCommit 0
+~5
+
+; a strafing run on the column, from behind the plane
+[s1, [4766, 11020], 0, "Shell73"] exec "strafe.sqs"
+~0.2
+[_cam, s1, [5, -35, 7], [0, 60, -12], 10] exec "follow.sqs"
+~10
+
+; the bombing run: the bombs walking up the column towards the camera, the camera shaking
+s1 setPos [4765, 10350, 90]
+s1 setDir 0
+s1 setVelocity [0, 120, 0]
+_cam camSetFov 0.7
+_cam camSetPos [4690, 11120, 3]
+_cam camSetTarget [4770, 10980, 8]
+_cam camCommit 0
+~3.5
+[[4768, 10900], [4768, 11100], 14, 0.28, 10, "Shell125"] exec "barrage.sqs"
+; (held while the smoke rolls over the column: owner, "keep barage shots longer in the frame")
+~11
+
+; low along the column through the smoke: the craters the bombs left, the wrecks burning
+_cam camSetFov 0.75
+_cam camSetPos [4752, 10880, 1.6]
+_cam camSetTarget [4766, 10930, 0]
+_cam camCommit 0
+~0.1
+_cam camSetPos [4752, 11060, 2.2]
+_cam camSetTarget [4768, 11120, 0]
+_cam camCommit 11
+~11
+
+; the column burning
+[_cam, e2, [60, 45], [12, 20], 250, 70, 8, 2] exec "orbit.sqs"
+~8
+goto "shots"

@@ -1,0 +1,19 @@
+# GROVE-FROM-MEGAPLANTS S3 variant of ../forest/forest-spruce.species (design notes section 5):
+# conifer branches are flat fans already; the whorl level stays as it is.
+# S1 + S3: flat sprays plus the Megaplants growth numbers. Proposals for the swatch sheet, not accepted values.
+# Not used by any recipe of the default packs (default off until the owner has seen the sheets).
+# GROVE-LOOK2 round 8: level-1 length x0.87 and leaf clump +0.1 over round 7 (gaps between crowns: offline
+# lit floor of the Everon stand 0.195 -> 0.344, docs/handover/GROVE-LOOK2.md round 8).
+# Forest-grown Norway spruce (Picea abies) for the Poseidon forest: the CWA spruce
+# (tree_str_smrk) at the engine pack's 25 m. Narrow cone; in a closed stand the lowest part has
+# lost its green branches, so the crown starts at 42 % of the height (30 % drew a curtain of
+# drooping lower whorls at head height in game, 2026-11-08).
+# Base species: solstice-cwa-smrk.
+height 25
+trunk radius=0.30 flare=0.45 gnarl=0.04
+crown cone
+bark fir_bark
+level per_metre=6 span=0.42..0.99 angle=86..63 length=0.157 taper=0.3 radius=0.42 upturn=0 droop=0.2 gnarl=0.1 whorl=6
+level per_metre=6 span=0.05..0.97 angle=60..60 length=0.35 taper=0.3 radius=0.5 upturn=0 droop=0.2 gnarl=0.2 whorl=0 flatten=0.9
+terminal on
+leaves fir_needles per_metre=14 length=0.16..0.26 width=0.17 variants=0.4,0.3,0.2,0.1 normals=0.4 clump=0.35 clump_size=1.2 clump_vertical=3

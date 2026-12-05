@@ -10,6 +10,7 @@
 #include <Poseidon/Dev/NpcChat/NpcChatProviders.hpp>
 
 #include <deque>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -51,6 +52,16 @@ std::string StatusLine();  // "Thinking...", "Listening...", last error
 const std::deque<TranscriptLine>& Transcript();
 void ClearConversation();
 void StopSpeech();
+/// Say `text` over the radio as someone outside the player's squad (a Conquest squad leader answering
+/// the commander): a voice from the pool picked by `voiceSeed`, through the radio filter. False when
+/// speech is off (the caller then uses the game's own radio).
+bool SayOnRadio(const std::string& name, int voiceSeed, const std::string& text);
+/// Load the local Paradee voice on the worker now (about two seconds, once) when the radio or NPC chat speaks with
+/// it, so the first line is not late. Cheap to call every frame.
+void PrepareVoices();
+/// What the talk key heard goes first to `handler` (Conquest's selected squads, ConquestVoice.hpp); it returns
+/// true when it took the words, false to send them to the model as before. Empty: no handler.
+void SetHeardHandler(std::function<bool(const std::string& heard)> handler);
 /// "Stop waiting": abort the request in flight.
 void CancelRequest();
 
@@ -76,6 +87,9 @@ struct LinkStatus
     std::string message;
 };
 const LinkStatus& LlmStatus();
+/// A language model's failure seen elsewhere (Conquest's squad voice): shown in the status line and the panel's
+/// model light, so the player sees why nobody answered.
+void ShowModelError(const std::string& message);
 const LinkStatus& SttStatus();
 const LinkStatus& TtsStatus();
 /// Validate the key and load the model list (LLM) / voice list (TTS) / a key probe (STT).

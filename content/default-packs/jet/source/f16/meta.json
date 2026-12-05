@@ -1,0 +1,246 @@
+{
+ "plane": "f16",
+ "scale": 1.0,
+ "parts": {
+  "0": 77022,
+  "pkh klapka": 644,
+  "lkh klapka": 644,
+  "leva smerovka": 500,
+  "prava vejskovka": 508,
+  "leva vejskovka": 508
+ },
+ "textures": [
+  {
+   "name": "f16_0",
+   "material": "burner",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_1",
+   "material": "missile_fin",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_2",
+   "material": "missile",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_3",
+   "material": "missile_nose",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_4",
+   "material": "band_yellow",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_5",
+   "material": "band_brown",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_6",
+   "material": "paint_mid",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_7",
+   "material": "canopy",
+   "normal": false,
+   "alpha": true
+  },
+  {
+   "name": "f16_8",
+   "material": "frame",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_9",
+   "material": "cockpit",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_10",
+   "material": "console",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_11",
+   "material": "cushion",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_12",
+   "material": "dial",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_13",
+   "material": "handle",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_14",
+   "material": "hud",
+   "normal": false,
+   "alpha": true
+  },
+  {
+   "name": "f16_15",
+   "material": "screen",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_16",
+   "material": "seat",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_17",
+   "material": "strap",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_18",
+   "material": "dark",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_19",
+   "material": "skin",
+   "normal": true,
+   "alpha": false
+  },
+  {
+   "name": "f16_20",
+   "material": "holder",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_21",
+   "material": "duct",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_22",
+   "material": "nozzle",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_23",
+   "material": "ceramic",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_24",
+   "material": "metal",
+   "normal": false,
+   "alpha": false
+  },
+  {
+   "name": "f16_25",
+   "material": "paint_light",
+   "normal": false,
+   "alpha": false
+  }
+ ],
+ "hinges": {
+  "lkh klapka": [
+   [
+    -3.6100001335144043,
+    -0.553171770530088,
+    2.864699241093227
+   ],
+   [
+    -1.0440000295639038,
+    -0.538704460781554,
+    2.513962429502736
+   ]
+  ],
+  "pkh klapka": [
+   [
+    1.0440000295639038,
+    -0.5485893652268823,
+    2.5137668507439748
+   ],
+   [
+    3.6100001335144043,
+    -0.5525650542623861,
+    2.8646358672310326
+   ]
+  ],
+  "leva vejskovka": [
+   [
+    -2.6700000166893005,
+    -0.9205329710245137,
+    6.061018228530884
+   ],
+   [
+    -0.9999480056762695,
+    -0.6263616764545445,
+    4.561067771911621
+   ]
+  ],
+  "prava vejskovka": [
+   [
+    1.0000519585609435,
+    -0.6257721433043484,
+    4.561067771911621
+   ],
+   [
+    2.6700000166893005,
+    -0.9205329710245137,
+    6.061018228530884
+   ]
+  ],
+  "leva smerovka": [
+   [
+    -0.008424589321726845,
+    0.646174654960632,
+    5.649288552148001
+   ],
+   [
+    0.0006357131791966302,
+    2.52617476940155,
+    6.941110358919416
+   ]
+  ]
+ },
+ "wheel_contacts": {},
+ "resolutions": [
+  0.5,
+  1.0,
+  2.5,
+  5.0,
+  7.0,
+  9.0
+ ],
+ "pilot_shift": [
+  0.0,
+  1.0067775666713714,
+  -0.07698913971583021
+ ]
+}

@@ -1,10 +1,31 @@
-#import frame::{frame, reverse_z, apply_fog, sky_irradiance, terrain_sun_shadow, sky_vis_ao, canopy_sky_ao, canopy_sun_shadow, cloud_sun_shadow}
+#import frame::{frame, sss_bend_occ, reverse_z, apply_fog, sky_irradiance, terrain_sun_shadow, sky_vis_ao, canopy_sky_ao, canopy_sun_shadow, cloud_sun_shadow, gi_irradiance, fog_sun_reach_agl}
 #import gbuffer::{oct_encode, a2c_coverage}
-#import shadow::shadow_strength
+#import shadow::{shadow_strength, shadow_strength_cheap}
+#import terrain_smooth::{ts_weight, ts_coarse_step, ts_offset}
 
 // Diagnostic A/B only; coverage, placement and shadow geometry are unchanged.
 override GRASS_FILTER_SUBPIXEL: bool = true;
 override GRASS_MEDIUM_LIGHTING: bool = true;
+// PERF-GRASS-SHADOW (WGR_GRASS_SHADOW=cheap): the shadows cast onto the blades use
+// shadow_strength_cheap (shadow.wgsl), one filtered tap, instead of the full receiver filter.
+// false (the default) = the full filter, exactly as before.
+override GRASS_SHADOW_CHEAP: bool = false;
+// GRASS-SKY-TRANSMIT (WGR_GRASS_SKY_TRANSMIT, 0 = off): sky light shining through the blade, so the
+// shaded side is not a dead ambient-only green. Strength; pipelines that do not set it use this default.
+override GRASS_SKY_TRANSMIT: f32 = 0.30;
+// GROVE-SEASONS (OP_GROVE_SEASONS, default on; grass/mod.rs): 1 = the meadow dries toward straw through the bare months,
+// driven by the season lane frame.relief.z (the share of the leaves down; 1 from late November to early April).
+// 0 (the flag off) = exactly the grass before it.
+override GRASS_SEASON_DRY: f32 = 0.0;
+// EVERON-LOOK (WGR_GROUND_GRASS_DESAT, default 0.5; grass/mod.rs): the OFP blades pulled toward their own luminance by
+// the same share as the grass ground they stand on (terrain.wgsl gp_grass_desat), so the two keep matching. 0 = before.
+override GRASS_GROUND_DESAT: f32 = 0.0;
+// (OFP worlds only: a native world's blades take their colour from its own ground, grass.native.x > 0)
+fn grass_ground_desat(c: vec3<f32>) -> vec3<f32> {
+    if (grass.native.x > 0.0) { return c; }
+    let l = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return max(mix(c, vec3<f32>(l), clamp(GRASS_GROUND_DESAT, 0.0, 1.0)), vec3<f32>(0.0));
+}
 
 struct TerrainParams {
     world_origin: vec2<f32>,
@@ -22,6 +43,12 @@ struct TerrainParams {
     wet_darken: f32,
     pad_a: f32,
     pad_b: f32,
+    pad_c: f32,
+    pad_d: f32,
+    pad_e: f32,
+    pad_f: f32,
+    // TERRAIN-SMOOTH runtime weight, offset 80 (terrain/mod.rs gpu_params)
+    smooth_w: f32,
 };
 
 struct GrassTrack {
@@ -178,7 +205,8 @@ struct GrassParams {
     // max z) holding every stamped footprint's whole radius; empty (min > max) with none.
     track_bounds: vec4<f32>,
     // WGPU-036 (grass/mod.rs mid_lod_lanes): procedural mid-ring screen-density LOD. .x = d0 (m)
-    // past which clumps thin as d0/d (0 = off), .y = survivors' widening exponent, .zw spare.
+    // past which clumps thin as d0/d (0 = off), .y = survivors' widening exponent, .z = segment collapse
+    // distance, .w = VBS1R-FOG-SHADOW runtime lane (grass_sun_open; 1 = the fog dims the sun).
     mid_lod: vec4<f32>,
 };
 
@@ -252,6 +280,38 @@ fn on_crater_soil(xz: vec2<f32>) -> bool {
         if (d2 < c.z * c.z * ragged * ragged) { return true; }
     }
     return false;
+}
+
+// GRASS-FIRE: the terrain's crater views (terrain.wgsl SnowData and crater_material_view: the far
+// 1 m material view, soil + 256 * scorch per cell). Ground a grass fire has burnt -- scorch with no
+// crater soil -- grows no grass until the scorch is gone.
+struct GrassBurn {
+    info: vec4<f32>,
+    deficits: array<f32>,
+};
+@group(1) @binding(7) var<storage, read> grass_burn: GrassBurn;
+const BURN_CRATER_FAR: u32 = 1572888u;  // terrain.wgsl CRATER_FAR
+const BURN_CRATER_VIEW: u32 = 262148u;  // terrain.wgsl CRATER_VIEW
+const BURN_CRATER_END: u32 = 2097184u;  // terrain.wgsl CRATER_END
+fn burnt_ground(xz: vec2<f32>) -> bool {
+    if (arrayLength(&grass_burn.deficits) < BURN_CRATER_END) { return false; }
+    let mb = BURN_CRATER_FAR + BURN_CRATER_VIEW;
+    if (grass_burn.deficits[mb + 3u] <= 0.0 || grass_burn.deficits[mb + 2u] != 1.0) { return false; }
+    let origin = vec2<f32>(grass_burn.deficits[mb], grass_burn.deficits[mb + 1u]);
+    let t = (xz - origin) - vec2<f32>(0.5);
+    if (any(t < vec2<f32>(0.0)) || any(t >= vec2<f32>(511.0))) { return false; }
+    let b = vec2<u32>(floor(t));
+    let v = grass_burn.deficits[mb + 4u + b.y * 512u + b.x];
+    // CraterField::PackMaterial: soil + 256 * scorch + 65536 * fire. Only where a grass fire has
+    // been (fire at least CraterField::BurntMark): a crater's own scorch keeps its grass as before.
+    let fire = floor(v / 65536.0) / 255.0;
+    if (fire < 0.05) { return false; }
+    let rest = v - floor(v / 65536.0) * 65536.0;
+    let scorch = floor(rest / 256.0) / 255.0;
+    let soil = (rest - floor(rest / 256.0) * 256.0) / 255.0;
+    // the burnt edge frays: a few blades stand in the last half of the transition
+    let fray = fract(sin(dot(floor(xz * 2.0), vec2<f32>(12.9898, 78.233))) * 43758.5453);
+    return soil < 0.1 && scorch > 0.25 + 0.35 * fray;
 }
 
 fn in_terrain_hole(world: vec3<f32>) -> bool {
@@ -517,7 +577,11 @@ fn blade_dry_point(colour: vec3<f32>, height_t: f32, patch_mask: f32) -> vec3<f3
 //
 // `height_t` biases it up the blade: tips dry out first, roots stay green.
 fn dry_patch(colour: vec3<f32>, world_xz: vec2<f32>, height_t: f32) -> vec3<f32> {
-    let amount = clamp(grass.look.y, 0.0, 1.0);
+    var amount = clamp(grass.look.y, 0.0, 1.0);
+    if (GRASS_SEASON_DRY > 0.5) {
+        // winter: most of the meadow dull straw-brown, some green left at the roots and in the sheltered patches
+        amount = max(amount, 0.85 * smoothstep(0.8, 1.0, frame.relief.z));
+    }
     if (amount <= 0.001) { return colour; }
     let scale = max(grass.look.z, 0.002);
     let field = clump_noise(world_xz, scale, 0x93b5e1a7u);
@@ -600,6 +664,9 @@ fn mid_screen_keep(distance: f32) -> f32 {
 }
 fn mid_screen_thinned(cell_id: vec2<i32>, distance: f32) -> bool {
     return hash_cell01(cell_id, 0x5be0cd19u) > mid_screen_keep(distance);
+}
+fn mid_segments_collapsed(distance: f32) -> bool {
+    return grass.mid_lod.z > 0.5 && distance > grass.mid_lod.z && !cards_on_mid();
 }
 fn mid_screen_widen(distance: f32) -> f32 {
     return pow(1.0 / mid_screen_keep(distance), clamp(grass.mid_lod.y, 0.0, 1.0));
@@ -1072,7 +1139,30 @@ fn hm_load(ix: i32, iz: i32) -> f32 {
     return textureLoad(heightmap, vec2<i32>(x, z), 0).x;
 }
 
+// TERRAIN-SMOOTH: twin of terrain.wgsl ts_height_offset, so the grass stands on the drawn ground.
+fn ts_grass_offset(world_xz: vec2<f32>) -> f32 {
+    let w = ts_weight(world_xz, terrain.smooth_w);
+    if (w <= 0.0) {
+        return 0.0;
+    }
+    let step = ts_coarse_step(terrain.land_grid, terrain.terrain_grid);
+    let cg = terrain.terrain_grid * f32(step);
+    let t = (world_xz - terrain.world_origin) / cg;
+    let b = floor(t);
+    var p: array<f32, 16>;
+    for (var j = 0; j < 4; j++) {
+        for (var i = 0; i < 4; i++) {
+            p[j * 4 + i] = hm_load((i32(b.x) + i - 1) * step, (i32(b.y) + j - 1) * step);
+        }
+    }
+    return w * ts_offset(p, t - b, cg, world_xz);
+}
+
 fn sample_height(world_xz: vec2<f32>) -> f32 {
+    return sample_height_linear(world_xz) + ts_grass_offset(world_xz);
+}
+
+fn sample_height_linear(world_xz: vec2<f32>) -> f32 {
     let coord = (world_xz - terrain.world_origin) / terrain.terrain_grid;
     let cell = floor(coord);
     let f = coord - cell;
@@ -1090,10 +1180,10 @@ fn sample_height(world_xz: vec2<f32>) -> f32 {
 
 fn sample_normal(world_xz: vec2<f32>) -> vec3<f32> {
     let s = terrain.terrain_grid;
-    let hx0 = sample_height(world_xz - vec2<f32>(s, 0.0));
-    let hx1 = sample_height(world_xz + vec2<f32>(s, 0.0));
-    let hz0 = sample_height(world_xz - vec2<f32>(0.0, s));
-    let hz1 = sample_height(world_xz + vec2<f32>(0.0, s));
+    let hx0 = sample_height_linear(world_xz - vec2<f32>(s, 0.0));
+    let hx1 = sample_height_linear(world_xz + vec2<f32>(s, 0.0));
+    let hz0 = sample_height_linear(world_xz - vec2<f32>(0.0, s));
+    let hz1 = sample_height_linear(world_xz + vec2<f32>(0.0, s));
     return normalize(vec3<f32>(-(hx1 - hx0), 2.0 * s, -(hz1 - hz0)));
 }
 
@@ -1138,15 +1228,22 @@ fn eval_flatten(world_xz: vec2<f32>) -> vec4<f32> {
     let in_tracks = all(world_xz >= grass.track_bounds.xy) && all(world_xz <= grass.track_bounds.zw);
     for (var i = 0u; i < select(0u, 256u, in_tracks); i = i + 1u) {
         let track = grass.tracks[i];
-        if (track.radius <= 0.01 || track.age >= lifetime) { continue; }
+        // GRASS-TRACKS: the stamped slots come first (grass/mod.rs packed_tracks), and a vehicle's
+        // track or wheel line is stamped with a NEGATIVE radius: a flat belt pressed down hard.
+        let radius = abs(track.radius);
+        if (radius <= 0.01) { break; }
+        if (track.age >= lifetime) { continue; }
+        let heavy = track.radius < 0.0;
         let delta = world_xz - vec2<f32>(track.x, track.z);
         let distance = length(delta);
-        let imprint = (1.0 - smoothstep(track.radius * 0.20, track.radius, distance)) *
-            (1.0 - smoothstep(recover_from, lifetime, track.age));
+        let imprint = (1.0 - smoothstep(radius * select(0.20, 0.55, heavy), radius, distance)) *
+            (1.0 - smoothstep(recover_from, lifetime, track.age)) * select(1.0, heavy_press(), heavy);
         if (imprint > strength) {
             strength = imprint;
             rotor_wash = 0.0;
-            direction = select(vec2<f32>(0.0), delta / distance, distance > 0.001);
+            // A track crushes the plants into the ground where they stand; bent aside at full length
+            // they would still cover the belt, and the tracks pressed into the soil would not show.
+            direction = select(select(vec2<f32>(0.0), delta / distance, distance > 0.001), vec2<f32>(0.0), heavy);
         }
     }
     // Rotor wash spreads out from the rotor disc. It is deliberately steady:
@@ -1182,6 +1279,20 @@ fn imprint_depth() -> f32 {
 fn imprint_depth_card() -> f32 {
     return min(0.95, imprint_depth() * 1.45);
 }
+
+// GRASS-TRACKS: how much harder a vehicle presses than a footprint -- down to 95 % of the plant's
+// height whatever the footprint depth is set to.
+fn heavy_press() -> f32 {
+    return clamp(0.95 / max(imprint_depth(), 0.05), 1.0, 2.0);
+}
+
+// GRASS-TRACKS: the instance stores its crush HALVED (pack_flatten) so a vehicle's heavy press
+// fits; an ordinary footprint decodes to 0..1 exactly as before, a vehicle line up to heavy_press().
+fn unpack_crush(packed_y: u32) -> vec2<f32> {
+    let c = unpack2x16unorm(packed_y);
+    return vec2<f32>(c.x * 2.0, c.y);
+}
+// End GRASS-TRACKS helpers.
 
 // Species layers in blade_atlas.rs: 0..4 grass, 4..6 weed, 6..8 flower.
 const SPECIES_GRASS_END: u32 = 4u;
@@ -1414,7 +1525,13 @@ fn look_head(look: u32) -> LookHead {
         case 11u: { h.colour = vec3<f32>(0.56, 0.14, 0.30); h.centre = vec3<f32>(0.48, 0.10, 0.26); h.fraction = 0.16; }
         case 12u: { h.colour = vec3<f32>(0.64, 0.62, 0.54); h.fraction = 0.16; h.kind = 1.0; }
         case 13u: { h.colour = vec3<f32>(0.36, 0.22, 0.58); h.centre = vec3<f32>(0.62, 0.52, 0.66); h.fraction = 0.16; }
+#ifdef GRASS_LOOK2
+        // GRASS-LOOK2: a ripe panicle is buff straw (the Fab tundra / wild-grass heads); the
+        // flowering mauve read as magenta stubble across the whole field.
+        case 14u: { h.colour = vec3<f32>(0.40, 0.33, 0.21); h.fraction = 0.30; h.kind = 1.0; }
+#else
         case 14u: { h.colour = vec3<f32>(0.30, 0.19, 0.20); h.fraction = 0.30; h.kind = 1.0; }
+#endif
         default: {}
     }
     return h;
@@ -1424,13 +1541,113 @@ fn look_head(look: u32) -> LookHead {
 // clump bears the head (a variety.z share of them -- every blade of a flower clump flowering
 // reads as a bouquet, not a meadow).
 fn blade_look(inst: vec4<f32>, inst_packed: vec4<u32>, blade: u32, near: bool) -> u32 {
+#ifdef GRASS_LOOK2
+    // GRASS-LOOK2: bits 8-15 carry this blade's own 8-bit hash, so the fragment can tell the
+    // blades of one clump apart (colour, dead blades, dieback). Bits 0-5 are untouched.
+    let bits = look2_blade_bits(inst, blade);
+#else
+    let bits = 0u;
+#endif
     let look = instance_look(inst_packed.w);
-    if (look == 0u || look_head(look).fraction <= 0.0) { return look; }
+    if (look == 0u || look_head(look).fraction <= 0.0) { return look | bits; }
     // Near-ring disc flowers carry real heads (ofp_near_vertex); their stems stay green.
-    if (near && near_head_count(look) > 0u) { return look; }
+    if (near && near_head_count(look) > 0u) { return look | bits; }
+#ifdef GRASS_LOOK2
+    // Near-ring weeds are broadleaf rosettes / clover (look2_broadleaf_vertex): no head on a leaf.
+    let sp = inst_packed.w & 7u;
+    if (near && sp >= SPECIES_GRASS_END && sp < SPECIES_WEED_END) { return look | bits; }
+    // The tall culms (look2_panicle_height) are the ones that carry the panicle.
+    if (near && (look == 1u || look == 14u) && sp < SPECIES_GRASS_END) {
+        return look | select(0u, LOOK_HEAD_BIT, (blade % 2u) == 0u) | bits;
+    }
+#endif
     let h = hash11(inst.xz + vec2<f32>(f32(blade) * 37.0 + 2.0, f32(blade) * 5.0 + 61.0));
-    return look | select(0u, LOOK_HEAD_BIT, h < clamp(grass.variety.z, 0.0, 1.0));
+    return look | select(0u, LOOK_HEAD_BIT, h < clamp(grass.variety.z, 0.0, 1.0)) | bits;
 }
+
+// GRASS-LOOK2 ------------------------------------------------------------------------------------
+// The Fab/Megascans meadow clumps (Wild Grass, Grass Clumps, Tundra Grass) read as real grass at no
+// more geometry than ours mostly through COLOUR: within one clump every blade has its own value and
+// hue, a share of the blades are dead straw (more of them where the meadow dries), and the tips die
+// back. Ours gave the whole clump one colour. These are fragment-only terms on the existing blades;
+// geometry, vertex count and texture taps are unchanged. Inspiration only -- no Fab data is used.
+const LOOK2_BLADE_SHIFT: u32 = 8u;
+// The mid ring is vertex/primitive-bound, so this is three ALU ops, no sin(): the clump's random
+// seed (inst.w, uniform 0..1) stepped by the golden ratio per blade -- every blade of a clump gets
+// a different, well-spread value, and neighbouring clumps differ through their seeds.
+fn look2_blade_bits(inst: vec4<f32>, blade: u32) -> u32 {
+    let h = fract(inst.w * 7.31 + f32(blade) * 0.6180340);
+    return min(u32(h * 256.0), 255u) << LOOK2_BLADE_SHIFT;
+}
+// Share of dead blades: a few everywhere, about a third in the middle of a dry patch.
+// Round 3 (owner's reference: lush green, a few straw blades for variation): 1 % + 5 % in a dry
+// patch. GRASS_LOOK2_ROUND1 (WGR_GRASS_LOOK2_GRADE=0) keeps the round-1 look for an A/B.
+#ifdef GRASS_LOOK2_ROUND1
+fn look2_dead_share(dry: f32) -> f32 { return 0.05 + 0.20 * dry; }
+#else
+fn look2_dead_share(dry: f32) -> f32 { return 0.01 + 0.05 * dry; }
+#endif
+// A dead blade's straw keeps a little of the live blade's luminance structure (photo relief).
+fn look2_straw(albedo: vec3<f32>, height_t: f32) -> vec3<f32> {
+    let luma = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return vec3<f32>(0.46, 0.38, 0.19) * (0.18 + 0.20 * height_t + 1.0 * luma);
+}
+// `detail` is the blade's resolved width (blade_shading_detail): unresolved ribbons take the
+// expected value of the per-blade terms instead of their per-pixel draw, so far grass does not
+// sparkle, and the field's mean colour does not change with distance.
+fn look2_blade_albedo(albedo: vec3<f32>, look_word: u32, height_t: f32, dry: f32, detail: f32) -> vec3<f32> {
+    let h = f32((look_word >> LOOK2_BLADE_SHIFT) & 255u) * (1.0 / 255.0);
+    let h2 = fract(h * 13.731 + 0.217);
+    let h3 = fract(h * 71.137 + 0.631);
+    let share = look2_dead_share(dry);
+    let straw = look2_straw(albedo, height_t);
+    // Live blade: value +-15%, hue from warm yellow-green to cool blue-green.
+    let value = mix(0.85, 1.15, h2);
+    let hue = mix(vec3<f32>(1.07, 1.0, 0.84), vec3<f32>(0.93, 1.0, 1.10), h3);
+    // Tip dieback: the top fifth of a blade yellows, by a per-blade amount.
+    let tip = smoothstep(0.78, 1.0, height_t) * mix(0.10, 0.45, h3);
+    let dead = select(0.0, 1.0, h < share) * mix(0.70, 1.0, height_t);
+    let drawn = mix(albedo * value * hue, straw, max(dead, tip * LOOK2_TIP_STRAW));
+    // Expected value: E[value*hue] ~ (1, 1, 0.97); E[tip] = tip curve at mean 0.40; E[dead] = share.
+    let tip_mean = smoothstep(0.78, 1.0, height_t) * 0.275 * LOOK2_TIP_STRAW;
+    let dead_mean = share * mix(0.70, 1.0, height_t);
+    let mean = mix(albedo * vec3<f32>(1.0, 1.0, 0.97), straw, clamp(dead_mean + tip_mean * (1.0 - dead_mean), 0.0, 1.0));
+    return mix(mean, drawn, clamp(detail, 0.0, 1.0));
+}
+// The photographed layer's own colour, as a ratio to its layer mean: the dry tip, brown flecks and
+// paler midrib of the CC0 blade, on top of the procedural ramp (which keeps the meadow's palette).
+fn look2_layer_chroma(sampled: vec3<f32>, layer_mean: vec4<f32>) -> vec3<f32> {
+    if (layer_mean.w <= 0.0) { return vec3<f32>(1.0); }
+    let luma_w = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let s = sampled / max(dot(sampled, luma_w), 0.004);
+    let m = layer_mean.rgb / max(dot(layer_mean.rgb, luma_w), 0.004);
+    return clamp(s / max(m, vec3<f32>(0.02)), vec3<f32>(0.6), vec3<f32>(1.6));
+}
+// The real sun's share on OFP blades. 1.0 is physically "grass albedo under the sun", but the OFP
+// ground textures are far brighter than real turf, so at 1.0 the meadow out-shone its lawn, bleached
+// to cream and dragged the auto exposure (and sky) down ~1.5 EV. Tuned on the Everon meadow so the
+// field sits just under the lawn and the exposure barely moves.
+const LOOK2_SUN_GAIN: f32 = 0.38;
+// Chlorophyll green, not grey: saturation about luma for the OFP blade albedo.
+const LOOK2_SATURATION: f32 = 1.45;
+// Flower heads (albedo 0.6-0.8) blew out to bloom glints under the real sun.
+const LOOK2_HEAD_GAIN: f32 = 0.8;
+// Round 2 grade toward the owner's reference meadow (toni-forest f_011, lower third mean sRGB
+// (68, 83, 23): a saturated yellow-green, R/G 0.64 and B/G 0.10 in linear). The round-1 meadow
+// was (114, 121, 76): straw-beige, R/G 0.88, B/G 0.38. Linear albedo gains, after saturation.
+// Round 2 (0.55, 0.80, 0.30) moved the meadow only to (115, 124, 62); round 3 goes further.
+#ifdef GRASS_LOOK2_ROUND1
+const LOOK2_GRADE: vec3<f32> = vec3<f32>(1.0, 1.0, 1.0);
+const LOOK2_TIP_STRAW: f32 = 0.6;
+const LOOK2_GRADE_SATURATION: f32 = 1.0;
+#else
+const LOOK2_GRADE: vec3<f32> = vec3<f32>(0.36, 0.66, 0.14);
+// How far a dying tip goes to straw (round 1: 0.6).
+const LOOK2_TIP_STRAW: f32 = 0.15;
+// Extra chlorophyll saturation about luma, after the grade.
+const LOOK2_GRADE_SATURATION: f32 = 1.35;
+#endif
+// End GRASS-LOOK2 --------------------------------------------------------------------------------
 
 // Applied to the finished OFP albedo, after the green-pivot grading (which would turn a petal
 // muddy). `uv_x` runs 0..1 across the ribbon, `t` 0 at the root and 1 at the tip.
@@ -1480,7 +1697,7 @@ fn pack_flatten(flatten: vec4<f32>, species: u32, geo: u32) -> vec4<u32> {
     let first = (geo >> 23u) & 31u;
     let count = (geo >> 28u) & 7u;
     return vec4<u32>(pack2x16snorm(clamp(flatten.xy, vec2<f32>(-1.0), vec2<f32>(1.0))),
-                     pack2x16unorm(vec2<f32>(clamp(flatten.z, 0.0, 1.0), clamp(flatten.w, 0.0, 1.0))),
+                     pack2x16unorm(vec2<f32>(clamp(flatten.z * 0.5, 0.0, 1.0), clamp(flatten.w, 0.0, 1.0))),
                      0u, (species & 7u) | (first << 3u) | (count << 8u));
 }
 
@@ -1494,7 +1711,7 @@ fn active_rotor_wash(world_xz: vec2<f32>, crush: f32, cached_wash: f32) -> f32 {
     }
     let delta = world_xz - vec2<f32>(grass.interactor_x, grass.interactor_z);
     let distance = length(delta);
-    let live_wash = (1.0 - smoothstep(grass.interactor_radius * 0.18, grass.interactor_radius, distance)) * crush;
+    let live_wash = (1.0 - smoothstep(grass.interactor_radius * 0.18, grass.interactor_radius, distance)) * min(crush, 1.0);
     return max(cached_wash, live_wash);
 }
 
@@ -1568,7 +1785,7 @@ fn cs_place(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!cards_on_near() && cell_skips_blades(geo)) { return; }
     let y = sample_height(world_xz);
     if (in_terrain_hole(vec3<f32>(world_xz.x, y, world_xz.y))) { return; } // preserve ground above a bounded cave mouth
-    if (on_crater_soil(world_xz)) { return; }
+    if (on_crater_soil(world_xz) || burnt_ground(world_xz)) { return; }
     if (y <= terrain.sea_level + 0.35) { return; }
     let normal = sample_normal(world_xz);
     if (normal.y < 0.70) { return; }
@@ -1674,7 +1891,7 @@ fn cs_place_mid(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (cards_on_mid() && card_thinned(cell_id, geo)) { return; }
     if (cards_on_mid() && card_yields_to_mesh(world_xz, distance, geo)) { return; }
     if (in_terrain_hole(vec3<f32>(world_xz.x, y, world_xz.y))) { return; } // preserve ground above a bounded cave mouth
-    if (on_crater_soil(world_xz)) { return; }
+    if (on_crater_soil(world_xz) || burnt_ground(world_xz)) { return; }
     if (y <= terrain.sea_level + 0.35 || sample_normal(world_xz).y < 0.70) { return; }
     let out_index = atomicAdd(&placement_count[0], 1u);
     if (out_index >= MAX_MID_INSTANCES) {
@@ -1757,7 +1974,7 @@ fn cs_place_far(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (authored_thinned(cell_id, geo)) { return; }
     let y = sample_height(world_xz);
     if (in_terrain_hole(vec3<f32>(world_xz.x, y, world_xz.y))) { return; } // preserve ground above a bounded cave mouth
-    if (on_crater_soil(world_xz)) { return; }
+    if (on_crater_soil(world_xz) || burnt_ground(world_xz)) { return; }
     if (y <= terrain.sea_level + 0.35) { return; }
     let normal = sample_normal(world_xz);
     if (normal.y < 0.70) { return; }
@@ -1840,7 +2057,7 @@ fn native_tuft_geometry(inst: vec4<f32>, inst_packed: vec4<u32>, card: u32, t: f
     // RFG-160: thinned with distance in cs_place, widened here by the same distance.
     let widen = native_tuft_widen(length(inst.xz - frame.cam_pos.xz));
     let crush_dir = unpack2x16snorm(inst_packed.x);
-    let crush = unpack2x16unorm(inst_packed.y).x;
+    let crush = unpack_crush(inst_packed.y).x;
     let depth = imprint_depth();
     let crushed_height = height * (1.0 - depth * crush);
     let crush_bend = vec3<f32>(crush_dir.x, 0.0, crush_dir.y) * height * (depth * crush);
@@ -2010,7 +2227,7 @@ fn vs_grass(@builtin(vertex_index) vertex_index: u32, @builtin(instance_index) i
     let inst_packed = instances[instance_index].packed;
     let shape = species_shape_mixed(inst_packed.w & 7u, grass.shape_mix.x);
     let crush_dir = unpack2x16snorm(inst_packed.x);
-    let crush_data = unpack2x16unorm(inst_packed.y);
+    let crush_data = unpack_crush(inst_packed.y);
     let crush = crush_data.x;
     let rotor_wash = active_rotor_wash(inst.xz, crush, crush_data.y);
     // `vertex_index` is now an INDEX VALUE, not a draw-order slot: the index buffer
@@ -2062,12 +2279,43 @@ struct OfpBlade {
     taper_exp: f32,
 };
 
+// GRASS GI (WGR_GRASS_GI=1, card_skip.w bit 1): the hybrid GI probe volume (REN-GI-001..003) as the
+// grass ambient, the way shading.wgsl uses it for objects, so a meadow beside a wall, a roof or a tree
+// takes the same coloured sky/bounce light as the things next to it. Off: returns `ambient` untouched.
+// The probes never see trees, so the canopy and root occlusion in `occ` still apply on top; the hue is
+// pulled half-way to the neutral the sky fill uses by day (grass reads blue under a raw sky tint).
+fn grass_gi_ambient(ambient: vec3<f32>, world_abs: vec3<f32>, n: vec3<f32>, occ: f32) -> vec3<f32> {
+    if ((grass.card_skip.w & 2u) == 0u) { return ambient; }
+    let g = gi_irradiance(world_abs, n);
+    if (g.a <= 0.0) { return ambient; }
+    let luma_w = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let warm = vec3<f32>(1.02, 1.0, 0.90);
+    let neutral = warm * dot(g.rgb, luma_w) / dot(warm, luma_w);
+    let gi_amb = mix(g.rgb, neutral, 0.5) * sky_vis_ao(world_abs.xz) * occ * frame.sun_ambient.w;
+    return mix(ambient, gi_amb, clamp(g.a * frame.gi.y, 0.0, 1.0));
+}
+
+// STEPPE look (WGR_GRASS_LOOK=steppe, card_skip.w bit 0; bits 8-15 = carpet width in percent, WGR_GRASS_STEPPE_WIDTH): a dry-meadow variant of the OFP near ring --
+// narrower blades, and ~5% of blades become tall thin stems standing over the carpet. (height, width)
+// multipliers, EXACTLY (1, 1) when off, so the stock image is untouched. Faded out over 16..36 m so the
+// mid ring (which keeps its stock blades) takes over without a pop. Mirrored literally by
+// grass_shadow.wgsl (a test compares the two).
+fn steppe_mods(inst: vec4<f32>, blade: u32, dist: f32) -> vec2<f32> {
+    if ((grass.card_skip.w & 1u) == 0u || grass.native.x > 0.0) { return vec2<f32>(1.0); }
+    let fade = 1.0 - smoothstep(16.0, 36.0, dist);
+    let h = hash11(inst.xz + vec2<f32>(f32(blade) * 37.0 + 9.0, 53.0));
+    let stem = h < 0.05;
+    let carpet = mix(0.8, 1.2, fract(h * 17.0));
+    let tall = 1.9 * mix(0.85, 1.2, fract(h * 53.0));
+    return vec2<f32>(mix(1.0, select(carpet, tall, stem), fade), mix(1.0, select(1.0, 0.9, stem) * f32((grass.card_skip.w >> 8u) & 255u) * 0.01, fade));
+}
+
 fn ofp_blade(inst: vec4<f32>, inst_packed: vec4<u32>, blade: u32, t: f32, left: bool, lanes: WindLanes) -> OfpBlade {
     let seed = inst.w;
     let shape = species_shape_mixed(inst_packed.w & 7u, grass.shape_mix.x) *
         vec3<f32>(look_shape(instance_look(inst_packed.w)), 1.0);
     let crush_dir = unpack2x16snorm(inst_packed.x);
-    let crush_data = unpack2x16unorm(inst_packed.y);
+    let crush_data = unpack_crush(inst_packed.y);
     let crush = crush_data.x;
     let rotor_wash = active_rotor_wash(inst.xz, crush, crush_data.y);
     let blade_count = select(6.0, 12.0, grass.renderer.x > 0.5);
@@ -2083,10 +2331,12 @@ fn ofp_blade(inst: vec4<f32>, inst_packed: vec4<u32>, blade: u32, t: f32, left: 
     let radial = vec3<f32>(cos(base_angle), 0.0, sin(base_angle));
     let blade_axis = vec3<f32>(-sin(base_angle), 0.0, cos(base_angle));
     let base_offset = radial * (clump_spread * mix(0.18, 1.0, blade_seed));
+    let steppe = steppe_mods(inst, blade, length(inst.xz - frame.cam_pos.xz));
     let height = mix(0.32, 0.81, hash11(inst.xz + vec2<f32>(f32(blade) * 7.0, f32(blade) * 13.0))) *
-        grass.blade_height * shape.y * clump_height * lod_height_scale(inst_packed.z) * native_blade_height_scale();
+        grass.blade_height * shape.y * clump_height * lod_height_scale(inst_packed.z) * native_blade_height_scale() * steppe.x
+        * look2_panicle_height(inst, inst_packed, blade);
     let card_widen = mix(1.0, max(grass.cards.z, 1.0), grass.cards.x);
-    let width = mix(0.016, 0.043, blade_seed) * shape.x * max(grass.species_mix.z, 0.05) * card_widen;
+    let width = mix(0.016, 0.043, blade_seed) * shape.x * max(grass.species_mix.z, 0.05) * card_widen * steppe.y;
     let bend_jitter = 1.0 + (hash11(inst.xz + vec2<f32>(f32(blade) * 23.0, 57.0)) * 2.0 - 1.0) * clamp(grass.shape_mix.z, 0.0, 1.0);
     let static_bend = radial * mix(0.10, 0.34, hash11(inst.xz + vec2<f32>(f32(blade) * 19.0, 31.0))) * bend_jitter * max(grass.cards.w, 0.0) * height * clump_bend;
     let depth = imprint_depth();
@@ -2183,6 +2433,13 @@ fn ofp_near_vertex(inst: vec4<f32>, inst_packed: vec4<u32>, blade: u32, row: u32
     let look = instance_look(inst_packed.w);
     let heads = near_head_count(look);
     let count = select(6u, 12u, grass.renderer.x > 0.5);
+#ifdef GRASS_LOOK2
+    let species = inst_packed.w & 7u;
+    if (species >= SPECIES_GRASS_END && species < SPECIES_WEED_END) {
+        o.b = ofp_blade(inst, inst_packed, blade, t, left, lanes);
+        return look2_broadleaf_vertex(o, inst, inst_packed, blade, count, t, left);
+    }
+#endif
     if (heads == 0u || blade + heads < count) {
         o.b = ofp_blade(inst, inst_packed, blade, t, left, lanes);
         return o;
@@ -2201,7 +2458,12 @@ fn ofp_near_vertex(inst: vec4<f32>, inst_packed: vec4<u32>, blade: u32, row: u32
     let y = -cos(3.14159265 * t);
     let half_w = sqrt(max(1.0 - y * y, 0.0));
     let x = select(half_w, -half_w, left);
+#ifdef GRASS_LOOK2
+    // GRASS-LOOK2: real-size heads x1.6 so a wildflower patch reads from eye height at 5-15 m.
+    let radius = look_head_radius(look) * 1.6 * mix(0.8, 1.2, jitter) * lod_height_scale(inst_packed.z);
+#else
     let radius = look_head_radius(look) * mix(0.8, 1.2, jitter) * lod_height_scale(inst_packed.z);
+#endif
     o.b = tip;
     o.b.local = tip.local + (u_axis * x + v_axis * y) * radius;
     // vs_grass's normal is cross(blade_axis, tangent) = cross(u, v) = n.
@@ -2211,6 +2473,74 @@ fn ofp_near_vertex(inst: vec4<f32>, inst_packed: vec4<u32>, blade: u32, row: u32
     o.head = true;
     return o;
 }
+
+// GRASS-LOOK2: in a seeding-grass clump (foxtail, fescue) every other blade is a flowering culm
+// standing ~60 % above the leaf layer, its panicle painted on the top 25-30 % (look_head). Near ring
+// only; 1.0 everywhere else and in the stock build.
+fn look2_panicle_height(inst: vec4<f32>, inst_packed: vec4<u32>, blade: u32) -> f32 {
+#ifdef GRASS_LOOK2
+    let look = instance_look(inst_packed.w);
+    let seeding = (look == 1u || look == 14u) && (inst_packed.w & 7u) < SPECIES_GRASS_END;
+    return select(1.0, 1.6, seeding && (blade % 2u) == 0u);
+#else
+    return 1.0;
+#endif
+}
+
+#ifdef GRASS_LOOK2
+// GRASS-LOOK2 broadleaf plants (owner 2026-11-07: "new plant elements, not just tints"): a weed
+// clump's blades are no longer narrow upright ribbons. Clover (weed look 0) becomes stalks of three
+// round leaflets a hand above the ground; dock, nettle and thistle (looks 3-5) become rosettes of
+// broad lanceolate leaves splayed low around the root -- plantain/dandelion/dock shapes. Same vertex
+// slots, same index buffer, no discard (early-Z kept); near ring only (the mid ring keeps ribbons,
+// where a 10 cm leaf is under a pixel). The shadow pass keeps the stock blade (a few cm of shadow).
+fn look2_broadleaf_vertex(o_in: OfpVertex, inst: vec4<f32>, inst_packed: vec4<u32>, blade: u32,
+                          count: u32, t: f32, left: bool) -> OfpVertex {
+    var o = o_in;
+    let look = instance_look(inst_packed.w);
+    let scale = lod_height_scale(inst_packed.z);
+    let side = select(1.0, -1.0, left);
+    let up = vec3<f32>(0.0, 1.0, 0.0);
+    if (look == 0u) {
+        // Clover: blade -> one leaflet; three leaflets per stalk.
+        let stalk = blade / 3u;
+        let leaf = blade % 3u;
+        let hs = hash11(inst.xz + vec2<f32>(f32(stalk) * 31.0 + 5.0, 17.0));
+        let ang = inst.w * 6.2831853 + f32(stalk) * 2.39996;
+        let centre = vec3<f32>(cos(ang), 0.0, sin(ang)) * (0.03 + 0.11 * hs) +
+            up * (0.05 + 0.08 * fract(hs * 7.3));
+        let la = ang + f32(leaf) * 2.0943951 + hs;
+        let r = (0.020 + 0.008 * fract(hs * 3.7)) * scale;
+        let u_axis = vec3<f32>(-sin(la), 0.0, cos(la));
+        let v_axis = normalize(vec3<f32>(cos(la), 0.25, sin(la)));
+        let y = -cos(3.14159265 * t);
+        let x = sqrt(max(1.0 - y * y, 0.0)) * side;
+        // Leaflet centre sits one radius out from the stalk, heart-shaped notch omitted.
+        o.b.local = centre * scale + v_axis * r * (y + 1.0) + u_axis * x * r;
+        o.b.blade_axis = u_axis;
+        o.b.tangent = v_axis;
+        o.uv = vec2<f32>(0.5 + 0.5 * x, 0.5 + 0.5 * y);
+        return o;
+    }
+    // Rosette leaf: radiating from the root, rising 12-35 degrees, tip curling down.
+    let hb = hash11(inst.xz + vec2<f32>(f32(blade) * 13.0 + 7.0, 29.0));
+    let ang = inst.w * 6.2831853 + f32(blade) * (6.2831853 / f32(count)) + (hb - 0.5) * 0.6;
+    let radial = vec3<f32>(cos(ang), 0.0, sin(ang));
+    let across = vec3<f32>(-sin(ang), 0.0, cos(ang));
+    let leaf_len = select(0.12, 0.20, look == 5u || look == 4u) * mix(0.75, 1.25, hb) * scale;
+    let rise = mix(0.22, 0.60, fract(hb * 5.1));
+    let lift = sin(rise) * t - 0.55 * sin(rise) * t * t;
+    let local = (radial * cos(rise) * t + up * lift) * leaf_len;
+    let tangent = (radial * cos(rise) + up * (sin(rise) - 1.1 * sin(rise) * t)) * leaf_len;
+    let half_width = select(0.022, 0.034, look == 5u) * mix(0.8, 1.2, fract(hb * 9.7)) * scale *
+        pow(max(sin(3.14159265 * min(t * 1.05, 1.0)), 0.0), 0.7);
+    o.b.local = local + across * half_width * side + up * 0.005;
+    o.b.blade_axis = across;
+    o.b.tangent = tangent;
+    o.uv = vec2<f32>(select(1.0, 0.0, left), 1.0 - t);
+    return o;
+}
+#endif
 
 // The head's own albedo: petals with darker gaps towards the rim, the disc floret in the middle
 // (or a floret ball for clover). Replaces the blade colour outright.
@@ -2236,62 +2566,143 @@ fn head_disc_albedo(look: u32, uv: vec2<f32>, seed: f32) -> vec3<f32> {
 
 @vertex
 fn vs_grass_mid(@builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance_index: u32) -> VsOut {
+    return grass_mid_vertex(vertex_index, instance_index);
+}
+
+// The mid blade vertex, shared by vs_grass_mid and the compute rasteriser (cs_mid_craster).
+// A mid blade split by how often each part changes: per blade (MidBlade), per row of the blade
+// (MidRow: the wind sample and the bend), per vertex (left or right edge). grass_mid_vertex composes
+// all three for one vertex; cs_mid_craster evaluates the blade once and each row once for both edges.
+// Same expressions in the same order either way, so both paths place a vertex identically.
+struct MidBlade {
+    inst: vec4<f32>,
+    packed: vec4<u32>,
+    blade: u32,
+    shape: vec3<f32>,
+    collapsed: bool,
+    blade_axis: vec3<f32>,
+    base_offset: vec3<f32>,
+    width: f32,
+    static_bend: vec3<f32>,
+    depth: f32,
+    crush: f32,
+    crush_bend: vec3<f32>,
+    crushed_height: f32,
+    crush_flutter: vec3<f32>,
+    wind_seed: f32,
+    view_dir: vec3<f32>,
+};
+
+struct MidRow {
+    t: f32,
+    wind_gust: f32,
+    curve: vec3<f32>,
+    tangent: vec3<f32>,
+    taper: f32,
+    edge: f32,
+};
+
+fn mid_blade(instance_index: u32, blade: u32) -> MidBlade {
+    var b: MidBlade;
     let inst = instances[instance_index].pos_seed;
     let seed = inst.w;
     let inst_packed = instances[instance_index].packed;
+    b.inst = inst;
+    b.packed = inst_packed;
+    b.blade = blade;
     let shape = species_shape_mixed(inst_packed.w & 7u, grass.shape_mix.x) *
         vec3<f32>(look_shape(instance_look(inst_packed.w)), 1.0);
+    b.shape = shape;
     let crush_dir = unpack2x16snorm(inst_packed.x);
-    let crush_data = unpack2x16unorm(inst_packed.y);
+    let crush_data = unpack_crush(inst_packed.y);
     let crush = crush_data.x;
+    b.crush = crush;
     let rotor_wash = active_rotor_wash(inst.xz, crush, crush_data.y);
-    let blade = vertex_index / VERTS_PER_MID_BLADE_UNIQUE;
-    let packed = vertex_index % VERTS_PER_MID_BLADE_UNIQUE;
-    let row = packed / 2u;
-    let left = (packed % 2u) == 0u;
-    let t = f32(row) / f32(MID_BLADE_SEGMENTS);
+    // WGPU-039: past mid_lod.z a blade is under WGR_GRASS_MID_SEG_PX pixels wide and its curve no
+    // longer resolves: rows 1..3 all go to the tip, so segments 2 and 3 have zero area (culled before
+    // the rasteriser) and the blade is one base-to-tip piece. Same clump, same blades, same tip.
+    b.collapsed = mid_segments_collapsed(length(inst.xz - frame.cam_pos.xz));
     // Each member gets a stable radial base, orientation, height and bend. The
     // spacing remains at the clump centre, so interaction and placement stay
     // exactly as before while the rendered unit becomes a tuft of real blades.
     let blade_seed = hash11(inst.xz + vec2<f32>(f32(blade) * 17.0 + 3.0, f32(blade) * 29.0 + 11.0));
     let base_angle = seed * 6.2831853 + f32(blade) * 1.0471976 + (blade_seed - 0.5) * 0.55;
     let radial = vec3<f32>(cos(base_angle), 0.0, sin(base_angle));
-    let blade_axis = vec3<f32>(-sin(base_angle), 0.0, cos(base_angle));
+    b.blade_axis = vec3<f32>(-sin(base_angle), 0.0, cos(base_angle));
     let coverage_width = mid_coverage_width_scale(inst_packed.w);
     let base_offset = radial * mix(0.025, 0.16, blade_seed) * coverage_width;
+    b.base_offset = base_offset;
     let height = mix(0.29, 0.71, hash11(inst.xz + vec2<f32>(f32(blade) * 7.0, f32(blade) * 13.0))) *
         grass.blade_height * shape.y * lod_height_scale(inst_packed.z) * native_blade_height_scale();
     // WGPU-036: horizontal distance, the same one cs_place_mid thinned the clump by.
-    let width = mix(0.016, 0.038, blade_seed) * shape.x * max(grass.species_mix.z, 0.05) * coverage_width *
+    b.width = mix(0.016, 0.038, blade_seed) * shape.x * max(grass.species_mix.z, 0.05) * coverage_width *
         mid_screen_widen(length(inst.xz - frame.cam_pos.xz));
-    let static_bend = radial * mix(0.10, 0.32, hash11(inst.xz + vec2<f32>(f32(blade) * 19.0, 31.0))) * height;
+    b.static_bend = radial * mix(0.10, 0.32, hash11(inst.xz + vec2<f32>(f32(blade) * 19.0, 31.0))) * height;
     let depth = imprint_depth();
-    let crush_bend = vec3<f32>(crush_dir.x, 0.0, crush_dir.y) * height * (depth * crush);
-    let crushed_height = height * (1.0 - depth * crush);
-    let wind = sample_wind_field(inst.xz + base_offset.xz, t, seed + blade_seed);
+    b.depth = depth;
+    b.crush_bend = vec3<f32>(crush_dir.x, 0.0, crush_dir.y) * height * (depth * crush);
+    b.crushed_height = height * (1.0 - depth * crush);
+    b.wind_seed = seed + blade_seed;
+    // PERF-GRASS-MID-FLUTTER-GATE: the flutter is scaled by the rotor wash, zero on almost every clump,
+    // so its two noise fields are only evaluated where a rotor is actually washing the grass.
+    var crush_flutter = vec3<f32>(0.0);
+    if (rotor_wash > 0.0) {
+        let flutter_dir = rotor_flutter_direction(inst.xz + base_offset.xz, seed + blade_seed);
+        crush_flutter = vec3<f32>(flutter_dir.x, 0.0, flutter_dir.y) * height * (0.95 * rotor_wash);
+    }
+    b.crush_flutter = crush_flutter;
+    b.view_dir = normalize(frame.cam_pos.xyz - inst.xyz);
+    return b;
+}
+
+fn mid_row(b: MidBlade, row: u32) -> MidRow {
+    var r: MidRow;
+    var t = f32(row) / f32(MID_BLADE_SEGMENTS);
+    if (row > 0u && b.collapsed) { t = 1.0; }
+    r.t = t;
+    let wind = sample_wind_field(b.inst.xz + b.base_offset.xz, t, b.wind_seed);
+    r.wind_gust = wind.gust;
     let wind_bend = vec3<f32>(wind.direction.x, 0.0, wind.direction.y) * grass.wind_strength *
         (0.030 + 0.18 * wind.gust + wind.turbulence);
-    let flutter_dir = rotor_flutter_direction(inst.xz + base_offset.xz, seed + blade_seed);
-    let crush_flutter = vec3<f32>(flutter_dir.x, 0.0, flutter_dir.y) * height * (0.95 * rotor_wash);
-    let bend = (static_bend + wind_bend) * (1.0 - depth * crush) + crush_flutter;
-    let curve = (bend + crush_bend) * (t * t);
-    let tangent = vec3<f32>(0.0, crushed_height, 0.0) + (bend + crush_bend) * (2.0 * t);
-    let blade_normal = normalize(cross(blade_axis, tangent));
-    let view_dir = normalize(frame.cam_pos.xyz - inst.xyz);
-    let edge_on = pow(1.0 - abs(dot(blade_normal, view_dir)), 4.0);
-    let lateral = select(blade_axis, -blade_axis, left) * width * pow(max(1.0 - t, 0.0), shape.z) * (1.0 + edge_on * 1.25);
-    let rel = inst.xyz + base_offset + lateral + vec3<f32>(0.0, crushed_height * t, 0.0) + curve - frame.cam_pos.xyz;
+    let bend = (b.static_bend + wind_bend) * (1.0 - b.depth * b.crush) + b.crush_flutter;
+    r.curve = (bend + b.crush_bend) * (t * t);
+    r.tangent = vec3<f32>(0.0, b.crushed_height, 0.0) + (bend + b.crush_bend) * (2.0 * t);
+    let blade_normal = normalize(cross(b.blade_axis, r.tangent));
+    let edge_on = pow(1.0 - abs(dot(blade_normal, b.view_dir)), 4.0);
+    r.taper = pow(max(1.0 - t, 0.0), b.shape.z);
+    r.edge = 1.0 + edge_on * 1.25;
+    return r;
+}
+
+fn mid_vertex_rel(b: MidBlade, r: MidRow, left: bool) -> vec3<f32> {
+    let lateral = select(b.blade_axis, -b.blade_axis, left) * b.width * r.taper * r.edge;
+    return b.inst.xyz + b.base_offset + lateral + vec3<f32>(0.0, b.crushed_height * r.t, 0.0) + r.curve - frame.cam_pos.xyz;
+}
+
+fn mid_vertex_clip(rel: vec3<f32>) -> vec4<f32> {
+    return reverse_z(frame.proj * frame.view * vec4<f32>(rel, 1.0));
+}
+
+fn grass_mid_vertex(vertex_index: u32, instance_index: u32) -> VsOut {
+    let blade = vertex_index / VERTS_PER_MID_BLADE_UNIQUE;
+    let packed = vertex_index % VERTS_PER_MID_BLADE_UNIQUE;
+    let b = mid_blade(instance_index, blade);
+    return mid_vertex_out(b, mid_row(b, packed / 2u), (packed % 2u) == 0u);
+}
+
+fn mid_vertex_out(b: MidBlade, r: MidRow, left: bool) -> VsOut {
+    let rel = mid_vertex_rel(b, r, left);
     var out: VsOut;
-    out.clip = reverse_z(frame.proj * frame.view * vec4<f32>(rel, 1.0));
+    out.clip = mid_vertex_clip(rel);
     out.world_rel = rel;
-    out.normal = normalize(cross(blade_axis, tangent));
-    out.height_t = t;
-    out.seed = seed;
-    out.wind_gust = wind.gust;
-    out.blade_uv = vec4<f32>(select(1.0, 0.0, left), 1.0 - t, f32(inst_packed.w & 7u),
+    out.normal = normalize(cross(b.blade_axis, r.tangent));
+    out.height_t = r.t;
+    out.seed = b.inst.w;
+    out.wind_gust = r.wind_gust;
+    out.blade_uv = vec4<f32>(select(1.0, 0.0, left), 1.0 - r.t, f32(b.packed.w & 7u),
                              blade_texture_strength(rel));
-    out.blade_taper = shape.z;
-    out.look = blade_look(inst, inst_packed, blade, false);
+    out.blade_taper = b.shape.z;
+    out.look = blade_look(b.inst, b.packed, b.blade, false);
     return out;
 }
 
@@ -2359,12 +2770,19 @@ fn vs_grass_mid_tuft(@builtin(vertex_index) vertex_index: u32, @builtin(instance
         height = plant_size * lod_height_scale(inst_packed.z) * layer_fade;
         half_width = height * 0.5;
     }
+    // NATIVE-NO-MEADOW (owner 2026-11-25): on a native Reforger world a surface whose clutter did not resolve
+    // fell back to layer 0, the loose A3 meadow clump -- a saturated grass Reforger does not have. Draw nothing
+    // there instead (a zero-size card; a forced debug layer still draws).
+    if (grass.native2.w > 0.5 && layer == 0u && grass.photo_mix.x < -0.5) {
+        height = 0.0;
+        half_width = 0.0;
+    }
 
     let crush_dir = unpack2x16snorm(inst_packed.x);
-    let crush_data = unpack2x16unorm(inst_packed.y);
-    let crush = crush_data.x;
-    let rotor_wash = active_rotor_wash(inst.xz, crush, crush_data.y);
+    let crush_data = unpack_crush(inst_packed.y);
     let card_depth = imprint_depth_card();
+    let crush = min(crush_data.x, 0.95 / max(card_depth, 0.05));
+    let rotor_wash = active_rotor_wash(inst.xz, crush, crush_data.y);
     let crushed_height = height * (1.0 - card_depth * crush);
     // 1.35x the vertical press as horizontal displacement, so a crushed card
     // rotates toward the ground rather than merely shrinking in place.
@@ -2415,6 +2833,198 @@ fn vs_grass_mid_tuft(@builtin(vertex_index) vertex_index: u32, @builtin(instance
     out.blade_uv = vec4<f32>(uu, img_v, f32(layer), 1.0);
     return out;
 }
+
+#ifdef GRASS_PLANTS
+// GRASS-PLANTS (default on since 2026-11-07, WGR_GRASS_PLANTS=0 off; compiled out without the define): real meadow
+// plants mixed into the near ring -- clover/sorrel trefoils and dock leaves low between the blades,
+// dandelion rosettes, yellow / white / pink-purple wildflowers, tall seed-head grasses standing
+// above the blade layer, and dry straw stalks. Each is one CC0 Poly Haven plant, rasterised from
+// its model into an alpha card (scripts/build_grass_plant_atlas.py), loaded behind the photo-clump
+// layers of tuft_tex (TerrainWgpu::UploadGrassTuft). A separate draw over the same near instances,
+// two crossed cards per plant, after the opaque blades; the blade pipelines are untouched.
+//
+// Table generated by the atlas builder: (card side in metres, kind). Kind 0 low broadleaf/clover,
+// 1 flower, 2 tall seed-head grass, 3 rosette, 4 dry stalk.
+const PLANT_CARDS = array<vec2<f32>, 20>(vec2<f32>(0.145, 0.0), vec2<f32>(0.162, 0.0), vec2<f32>(0.169, 0.0), vec2<f32>(0.291, 0.0), vec2<f32>(0.204, 0.0), vec2<f32>(0.360, 3.0), vec2<f32>(0.329, 3.0), vec2<f32>(0.199, 3.0), vec2<f32>(0.525, 1.0), vec2<f32>(0.381, 1.0), vec2<f32>(0.457, 1.0), vec2<f32>(0.688, 1.0), vec2<f32>(0.490, 1.0), vec2<f32>(0.411, 1.0), vec2<f32>(0.367, 1.0), vec2<f32>(0.615, 2.0), vec2<f32>(0.658, 2.0), vec2<f32>(0.529, 2.0), vec2<f32>(0.658, 4.0), vec2<f32>(0.226, 4.0));
+const PLANT_CARD_COUNT: u32 = 20u;
+// First plant layer in tuft_tex: the primary clump plus eight photo families come first.
+const PLANT_LAYER0: u32 = 9u;
+// Share of near clumps that carry a plant (flowers / everything else) outside and inside a patch.
+// Round 2 (owner's reference f_011): flowers are SPRINKLED over the whole meadow, not only in
+// patches, and denser again where plants gather.
+// Round 3: 40 % fewer than round 2 (0.07 / 0.28), so the green dominates as in f_011.
+const PLANT_FLOWER_BASE: f32 = 0.042;
+const PLANT_FLOWER_PATCH: f32 = 0.17;
+const PLANT_OTHER_BASE: f32 = 0.02;
+const PLANT_OTHER_PATCH: f32 = 0.16;
+// Mid ring: flower dots only, one in PLANT_MID_FLOWER_BASE of the (sparser, larger) mid clumps,
+// more in a patch, so the meadow reads as flowered at 30-80 m.
+const PLANT_MID_FLOWER_BASE: f32 = 0.03;
+const PLANT_MID_FLOWER_PATCH: f32 = 0.12;
+// Per-kind size on top of the card's own size: flowers and seed heads stand above the blade
+// layer, leaf plants read at close range. Kind 0 leaf, 1 flower, 2 seed head, 3 rosette, 4 dry.
+fn plant_kind_scale(kind: f32) -> f32 {
+    return select(select(select(select(1.3, 1.6, kind == 3.0), 1.3, kind == 2.0), 2.0, kind == 1.0), 1.9, kind == 0.0);
+}
+
+// The n-th card of `kind` in PLANT_CARDS, or PLANT_CARD_COUNT.
+fn plant_card_nth(kind: f32, n: u32) -> u32 {
+    var pick = n;
+    for (var i = 0u; i < PLANT_CARD_COUNT; i++) {
+        if (PLANT_CARDS[i].y == kind) {
+            if (pick == 0u) { return i; }
+            pick -= 1u;
+        }
+    }
+    return PLANT_CARD_COUNT;
+}
+
+// Which flower: 75 % yellow (celandine x2, stinkkruid), 20 % white (heliophila x2), 5 %
+// pink-purple (periwinkle x2), as in the reference meadow.
+fn plant_flower_pick(h: f32) -> u32 {
+    let n = select(select(select(select(select(select(6u, 5u, h < 0.975), 4u, h < 0.95), 3u, h < 0.85),
+        2u, h < 0.75), 1u, h < 0.53), 0u, h < 0.27);
+    return plant_card_nth(1.0, n);
+}
+
+// Which plant card (0..PLANT_CARD_COUNT) this clump carries, or PLANT_CARD_COUNT for none.
+// Patchy: a ~5 m noise field decides where plants gather, and every 3.5 m cell has one dominant
+// kind (a clover patch, a buttercup patch, a stand of seeding grass) for the non-flower plants
+// and one dominant flower species for the flowers in it. All world-space deterministic.
+fn plant_card_of(xz: vec2<f32>, mid: bool) -> u32 {
+    let roll = hash11(xz + vec2<f32>(91.0, 7.0));
+    // PERF: the largest share any clump can have (gathering = 1); above it there is no plant, and
+    // the patch noise below is never evaluated. Same result as without the test.
+    let max_share = select(PLANT_FLOWER_BASE + PLANT_FLOWER_PATCH + PLANT_OTHER_BASE + PLANT_OTHER_PATCH,
+                           PLANT_MID_FLOWER_BASE + PLANT_MID_FLOWER_PATCH, mid);
+    if (roll >= max_share) { return PLANT_CARD_COUNT; }
+    let gathering = smoothstep(0.50, 0.80, clump_noise(xz, 0.19, 0x3c6ef372u));
+    let cell = floor(xz / 3.5);
+    let own = hash11(xz + vec2<f32>(5.0, 61.0));
+    let flower_share = select(PLANT_FLOWER_BASE + PLANT_FLOWER_PATCH * gathering,
+                              PLANT_MID_FLOWER_BASE + PLANT_MID_FLOWER_PATCH * gathering, mid);
+    if (roll < flower_share) {
+        // Sprinkled flowers take any species; in a cell's patch most share the cell's species.
+        let h = select(hash11(xz + vec2<f32>(37.0, 29.0)), hash11(cell + vec2<f32>(3.0, 47.0)),
+                       own < 0.65 && gathering > 0.3);
+        return plant_flower_pick(h);
+    }
+    if (mid) { return PLANT_CARD_COUNT; }
+    let other_share = PLANT_OTHER_BASE + PLANT_OTHER_PATCH * gathering;
+    if (roll >= flower_share + other_share) { return PLANT_CARD_COUNT; }
+    // Dominant non-flower kind of the cell: leaf .40, seed head .30, rosette .18, dry .12.
+    let cell_roll = hash11(cell + vec2<f32>(17.0, 3.0));
+    var kind = select(select(select(4.0, 3.0, cell_roll < 0.88), 2.0, cell_roll < 0.70), 0.0, cell_roll < 0.40);
+    if (own >= 0.70) {
+        let r = fract(own * 13.7);
+        kind = select(select(select(4.0, 3.0, r < 0.88), 2.0, r < 0.70), 0.0, r < 0.40);
+    }
+    var count = 0u;
+    for (var i = 0u; i < PLANT_CARD_COUNT; i++) {
+        count += select(0u, 1u, PLANT_CARDS[i].y == kind);
+    }
+    let n = min(u32(hash11(xz + vec2<f32>(37.0, 29.0)) * f32(count)), max(count, 1u) - 1u);
+    return plant_card_nth(kind, n);
+}
+
+fn plant_vertex(vertex_index: u32, instance_index: u32, mid: bool) -> VsOut {
+    var out: VsOut;
+    let inst = instances[instance_index].pos_seed;
+    let inst_packed = instances[instance_index].packed;
+    // PERF: vertex_index is an index VALUE 0..7 (PLANT_INDICES in grass/mod.rs): four corners per
+    // card, (0,0) (1,0) (1,1) (0,1), the two triangles sharing the diagonal -- 8 vertex shader
+    // invocations per plant instead of 12, same triangles.
+    // A plant stands beside the clump's root, not in it.
+    let jitter = (vec2<f32>(hash11(inst.xz + 71.0), hash11(inst.xz + 83.0)) - 0.5) * select(0.24, 0.8, mid);
+    let xz = inst.xz + jitter;
+    let card_index = plant_card_of(inst.xz, mid);
+    let dist = length(xz - frame.cam_pos.xz);
+    // Near: the whole ring, thinning out over its outer fifth where the mid dots take over.
+    // Mid: fades in across the near ring's edge and out over the last 30 % of the mid ring.
+    let near_r = max(grass.near_radius, 1.0);
+    let fade = select(1.0 - smoothstep(0.80, 1.0, dist / near_r),
+                      smoothstep(0.80, 1.0, dist / near_r) * (1.0 - smoothstep(0.70, 1.0, dist / max(mid_ring_end(), near_r + 1.0))),
+                      mid);
+    if (card_index >= PLANT_CARD_COUNT || fade <= 0.0) {
+        out.clip = vec4<f32>(0.0, 0.0, -1.0, 1.0); // every vertex the same point: no triangle
+        return out;
+    }
+    let card_info = PLANT_CARDS[card_index];
+    let layer = PLANT_LAYER0 + card_index;
+    let seed = inst.w;
+    let angle = hash11(inst.xz + 3.0) * 6.2831853;
+    let card = vertex_index / 4u;
+    let card_angle = angle + select(0.0, 1.5707963, card != 0u);
+    let axis = vec3<f32>(cos(card_angle), 0.0, sin(card_angle));
+    let corner = vertex_index % 4u;
+    let right = corner == 1u || corner == 2u;
+    let top = corner == 2u || corner == 3u;
+    let quad_u = select(0.0, 1.0, right);
+    let quad_v = select(0.0, 1.0, top);
+    let bounds = photo_layer_bounds(layer);
+    let u = mix(bounds.x, bounds.y, quad_u);
+    let img_v = mix(bounds.w, bounds.z, quad_v);
+    let vh = 1.0 - img_v;
+    // The card's full square, base on the bottom edge, at the plant's own size +-20 % times its
+    // kind's scale. A mid-ring flower keeps its full size (a dot of the right size), the fade only
+    // thins it in and out.
+    let size_fade = select(fade, mix(0.6, 1.0, fade), mid);
+    let side = card_info.x * plant_kind_scale(card_info.y) * mix(0.8, 1.2, hash11(inst.xz + 19.0)) *
+        lod_height_scale(inst_packed.z) * size_fade;
+
+    let crush_dir = unpack2x16snorm(inst_packed.x);
+    let crush = min(unpack_crush(inst_packed.y).x, 0.9);
+    let crush_bend = vec3<f32>(crush_dir.x, 0.0, crush_dir.y) * side * (1.2 * crush);
+    let wind = sample_wind_field(xz, vh, seed);
+    let wind_bend = vec3<f32>(wind.direction.x, 0.0, wind.direction.y) * grass.wind_strength *
+        (0.020 + 0.12 * wind.gust) * side;
+    let lean = (wind_bend + crush_bend) * (vh * vh);
+    let lateral = axis * (u - 0.5) * side;
+    let base = vec3<f32>(xz.x, inst.y, xz.y);
+    let rel = base + lateral + vec3<f32>(0.0, side * (1.0 - crush * 0.7) * vh, 0.0) + lean - frame.cam_pos.xyz;
+
+    out.clip = reverse_z(frame.proj * frame.view * vec4<f32>(rel, 1.0));
+    out.world_rel = rel;
+    out.normal = normalize(vec3<f32>(-axis.z, 1.15, axis.x));
+    out.height_t = vh;
+    out.seed = seed;
+    out.wind_gust = wind.gust;
+    let mirror = hash11(inst.xz + 5.0) < 0.5;
+    var uu = u;
+    if (mirror) { uu = bounds.x + bounds.y - uu; }
+    // .w < 0 marks a plant card for tuft_shade: the model's own albedo under the real sun.
+    out.blade_uv = vec4<f32>(uu, img_v, f32(layer), -1.0);
+    return out;
+}
+
+@vertex
+fn vs_grass_plant(@builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance_index: u32) -> VsOut {
+    return plant_vertex(vertex_index, instance_index, false);
+}
+
+// PERF: the mid ring's flower dots are drawn only on the mid clumps that carry one. cs_plant_mid_list
+// runs after cs_place_mid and appends those clumps' indices (about 5-15 % of ~480k) to
+// plant_mid_list[1..]; [0] is the count, copied into the indirect draw's instance count. ONE
+// buffer, not two: the compute stage is at the 8-storage-buffer limit. Before this every mid clump
+// ran 12 vertices to emit a degenerate card.
+@group(3) @binding(3) var<storage, read_write> plant_mid_list: array<atomic<u32>>;
+const PLANT_MID_LIST_MAX: u32 = 262143u;
+
+@compute @workgroup_size(64)
+fn cs_plant_mid_list(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x + gid.y * 65535u * 64u;
+    if (i >= atomicLoad(&placement_count[0])) { return; }
+    if (plant_card_of(instances[i].pos_seed.xz, true) >= PLANT_CARD_COUNT) { return; }
+    let slot = atomicAdd(&plant_mid_list[0], 1u);
+    if (slot < PLANT_MID_LIST_MAX) { atomicStore(&plant_mid_list[1u + slot], i); }
+}
+
+// The mid ring's flower dots, over the listed mid instances (mid_data_bind + plant_mid_list).
+@vertex
+fn vs_grass_plant_mid(@builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance_index: u32) -> VsOut {
+    return plant_vertex(vertex_index, atomicLoad(&plant_mid_list[1u + instance_index]), true);
+}
+#endif
 
 @vertex
 fn vs_grass_far(@builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance_index: u32) -> VsOut {
@@ -2495,12 +3105,16 @@ fn blade_self_shadow_terms(world_rel: vec3<f32>, normal: vec3<f32>, height_t: f3
     }
     let tuft_ao = mix(1.0 - 0.65 * strength, 1.0, height_ao);
     // Derivatives outside the branch: they must come from uniform control flow.
-    let dwx = dpdx(world_rel);
-    let dwy = dpdy(world_rel);
+    let dwx = grass_ddx_world(world_rel);
+    let dwy = grass_ddy_world(world_rel);
     var cast_shadow = 0.0;
     if (strength > 0.001) {
         let range_fade = 1.0 - smoothstep(30.0, 60.0, length(world_rel));
-        cast_shadow = shadow_strength(world_rel, normal, 1.0, dwx, dwy) * strength * range_fade;
+        if (GRASS_SHADOW_CHEAP) {
+            cast_shadow = shadow_strength_cheap(world_rel, normal) * strength * range_fade;
+        } else {
+            cast_shadow = shadow_strength(world_rel, normal, 1.0, dwx, dwy) * strength * range_fade;
+        }
     }
     // The tuft occlusion also dims the sun a little (blades in the middle of a
     // clump are shaded by the ones in front), at half the ambient weight.
@@ -2512,7 +3126,7 @@ fn blade_self_shadow_terms(world_rel: vec3<f32>, normal: vec3<f32>, height_t: f3
 // UV derivatives measure its projected width, so this works at every camera
 // pitch and render resolution rather than relying on world distance.
 fn blade_shading_detail(uv: vec2<f32>) -> f32 {
-    let width_gradient = length(vec2<f32>(dpdx(uv.x), dpdy(uv.x)));
+    let width_gradient = length(vec2<f32>(grass_ddx_uv(uv).x, grass_ddy_uv(uv).x));
     let width_pixels = 1.0 / max(width_gradient, 0.0001);
     return select(1.0, smoothstep(0.75, 3.0, width_pixels), GRASS_FILTER_SUBPIXEL);
 }
@@ -2619,7 +3233,30 @@ fn native_blade_colour(sampled: vec3<f32>, mean: vec4<f32>, detail: f32) -> vec3
 // OFP meadow palette was tuned under that. native2.w = 1 (native worlds) takes the real sun;
 // the OFP look keeps the old sign until it is re-tuned under the sun. WGR_GRASS_SUN=1 forces the
 // real sun everywhere, WGR_GRASS_SUN=0 the old sign everywhere (shaders/mod.rs).
+// The share of the direct sun that reaches a blade past what stands in the way: the clouds, and with
+// VBS1R-FOG-SHADOW (WGR_FOG_SHADOW=1, default off until the owner has seen the A/B; after VBS1 Remastered
+// 1627182) the layered fog between the blade and the sun. The ground and every object beside the meadow
+// already take that fog (shading.wgsl / terrain.wgsl fog_sun_reach): in a morning fog they lost the sun and
+// their shadows faded while the grass on them stayed sunlit with hard cascade shadows. The fog itself is
+// the same volume, so a clear day is unchanged. mid_lod.w is the runtime lane (grass/mod.rs
+// fog_shadow_lane: 1 on, 0 in the OFF windows of WGR_FOG_SHADOW_TOGGLE_S). 0.25 m: a blade's mean height
+// over the ground, well inside one slice of the solar table.
+fn grass_sun_open(world_rel: vec3<f32>, world_xz: vec2<f32>) -> f32 {
+    var open = cloud_sun_shadow(world_xz);
+#ifdef FOG_SHADOW
+    if (grass.mid_lod.w > 0.5) {
+        open = open * fog_sun_reach_agl(world_rel, 0.25);
+    }
+#endif
+    return open;
+}
+
 fn grass_light_dir() -> vec3<f32> {
+#ifdef GRASS_LOOK2
+    // GRASS-LOOK2 re-tunes the OFP palette under the real sun (the legacy sign left n.l = 0, so
+    // the meadow had no sun side, no shade side and no backlit glow).
+    return normalize(-frame.sun_dir_world.xyz);
+#else
 #ifdef GRASS_LEGACY_SUN_SIGN
     return normalize(frame.sun_dir_world.xyz);
 #else
@@ -2627,6 +3264,7 @@ fn grass_light_dir() -> vec3<f32> {
     return normalize(-frame.sun_dir_world.xyz);
 #else
     return normalize(select(1.0, -1.0, grass.native2.w > 0.5) * frame.sun_dir_world.xyz);
+#endif
 #endif
 #endif
 }
@@ -2655,18 +3293,65 @@ fn grass_ground_colour(world_xz: vec2<f32>) -> vec3<f32> {
     return grass.native.yzw;
 }
 
+// PERF-GRASS-MID-CRASTER: the screen derivatives grass_shade takes. The hardware passes get them from
+// the quad (dpdx/dpdy, implicit-LOD sampling); the compute-rasterised mid ring shades in a fullscreen
+// pass whose quads straddle unrelated blades, so it supplies them analytically from each pixel's own
+// triangle (craster_pixel) through these private lanes instead.
+#ifdef MID_CRASTER
+var<private> cr_duv_dx: vec2<f32>;
+var<private> cr_duv_dy: vec2<f32>;
+var<private> cr_dw_dx: vec3<f32>;
+var<private> cr_dw_dy: vec3<f32>;
+#endif
+fn grass_ddx_uv(uv: vec2<f32>) -> vec2<f32> {
+#ifdef MID_CRASTER
+    return cr_duv_dx;
+#else
+    return dpdx(uv);
+#endif
+}
+fn grass_ddy_uv(uv: vec2<f32>) -> vec2<f32> {
+#ifdef MID_CRASTER
+    return cr_duv_dy;
+#else
+    return dpdy(uv);
+#endif
+}
+fn grass_ddx_world(w: vec3<f32>) -> vec3<f32> {
+#ifdef MID_CRASTER
+    return cr_dw_dx;
+#else
+    return dpdx(w);
+#endif
+}
+fn grass_ddy_world(w: vec3<f32>) -> vec3<f32> {
+#ifdef MID_CRASTER
+    return cr_dw_dy;
+#else
+    return dpdy(w);
+#endif
+}
+fn grass_blade_sample(uv: vec2<f32>, layer: i32) -> vec4<f32> {
+#ifdef MID_CRASTER
+    let s = exp2(frame.renscale.x);
+    return textureSampleGrad(blade_tex, blade_samp, uv, layer, cr_duv_dx * s, cr_duv_dy * s);
+#else
+    return textureSampleBias(blade_tex, blade_samp, uv, layer, frame.renscale.x);
+#endif
+}
+
 // RFG-117: how far the ground colour may pull this texel (the PlantMat's SatMapBlendMask, uploaded
 // as blade layers 8..15 when native_tuft2.w is set; 1 = everywhere, the pre-mask behaviour). The
 // array is sRGB, the mask is authored linear: re-encode what the sampler decoded.
 fn native_sat_mask(uv: vec4<f32>) -> f32 {
     if (grass.native_tuft2.w < 0.5) { return 1.0; }
-    let m = textureSampleBias(blade_tex, blade_samp, uv.xy, blade_layer(uv.z) + 8, frame.renscale.x).r;
+    let m = grass_blade_sample(uv.xy, blade_layer(uv.z) + 8).r;
     return select(1.055 * pow(m, 1.0 / 2.4) - 0.055, m * 12.92, m <= 0.0031308);
 }
 
 fn grass_shade(in: VsOut) -> vec4<f32> {
     let shading_detail = blade_shading_detail(in.blade_uv.xy);
-    let height_detail = blade_height_resolution(length(vec2<f32>(dpdx(in.blade_uv.y), dpdy(in.blade_uv.y))));
+    let height_detail = blade_height_resolution(length(vec2<f32>(grass_ddx_uv(in.blade_uv.xy).y, grass_ddy_uv(in.blade_uv.xy).y)));
     let view_dir = -in.world_rel / max(length(in.world_rel), 0.0001);
     let ramp_detail = grass_ramp_detail(shading_detail, height_detail, view_dir.y, GRASS_MEDIUM_LIGHTING);
     let world = in.world_rel + frame.cam_pos.xyz;
@@ -2692,7 +3377,7 @@ fn grass_shade(in: VsOut) -> vec4<f32> {
     // Photo veins can alias as sub-pixel blades move in the wind. A small
     // positive mip bias stabilises that fine detail while keeping it readable
     // at the close ranges where this near-LOD texture is actually visible.
-    let blade = textureSampleBias(blade_tex, blade_samp, in.blade_uv.xy, blade_layer(in.blade_uv.z), frame.renscale.x);
+    let blade = grass_blade_sample(in.blade_uv.xy, blade_layer(in.blade_uv.z));
     var blade_colour = blade.rgb;
     if (grass.native.x > 0.0) {
         // RFG-138: the means are measured for set 0's eight layers only; another set keeps its own
@@ -2709,6 +3394,10 @@ fn grass_shade(in: VsOut) -> vec4<f32> {
         let mean_luma = select(0.17, dot(layer_mean.rgb, luma_weights), layer_mean.w > 0.0);
         let texture_relief = clamp(dot(blade.rgb, luma_weights) / max(mean_luma, 0.02), 0.75, 1.25);
         blade_colour = mix(base, tip, in.height_t) * texture_relief;
+#ifdef GRASS_LOOK2
+        // GRASS-LOOK2: the photographed CC0 blade's own hue variation, about the meadow palette.
+        blade_colour = blade_colour * mix(vec3<f32>(1.0), look2_layer_chroma(blade.rgb, layer_mean), 0.5);
+#endif
     }
     // Alpha cut-out cards: the silhouette comes from the texture, not the quad,
     // which is what buys shape variety without more geometry. It costs the early-Z
@@ -2743,7 +3432,15 @@ fn grass_shade(in: VsOut) -> vec4<f32> {
     // already in blade_uv.w, so the detail can be dialled back without deleting
     // the atlas and falling all the way to procedural.
     let texture_amount = in.blade_uv.w * clamp(grass.shape_mix.w, 0.0, 1.0);
+#ifdef GRASS_LOOK2
+    // GRASS-LOOK2 pays for its own terms here: the stock path evaluates the same dry-patch noise
+    // field up to three times per fragment (dry_patch, the footprint mean, the look picker's
+    // mask); LOOK2 evaluates it once and hands it to all three. Same field, same values.
+    let l2_dry = dry_patch_mask(world.xz);
+    var dry_colour = blade_dry_point(mix(procedural, textured, texture_amount), in.height_t, l2_dry);
+#else
     var dry_colour = dry_patch(mix(procedural, textured, texture_amount), world.xz, in.height_t);
+#endif
     if (ramp_detail < 1.0 && grass.native.x <= 0.0) {
         // Seed tint is constant per blade, and field tint fades across roughly 333 metres; keep
         // both rather than erasing the meadow's stable colour variation.
@@ -2751,12 +3448,16 @@ fn grass_shade(in: VsOut) -> vec4<f32> {
             in.wind_gust * clamp(grass.wind_strength, 0.0, 1.5), in.blade_taper);
         mean.colour *= variation;
         mean.height_colour *= variation;
+#ifdef GRASS_LOOK2
+        let patch_mask = l2_dry;
+#else
         let amount = clamp(grass.look.y, 0.0, 1.0);
         var patch_mask = 0.0;
         if (amount > 0.001) {
             let field = clump_noise(world.xz, max(grass.look.z, 0.002), 0x93b5e1a7u);
             patch_mask = smoothstep(1.0 - amount, 1.0 - amount * 0.05, field);
         }
+#endif
         dry_colour = mix(blade_dry_mean(mean, patch_mask), dry_colour, ramp_detail);
     }
     let graded = grass_saturation(dry_colour);
@@ -2773,8 +3474,36 @@ fn grass_shade(in: VsOut) -> vec4<f32> {
     let pivot = mix(base, tip, 0.5) * 0.65;
     var albedo = grass.tint_procedural.rgb *
         max((hued - pivot) * blade_contrast() + pivot, vec3<f32>(0.0));
+#ifdef GRASS_LOOK2
+    if ((in.look & 255u) != 0u) {
+        albedo = look_albedo(albedo, in.look & 255u, in.blade_uv.xy, in.height_t, in.seed);
+    }
+    if (grass.native.x <= 0.0) {
+        if ((in.look & (LOOK_HEAD_GEOM | LOOK_HEAD_BIT)) == 0u) {
+            albedo = look2_blade_albedo(albedo, in.look, in.height_t, l2_dry, shading_detail);
+            let l2_luma = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
+            albedo = max(mix(vec3<f32>(l2_luma), albedo, LOOK2_SATURATION), vec3<f32>(0.0)) * LOOK2_GRADE;
+            let l2_graded_luma = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
+            albedo = max(mix(vec3<f32>(l2_graded_luma), albedo, LOOK2_GRADE_SATURATION), vec3<f32>(0.0));
+            albedo = grass_ground_desat(albedo);
+        } else {
+            albedo = albedo * LOOK2_HEAD_GAIN;
+        }
+    }
+#else
     if (in.look != 0u) {
         albedo = look_albedo(albedo, in.look, in.blade_uv.xy, in.height_t, in.seed);
+    }
+#endif
+    if ((grass.card_skip.w & 1u) != 0u && grass.native.x <= 0.0) {
+        // STEPPE look: ~40 m drifts of cured, golden grass with wide, soft edges, drier towards the tips
+        // (and so on the tall stems). The first cut used ~8 m cells and a narrow edge; the owner read
+        // that as a camouflage pattern (2026-10-31). Pure arithmetic, no texture taps.
+        let cured = smoothstep(0.30, 0.80, clump_noise(world.xz, 0.025, 0x2c9d41b7u));
+        let blade_luma = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
+        // A real straw reflectance (not scaled from the green blade, whose luma is far too low to show).
+        let straw = vec3<f32>(0.50, 0.37, 0.13) * (0.7 + 3.0 * blade_luma);
+        albedo = mix(albedo, straw, cured * mix(0.55, 0.95, in.height_t));
     }
     if (grass.native.x > 0.0) {
         // RFG-091: the grading chain above (saturation, dry patches, hue drift, contrast
@@ -2786,27 +3515,48 @@ fn grass_shade(in: VsOut) -> vec4<f32> {
     // Bend card normals toward an upright rounded-blade normal. This avoids
     // the flat dark-side look of a raw ribbon while preserving its silhouette.
     let upright = vec3<f32>(0.0, 1.0, 0.0);
+#ifdef GRASS_LOOK2
+    // GRASS-LOOK2: under the real sun a meadow is lit as a canopy, not as vertical cards -- a high
+    // sun lit only a blade's edge and the field stayed a dark stubble on a sunlit lawn.
+    let look2_up = select(0.24, 0.50, grass.native.x <= 0.0);
+    let resolved_normal = normalize(mix(normalize(in.normal), upright, look2_up));
+#else
     let resolved_normal = normalize(mix(normalize(in.normal), upright, 0.24));
+#endif
     let n = normalize(mix(upright, resolved_normal, shading_detail));
     let light_dir = grass_light_dir();
     let ndl = max(dot(n, light_dir), 0.0);
     let wrap = max((dot(n, light_dir) + 0.35) / 1.35, 0.0);
     let terrain_shadow = max(terrain_sun_shadow(world.xz, world.y), canopy_sun_shadow(world));
-    let cloud_lit = cloud_sun_shadow(world.xz);
+    let cloud_lit = grass_sun_open(in.world_rel, world.xz);
     // Blade-on-blade: (sun occlusion, ambient AO). Identity at strength 0.
     // RFG-091: the blade-on-blade terms assume a bare procedural blade; the native atlas is
     // already a lit tuft, and the two together were black.
     let self_shadow = select(blade_self_shadow_terms(in.world_rel, n, in.height_t,
                              in.blade_taper, ramp_detail), vec2<f32>(0.0, 1.0),
                              grass.native.x > 0.0);
+#ifdef GRASS_LOOK2
+    // GRASS-LOOK2: under the real sun the lower blade is shaded by its neighbours (no extra shadow
+    // tap: the clump's own occlusion profile, its footprint mean when the blade is unresolved).
+    // Unresolved: the profile's footprint mean (0.55 for the meadow tapers, blade_height_ao_mean
+    // 0.50-0.60) as a constant -- the closed form costs a pow and a dozen divides per fragment.
+    let look2_occl = mix(0.55, smoothstep(0.0, 0.85, in.height_t), ramp_detail);
+    let look2_sun = select(1.0, LOOK2_SUN_GAIN * mix(0.30, 1.0, look2_occl), grass.native.x <= 0.0);
+    let look2_sss = select(1.0, LOOK2_SUN_GAIN, grass.native.x <= 0.0);
+#else
+    let look2_sun = 1.0;
+    let look2_sss = 1.0;
+#endif
     let direct = frame.sun_diffuse.rgb * mix(ndl, wrap, 0.35) *
-        (1.0 - max(terrain_shadow, self_shadow.x)) * cloud_lit;
-    let ambient = grass_sky_fill(normalize(mix(n, vec3<f32>(0.0, 1.0, 0.0), 0.45)), view_dir, light_dir) * sky_vis_ao(world.xz) *
+        (1.0 - max(max(terrain_shadow, self_shadow.x), sss_bend_occ(in.clip.xy))) * cloud_lit * look2_sun;
+    let ambient_sky = grass_sky_fill(normalize(mix(n, vec3<f32>(0.0, 1.0, 0.0), 0.45)), view_dir, light_dir) * sky_vis_ao(world.xz) *
         canopy_sky_ao(world) * self_shadow.y;
+    let ambient = grass_gi_ambient(ambient_sky, world, normalize(mix(n, vec3<f32>(0.0, 1.0, 0.0), 0.45)),
+        canopy_sky_ao(world) * self_shadow.y);
     let transmission = species_transmission(u32(in.blade_uv.z));
     let transmission_amount = pow(max(dot(view_dir, -light_dir), 0.0), 1.5) * (1.0 - ndl) *
         grass.debug_flags.w * transmission.w;
-    let subsurface = transmission.rgb * transmission_amount * frame.sun_diffuse.rgb * (1.0 - terrain_shadow) * cloud_lit;
+    let subsurface = transmission.rgb * transmission_amount * frame.sun_diffuse.rgb * (1.0 - terrain_shadow) * cloud_lit * look2_sss;
     // Reuse the existing 6m/11m stable fields for rounded clump orientation.
     // The width-filtered blade normal above remains the diffuse authority.
     let clump_normal = normalize(vec3<f32>((field_tint - 0.5) * 0.24, 1.0, (hue_field - 0.5) * 0.24));
@@ -2814,8 +3564,11 @@ fn grass_shade(in: VsOut) -> vec4<f32> {
     let sheen_amount = grass_broad_sun_response(dot(clump_normal, half_direction), height_detail,
         view_dir.y, GRASS_MEDIUM_LIGHTING);
     let sheen = frame.sun_diffuse.rgb * vec3<f32>(0.85, 1.0, 0.75) * sheen_amount *
-        (1.0 - max(terrain_shadow, self_shadow.x)) * cloud_lit;
-    let lit = albedo * (ambient + direct + subsurface) + sheen;
+        (1.0 - max(max(terrain_shadow, self_shadow.x), sss_bend_occ(in.clip.xy))) * cloud_lit * look2_sss;
+    // GRASS-SKY-TRANSMIT: the sky/GI ambient (already occluded) passes through the thin blade, tinted by
+    // the species transmission colour; less where the sun already lights the face.
+    let sky_transmit = transmission.rgb * transmission.w * ambient * (GRASS_SKY_TRANSMIT * (1.0 - 0.5 * ndl));
+    let lit = albedo * (ambient + direct + subsurface + sky_transmit) + sheen;
 #ifdef GRASS_DEBUG_ALBEDO
     return vec4<f32>(albedo, 1.0);
 #endif
@@ -2863,9 +3616,9 @@ fn fs_grass_far(in: VsOut) -> @location(0) vec4<f32> {
     // Keep the field-scale light/dark mottle the proxy always had, about the
     // chosen base rather than between two constants.
     let tint_source = select(grass.tint_procedural.rgb, grass.tint_photo.rgb, photo_far);
-    let albedo = tint_source *
+    let albedo = grass_ground_desat(tint_source *
         grass_saturation(dry_patch(field_base * mix(0.72, 1.28, field_noise) * gust_highlight,
-                                   world.xz, 0.65));
+                                   world.xz, 0.65)));
     let macro_dx = clump_noise(world.xz + vec2<f32>(1.0, 0.0), 0.075, 0x4f93d71bu) -
         clump_noise(world.xz - vec2<f32>(1.0, 0.0), 0.075, 0x4f93d71bu);
     let macro_dz = clump_noise(world.xz + vec2<f32>(0.0, 1.0), 0.075, 0x4f93d71bu) -
@@ -2875,7 +3628,7 @@ fn fs_grass_far(in: VsOut) -> @location(0) vec4<f32> {
     let light_dir = grass_light_dir();
     let diffuse = max((dot(n, light_dir) + 0.35) / 1.35, 0.0);
     let terrain_shadow = max(terrain_sun_shadow(world.xz, world.y), canopy_sun_shadow(world));
-    let cloud_lit = cloud_sun_shadow(world.xz);
+    let cloud_lit = grass_sun_open(in.world_rel, world.xz);
     let direct = frame.sun_diffuse.rgb * diffuse * (1.0 - terrain_shadow) * cloud_lit;
     let ambient = sky_irradiance(n) * sky_vis_ao(world.xz);
     let lit = albedo * (ambient + direct);
@@ -3057,7 +3810,13 @@ fn tuft_shade(in: VsOut, tex: vec4<f32>) -> vec3<f32> {
     // A native world's clutter atlas is authored albedo, lit by the real sun (grass_light_dir):
     // the A3 plate calibration and its white sun sheen were both made for sky-lit A3 plates and
     // bleach it to mint.
+#ifdef GRASS_PLANTS
+    // GRASS-PLANTS cards (vs_grass_plant, blade_uv.w < 0) are a plant's own albedo too.
+    let plant_card = in.blade_uv.w < 0.0;
+    let native_card = grass.native2.w > 0.5 || plant_card;
+#else
     let native_card = grass.native2.w > 0.5;
+#endif
     let tone_correction = select(PHOTO_TONE_CORRECTION, vec3<f32>(1.0), native_card);
     let a3_albedo = tex.rgb * tone_correction * photo_brightness * tone_gain;
     // The source plates have strong chlorophyll green. Keep their natural
@@ -3087,8 +3846,8 @@ fn tuft_shade(in: VsOut, tex: vec4<f32>) -> vec3<f32> {
     // Light does not reach the base of a clump. Occluding it there gives the
     // card a bottom, which is most of why an unoccluded plate floats.
     let root_ao = mix(1.0 - clamp(grass.photo.w, 0.0, 1.0), 1.0, smoothstep(0.0, 0.55, in.height_t));
-    var albedo = grass.tint_photo.rgb *
-        grass_saturation(dry_patch(shaped * variation * gust_highlight * root_ao, world.xz, in.height_t));
+    var albedo = grass_ground_desat(grass.tint_photo.rgb *
+        grass_saturation(dry_patch(shaped * variation * gust_highlight * root_ao, world.xz, in.height_t)));
     // RFG-108: a native card is the plant's own authored albedo, rasterised from its model.
     // The chain above is A3 plate calibration -- saturation 0.62, contrast 1.35 about the
     // plate mean, straw dry patches, the field tint -- and turned Everon's nettles and
@@ -3102,21 +3861,28 @@ fn tuft_shade(in: VsOut, tex: vec4<f32>) -> vec3<f32> {
     // upright normal per texel, which is view-stable and gives the silhouette
     // real relief instead of one flat value across the whole plate.
     let n = tuft_contour_normal(in.blade_uv.xy, blade_layer(in.blade_uv.z), in.normal);
+#ifdef GRASS_PLANTS
+    // A plant is lit by the real sun whatever sign the OFP blades use.
+    let light_dir = select(grass_light_dir(), normalize(-frame.sun_dir_world.xyz), plant_card);
+#else
     let light_dir = grass_light_dir();
+#endif
     let ndl = max(dot(n, light_dir), 0.0);
     let wrap = max((dot(n, light_dir) + 0.35) / 1.35, 0.0);
     let terrain_shadow = max(terrain_sun_shadow(world.xz, world.y), canopy_sun_shadow(world));
     // Grass shadowing grass. The cascade already contains these same cards
     // (draw_shadow submits the near and mid tuft rings), so this is a real
     // occlusion test, not a fake.
-    let clump_shadow = tuft_csm_shadow(in.world_rel, n);
-    let cloud_lit = cloud_sun_shadow(world.xz);
+    // SSS-BEND-001: the screen-space sun shadow joins the cascade's (0 when off).
+    let clump_shadow = max(tuft_csm_shadow(in.world_rel, n), sss_bend_occ(in.clip.xy));
+    let cloud_lit = grass_sun_open(in.world_rel, world.xz);
     let direct = frame.sun_diffuse.rgb * mix(ndl, wrap, 0.5) *
         (1.0 - max(terrain_shadow, clump_shadow)) * cloud_lit;
     // Ambient keeps the softer half-upright normal: the contour detail belongs
     // in the sun term, and applying it to skylight only flattens it again.
     let view_dir = -in.world_rel / max(length(in.world_rel), 0.0001);
-    let ambient = grass_sky_fill(normalize(mix(n, vec3<f32>(0.0, 1.0, 0.0), 0.45)), view_dir, light_dir) * sky_vis_ao(world.xz);
+    let ambient_sky = grass_sky_fill(normalize(mix(n, vec3<f32>(0.0, 1.0, 0.0), 0.45)), view_dir, light_dir) * sky_vis_ao(world.xz);
+    let ambient = grass_gi_ambient(ambient_sky, world, normalize(mix(n, vec3<f32>(0.0, 1.0, 0.0), 0.45)), 1.0);
     let broad_field = clump_noise(world.xz, 0.005, 0x7a1c3e5du);
     let clump_normal = normalize(vec3<f32>((field_tint - 0.5) * 0.24, 1.0, (broad_field - 0.5) * 0.24));
     let half_direction = (light_dir + view_dir) / max(length(light_dir + view_dir), 0.0001);
@@ -3124,7 +3890,8 @@ fn tuft_shade(in: VsOut, tex: vec4<f32>) -> vec3<f32> {
         view_dir.y, GRASS_MEDIUM_LIGHTING);
     let sheen = frame.sun_diffuse.rgb * vec3<f32>(0.85, 1.0, 0.75) * sheen_amount *
         (1.0 - max(terrain_shadow, clump_shadow)) * cloud_lit * select(1.0, 0.0, native_card);
-    let lit = albedo * (ambient + direct) + sheen;
+    let sky_tint = min(albedo * 1.8 / max(dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.02) * 0.5, vec3<f32>(1.5));
+    let lit = albedo * (ambient + direct + sky_tint * ambient * (GRASS_SKY_TRANSMIT * (1.0 - 0.5 * ndl))) + sheen;
 #ifdef GRASS_DEBUG_ALBEDO
     return albedo;
 #endif
@@ -3266,21 +4033,22 @@ fn native_tuft_shade(in: VsOut, front: bool) -> vec4<f32> {
     let ndl = max(ndl_raw, 0.0);
     let wrap = max((ndl_raw + 0.35) / 1.35, 0.0);
     let terrain_shadow = max(terrain_sun_shadow(world.xz, world.y), canopy_sun_shadow(world));
-    let cloud_lit = cloud_sun_shadow(world.xz);
+    let cloud_lit = grass_sun_open(in.world_rel, world.xz);
     var cascade = 0.0;
     if (grass.native_look2.x > 0.5) {
         let reach = max(grass.native_look2.w, 10.0);
         cascade = shadow_strength(in.world_rel, face, 1.0, dwx, dwy) *
             (1.0 - smoothstep(reach * 0.6, reach, dist));
     }
-    let sun_vis = (1.0 - max(terrain_shadow, cascade)) * cloud_lit;
+    let sun_vis = (1.0 - max(max(terrain_shadow, cascade), sss_bend_occ(in.clip.xy))) * cloud_lit;
     // Occlusion towards the base: neighbours stand between it and the sky (all of it) and the
     // sun (half of it).
     let occ = clamp(occlusion / 20.0, 0.0, 1.0) * clamp(grass.native_look.y, 0.0, 1.0);
     let root_ao = mix(1.0 - occ, 1.0, smoothstep(0.0, 0.75, in.height_t));
     let direct = frame.sun_diffuse.rgb * mix(ndl, wrap, 0.25) * sun_vis * mix(1.0, root_ao, 0.5);
-    let ambient = grass_sky_fill(normalize(mix(n, up, 0.35)), view_dir, light_dir) * sky_vis_ao(world.xz) *
+    let ambient_sky = grass_sky_fill(normalize(mix(n, up, 0.35)), view_dir, light_dir) * sky_vis_ao(world.xz) *
         canopy_sky_ao(world) * root_ao;
+    let ambient = grass_gi_ambient(ambient_sky, world, normalize(mix(n, up, 0.35)), canopy_sky_ao(world) * root_ao);
     // Sun through the blade: light arriving on the side the viewer does not see, strongest
     // looking towards the sun. Tinted by the blade itself (leaf transmission is its own green).
     let behind = max(-dot(face, light_dir), 0.0);
@@ -3288,7 +4056,7 @@ fn native_tuft_shade(in: VsOut, front: bool) -> vec4<f32> {
     let transmission = frame.sun_diffuse.rgb * (behind * (0.35 + 0.65 * forward)) *
         clamp(grass.native_look.z, 0.0, 2.0) * sun_vis * root_ao;
     let tint = min(albedo * 1.8 / max(dot(albedo, luma), 0.02) * 0.5, vec3<f32>(1.5));
-    let lit = albedo * (ambient + direct) + albedo * tint * transmission;
+    let lit = albedo * (ambient + direct) + albedo * tint * (transmission + ambient * (GRASS_SKY_TRANSMIT * (1.0 - 0.5 * ndl)));
 #ifdef GRASS_DEBUG_ALBEDO
     return vec4<f32>(albedo, 1.0);
 #endif
@@ -3367,3 +4135,274 @@ fn fs_grass_prepass_count_mid(in: VsOut) -> @location(0) vec2<f32> {
     let normal_view = (frame.view * vec4<f32>(normalize(in.normal), 0.0)).xyz;
     return oct_encode(normalize(normal_view));
 }
+
+#ifdef MID_CRASTER
+// PERF-GRASS-MID-CRASTER (test, WGR_GRASS_MID_CRASTER=1): the mid ring's depth+normal prepass
+// rasterised in compute instead of by the fixed-function pipeline, which the mid ring saturates
+// with 19 M sub-pixel triangles. One thread per blade evaluates the blade's eight vertices with
+// the vertex shader's own function and rasterises its six triangles at pixel centres (8 subpixel
+// bits, top-left rule) into a 64-bit key per pixel: reverse-Z depth bits above, the triangle's id
+// below (clump << 6 | blade << 3 | segment << 1 | half), atomicMax keeps the nearest. Two fullscreen
+// passes then rebuild each covered pixel's triangle from its id (craster_pixel: three vertices,
+// perspective-correct attributes, analytic screen derivatives) -- one writes the prepass depth and
+// normal, the other shades with grass_shade in place of the hardware mid colour draw. The mid ring's
+// 26 M vertices are evaluated once a frame instead of twice; shading runs once per covered pixel.
+struct CrasterParams {
+    size: vec2<u32>,
+    pad: vec2<u32>,
+};
+@group(3) @binding(0) var<storage, read_write> craster_keys: array<atomic<u64>>;
+@group(3) @binding(1) var<uniform> craster: CrasterParams;
+
+const CRASTER_MAX_SPAN: i32 = 96;
+
+fn craster_sub(c: vec4<f32>) -> vec2<i32> {
+    let size = vec2<f32>(craster.size);
+    let ndc = clamp(c.xy / c.w, vec2<f32>(-8.0), vec2<f32>(8.0));
+    let px = (ndc.x * 0.5 + 0.5) * size.x;
+    let py = (0.5 - ndc.y * 0.5) * size.y;
+    return vec2<i32>(i32(round(px * 256.0)), i32(round(py * 256.0)));
+}
+
+fn craster_top_left(u: vec2<i32>, v: vec2<i32>) -> bool {
+    let d = v - u;
+    return (d.y == 0 && d.x > 0) || d.y < 0;
+}
+
+fn craster_edge(u: vec2<i32>, v: vec2<i32>, p: vec2<i32>) -> i32 {
+    return (v.x - u.x) * (p.y - u.y) - (v.y - u.y) * (p.x - u.x);
+}
+
+fn craster_tri(a: vec4<f32>, b_in: vec4<f32>, c_in: vec4<f32>, id: u32) {
+    if (a.w <= 1e-4 || b_in.w <= 1e-4 || c_in.w <= 1e-4) {
+        return;
+    }
+    var b = b_in;
+    var c = c_in;
+    let sa = craster_sub(a);
+    var sb = craster_sub(b);
+    var sc = craster_sub(c);
+    var area = craster_edge(sa, sb, sc);
+    if (area == 0) {
+        return;
+    }
+    if (area < 0) {
+        let tb = b;
+        b = c;
+        c = tb;
+        let ts = sb;
+        sb = sc;
+        sc = ts;
+        area = -area;
+    }
+    let za = a.z / a.w;
+    let zb = b.z / b.w;
+    let zc = c.z / c.w;
+    if (min(za, min(zb, zc)) < 0.0 || max(za, max(zb, zc)) > 1.0) {
+        return;
+    }
+    let lo = min(sa, min(sb, sc));
+    let hi = max(sa, max(sb, sc));
+    let w = i32(craster.size.x);
+    let h = i32(craster.size.y);
+    // Pixel x has its centre at x * 256 + 128 subpixels.
+    let x0 = max((lo.x - 128 + 255) >> 8u, 0);
+    let y0 = max((lo.y - 128 + 255) >> 8u, 0);
+    let x1 = min((hi.x - 128) >> 8u, w - 1);
+    let y1 = min((hi.y - 128) >> 8u, h - 1);
+    if (x1 < x0 || y1 < y0) {
+        return;
+    }
+    if (x1 - x0 > CRASTER_MAX_SPAN || y1 - y0 > CRASTER_MAX_SPAN) {
+        return;
+    }
+    let tl0 = craster_top_left(sb, sc);
+    let tl1 = craster_top_left(sc, sa);
+    let tl2 = craster_top_left(sa, sb);
+    var min0 = 1;
+    if (tl0) { min0 = 0; }
+    var min1 = 1;
+    if (tl1) { min1 = 0; }
+    var min2 = 1;
+    if (tl2) { min2 = 0; }
+    let inv_area = 1.0 / f32(area);
+    for (var y = y0; y <= y1; y = y + 1) {
+        for (var x = x0; x <= x1; x = x + 1) {
+            let p = vec2<i32>(x * 256 + 128, y * 256 + 128);
+            let e0 = craster_edge(sb, sc, p);
+            let e1 = craster_edge(sc, sa, p);
+            let e2 = craster_edge(sa, sb, p);
+            if (e0 < min0 || e1 < min1 || e2 < min2) {
+                continue;
+            }
+            let l0 = f32(e0) * inv_area;
+            let l1 = f32(e1) * inv_area;
+            let l2 = f32(e2) * inv_area;
+            let z = l0 * za + l1 * zb + l2 * zc;
+            if (z <= 0.0) {
+                continue;
+            }
+            let key = (u64(bitcast<u32>(z)) << 32u) | u64(id);
+            atomicMax(&craster_keys[u32(y) * craster.size.x + u32(x)], key);
+        }
+    }
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_mid_craster(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let id = gid.y * (nwg.x * 64u) + gid.x;
+    let count = min(atomicLoad(&placement_count[0]), MAX_MID_INSTANCES);
+    let clump = id / MID_CLUMP_BLADES;
+    if (clump >= count) {
+        return;
+    }
+    let blade = id % MID_CLUMP_BLADES;
+    let base = blade * VERTS_PER_MID_BLADE_UNIQUE;
+    let tri_id = (clump << 6u) | (blade << 3u);
+    // The blade once, each row once for both edges (grass_mid_vertex would redo both per vertex).
+    let b = mid_blade(clump, blade);
+    let r0 = mid_row(b, 0u);
+    var pl = mid_vertex_clip(mid_vertex_rel(b, r0, true));
+    var pr = mid_vertex_clip(mid_vertex_rel(b, r0, false));
+    for (var row = 1u; row <= MID_BLADE_SEGMENTS; row = row + 1u) {
+        let r = mid_row(b, row);
+        let ul = mid_vertex_clip(mid_vertex_rel(b, r, true));
+        let ur = mid_vertex_clip(mid_vertex_rel(b, r, false));
+        if (craster.pad.y != 0u) {
+            // Diagnostic (WGR_GRASS_MID_CRASTER_NORASTER=1): the vertices only, one atomic per row
+            // so they are not optimised away -- what the vertex evaluation alone costs.
+            let k = u64(bitcast<u32>(ul.x + ur.y + pl.z + pr.w));
+            atomicMax(&craster_keys[id % (craster.size.x * craster.size.y)], k);
+        } else {
+            // build_blade_indices: (row L, row R, row+1 R) and (row L, row+1 R, row+1 L).
+            let seg = (row - 1u) << 1u;
+            craster_tri(pl, pr, ur, tri_id | seg);
+            craster_tri(pl, ur, ul, tri_id | seg | 1u);
+        }
+        pl = ul;
+        pr = ur;
+    }
+}
+
+// The fullscreen passes read the keys as plain words (x = id, y = depth bits; 0 = no mid blade).
+@group(3) @binding(2) var<storage, read> craster_keys_r: array<vec2<u32>>;
+
+fn craster_key(pos: vec2<f32>) -> vec2<u32> {
+    let p = vec2<u32>(pos);
+    return craster_keys_r[p.y * craster.size.x + p.x];
+}
+
+// Depth as the prepass holds it: a hair farther than the compute found (CrasterParams.pad.x, the
+// relative bias), so the colour pass's GreaterEqual test always passes on its own pixels.
+fn craster_depth(key: vec2<u32>) -> f32 {
+    return bitcast<f32>(key.y) * bitcast<f32>(craster.pad.x);
+}
+
+fn craster_screen(c: vec4<f32>) -> vec2<f32> {
+    let size = vec2<f32>(craster.size);
+    let ndc = c.xy / c.w;
+    return vec2<f32>((ndc.x * 0.5 + 0.5) * size.x, (0.5 - ndc.y * 0.5) * size.y);
+}
+
+fn craster_cross(u: vec2<f32>, v: vec2<f32>, p: vec2<f32>) -> f32 {
+    return (v.x - u.x) * (p.y - u.y) - (v.y - u.y) * (p.x - u.x);
+}
+
+// Perspective-correct weights of the three vertices at screen point p (extrapolated off the
+// triangle for the derivative taps, as a hardware quad does).
+fn craster_weights(s0: vec2<f32>, s1: vec2<f32>, s2: vec2<f32>, q: vec3<f32>, p: vec2<f32>) -> vec3<f32> {
+    let area = craster_cross(s0, s1, s2);
+    let l = vec3<f32>(craster_cross(s1, s2, p), craster_cross(s2, s0, p), craster_cross(s0, s1, p)) / area;
+    let w = l * q;
+    return w / (w.x + w.y + w.z);
+}
+
+// Rebuild the mid blade triangle a key names and interpolate its vertex outputs at pixel `pos`;
+// sets the analytic derivative lanes grass_shade reads (cr_duv_*, cr_dw_*).
+fn craster_pixel(pos: vec2<f32>, key: vec2<u32>) -> VsOut {
+    let id = key.x;
+    let clump = id >> 6u;
+    let blade = (id >> 3u) & 7u;
+    let seg = (id >> 1u) & 3u;
+    // build_blade_indices: half 0 = (row L, row R, row+1 R), half 1 = (row L, row+1 R, row+1 L).
+    // One blade and its two rows, not three whole vertex evaluations.
+    let b = mid_blade(clump, blade);
+    let lo = mid_row(b, seg);
+    let hi = mid_row(b, seg + 1u);
+    let half1 = (id & 1u) == 1u;
+    let v0 = mid_vertex_out(b, lo, true);
+    var r1 = lo;
+    if (half1) { r1 = hi; }
+    let v1 = mid_vertex_out(b, r1, false);
+    let v2 = mid_vertex_out(b, hi, half1);
+    let s0 = craster_screen(v0.clip);
+    let s1 = craster_screen(v1.clip);
+    let s2 = craster_screen(v2.clip);
+    let q = vec3<f32>(1.0 / v0.clip.w, 1.0 / v1.clip.w, 1.0 / v2.clip.w);
+    let w = craster_weights(s0, s1, s2, q, pos);
+    let wx = craster_weights(s0, s1, s2, q, pos + vec2<f32>(1.0, 0.0)) - w;
+    let wy = craster_weights(s0, s1, s2, q, pos + vec2<f32>(0.0, 1.0)) - w;
+    var out: VsOut;
+    out.clip = vec4<f32>(pos, craster_depth(key), 1.0);
+    out.world_rel = v0.world_rel * w.x + v1.world_rel * w.y + v2.world_rel * w.z;
+    out.normal = v0.normal * w.x + v1.normal * w.y + v2.normal * w.z;
+    out.height_t = v0.height_t * w.x + v1.height_t * w.y + v2.height_t * w.z;
+    out.seed = v0.seed * w.x + v1.seed * w.y + v2.seed * w.z;
+    out.wind_gust = v0.wind_gust * w.x + v1.wind_gust * w.y + v2.wind_gust * w.z;
+    out.blade_uv = v0.blade_uv * w.x + v1.blade_uv * w.y + v2.blade_uv * w.z;
+    // Flat attributes take the first vertex, as @interpolate(flat) does.
+    out.blade_taper = v0.blade_taper;
+    out.look = v0.look;
+    cr_duv_dx = v0.blade_uv.xy * wx.x + v1.blade_uv.xy * wx.y + v2.blade_uv.xy * wx.z;
+    cr_duv_dy = v0.blade_uv.xy * wy.x + v1.blade_uv.xy * wy.y + v2.blade_uv.xy * wy.z;
+    cr_dw_dx = v0.world_rel * wx.x + v1.world_rel * wx.y + v2.world_rel * wx.z;
+    cr_dw_dy = v0.world_rel * wy.x + v1.world_rel * wy.y + v2.world_rel * wy.z;
+    return out;
+}
+
+@vertex
+fn vs_craster_full(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+
+struct CrasterPrepassOut {
+    @builtin(frag_depth) depth: f32,
+    @location(0) normal: vec2<f32>,
+};
+
+// In place of the mid ring's prepass draw (fs_grass_prepass).
+@fragment
+fn fs_mid_craster_prepass(@builtin(position) pos: vec4<f32>) -> CrasterPrepassOut {
+    let key = craster_key(pos.xy);
+    if (key.y == 0u) {
+        discard;
+    }
+    let v = craster_pixel(pos.xy, key);
+    let normal_view = (frame.view * vec4<f32>(normalize(v.normal), 0.0)).xyz;
+    var out: CrasterPrepassOut;
+    out.depth = craster_depth(key);
+    out.normal = oct_encode(normalize(normal_view));
+    return out;
+}
+
+struct CrasterColourOut {
+    @builtin(frag_depth) depth: f32,
+    @location(0) colour: vec4<f32>,
+};
+
+// In place of the mid ring's colour draw (fs_grass).
+@fragment
+fn fs_mid_craster_colour(@builtin(position) pos: vec4<f32>) -> CrasterColourOut {
+    let key = craster_key(pos.xy);
+    if (key.y == 0u) {
+        discard;
+    }
+    let v = craster_pixel(pos.xy, key);
+    var out: CrasterColourOut;
+    out.depth = craster_depth(key);
+    out.colour = grass_shade(v);
+    return out;
+}
+#endif

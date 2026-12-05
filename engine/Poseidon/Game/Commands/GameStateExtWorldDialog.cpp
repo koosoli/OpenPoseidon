@@ -1,4 +1,5 @@
 #include <Poseidon/UI/Arma3Menu.hpp>
+#include <Poseidon/Game/Scripting/ScriptGame.hpp>
 #include <Poseidon/AI/VehicleAI.hpp>
 #include <Poseidon/AI/AI.hpp>
 #include <Poseidon/World/Scene/Object.hpp>
@@ -1001,11 +1002,13 @@ GameValue A1FindDisplay(const GameState* state, GameValuePar oper1)
     // mission runs. Arma 3 waits for it before anything else of its user interface
     // (BIS_fnc_displayMission: the showcases' title card and establishing shot, every
     // displayAddEventHandler "KeyDown"); as -1 it kept those scripts waiting for good.
-    if (toInt((float)oper1) == 46 && GWorld && Poseidon::Arma1Compat::Generation() >= 2)
+    if (toInt((float)oper1) == 46 && GWorld && ScriptDialectGame() >= 2)
         return GameValue(46.0f);
     // Arma 3's map display (12) is there all mission, shown or not: Old Man builds its phone
     // on it at the start (its controls are drawn while the map is open, Arma3Menu::Script)
-    if (toInt((float)oper1) == 12 && GWorld && Poseidon::Arma1Compat::Generation() >= 3)
+    // ... and Arma 2's too: High Command, the UAV module and Warfare's commander put their
+    // click handlers on its map control (51) at the start
+    if (toInt((float)oper1) == 12 && GWorld && ScriptDialectGame() >= 2)
         return GameValue(12.0f);
     // The topmost user dialog stands for any IDD asked for; -1 (displayNull) when none
     // is open, which no control lookup matches.
@@ -1019,11 +1022,18 @@ GameValue A1DisplayCtrl(const GameState* state, GameValuePar oper1, GameValuePar
     return GameValue((float)oper2);
 }
 
+void Arma2SetDisplayHandler(int idd, const char* event, const char* code); // GameStateExtA2.cpp
+
 GameValue A1DisplaySetEventHandler(const GameState* state, GameValuePar oper1, GameValuePar oper2)
 {
     const GameArrayType& array = oper2;
     if (array.Size() != 2 || array[0].GetType() != GameString || array[1].GetType() != GameString)
         return NOTHING;
+    if (ScriptDialectGame() == 2 && stricmp(RString(array[0]), "Unload") != 0)
+    {
+        Arma2SetDisplayHandler(toInt((float)oper1), RString(array[0]), RString(array[1]));
+        return NOTHING;
+    }
     if (stricmp(RString(array[0]), "Unload") == 0)
         A1UnloadHandlers()[toInt((float)oper1)] = RString(array[1]);
     return NOTHING;

@@ -1,0 +1,17 @@
+[package]
+name = "solstice-builder"
+description = "Turns triangle meshes into cluster LOD DAGs: clustering, grouping, locked-boundary simplification and hierarchy building."
+# Vendored from https://github.com/SamG-Coder/solstice rev c347879d8f6b97a850db004ecfd6a9c5cf29768b (MIT, see LICENSE).
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+solstice-asset = { path = "../solstice-asset" }
+block_compression = { version = "0.11", default-features = false, features = ["bc15", "bc7"] }
+bytemuck = { version = "1", features = ["derive"] }
+glam = { version = "0.30", features = ["bytemuck", "libm"] }
+libm = "0.2"
+rayon = "1"
+rustc-hash = "2"

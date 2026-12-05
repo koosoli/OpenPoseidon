@@ -1,0 +1,54 @@
+; WP4 harness (FABLE-AUDIT-SI-VBS1R-20261130, smoke launchers and IR flares): a T-72 fires its smoke launchers (the
+; scripted menu action), a second T-72 takes a hit it survives and its AI commander screens itself, then a UH-60
+; crossing the camera drops flares, and last an AA gunner fires at it (the AI helicopter's own flares).
+; scripts/Capture-SmokeLaunchers.ps1 runs it. Freefly grounds the player under the camera: he is moved off.
+player setPos [5300, 4300, 0]
+heli1 flyInHeight 45
+aa1 disableAI "AUTOTARGET"
+aa1 disableAI "TARGET"
+~7
+logInfo format ["WP4 tank1 %1 tank2 %2 heli1 %3 pos %4", typeOf tank1, typeOf tank2, typeOf heli1, getPos heli1]
+triScreenshot "smoke_0_before"
+logInfo "WP4 scripted salvo"
+tank1 action ["MANUALFIRE", tank1, 1443]
+~0.8
+triScreenshot "smoke_1_fired"
+~2.2
+triScreenshot "smoke_2_burst"
+~6
+triScreenshot "smoke_3_cloud"
+logInfo "WP4 tank2 takes a hit"
+tank2 setDammage 0.1
+~0.4
+tank2 setDammage 0.2
+~3
+triScreenshot "ai_smoke_1_screen"
+~8
+triScreenshot "ai_smoke_2_cloud"
+_n = 0
+#wait
+~0.5
+_n = _n + 1
+? _n > 120 : goto "drop"
+? (getPos heli1 select 0) > 5260 : goto "wait"
+#drop
+logInfo format ["WP4 heli at %1, dropping flares", getPos heli1]
+triScreenshot "flare_0_before"
+heli1 action ["MANUALFIRE", heli1, 1444]
+~0.7
+triScreenshot "flare_1_dropped"
+~1.5
+triScreenshot "flare_2_burning"
+~2.5
+triScreenshot "flare_3_trail"
+logInfo "WP4 AA gunner engages"
+aa1 enableAI "AUTOTARGET"
+aa1 enableAI "TARGET"
+aa1 doTarget heli1
+aa1 doFire heli1
+~14
+triScreenshot "ai_flare_1"
+~6
+triScreenshot "ai_flare_2"
+~4
+triEndTest

@@ -1,0 +1,47 @@
+version=11;
+// The tanks pack's test ground (scripts/Test-ConquestFeatures.ps1, Z-tank-trial): Everon's airfield, clear of anything
+// for 45 m round (4772, 10950). The tests put the tank and the obstacles down themselves (owner, 2026-10-31: "dont you
+// want to do a dedicated test map where you also compare against the stock tanks behavior?").
+class Mission
+{
+	randomSeed=1985;
+	class Intel
+	{
+		startWeather=0.0;
+		forecastWeather=0.0;
+		startFog=0;
+		forecastFog=0;
+		year=1985;
+		month=6;
+		day=21;
+		hour=11;
+		minute=0;
+	};
+	class Groups
+	{
+		items=1;
+		class Item0
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={4772,0,10925};
+					azimut=0;
+					id=0;
+					side="WEST";
+					vehicle="SoldierWB";
+					player="PLAYER COMMANDER";
+					leader=1;
+					skill=1;
+					init="this setCaptive true; this allowDammage false";
+				};
+			};
+		};
+	};
+};
+class Intro { randomSeed=1; class Intel { }; };
+class OutroWin { randomSeed=2; class Intel { }; };
+class OutroLoose { randomSeed=3; class Intel { }; };

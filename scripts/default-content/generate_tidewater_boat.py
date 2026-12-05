@@ -31,6 +31,8 @@ from PIL import Image
 
 PREFIX = "op_tidewater_boat"
 MODEL = "tidewater_boat.p3d"
+ENSIGN = "tidewater_ensign.p3d"
+ENSIGN_CLASS = "OP_TidewaterEnsign"
 PALETTE = "boat_palette"
 HULL = "boat_hull"
 DISPLAYS = "boat_displays"
@@ -570,8 +572,16 @@ def trap_texture(rgb8, pattern, registry):
 trap_textures = {}
 
 
+def is_ensign(m):
+    """The ensign's triangles among the fittings (pattern 2)."""
+    return np.rint(m["aux"][m["idx"][:, 0], 2]).astype(int) == 2
+
+
 def add_mesh(lod, name, m, keep, palette, hull_frame):
     """Visual triangles of one Tidewater bucket (triangles where keep is true)."""
+    if name == "fittings":
+        # the ensign is a model of its own (ensign_lod), flown as cloth by Ship.cpp: not part of the hull
+        keep = keep & ~is_ensign(m)
     tris = m["idx"][keep]
     if not len(tris):
         return
@@ -635,11 +645,58 @@ def add_mesh(lod, name, m, keep, palette, hull_frame):
     if sel:
         lod.select(sel, range(base, base + count), range(first_face, len(lod.faces)))
     if name == "fittings":
-        # the ensign (pattern 2): Ship.cpp flies it in the apparent wind as Tidewater's vertex shader does
-        flag = np.rint(m["aux"][tris[:, 0], 2]).astype(int) == 2
-        if flag.any():
-            pts = sorted({int(remap[i]) for t in tris[flag] for i in t})
-            lod.select("tw_flag", pts, [first_face + k for k in np.nonzero(flag)[0]])
+        # the flagstaff, which Ship.cpp hangs the ensign (ensign_lod) on: its own points in this LOD, so the ensign
+        # follows the drawn staff whatever the loader does to the model's other LODs
+        staff = [int(remap[i]) for i in np.nonzero(ensign_staff(m))[0] if remap[i] >= 0]
+        if staff:
+            lod.select("tw_ensign_staff", staff)
+
+
+def ensign_staff(m):
+    """The flagstaff's vertices: the fittings (not the ensign) standing on the ensign's hoist line -- a 2.8 cm pole
+    from the coaming up past the flag, with its ball."""
+    fpos = m["pos"][np.unique(m["idx"][is_ensign(m)])]
+    hx, hz = fpos[:, 0].mean(), fpos[:, 2].max()
+    used = np.zeros(len(m["pos"]), bool)
+    used[np.unique(m["idx"][~is_ensign(m)])] = True
+    p = m["pos"]
+    return used & (np.hypot(p[:, 0] - hx, p[:, 2] - hz) < 0.03) & (p[:, 1] > fpos[:, 1].min() - 1.0)
+
+
+def ensign_hoist(m):
+    """Tidewater's frame: where the ensign is flown from -- the flagstaff's axis at the top of the staff."""
+    staff = m["pos"][ensign_staff(m)]
+    return np.array([staff[:, 0].mean(), staff[:, 1].max(), staff[:, 2].mean()])
+
+
+def ensign_lod(m):
+    """The ensign as the engine's flags are built (data3d\\flag_*.p3d): the fabric in the model's x/y plane,
+    the selection "latka", the hoist -- the edge the cloth is pinned to -- at x = 0 and the fly toward +x, y kept as
+    the staff top (ensign_hoist). Ship.cpp hangs it on the hull's selection "tw_ensign_staff" (the memory point
+    "tw_ensign" as a fallback), its x along the boat's aft, and
+    Detector.cpp's Flag flies it (ClothObject: one knot per grid line, 13 x 7 here). Unlike the hull, this model is
+    NOT turned half round by the loader (measured 2026-10-27: written pre-turned, the cloth pinned its fly end, half
+    a metre forward of the staff), so the file holds the engine's coordinates: (hoist z - z, y - hoist y, hoist x -
+    x) of Tidewater's frame -- the hull file's points through a turn about y, so the winding stays the hull's. No
+    centring (autocenter 0): the hoist stays at the origin."""
+    tris = m["idx"][is_ensign(m)]
+    used = np.unique(tris)
+    remap = np.full(len(m["pos"]), -1, np.int64)
+    remap[used] = np.arange(len(used))
+    hoist = ensign_hoist(m)
+    rel = m["pos"][used] - hoist
+    lod = Lod()
+    lod.points.extend(np.stack([-rel[:, 2], rel[:, 1], -rel[:, 0]], axis=1))
+    # the hull's convention (inward normals, -mirror(n) = (-x, -y, z)) through the same rotation
+    nrm = m["nrm"][used]
+    lod.normals.extend(np.stack([nrm[:, 2], -nrm[:, 1], nrm[:, 0]], axis=1))
+    tex = f"{PREFIX}\\{PROPS}.paa"
+    for a, b, c in tris:
+        order = VISUAL_ORDER(a, b, c)
+        pidx = [int(remap[i]) for i in order]
+        lod.faces.append((pidx, pidx, [prop_uv(2, m["uv"][i], m["aux"][i][3]) for i in order], tex))
+    lod.select("latka", range(len(used)), range(len(lod.faces)))
+    return lod
 
 
 def small_parts(m, limit):
@@ -833,6 +890,8 @@ def build(header, meshes):
     # ---- memory
     mem = Lod()
     add_named_points(mem, memory_points(header))
+    # where the ensign (ensign_lod) is drawn: its hoist (Ship.cpp prefers the drawn staff, tw_ensign_staff)
+    add_named_points(mem, {"tw_ensign": [ensign_hoist(meshes["fittings"])]})
     add_named_points(mem, nav_lights(meshes))
     add_named_points(mem, work_lights(meshes))
     lods.append((mem, RES_MEMORY, {}))
@@ -935,15 +994,34 @@ class CfgPatches
 {{
 	class {PREFIX}
 	{{
-		units[] = {{"OP_TidewaterBoat"}};
+		units[] = {{"OP_TidewaterBoat", "OP_PBR_East"}};
 		weapons[] = {{}};
 		requiredVersion = 0;
 		requiredAddons[] = {{}};
 	}};
 }};
+class CfgNonAIVehicles
+{{
+	class ProxyFlag;
+	// Tidewater's ensign: a flag (simulation "flag", Detector.cpp) the boat draws at its hoist
+	class {ENSIGN_CLASS}: ProxyFlag
+	{{
+		model = "\\{PREFIX}\\{Path(ENSIGN).stem}";
+	}};
+}};
 class CfgVehicles
 {{
 	class SmallShip;
+	class BoatW;
+	// the PBR gun boat for the East (owner, 2026-10-28): the same boat, Soviet crew, and it flies the Soviet flag
+	// on its mast (Ship::GetShownFlagTexture flies the side's flag on a ship's flag proxy)
+	class OP_PBR_East: BoatW
+	{{
+		scope = 2;
+		side = 0;
+		crew = "SoldierEB";
+		displayName = "PBR Mark II (Soviet)";
+	}};
 	class OP_TidewaterBoat: SmallShip
 	{{
 		scope = 2;
@@ -951,6 +1029,8 @@ class CfgVehicles
 		vehicleClass = "Ship";
 		displayName = "Lobster boat (Tidewater)";
 		model = "\\{PREFIX}\\{Path(MODEL).stem}";
+		// the ensign, flown as cloth at the memory point "tw_ensign" (Ship.cpp)
+		tidewaterEnsign = "{ENSIGN_CLASS}";
 		picture = "ipbr";
 		crew = "Civilian";
 		accuracy = 0.5;
@@ -1028,6 +1108,9 @@ def main():
     header, meshes = load(args.mesh)
     data, palette, counts, boxes, mass, centre = build(header, meshes)
     (args.out / MODEL).write_bytes(data)
+    ensign = ensign_lod(meshes["fittings"])
+    (args.out / ENSIGN).write_bytes(b"MLOD" + bytes([1, 1, 0, 0]) + struct.pack("<I", 1) +
+                                    ensign.bytes(1.0, properties=[("autocenter", "0")]))
     palette.image().save(args.out / f"{PALETTE}.png")
     Image.new("RGBA", (8, 8), tuple(int(x) for x in np.clip(srgb(hexlin(0xa9bec4)) * 255, 0, 255)) + (70,)).save(
         args.out / f"{PALETTE}_glass.png")

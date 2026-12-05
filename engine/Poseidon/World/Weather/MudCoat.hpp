@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 // Mud caked on a vehicle: how dirty its wheels and its body are, 0 (clean) to 1
 // (plastered). Pure maths, unit-tested in test_mud_coat.cpp. The renderer turns
@@ -14,7 +15,48 @@ struct MudCoat
 {
     float wheels = 0.0f;
     float body = 0.0f;
+    // Dust (port of VBS1 Remastered 2.4.0's dust on vehicles, GPLv3; re-implemented): a pale film that
+    // dry ground and speed lay on the whole vehicle, tops included. Mud paints over it.
+    float dust = 0.0f;
 };
+
+// Dust settles on a vehicle driving over dry, dusty ground and washes off in rain or water.
+// dustiness: 0..1 of the ground under it (the texture's Dustness, the same number that raises the
+// dust cloud); dryness: MudField::Dryness (0 once the soil is wet enough for mud); speed m/s.
+// Tuned for a visible film within ~30 s of fast driving on a dusty field, a full coat in ~2 minutes.
+// POSEIDON_DUST_COAT_RATE scales the build-up (0 = off); read live, so triRenderTune can flip it in one run.
+inline float DustCoatRate()
+{
+    const char* v = std::getenv("POSEIDON_DUST_COAT_RATE");
+    const float r = v ? float(std::atof(v)) : 1.0f;
+    return std::isfinite(r) ? std::clamp(r, 0.0f, 50.0f) : 1.0f;
+}
+inline void AdvanceDustCoat(MudCoat& coat, float seconds, float dustiness, float dryness, float speed,
+                            float waterDepth, float rain, float rate = 1.0f)
+{
+    if (!std::isfinite(seconds) || seconds <= 0.0f) return;
+    if (!std::isfinite(coat.dust)) coat.dust = 0.0f;
+    dustiness = std::isfinite(dustiness) ? std::clamp(dustiness, 0.0f, 1.0f) : 0.0f;
+    dryness = std::isfinite(dryness) ? std::clamp(dryness, 0.0f, 1.0f) : 0.0f;
+    speed = std::isfinite(speed) ? std::min(std::abs(speed), 20.0f) : 0.0f;
+    rain = std::isfinite(rain) ? std::clamp(rain, 0.0f, 1.0f) : 0.0f;
+    waterDepth = std::isfinite(waterDepth) ? std::clamp(waterDepth, 0.0f, 5.0f) : 0.0f;
+    rate = std::isfinite(rate) ? std::clamp(rate, 0.0f, 50.0f) : 1.0f;
+    if (waterDepth > 0.05f)
+    {
+        // Wading rinses the film off in about ten seconds.
+        coat.dust -= coat.dust * std::min(1.0f, 0.12f * std::min(waterDepth / 0.3f, 1.0f) * seconds);
+    }
+    else
+    {
+        const float moving = std::min(speed / 8.0f, 1.0f);
+        const float gain = 0.08f * rate * dustiness * dryness * moving;
+        coat.dust += (1.0f - coat.dust) * std::min(1.0f, gain * seconds);
+        // Rain rinses it over about three minutes of heavy rain.
+        coat.dust -= coat.dust * std::min(1.0f, rain * seconds / 180.0f);
+    }
+    coat.dust = std::clamp(coat.dust, 0.0f, 1.0f);
+}
 
 // seconds: step; soft: MudSoftness of the ground under the wheels (0 off mud);
 // speed: ground speed m/s; spin: wheelspin 0..1; waterDepth: how deep the
@@ -94,13 +136,15 @@ inline void AdvanceMudCoat(MudCoat& coat, float seconds, float soft, float speed
 
 // One float for the renderer's per-draw material lane (Material.light_ambient.w,
 // whose ordinary value is the material ambient alpha, never negative):
-//   -(1 + round(wheels * 127) + min(body, 0.999))
+//   -(1 + round(wheels * 127) + 128 * round(dust * 15) + min(body, 0.999))
+// (dust 0 gives exactly the old encoding)
 // Anything >= 0 means "no mud". Decoded by vehicle_mud_cover in shader3d.wgsl.
 inline float EncodeMudCoat(const MudCoat& coat)
 {
     const float wheels = std::isfinite(coat.wheels) ? std::clamp(coat.wheels, 0.0f, 1.0f) : 0.0f;
     const float body = std::isfinite(coat.body) ? std::clamp(coat.body, 0.0f, 0.999f) : 0.0f;
-    return -(1.0f + std::round(wheels * 127.0f) + body);
+    const float dust = std::isfinite(coat.dust) ? std::clamp(coat.dust, 0.0f, 1.0f) : 0.0f;
+    return -(1.0f + std::round(wheels * 127.0f) + 128.0f * std::round(dust * 15.0f) + body);
 }
 
 // The vehicle's up axis in one float (Material.sun_diffuse.w, otherwise unread),
@@ -137,7 +181,9 @@ inline MudCoat DecodeMudCoat(float encoded)
     if (!std::isfinite(encoded) || encoded > -1.0f) return coat;
     const float t = -encoded - 1.0f;
     const float whole = std::floor(t + 1e-4f);
-    coat.wheels = std::clamp(whole / 127.0f, 0.0f, 1.0f);
+    const float dustSteps = std::floor(whole / 128.0f);
+    coat.dust = std::clamp(dustSteps / 15.0f, 0.0f, 1.0f);
+    coat.wheels = std::clamp((whole - dustSteps * 128.0f) / 127.0f, 0.0f, 1.0f);
     coat.body = std::clamp(t - whole, 0.0f, 1.0f);
     return coat;
 }

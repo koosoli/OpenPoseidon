@@ -1,0 +1,169 @@
+version=11;
+// The tanks pack at night (owner, 2026-11-01: "open a smoke test with the new and old tanks next to each other during
+// night with their lights turned on", "also have them drive around, and shoot around... (not at each other) and also
+// have empty tanks there as well"): Everon's airfield at 23:00. Crewed, each in a lane of its own, left to right: our
+// T-72, the stock one (OP_T72Stock), our M60, the stock one (OP_M60Stock) -- driving, firing out to the north, lights
+// on (tankloop.sqs). Parked empty to the west, the same four. The player stands south of the lanes, looking north.
+class Mission
+{
+	randomSeed=1985;
+	class Intel
+	{
+		startWeather=0.0;
+		forecastWeather=0.0;
+		startFog=0;
+		forecastFog=0;
+		year=1985;
+		month=6;
+		day=21;
+		hour=23;
+		minute=0;
+	};
+	class Groups
+	{
+		items=5;
+		class Item0
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={4760,0,10925};
+					azimut=345;
+					id=0;
+					side="WEST";
+					vehicle="SoldierWB";
+					player="PLAYER COMMANDER";
+					leader=1;
+					skill=1;
+					init="this setCaptive true; this allowDammage false";
+				};
+			};
+		};
+		class Item1
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={4745,0,10950};
+					azimut=0;
+					id=1;
+					side="WEST";
+					vehicle="T72";
+					leader=1;
+					skill=0.6;
+					init="this setCaptive true; this allowDammage false; (group this) setBehaviour ""SAFE""; [this, 4745, 10950] exec ""tankloop.sqs""";
+				};
+			};
+		};
+		class Item2
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={4770,0,10950};
+					azimut=0;
+					id=2;
+					side="WEST";
+					vehicle="OP_T72Stock";
+					leader=1;
+					skill=0.6;
+					init="this setCaptive true; this allowDammage false; (group this) setBehaviour ""SAFE""; [this, 4770, 10950] exec ""tankloop.sqs""";
+				};
+			};
+		};
+		class Item3
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={4795,0,10950};
+					azimut=0;
+					id=3;
+					side="WEST";
+					vehicle="M60";
+					leader=1;
+					skill=0.6;
+					init="this setCaptive true; this allowDammage false; (group this) setBehaviour ""SAFE""; [this, 4795, 10950] exec ""tankloop.sqs""";
+				};
+			};
+		};
+		class Item4
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={4820,0,10950};
+					azimut=0;
+					id=4;
+					side="WEST";
+					vehicle="OP_M60Stock";
+					leader=1;
+					skill=0.6;
+					init="this setCaptive true; this allowDammage false; (group this) setBehaviour ""SAFE""; [this, 4820, 10950] exec ""tankloop.sqs""";
+				};
+			};
+		};
+	};
+	class Vehicles
+	{
+		items=4;
+		class Item0
+		{
+			position[]={4690,0,10942};
+			azimut=90;
+			id=10;
+			side="EMPTY";
+			vehicle="T72";
+			skill=0.6;
+			init="this allowDammage false";
+		};
+		class Item1
+		{
+			position[]={4700,0,10942};
+			azimut=90;
+			id=11;
+			side="EMPTY";
+			vehicle="OP_T72Stock";
+			skill=0.6;
+			init="this allowDammage false";
+		};
+		class Item2
+		{
+			position[]={4710,0,10942};
+			azimut=90;
+			id=12;
+			side="EMPTY";
+			vehicle="M60";
+			skill=0.6;
+			init="this allowDammage false";
+		};
+		class Item3
+		{
+			position[]={4720,0,10942};
+			azimut=90;
+			id=13;
+			side="EMPTY";
+			vehicle="OP_M60Stock";
+			skill=0.6;
+			init="this allowDammage false";
+		};
+	};
+};
+class Intro { randomSeed=1; class Intel { }; };
+class OutroWin { randomSeed=2; class Intel { }; };
+class OutroLoose { randomSeed=3; class Intel { }; };

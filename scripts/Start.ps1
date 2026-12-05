@@ -9,6 +9,7 @@
 .PARAMETER Demo        Use Demo data instead of retail.
 .PARAMETER Fullscreen  Run fullscreen (default windowed).
 .PARAMETER LogFile     Also write the engine log here (--log-file).
+.PARAMETER GameDir     Use an explicit game-data directory instead of Steam detection.
 .EXAMPLE
     .\scripts\Start.ps1
 .EXAMPLE
@@ -21,6 +22,7 @@ param(
     [switch]$Demo,
     [switch]$Fullscreen,
     [string]$LogFile,
+    [string]$GameDir,
     # Position=0 makes the other params named-only, so engine flags (--check,
     # -nosplash, ...) pass through instead of binding to -App.
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)] $GameArgs
@@ -29,7 +31,11 @@ param(
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\CwaCommon.ps1"
 
-if ($Demo)
+if ($GameDir)
+{
+    $data = (Resolve-Path -LiteralPath $GameDir -ErrorAction Stop).Path
+}
+elseif ($Demo)
 {
     $data = Get-CwaDemoDir
     if (-not $data) { throw "Demo install (Steam App $CwaDemoAppId) not found in registry." }

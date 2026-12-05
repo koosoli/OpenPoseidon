@@ -20,6 +20,9 @@ class GameSettingsConfig
     bool blood = true;
     float preferredViewDistance = kDefaultViewDistance;
     bool respectMissionViewDistance = false;
+    // Mission editor style, Options > Game > Classic / Vanilla (EditorStyle.hpp): 0 = Classic, the stock
+    // editor (MrDudeX 2026-12-01); 1 = Extended (default), the VBS1 Remastered editor.
+    int editorStyle = 1; // Extended (VBS1R editor) stays the owner default
 
     static constexpr float kMinViewDistance = 100.0f;
     // Historical VD-001 measurements at the former 10 km maximum follow.

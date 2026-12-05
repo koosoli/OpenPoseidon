@@ -3,6 +3,7 @@
 
 #include <Poseidon/Dev/NpcChat/NpcChatGame.hpp>
 #include <Poseidon/Dev/NpcChat/NpcChatHttp.hpp>
+#include <Poseidon/Dev/NpcChat/NpcChatParadee.hpp>
 #include <Poseidon/Dev/NpcChat/NpcChatProviders.hpp>
 #include <Poseidon/Dev/NpcChat/NpcChatReply.hpp>
 #include <Poseidon/Dev/NpcChat/NpcChatSapi.hpp>
@@ -136,6 +137,12 @@ std::deque<double> s_requestTimes;
 int s_inFlight = 0;
 double s_thinkingSince = 0.0;
 std::string s_status;
+std::function<bool(const std::string&)> s_heardHandler; // SetHeardHandler
+// An error or a hint shown as the status goes away by itself after a while (owner, 2026-10-27: "if there is an
+// API error, it should go away after a while"); the transcript keeps it.
+std::string s_expiringStatus;
+double s_statusExpiresAt = 0.0;
+constexpr double kStatusShowSeconds = 20.0;
 std::string s_missionKey; // conversation resets when the mission changes
 
 struct Speech
@@ -181,21 +188,54 @@ const std::vector<std::string>& WindowsMaleVoices()
     if (!loaded)
     {
         loaded = true;
-        // English male voices first; any male voice next (better a German accent than a woman's
-        // voice for a soldier); every voice only when no male one is installed.
+        // A man's voice first, American English best (owner, 2026-10-27: "a male US voice", "I want male"): US
+        // English male voices, then any English male voice; then English women's voices, deepened; a man's
+        // voice of another language only when no English voice is installed at all; then any.
         const std::vector<SapiVoiceInfo> all = SapiVoiceList();
+        const auto isMale = [](const SapiVoiceInfo& v) { return v.gender == "Male" || v.gender == "male"; };
+        // The natural (HD) voices first where they are visible to SAPI (a natural-voice adapter registers them:
+        // "Microsoft Andrew (Natural)"), owner, 2026-10-27: "Andrew, a US HD voice, as default".
+        const auto natural = [](const SapiVoiceInfo& v)
+        { return v.name.find("Natural") != std::string::npos || v.name.find("HD") != std::string::npos; };
         for (const SapiVoiceInfo& v : all)
-            if (v.english && (v.gender == "Male" || v.gender == "male"))
+            if (v.us && isMale(v) && natural(v))
                 male.push_back(v.name);
+        for (const SapiVoiceInfo& v : all)
+            if (v.us && isMale(v) && !natural(v))
+                male.push_back(v.name);
+        for (const SapiVoiceInfo& v : all)
+            if (v.english && !v.us && isMale(v))
+                male.push_back(v.name);
+        // No English man's voice: an English woman's, deepened (WindowsVoiceDeepened) -- a German voice reading
+        // English sounded broken (owner, 2026-10-27: "you chose a German voice").
         if (male.empty())
             for (const SapiVoiceInfo& v : all)
-                if (v.gender == "Male" || v.gender == "male")
+                if (v.english)
+                    male.push_back(v.name);
+        if (male.empty())
+            for (const SapiVoiceInfo& v : all)
+                if (isMale(v))
                     male.push_back(v.name);
         if (male.empty())
             for (const SapiVoiceInfo& v : all)
                 male.push_back(v.name);
     }
     return male;
+}
+
+// A woman's voice the automatic choice speaks with for want of an English man's: deepened (pitch -8).
+int WindowsVoicePitch(const std::string& voice)
+{
+    static std::vector<std::string> women;
+    static bool loaded = false;
+    if (!loaded)
+    {
+        loaded = true;
+        for (const SapiVoiceInfo& v : SapiVoiceList())
+            if (v.gender == "Female" || v.gender == "female")
+                women.push_back(v.name);
+    }
+    return std::find(women.begin(), women.end(), voice) != women.end() ? -8 : 0;
 }
 
 std::unique_ptr<IVoiceCaptureBackend> s_capture;
@@ -223,7 +263,8 @@ void ReportError(const std::string& message)
         return;
     s_lastError = clean;
     s_lastErrorTime = Now();
-    s_status = clean;
+    s_status = s_expiringStatus = clean;
+    s_statusExpiresAt = Now() + kStatusShowSeconds;
     AddLine(LineKind::Error, "", clean);
     LOG_WARN(Audio, "NPC chat: {}", clean);
 }
@@ -263,8 +304,40 @@ std::string PickVoice(const Settings& s, const SpeakerInfo& who)
     if (who.inSquad)
         if (std::string chosen = s.SquadVoiceFor(std::atoi(who.id.c_str())); !chosen.empty() && !s_badVoices.count(chosen))
             return chosen; // picked in the panel (or by Auto-assign)
-    if (who.isHq || pool.size() == 1)
+    if (who.isHq || pool.size() == 1 || (who.id == "radio" && who.name == "HQ"))
         return pool[0];
+    // Conquest's radio: every squad leader a voice of his own, an American one where the pool says which (owner,
+    // 2026-10-28: "see that every squad lead gets a different male US voice"). Handed out in turn; once all are
+    // taken, the least used again.
+    if (who.id == "radio")
+    {
+        static std::map<std::string, std::string> s_radioVoices;
+        if (const auto it = s_radioVoices.find(who.name); it != s_radioVoices.end() && !s_badVoices.count(it->second) &&
+                                                         std::find(pool.begin(), pool.end(), it->second) != pool.end())
+            return it->second;
+        std::vector<std::string> choice(pool.begin() + 1, pool.end());
+        std::vector<std::string> us;
+        for (const std::string& v : choice)
+            if (v.rfind("en-US", 0) == 0)
+                us.push_back(v);
+        if (!us.empty())
+            choice = us;
+        std::string pick;
+        size_t fewest = SIZE_MAX;
+        for (const std::string& v : choice)
+        {
+            size_t uses = 0;
+            for (const auto& [name, voice] : s_radioVoices)
+                uses += voice == v ? 1 : 0;
+            if (uses < fewest)
+            {
+                fewest = uses;
+                pick = v;
+            }
+        }
+        s_radioVoices[who.name] = pick;
+        return pick;
+    }
     // HQ keeps voice 0 to itself so it is always recognisable.
     const size_t n = pool.size() - 1;
     return pool[1 + static_cast<size_t>(who.voiceSeed < 0 ? -who.voiceSeed : who.voiceSeed) % n];
@@ -282,15 +355,17 @@ std::string VoiceInstructions(const SpeakerInfo& who)
 /// Queue text-to-speech for one line (game thread); the WAV comes back into s_speechQueue.
 /// Returns false when nothing was queued.
 bool Speak(const Settings& s, int registryId, const std::string& speakerId, const std::string& text, int chorus = 0,
-           const std::string& voiceOverride = {})
+           const std::string& voiceOverride = {}, const SpeakerInfo* resolved = nullptr)
 {
     if (s.tts == TtsProvider::Off || text.empty())
         return false;
-    const SpeakerInfo who = ResolveSpeaker(registryId, speakerId);
+    // `resolved`: a speaker the caller knows itself (SayOnRadio), heard over the radio.
+    const SpeakerInfo who = resolved ? *resolved : ResolveSpeaker(registryId, speakerId);
     if (!who.valid)
         return false;
     // A voice preview (voiceOverride) plays clean, so the player hears the voice itself.
-    const bool radio = voiceOverride.empty() && (who.isHq || (s.ttsRadioWhenFar && who.distance > kRadioDistance));
+    const bool radio = voiceOverride.empty() &&
+                       (resolved || who.isHq || (s.ttsRadioWhenFar && who.distance > kRadioDistance));
     const std::string voice = voiceOverride.empty() ? PickVoice(s, who) : voiceOverride;
     const std::string instructions =
         chorus ? std::string("A soldier in a squad shouting in unison with the others, loud and sharp.")
@@ -298,7 +373,10 @@ bool Speak(const Settings& s, int registryId, const std::string& speakerId, cons
     const std::string key = GetKey(TtsKeySlot(s.tts));
     // Without a key the line is still voiced: by a Windows voice, one per soldier, until a key is set
     // (the panel's voice light says so). A cloud failure falls back the same way, per line.
-    const bool cloud = s.tts != TtsProvider::WindowsSapi && s.tts != TtsProvider::Custom;
+    const bool local = s.tts == TtsProvider::LocalParadee;
+    const bool cloud = s.tts != TtsProvider::WindowsSapi && s.tts != TtsProvider::Custom && !local;
+    // Paradee has one American man: HQ at his own pace, every other speaker a little faster or slower.
+    const float pace = local && !who.isHq ? 0.93f + 0.045f * static_cast<float>((who.voiceSeed < 0 ? -who.voiceSeed : who.voiceSeed) % 4) : 1.0f;
     const bool useWindows =
         s.tts == TtsProvider::WindowsSapi || (cloud && key.empty()) || (cloud && s_ttsBlocked == s.tts);
     std::string windowsVoice = s.tts == TtsProvider::WindowsSapi ? voice : std::string();
@@ -308,16 +386,30 @@ bool Speak(const Settings& s, int registryId, const std::string& speakerId, cons
         const std::vector<std::string>& male = WindowsMaleVoices();
         windowsVoice = male[static_cast<size_t>(who.voiceSeed < 0 ? -who.voiceSeed : who.voiceSeed) % male.size()];
     }
+    // The player's own pick of a Windows voice (the voice panel) speaks whenever a Windows voice does, as it is;
+    // the automatic one, a woman's for want of an English man's, deepened.
+    int windowsPitch = WindowsVoicePitch(windowsVoice);
+    if (!s.windowsVoice.empty() && voiceOverride.empty())
+    {
+        windowsVoice = s.windowsVoice;
+        windowsPitch = 0;
+    }
     ++s_ttsPending;
     if (chorus)
         ++s_chorusPending[chorus];
     TheWorker().Post(
-        [s, registryId, speakerId, text, voice, windowsVoice, instructions, key, radio, chorus, useWindows]
+        [s, registryId, speakerId, text, voice, windowsVoice, windowsPitch, instructions, key, radio, chorus, useWindows,
+         local, pace]
         {
             std::string wav, error;
             bool block = false;
             bool badVoice = false;
-            if (!useWindows)
+            if (local)
+            {
+                if (!ParadeeSpeakToWav(text, voice, chorus ? pace * 1.1f : pace, wav, error))
+                    wav.clear(); // a Windows voice speaks the line instead
+            }
+            else if (!useWindows)
             {
                 const HttpResponse response =
                     HttpPost(BuildTtsRequest(s, key, text, voice, instructions), &TheWorker().cancel);
@@ -335,7 +427,7 @@ bool Speak(const Settings& s, int registryId, const std::string& speakerId, cons
             if (wav.empty())
             {
                 std::string sapiError;
-                SapiSpeakToWav(text, windowsVoice, chorus ? 2 : 1, wav, sapiError);
+                SapiSpeakToWav(text, windowsVoice, chorus ? 2 : 1, wav, sapiError, windowsPitch);
                 LOG_INFO(Audio, "NPC chat: Windows voice '{}' for speaker {}", windowsVoice.empty() ? "default" : windowsVoice,
                          speakerId);
                 if (!error.empty() && !wav.empty())
@@ -382,6 +474,53 @@ bool Speak(const Settings& s, int registryId, const std::string& speakerId, cons
     return true;
 }
 
+} // namespace
+
+bool SayOnRadio(const std::string& name, int voiceSeed, const std::string& text)
+{
+    SpeakerInfo who;
+    who.valid = true;
+    who.id = "radio";
+    who.name = name;
+    who.distance = 1.0e6f;
+    who.voiceSeed = voiceSeed;
+    LoadRememberedKeys(); // the cloud voice's key, before the first line (else a Windows voice speaks)
+    // The war's radio is the commander's reports, not chatter (owner, 2026-10-28: "I want to be informed by voice"):
+    // with NPC chat's speech switched off it speaks in a Windows voice, free and offline.
+    Settings s = CurrentSettings();
+    if (s.radioVoice == RadioVoice::Paradee && ParadeeInstalled())
+    {
+        s.tts = TtsProvider::LocalParadee;
+        s.ttsVoices = "am_puck";
+        s.squadVoices.clear();
+    }
+    else if (s.radioVoice == RadioVoice::Windows || s.radioVoice == RadioVoice::Paradee)
+        s.tts = TtsProvider::WindowsSapi;
+    if (s.tts == TtsProvider::Off)
+        s.tts = TtsProvider::WindowsSapi;
+    return Speak(s, 0, "radio", text, 0, {}, &who);
+}
+
+void PrepareVoices()
+{
+    static bool posted = false;
+    if (posted)
+        return;
+    const Settings& s = CurrentSettings();
+    if (!(s.radioVoice == RadioVoice::Paradee || s.tts == TtsProvider::LocalParadee) || !ParadeeInstalled())
+        return;
+    posted = true;
+    TheWorker().Post(
+        []
+        {
+            std::string error;
+            if (!ParadeeWarmUp(error))
+                LOG_WARN(Audio, "NPC chat: the local Paradee voice did not load: {}", error);
+        });
+}
+
+namespace
+{
 void StartSpeech(Speech speech, float volume)
 {
     // 3D only when the speaker has a place in the world (not HQ, not a voice preview); decided before
@@ -564,7 +703,10 @@ void SendToModel(const Settings& s, const std::string& system, const std::vector
             for (int attempt = 1; attempt <= 2; ++attempt)
             {
                 const double t0 = Now();
-                response = HttpPost(request, &TheWorker().cancel);
+                bool retried = false;
+                response = PostLlm(s.llm, request, &TheWorker().cancel, &retried);
+                if (retried)
+                    LOG_INFO(Audio, "NPC chat: the model thought instead of answering; asked again with reasoning off");
                 // One line per request, so "are we flooding the provider?" is answerable from the log.
                 LOG_INFO(Audio, "NPC chat: request {} to {} / {}: {} in {:.1f} s ({} bytes sent)", attempt,
                          LlmProviderName(s.llm), s.EffectiveLlmModel(),
@@ -798,6 +940,11 @@ void SubmitText(const std::string& raw)
 
 void BeginTalkImpl(bool test);
 
+void SetHeardHandler(std::function<bool(const std::string& heard)> handler)
+{
+    s_heardHandler = std::move(handler);
+}
+
 void BeginTalk()
 {
     BeginTalkImpl(false);
@@ -859,7 +1006,8 @@ void EndTalk(bool cancel)
         return;
     if (s_recording.size() < static_cast<size_t>(kMicRate) * 3 / 10)
     {
-        s_status = "Too short -- hold the talk key while speaking.";
+        s_status = s_expiringStatus = "Too short -- hold the talk key while speaking.";
+        s_statusExpiresAt = Now() + kStatusShowSeconds;
         return;
     }
     const Settings& s = CurrentSettings();
@@ -913,6 +1061,11 @@ void EndTalk(bool cancel)
                         AddLine(LineKind::System, "Speech-to-text test", "heard: \"" + text + "\"" + how);
                         return;
                     }
+                    if (s_heardHandler && !text.empty() && s_heardHandler(text))
+                    {
+                        AddLine(LineKind::Player, "You", text); // to the selected squads, who answer on the radio
+                        return;
+                    }
                     SubmitText(text);
                 });
         });
@@ -937,6 +1090,8 @@ std::string StatusLine()
 {
     if (s_talking)
         return "Listening...";
+    if (!s_status.empty() && s_status == s_expiringStatus && Now() > s_statusExpiresAt)
+        s_status.clear();
     if (s_status == "Thinking..." && s_inFlight > 0)
     {
         char buf[96];
@@ -1208,6 +1363,15 @@ void CheckTts()
         s_ttsLink = {};
         return;
     }
+    if (s.tts == TtsProvider::LocalParadee)
+    {
+        s_voices = {{"am_puck", "Puck", "male, on this PC"}, {"af_heart", "Heart", "female, on this PC"}};
+        s_ttsLink = ParadeeInstalled()
+                        ? LinkStatus{LinkState::Ok, "Paradee voices on this PC, no key needed"}
+                        : LinkStatus{LinkState::Failed, "The Paradee voice is not installed (assets/voice): Windows "
+                                                        "voices speak instead."};
+        return;
+    }
     if (s.tts == TtsProvider::WindowsSapi)
     {
         for (const auto& [v, gender] : SapiVoicesWithGender())
@@ -1374,4 +1538,13 @@ std::string TranscriptText()
     return out;
 }
 
+} // namespace Poseidon::NpcChat
+
+namespace Poseidon::NpcChat
+{
+void ShowModelError(const std::string& message)
+{
+    ReportError(message);
+    s_llmLink = {LinkState::Failed, RedactSecrets(message)};
+}
 } // namespace Poseidon::NpcChat

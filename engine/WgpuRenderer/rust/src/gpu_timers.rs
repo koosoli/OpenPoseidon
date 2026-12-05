@@ -180,6 +180,25 @@ pub enum Region {
     WeatherCoverNearDraw = 86,
     WeatherCoverFarDraw = 87,
     LayeredFog = 88, // opt-in finite ASL transport compute, separate from atmospheric froxels
+    // FIRE-FROXEL: the fire volumes and the SMK-038 smoke had no rows, so what a barrage costs
+    // the GPU could only be guessed from FrameTotal. All three sit inside the colour segment.
+    FireSim = 89,     // the fire boxes' solver step (compute), when one is taken this frame
+    FireMarch = 90,   // the fire march (+ FIRE-VEIL, FIRE-FROXEL) composited over the scene
+    SmokeVolume = 91, // SMK-038: clear, inject, resolve, march and composite
+    // REN-GI-011/012: the voxel scene (raster when the sun proxy redraws; lighting + mips each
+    // frame) and the screen-space GI trace + temporal resolve. All outermost.
+    GiVoxelRaster = 92,
+    GiVoxelLight = 93,
+    Ssgi = 94,
+    // DOF-GAMEPLAY: the whole depth-of-field chain (autofocus, prefilter, tiles, gather,
+    // composite, or the legacy Picture Mode gather). Outermost, post chain.
+    DepthOfField = 95,
+    // COLOUR-UNTIMED (2026-11-18): draws inside the 3D colour sub-pass that had no row. The REFILL-SPLIT
+    // second GPU-driven draw (the instances the prepass cull left out, gfx3d draw_gpu_driven) per variant, and
+    // the FOREST-VOX volume draw. In-pass timestamps, inside ObjColorSegment.
+    ObjColorRefillSolid = 96,
+    ObjColorRefillAlpha = 97,
+    ForestVoxDraw = 98,
     FrameTotal = 25, // all submitted frame work; excludes acquire/present pacing
 }
 
@@ -192,7 +211,7 @@ pub const SHADOW_CASCADE_REGIONS: [Region; 4] = [
 ];
 
 /// Region count — the FFI getter's element contract (WGR_GPU_TIMER_REGION_COUNT).
-pub const REGION_COUNT: usize = 89;
+pub const REGION_COUNT: usize = 99;
 /// Water occupies [0, WATER_REGION_COUNT); grass occupies the remainder. The two
 /// debug tabs slice the shared array with these so neither shows the other's rows.
 /// Consumed on the C++ side (Engine::kWaterGpuRegionEnd) and by the layout test.
@@ -598,6 +617,20 @@ impl GpuTimers {
                             eprintln!("GPU_SPIKE t={:.0} total={total:.1} regsum={regsum:.1} {}", crate::upload_stats::clock_ms(), parts.join(" "));
                         }
                     }
+                    // Diagnostic (WGR_GPU_TRACE_REGIONS=89,90,91): every harvested frame prints the
+                    // listed regions (Region discriminants) and FrameTotal on stderr, -1 = did not
+                    // run -- a time series through an event such as a barrage, not one sample.
+                    static TRACE: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+                    let trace = TRACE.get_or_init(|| {
+                        std::env::var("WGR_GPU_TRACE_REGIONS").map(|v| {
+                            v.split(',').filter_map(|s| s.trim().parse::<usize>().ok()).filter(|&i| i < REGION_COUNT).collect()
+                        }).unwrap_or_default()
+                    });
+                    if !trace.is_empty() {
+                        let parts: Vec<String> = trace.iter().map(|&i| format!("{i}={:.3}", inner.latest_ms[i])).collect();
+                        eprintln!("GPU_TRACE t={:.0} total={:.3} {}", crate::upload_stats::clock_ms(),
+                            inner.latest_ms[Region::FrameTotal as usize], parts.join(" "));
+                    }
                 }
                 Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
                     // Mapping failed (device loss etc.) — recycle the slot, keep last values.
@@ -738,7 +771,14 @@ mod tests {
     // count + a few pinned indices catches accidental reordering on either side.
     #[test]
     fn region_indices_stay_ffi_stable() {
-        assert_eq!(REGION_COUNT, 89);
+        assert_eq!(REGION_COUNT, 99);
+        assert_eq!(Region::ForestVoxDraw as u32, 98);
+        assert_eq!(Region::DepthOfField as u32, 95);
+        assert_eq!(Region::GiVoxelRaster as u32, 92);
+        assert_eq!(Region::GiVoxelLight as u32, 93);
+        assert_eq!(Region::Ssgi as u32, 94);
+        assert_eq!(Region::FireSim as u32, 89);
+        assert_eq!(Region::SmokeVolume as u32, 91);
         assert_eq!(Region::WeatherCoverNearCull as u32, 84);
         assert_eq!(Region::WeatherCoverFarCull as u32, 85);
         assert_eq!(Region::WeatherCoverNearDraw as u32, 86);

@@ -156,6 +156,7 @@ CMD_RADIO_CUSTOM_0
 #define CMD_GETIN_TARGET	0x3000
 #define N_GETIN_POS				5
 #define CMD_WATCH_TARGET	0x5000
+#define CMD_CONVERSATION	0x6000 // Arma 2 conversation replies, CMD_CONVERSATION + index
 #define CMD_ACTION_TARGET	0x10000// last range - for enable / disable optimization
 #define N_ACTIONS					0x100// max # of actions (except get in, get out)
 
@@ -796,6 +797,8 @@ CMD_RADIO_CUSTOM_0
 #define IDC_INTEL_FOG									109
 #define IDC_INTEL_WEATHER_FORECAST		110
 #define IDC_INTEL_FOG_FORECAST				111
+#define IDC_INTEL_WINTER_SNOW				112
+#define IDC_INTEL_SCRIPT_DIALECT			113
 
 // Chat
 #define IDC_CHANNEL										101

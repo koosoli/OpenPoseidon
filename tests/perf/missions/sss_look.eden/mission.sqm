@@ -1,0 +1,36 @@
+// SSS-BEND-001 look at low sun (18:45): grass close-up on the open slope south of the Everon
+// stand (5025 / 3900) and the forest floor in the stand at 5060 / 6040. init.sqs flies the camera;
+// WGR_SSS_BEND_TOGGLE_S switches the arm on the wall clock.
+version=11;
+class Mission
+{
+	randomSeed=1234;
+	class Intel { year=1985; month=6; day=21; hour=18; minute=45; };
+	class Groups
+	{
+		items=1;
+		class Item0
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={5030.0,0.0,3880.0};
+					azimut=280.0;
+					id=0;
+					side="WEST";
+					vehicle="SoldierWB";
+					player="PLAYER COMMANDER";
+					leader=1;
+					skill=1.0;
+				};
+			};
+		};
+
+	};
+};
+class Intro { randomSeed=1; class Intel { }; };
+class OutroWin { randomSeed=2; class Intel { }; };
+class OutroLoose { randomSeed=3; class Intel { }; };

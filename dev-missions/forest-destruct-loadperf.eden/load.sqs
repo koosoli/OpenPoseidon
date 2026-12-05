@@ -1,0 +1,12 @@
+; FOREST-DESTRUCT far view: loads "fdperf" (forest-destruct-perf.eden: a few hundred trees felled by 40 satchels)
+; and measures frame times from the freefly pose the harness gives (past the FOREST-VOX band). The saved
+; perf script resumes after its save line and ends the test 1 s later, so the measuring happens here first.
+~6
+triScreenshot "20_before_load"
+triPerfReset 0
+~8
+triPerfStats 0
+triForestLog "far before load"
+; deferred to the next frame: a load from inside a script frees that script under the runner
+triLoadGameDeferred "fdperf"
+~30

@@ -2,6 +2,7 @@
 #include <Poseidon/AI/AI.hpp>
 #include <Poseidon/World/Entities/Vehicles/TankOrCar.hpp>
 #include <Poseidon/World/Entities/Vehicles/Ground/TrackedWaterResponse.hpp>
+#include <Poseidon/Core/RuntimeSwitch.hpp>
 #include <Poseidon/World/Terrain/Landscape.hpp>
 #include <Poseidon/World/Scene/Scene.hpp>
 #include <Poseidon/Core/Global.hpp>
@@ -78,6 +79,8 @@ void TankOrCarType::InitShape()
     _exhaustPos = end;
     _exhaustDir = (end - beg);
     _exhaustDir.Normalize();
+    if (const ParamEntry* smoke = par.FindEntry("opExhaustSmoke"))
+        _exhaustSmoke = std::max(static_cast<float>(*smoke), 0.0f);
 
     DEF_HIT_CFG(_shape, _engineHit, par >> "HitEngine", GetArmor());
 }
@@ -227,14 +230,25 @@ void TankOrCar::SimulateExhaust(float deltaT, SimulationImportance prec)
         }
         intensity += dammage * 0.2;
         intensity *= 1 + dammage;
-        float alpha = intensity * 0.3;
-        float density = intensity * 0.5 + 0.05;
+        // (OP) a big diesel's plume: thicker, denser and darker the harder it works, a haze even at idle
+        const float smoke = Type()->_exhaustSmoke;
+        float alpha = std::min(intensity * 0.3f * smoke, 0.85f);
+        float density = (intensity * 0.5f + 0.05f) * smoke;
         _exhaust.SetAlpha(alpha);
+        if (smoke > 1.0f)
+            _exhaust.SetSize(std::min(0.5f + 0.35f * smoke * (0.5f + intensity), 3.0f));
         Vector3 cSpeed = DirectionModelToWorld(Type()->_exhaustDir);
         cSpeed *= 9 * floatMin(1, _exhaust.GetSize());
 
-        static Color normColor(0.1, 0.2, 0.35);
-        _exhaust.SetColor(normColor * (1 - dammage));
+        // EXHAUST-GREY: a neutral grey of the 2001 colour's luminance (~0.19). The old dark blue
+        // (0.10, 0.20, 0.35) hid under the flat decal smoke; lit as a volume it hangs a blue haze
+        // over every moving vehicle. POSEIDON_EXHAUST_BLUE=1 restores it. Ported from VBS1
+        // Remastered (GPLv3) e12f66a.
+        // (live: triRenderTune ["POSEIDON_EXHAUST_BLUE", 1] flips it within a run)
+        static const RuntimeFlag exhaustBlue("POSEIDON_EXHAUST_BLUE", false);
+        const Color normColor = exhaustBlue.On() ? Color(0.1f, 0.2f, 0.35f) : Color(0.19f, 0.19f, 0.19f);
+        static Color dieselColor(0.12, 0.12, 0.13); // (a heavy diesel's smoke is grey-black, not blue)
+        _exhaust.SetColor((smoke > 1.0f ? dieselColor : normColor) * (1 - dammage));
         _exhaust.Simulate(exhaustPos + _speed * 0.1, cSpeed + _speed * 0.7, density, deltaT);
     }
 }

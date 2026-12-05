@@ -24,11 +24,16 @@ namespace BuildingBreach
 {
 struct Settings
 {
-    bool enabled = true;
+    bool enabled = true; // BREAK-MAT-1: OP_BUILDING_BREACH=0 sets it false (the whole system off)
     bool debris = true;
     int maxHolesPerBuilding = 8;
-    int maxLiveChunks = 120;
-    float chunkLifeSeconds = 25.0f;
+    // FRACTURE-001: the rubble is what shows that a wall was shot at; it lies for a while
+    int maxLiveChunks = 220;
+    float chunkLifeSeconds = 90.0f;
+    // IMPACT-001: sustained fire wears a hole into a wall (POSEIDON_WALL_WEAR=0 off); such small
+    // holes count apart from the blast holes (whose count decides when a house comes down)
+    bool wallWear = true;
+    int maxWearHolesPerBuilding = 12;
 };
 Settings& Get();
 
@@ -38,7 +43,13 @@ float HoleRadius(float indirectHit);
 /// Punches a hole where an explosive round hit `building` (world position, flight direction).
 /// Returns false (and changes nothing) for anything that is not a standing building, or when
 /// the building has had its share of holes.
-bool Breach(Object* building, Vector3Par worldPos, Vector3Par worldDir, float indirectHit, float indirectHitRange);
+/// `radiusOverride` > 0: a hole of that radius worn by sustained fire (IMPACT-001), counted against
+/// maxWearHolesPerBuilding instead of maxHolesPerBuilding, with fewer and smaller chunks.
+/// BREAK-MAT-1: the wall's material (StructureMaterial) decides first: a blast opens masonry, wood and sheet metal,
+/// not steel, armour, sandbags, earth, glass or "none"; `*refusedByMaterial` then says so (the caller shows the
+/// mark, soot and sparks instead -- BlastImpact). OP_BUILDING_MATERIALS=0: every material as before.
+bool Breach(Object* building, Vector3Par worldPos, Vector3Par worldDir, float indirectHit, float indirectHitRange,
+            float radiusOverride = 0.0f, bool* refusedByMaterial = nullptr);
 
 /// The share of an explosive direct hit's damage that reaches `building` itself. A hit that
 /// can breach spends most of itself on the hole (owner, 2026-10-19: a LAW "just destroyed the
@@ -65,7 +76,21 @@ inline bool AnyBreach();
 /// mark there -- a dark puncture in a crater of spalled material -- and knocks out a puff of the
 /// wall's dust and a few chips. `surface` is the face's texture (the dust takes its colour);
 /// `normal` the surface normal (world), `dir` the round's flight direction (world).
-void BulletImpact(Object* object, Vector3Par worldPos, Vector3Par normal, Vector3Par dir, float hit, Texture* surface);
+///
+/// IMPACT-001: `dir` may be the round's velocity (its length is then the impact speed). What the
+/// hit throws depends on the round (pistol .. 14.5 mm, ImpactDebris::ModelImpact) and on the face's
+/// material (from its texture name): pale plaster flakes, brick and tile shards, wood splinters,
+/// sparks off metal. Repeated hits on the same patch of wall wear a hole through it.
+void BulletImpact(Object* object, Vector3Par worldPos, Vector3Par normal, Vector3Par dir, float hit, Texture* surface,
+                  const char* ammo = nullptr);
+/// IMPACT-001: an explosive round too small to breach (a hand grenade, 20-40 mm HE) striking a wall:
+/// a wide spalled crater, a spray of chips and hot fragments, a dust puff.
+void BlastImpact(Object* object, Vector3Par worldPos, Vector3Par dir, float indirectHit, float indirectHitRange,
+                 Texture* surface);
+int WornHoles();
+/// IMPACT-001: a bullet striking the ground: clods of earth, a spray of sand or stone chips (with a
+/// spark or two), by calibre and by the ground's material. `velocity` is the round's (m/s).
+void GroundImpact(Vector3Par worldPos, Vector3Par velocity, float hit);
 int BulletMarks();
 
 /// Per frame, inside the scene's BeginObjects/EndObjects window: draw the live chunks.

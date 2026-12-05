@@ -1,0 +1,10 @@
+// Tunnel-Film: Geraeusche und Musik (sound\*.ogg, erzeugt von src\film_sounds.py -- eigene, rechnerisch erzeugte Klaenge)
+class CfgSounds
+{
+	sounds[] = {filmWind, filmTunnel, filmAufzug, filmSchlag, filmMusik};
+	class filmWind {name = "filmWind"; sound[] = {"wind.ogg", db-4, 1.0}; titles[] = {};};
+	class filmTunnel {name = "filmTunnel"; sound[] = {"tunnel.ogg", db+0, 1.0}; titles[] = {};};
+	class filmAufzug {name = "filmAufzug"; sound[] = {"aufzug.ogg", db+2, 1.0}; titles[] = {};};
+	class filmSchlag {name = "filmSchlag"; sound[] = {"schlag.ogg", db+0, 1.0}; titles[] = {};};
+	class filmMusik {name = "filmMusik"; sound[] = {"musik.ogg", db+0, 1.0}; titles[] = {};};
+};

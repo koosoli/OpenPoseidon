@@ -788,8 +788,13 @@ void DisplayHintC::OnSimulate(EntityAI* vehicle)
     Display::OnSimulate(vehicle);
 }
 
+// How many mission displays are up: a multiplayer client without one has left the mission and
+// must not hear its world (World.cpp; VBS1 Remastered 7aa1038)
+int GMissionDisplaysOpen = 0;
+
 DisplayMission::DisplayMission(ControlsContainer* parent, bool editor, bool erase, bool load) : Display(parent)
 {
+    ++GMissionDisplaysOpen;
     _editor = editor;
     Load("RscDisplayMission");
     _compass->ShowCtrl(false);
@@ -903,6 +908,7 @@ static void SaveContinue()
 
 DisplayMission::~DisplayMission()
 {
+    --GMissionDisplaysOpen;
     GChatList.Clear();
     GChatList.SetRect(0.05, 0.02, 0.9, 0.02);
     GChatList.SetRows(4);
@@ -980,6 +986,15 @@ void DisplayMission::OnSimulate(EntityAI* vehicle)
             static int shotStep = 0;
             static bool faceShot = false;
             const DWORD played = now - testStart;
+            // OP_A2_SHOT_PLAIN=1: leave the camera alone (no first person, outside, optics or face views), only the
+            // shots every OP_A2_SHOT_EVERY seconds from 8 s. A mission that runs its own camera (the arsenal) keeps it:
+            // switched, the arsenal's camera looked at the sky and the worn gear was never drawn (2026-12-03).
+            static const bool plainShots = [] {
+                const char* e = std::getenv("OP_A2_SHOT_PLAIN");
+                return e && *e == '1';
+            }();
+            if (plainShots && shotStep < 11)
+                shotStep = 11;
             if (!shot.empty() && GEngine && GWorld)
             {
                 if (shotStep == 0 && played >= 8000)
@@ -1056,6 +1071,28 @@ void DisplayMission::OnSimulate(EntityAI* vehicle)
                     Poseidon::Arma1Compat::EndFaceCamera();
                     shotStep = 11;
                 }
+                // OP_A2_SHOT_EVERY=<s>: then the current view every s seconds (<prefix>_t0060.png ...), to follow a
+                // whole mission without anyone watching. Off unless set.
+                static const int every = [] {
+                    const char* e = std::getenv("OP_A2_SHOT_EVERY");
+                    const int v = e ? std::atoi(e) : 0;
+                    return v >= 5 ? v : 0;
+                }();
+                static DWORD nextEvery = 0;
+                if (every > 0 && shotStep >= 11)
+                {
+                    if (nextEvery == 0)
+                        nextEvery = static_cast<DWORD>(every) * 1000u;
+                    while (nextEvery < (plainShots ? 8000u : 30000u))
+                        nextEvery += static_cast<DWORD>(every) * 1000u;
+                    if (played >= nextEvery)
+                    {
+                        char tail[32];
+                        std::snprintf(tail, sizeof(tail), "_t%04u.png", static_cast<unsigned>(nextEvery / 1000u));
+                        GEngine->Screenshot((shot + tail).c_str());
+                        nextEvery += static_cast<DWORD>(every) * 1000u;
+                    }
+                }
             }
         }
     }
@@ -1111,6 +1148,7 @@ void DisplayMission::OnSimulate(EntityAI* vehicle)
             {
                 if (AutoTest)
                 {
+                    Poseidon::Arma1Compat::LogScriptProbe(); // the script values it ended on
                     LOG_INFO(Core, "AUTO-TEST mission ended: player killed ({}.{})", (const char*)Glob.header.filename,
                              (const char*)Glob.header.worldname);
                     GWorld->DestroyMap(IDC_OK);
@@ -1152,6 +1190,7 @@ void DisplayMission::OnSimulate(EntityAI* vehicle)
         }
         if (AutoTest)
         {
+            Poseidon::Arma1Compat::LogScriptProbe(); // the script values it ended on
             LOG_INFO(Core, "AUTO-TEST mission ended: end mode {} ({}.{})", static_cast<int>(GWorld->GetEndMode()),
                      (const char*)Glob.header.filename, (const char*)Glob.header.worldname);
             Exit(IDC_MAIN_QUIT);
@@ -1229,7 +1268,11 @@ void DisplayMission::OpenInterrupt()
 void DisplayMission::OpenInventory()
 {
     if (Child() || GetMsgBox())
+    {
+        // a script's action ["Gear"] (Arma 2/3) lands here too; say why nothing opened (05.12.)
+        LOG_INFO(UI, "Inventory not opened: {} is open", Child() ? "another display" : "a message box");
         return;
+    }
     // The donated transfer path mutates local gear directly. Keep multiplayer
     // on its existing server-authoritative Gear/action-menu path.
     if (GWorld->GetMode() == GModeNetware)
@@ -1248,6 +1291,7 @@ void DisplayMission::OpenInventory()
         return;
     }
     CreateChild(new DisplayInventory(this, player));
+    LOG_INFO(UI, "Inventory opened");
 }
 
 bool DisplayMission::DoControllerUiAction(ControllerUiAction action)

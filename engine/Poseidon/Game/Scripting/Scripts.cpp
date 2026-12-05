@@ -1,7 +1,10 @@
 
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
+#include <Poseidon/Game/Scripting/ScriptGame.hpp>
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/Game/Scripting/Scripts.hpp>
+#include <Evaluator/ScriptDialect.hpp>
+#include <Poseidon/Dev/Diag/OpDiag.hpp> // the script profiler (diag_script_profile), empty unless POSEIDON_DIAG
 #include <algorithm>
 #include <chrono>
 #include <exception>
@@ -98,6 +101,7 @@ void DoneDebugger()
 
 Script::Script()
 {
+    _dialect = ScriptDialect::GameNow();
     _baseTime = Glob.time;
     _currentLine = 0;
 
@@ -169,6 +173,7 @@ namespace Poseidon
 
 Script::Script(RString name, GameValuePar argument, int maxLines)
 {
+    _dialect = ScriptDialect::GameNow();
     _argument = argument;
     _baseTime = Glob.time;
     _currentLine = 0;
@@ -193,6 +198,7 @@ Script::Script(RString name, GameValuePar argument, int maxLines)
 
 Script::Script(const AutoArray<RString>& lines, GameValuePar argument, int maxLines)
 {
+    _dialect = ScriptDialect::GameNow();
     _argument = argument;
     _baseTime = Glob.time;
     _currentLine = 0;
@@ -421,6 +427,13 @@ LSError Script::Serialize(ParamArchive& ar)
 
 static Script* CurrentScript = nullptr;
 
+// (from Open Malprave, debug idea 17) the name of the SQS script running now ("" outside scripts) - drop tags its
+// particles with it (triDropStats)
+RString CurrentScriptName()
+{
+    return CurrentScript ? CurrentScript->GetDebugName() : RString();
+}
+
 bool Script::IsTerminated() const
 {
     if (_fiber)
@@ -461,6 +474,30 @@ bool Script::SimulateBody()
 #endif
     int cntExecute = 0;
     int maxExecute = _maxLinesAtOnce > 0 ? _maxLinesAtOnce : 100;
+#if POSEIDON_DIAG
+    // (from Open Malprave, debug idea 12) the script profiler: lines run, a wait not yet over, time, stopped at the cap
+    // (integration) only while the profiler is wanted (--diag, or triScriptStats asked once): no clock reads or map
+    // lookups per script per frame in a normal dev-build game
+    const bool profOn = Dev::OpDiag::ScriptProfilerOn();
+    const auto profStart = profOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    int profWaits = 0;
+    struct ProfReport
+    {
+        const Script* self;
+        const std::chrono::steady_clock::time_point& start;
+        const int& lines;
+        const int& waits;
+        const int maxLines;
+        const bool on;
+        ~ProfReport()
+        {
+            if (!on)
+                return;
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+            Dev::OpDiag::OnScriptRun(self->GetDebugName(), lines, waits, us, lines >= maxLines);
+        }
+    } profReport{this, profStart, cntExecute, profWaits, maxExecute, profOn};
+#endif
     while (_currentLine < _lines.Size())
     {
         ScriptLine& line = _lines[_currentLine];
@@ -469,11 +506,17 @@ bool Script::SimulateBody()
             _suspendedUntil = gstate->Evaluate(line.suspendUntil);
             if (_time < _suspendedUntil)
             {
+#if POSEIDON_DIAG
+                profWaits++;
+#endif
                 break;
             }
         }
         if (line.waitUntil.GetLength() > 0 && !gstate->EvaluateBool(line.waitUntil))
         {
+#if POSEIDON_DIAG
+            profWaits++;
+#endif
             break;
         }
         _currentLine++;
@@ -507,7 +550,7 @@ bool Script::SimulateBody()
 #endif
     // Arma 2 spawned code may reassign _this ("_this = _this select 0; waitUntil {...}");
     // keep what it assigned for the next step instead of restoring the spawn argument.
-    if (Poseidon::Arma1Compat::Generation() >= 2)
+    if (ScriptDialectGame() >= 2)
         _argument = gstate->VarGet("_this");
     return _currentLine >= _lines.Size();
 }
@@ -522,6 +565,7 @@ bool Script::Simulate(float deltaT)
     if (_time >= _suspendedUntil)
     {
         CurrentScript = this;
+        RecordedDialectScope dialect(_dialect); // the rules of the game the script was made in
         GameState* gstate = GWorld->GetGameState();
         gstate->BeginContext(&_vars);
         // SQS keeps the script's clock in _time; in a scheduled SQF script _time is an
@@ -550,6 +594,7 @@ bool Script::OnSimulate()
     if (_time >= _suspendedUntil)
     {
         CurrentScript = this;
+        RecordedDialectScope dialect(_dialect); // the rules of the game the script was made in
         GameState* gstate = GWorld->GetGameState();
         gstate->BeginContext(&_vars);
         if (!_fiber)
@@ -1196,7 +1241,8 @@ void SetScriptTimeStands(bool stands)
 // True when the code being evaluated runs as a scheduled Arma 2 script.
 bool InScheduledScript()
 {
-    return GRunningFiber != nullptr;
+    // Native event handlers temporarily disable scheduled execution hooks.
+    return GRunningFiber != nullptr && GameState::s_scheduledYields != nullptr;
 }
 
 // Gives the frame back; the script continues here on a later simulation step.
@@ -1207,7 +1253,12 @@ void ScheduledYield()
         return;
     GFiberYields++;
     f->suspendedAt = Glob.time.toFloat();
+    // The rules in force at the yield (a call into another game's code may be running): put back on
+    // resume, after the step that resumes us has set the script's own.
+    const ScriptDialect atYield = ScriptDialect::Current();
     Coroutine::Suspend(f->coroutine);
+    if (ScriptDialect::PerScript())
+        atYield.Apply();
     f->sliceStart = std::chrono::steady_clock::now();
 }
 
@@ -1283,7 +1334,7 @@ Script* Script::CreateFromCode(RString name, RString code, GameValuePar argument
         const char* e = std::getenv("OP_A2_FIBERS");
         return !(e && *e == '0');
     }();
-    if (fibers && Arma1Compat::Generation() >= 2)
+    if (fibers && ScriptDialectGame() >= 2)
         return CreateFiberScript(name, code, argument);
     Script* script = new Script();
     script->_argument = argument;
@@ -1467,6 +1518,8 @@ Script* Script::CreateFromCode(RString name, RString code, GameValuePar argument
 GameValue ScriptSpawn(const GameState* state, GameValuePar oper1, GameValuePar oper2)
 {
     using namespace Poseidon;
+    // spawn {code}: the script takes the dialect the code was written in (OP_SCRIPT_DIALECT=1)
+    RecordedDialectScope dialect(oper2);
     Script* script = Script::CreateFromCode("spawn", oper2, oper1);
     GWorld->AddScript(script);
     return GameValue(static_cast<float>(script->GetHandle()));
@@ -1474,15 +1527,28 @@ GameValue ScriptSpawn(const GameState* state, GameValuePar oper1, GameValuePar o
 
 bool PreprocessScriptFile(const char* name, std::string& out); // GameStateExtWorldConfig.cpp
 
+namespace Poseidon
+{
+Script* CreateExecVMScript(const RString& name, GameValuePar args); // below
+}
+
 GameValue ScriptExecVM(const GameState* state, GameValuePar oper1, GameValuePar oper2)
 {
     using namespace Poseidon;
-    RString name = oper2;
+    Script* script = CreateExecVMScript(RString(oper2), oper1);
+    GWorld->AddScript(script);
+    return GameValue(static_cast<float>(script->GetHandle()));
+}
+
+// execVM's script, not yet started: also what an Arma 2/3 scripted waypoint runs (an .sqf with
+// #include and #define, which the SQS interpreter read line by line)
+Poseidon::Script* Poseidon::CreateExecVMScript(const RString& name, GameValuePar args)
+{
     QIFStreamB in;
     std::string code;
     // Arma 2 scripts rely on #include / #define: run them through the preprocessor
     // preprocessFile uses. Arma 1 content keeps the plain read below.
-    if (Arma1Compat::Generation() >= 2 && PreprocessScriptFile(name, code))
+    if (ScriptDialectGame() >= 2 && PreprocessScriptFile(name, code))
     {
         // preprocessed; '#line' markers and the like are dropped below
     }
@@ -1501,7 +1567,7 @@ GameValue ScriptExecVM(const GameState* state, GameValuePar oper1, GameValuePar 
         LOG_WARN(Script, "execVM: script '{}' not found", (const char*)name);
     }
     // Preprocessor directives are not expanded here; report them instead of guessing.
-    if (Arma1Compat::Generation() < 2 &&
+    if (ScriptDialectGame() < 2 &&
         (code.find("#include") != std::string::npos || code.find("#define") != std::string::npos))
         LOG_WARN(Script, "execVM '{}': preprocessor directives are not supported and were ignored",
                  (const char*)name);
@@ -1520,9 +1586,7 @@ GameValue ScriptExecVM(const GameState* state, GameValuePar oper1, GameValuePar 
             filtered += line + "\n";
         pos = end + 1;
     }
-    Script* script = Script::CreateFromCode(name, RString(filtered.c_str()), oper1);
-    GWorld->AddScript(script);
-    return GameValue(static_cast<float>(script->GetHandle()));
+    return Script::CreateFromCode(name, RString(filtered.c_str()), args);
 }
 
 GameValue ScriptTerminate(const GameState* state, GameValuePar oper1)

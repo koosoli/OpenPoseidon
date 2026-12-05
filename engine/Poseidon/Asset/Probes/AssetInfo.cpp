@@ -1,4 +1,5 @@
 #include <Poseidon/Asset/Probes/AssetInfo.hpp>
+#include <cctype>
 #include <Poseidon/Graphics/Textures/PAADecoder.hpp>
 #include <Poseidon/Audio/Streaming/WaveStream.hpp>
 #include <Poseidon/IO/FileServer.hpp>
@@ -339,6 +340,32 @@ static std::string StripPboExtension(const std::string& path)
             return path.substr(0, path.size() - 4);
     }
     return path;
+}
+
+const char* const LicenceRestrictedMessage =
+    "This content is licensed for use only as part of OpenPoseidon (Fab Standard License, see the pack's "
+    "LICENSE-FAB.md). It may not be extracted, exported or reused on its own.";
+
+bool IsLicenceRestrictedPrefix(const std::string& prefix)
+{
+    size_t at = prefix.find_first_not_of("\\/");
+    if (at == std::string::npos)
+        return false;
+    static const char tag[] = "op_fab_";
+    for (size_t i = 0; tag[i]; ++i, ++at)
+    {
+        if (at >= prefix.size() || std::tolower(static_cast<unsigned char>(prefix[at])) != tag[i])
+            return false;
+    }
+    return true;
+}
+
+bool IsLicenceRestrictedProperty(const std::string& value)
+{
+    std::string v;
+    for (char c : value)
+        v += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return v == "fab-standard";
 }
 
 PboInfo InspectPbo(const std::string& path)

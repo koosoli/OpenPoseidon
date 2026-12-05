@@ -1,0 +1,6 @@
+{
+  "name": "OpenPoseidon VFX Weapons",
+  "version": "0.1.0",
+  "defaultContentApi": "1",
+  "description": "Test weapons for the VFX effects, after the RedefineFX destruction playground: a rocket launcher firing slow glowing rockets."
+}

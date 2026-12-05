@@ -468,6 +468,11 @@ class NetworkServer : public NetworkComponent
     AutoArray<PersonUnitPair> _mapPersonUnit;
 
     AutoArray<Poseidon::NetworkJIPMessage> _jipMessages;
+    // FOREST-DESTRUCT / static damage for late joiners: every AskForDammage / AskForSetDammage on a static map
+    // object (single trees, forest blocks' trees, houses) that the server relayed, in order. Replayed by
+    // SendWorldState after the objects, so a JIP client fells the same trees. Own cap: it must never crowd
+    // publicVariable / remoteExec history out of _jipMessages.
+    AutoArray<Poseidon::NetworkJIPMessage> _jipStaticDammage;
     Poseidon::RemoteExecPolicyMode _remoteExecPolicyMode = Poseidon::RemoteExecPolicyMode::DenyClient;
     AutoArray<RString> _remoteExecAllowedNames;
 

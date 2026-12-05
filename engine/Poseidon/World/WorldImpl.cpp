@@ -1,11 +1,19 @@
+#include <Poseidon/World/Scene/ForestTreeDestruct.hpp> // FOREST-DESTRUCT
+#include <Poseidon/Foundation/Threads/ThreadRole.hpp> // thread-role checks (VBS1R c600e3d)
 #include <Poseidon/World/Simulation/DynamicSimulation.hpp>
+#include <Poseidon/World/Effects/GrassFire.hpp>
+#include <Poseidon/Game/Conquest/ConquestReferee.hpp>
 #include <Poseidon/World/Terrain/CraterField.hpp>
+#include <Poseidon/World/Terrain/WaterZones.hpp>
 #include <Poseidon/World/Effects/BuildingBreach.hpp>
+#include <Poseidon/World/Effects/WindowGlass.hpp>
 #include <Poseidon/Core/Global.hpp>
 #include <cstdlib>
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
 #include <Poseidon/Dev/Diag/OpDiag.hpp> // DIAG-001 hooks, empty unless POSEIDON_DIAG
+#include <chrono>
 #include <Poseidon/World/Weather/SnowField.hpp>
+#include <Poseidon/World/Weather/SnowMelt.hpp> // VBS1R-THAW
 #include <Poseidon/World/Weather/MudField.hpp>
 #include <Poseidon/World/Weather/SandField.hpp>
 #include <Poseidon/World/Weather/RainWaterField.hpp>
@@ -163,6 +171,8 @@ using namespace Dev;
 
 #include <Poseidon/Core/resincl.hpp>
 #include <Poseidon/World/SeaSoundscape.hpp>
+#include <Poseidon/World/Weather/PrecipitationPhase.hpp>
+#include <Poseidon/World/Weather/SeasonFoliage.hpp>
 
 namespace Poseidon
 {
@@ -621,6 +631,10 @@ void World::PerformAI(float deltaT, float noAccDeltaT)
                         AIUnit* unit = veh ? veh->Brain() : nullptr;
                         if (!unit || unit->GetLifeState() == AIUnit::LSDead)
                         {
+                            // Conquest: the soldier the commander had taken over died; the player is
+                            // back in their own body and command, and the war goes on.
+                            if (Poseidon::Conquest::OnRealPlayerDead())
+                                return;
                             _endMission = EMKilled;
                             return;
                         }
@@ -755,6 +769,7 @@ void World::SimulateVehicles(float deltaT, VehicleSimulation simul, Entity* insi
     {
         SimVehCost::ScopedStage stage(SimVehCost::Stage::SlowAnimals);
         SimulateOnly(_animals, deltaT, simul, insideVehcile, SimulateVisibleNear);
+        ForestDestruct::Simulate(deltaT); // FOREST-DESTRUCT: falling trees of forest blocks
     }
     {
         SimVehCost::ScopedStage stage(SimVehCost::Stage::SlowMoveOut);
@@ -784,18 +799,94 @@ void World::SimulateFastVehicles(float deltaT, VehicleSimulation simul)
     MoveOutAndDelete(_fastVehicles, deltaT, true);
 }
 
+// WINTER-SNOW: which share of the precipitation is snow now (PrecipitationPhase.hpp). The date is the
+// mission's, or the dev panel's / OP_SEASON_DAY preview day (shared with the Grove seasonal trees); the
+// latitude the world's (BI's negative-north radians; 0 = an OFP island at SeasonFoliage's reference
+// latitude); the altitude the camera's. A live-weather report's own phase wins over the date's guess.
+void World::UpdatePrecipitationPhase()
+{
+    if (!PrecipitationPhase::Enabled())
+    {
+        PrecipitationPhase::CurrentShareRef().store(0.0f, std::memory_order_relaxed);
+        return;
+    }
+    const float preview = SeasonFoliage::SeasonPreviewDay();
+    const float day = preview >= 0.0f ? preview : Glob.clock.GetTimeInYear() * 365.0f;
+    const float latitudeDeg = SeasonFoliage::GeoLatitudeDeg(GetLatitude());
+    const Camera* camera = _scene.GetCamera();
+    const float altitude = camera != nullptr ? camera->Position().Y() : 0.0f;
+    // The winter months themselves are the shared definition (SeasonFoliage::IsSnowMonth, the same rule
+    // that lays the base winter cover in WorldInit): all snow. The sleet edges and the altitude come
+    // from PrecipitationPhase::SnowShare.
+    const int month = PrecipitationPhase::MonthOfDay(day);
+    float share = SeasonFoliage::IsSnowMonth(month, latitudeDeg) ? 1.0f
+                                                                 : PrecipitationPhase::SnowShare(day, latitudeDeg, altitude);
+    if (const float live = PrecipitationPhase::LiveShareRef().load(std::memory_order_relaxed); live >= 0.0f)
+        share = std::clamp(live, 0.0f, 1.0f);
+    // VBS1R-THAW: a scripted thaw (setThaw / OP_THAW_AIR) is air above freezing: what falls is rain
+    if (const float thaw = GSnowMelt().ScriptedAir(); thaw > 0.0f)
+        share *= 1.0f - std::clamp(thaw * 2.0f, 0.0f, 1.0f);
+    const float previous = PrecipitationPhase::CurrentShareRef().exchange(share, std::memory_order_relaxed);
+    if (std::fabs(previous - share) > 0.05f || (previous == 0.0f) != (share == 0.0f))
+        LOG_INFO(World, "Winter snow: day {:.0f}, latitude {:.1f}, altitude {:.0f} m -> snow share {:.2f}", day,
+                 latitudeDeg, altitude, share);
+}
+
 void World::SimulateCloudlets(float deltaT)
 {
+    // GRASS-FIRE: the spread, the burning out and the burnt ground (off unless POSEIDON_GRASS_FIRE=1)
+    SimulateGrassFire(deltaT);
     SimVehCost::ScopedCloudletStage softCost(SimVehCost::Stage::CloudletSoftSurfaces);
+    UpdatePrecipitationPhase();
+    if (SnowField& snow = GSnow(); PrecipitationPhase::Enabled() && GLandscape)
+    {
+        // WINTER-SNOW: the weather's precipitation, in its snow part, falls as flakes and lies. A snow
+        // cover the weather put down is "seasonal" (the next mission takes it away again); snow a dev
+        // panel or test switched on without it is left alone.
+        const float snowfall = GLandscape->GetSnowfallDensity();
+        if (snowfall > 0.02f && !snow.enabled)
+        {
+            snow.enabled = snow.seasonal = true;
+            snow.falling = false;
+            LOG_INFO(World, "Winter snow: rain is falling as snow (snow share {:.2f})", PrecipitationPhase::CurrentSnowShare());
+        }
+        if (snow.seasonal)
+        {
+            snow.falling = snowfall > 0.02f;
+            snow.metresPerMinute = PrecipitationPhase::AccumulationPerMinute() * snowfall;
+            snow.flakeIntensity = snowfall;
+        }
+    }
+    else if (SnowField& snow = GSnow(); snow.seasonal)
+    {
+        // December snow falls when the sky is heavy, where rain would; clear days keep what lies.
+        snow.flakeIntensity = -1.0f;
+        const float heavy = std::clamp((_actualOvercast - 0.6f) / 0.4f, 0.0f, 1.0f);
+        snow.falling = heavy > 0.0f;
+        snow.metresPerMinute = 0.002f + 0.018f * heavy;
+    }
+    // VBS1R-THAW (SnowMelt.hpp): rain or a thaw on the lying snow -- melt, slush, meltwater
+    if (SnowField& snow = GSnow(); GLandscape && SnowMelt::Enabled())
+    {
+        SnowMelt& melt = GSnowMelt();
+        float sunUp = 0.0f;
+        if (_scene.MainLight())
+            sunUp = std::max(-_scene.MainLight()->SunDirection().Y(), 0.0f);
+        const bool lies = snow.enabled && snow.Depth() > 0.005f;
+        melt.Update(deltaT, GLandscape->GetLiquidRainDensity(), _actualOvercast, sunUp, lies, snow.Depth(),
+                    1.0f - PrecipitationPhase::CurrentSnowShare());
+        snow.meltLoss = melt.MeltLoss(snow.Depth());
+        snow.meltSlush = melt.Slush();
+    }
     GSnow().Advance(deltaT);
     if (GLandscape)
     {
-        GMud().Advance(deltaT, UniformWettingDensity(GLandscape->GetRainDensity(),
+        GMud().Advance(deltaT, UniformWettingDensity(GLandscape->GetLiquidRainDensity(),
             GRain.EffectiveDensity(), GRain.Params().snowflakes), _actualOvercast);
-        GSand().Advance(deltaT, UniformWettingDensity(GLandscape->GetRainDensity(),
+        GSand().Advance(deltaT, UniformWettingDensity(GLandscape->GetLiquidRainDensity(),
             GRain.EffectiveDensity(), GRain.Params().snowflakes));
         softCost.Stop();
-        const float liquidRain = UniformWettingDensity(GLandscape->GetRainDensity(),
+        const float liquidRain = UniformWettingDensity(GLandscape->GetLiquidRainDensity(),
             GRain.EffectiveDensity(), GRain.Params().snowflakes);
         auto& runoff = GRainWater();
         // Opt-in source/query gate only until the matched renderer and installed
@@ -1139,19 +1230,67 @@ void World::SimulateCloudlets(float deltaT)
         }
     }
 
-    for (int i = 0; i < _cloudlets.Size();)
+    // VBS1R-PTSIM (fork 64ee384): the walk compacts the list in one pass. The old loop's Delete(i)
+    // moved the whole tail down for every delete -- O(deletes x list) a frame, up to 10 ms in the
+    // fork's 8-12 k cloudlet battles. Same order: every Simulate, every delete and its destructor
+    // at the same point of the walk, what the walk appends is simulated this frame. During the walk
+    // [w, r) holds nulls; nothing reads the list there (AddCloudlet only appends).
+    // POSEIDON_CLOUDLET_COMPACT=0: the old loop. The fork's parallel step is NOT ported: our
+    // Cloudlet::Simulate draws GRandGen, bumps shared counters and queries rooms (not race-free).
+#if POSEIDON_DIAG
+    // (from Open Malprave, debug idea 17) the walk's cost for triDropStats / OpDiag
+    struct CloudletCost
     {
-        Entity* vehicle = _cloudlets[i];
-        vehicle->Simulate(deltaT, prec);
-        if (!vehicle->ToDelete())
+        const decltype(_cloudlets)& list;
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~CloudletCost()
         {
-            i++;
+            Dev::OpDiag::OnCloudletsSimulated(
+                list.Size(), std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+        }
+    } cloudletCost{_cloudlets};
+#endif
+    static const bool compact = []
+    {
+        const char* v = std::getenv("POSEIDON_CLOUDLET_COMPACT");
+        return !(v && v[0] == '0');
+    }();
+    if (!compact)
+    {
+        for (int i = 0; i < _cloudlets.Size();)
+        {
+            Entity* vehicle = _cloudlets[i];
+            vehicle->Simulate(deltaT, prec);
+            if (!vehicle->ToDelete())
+            {
+                i++;
+            }
+            else
+            {
+                _cloudlets.Delete(i);
+            }
+        }
+        return;
+    }
+    int w = 0;
+    for (int r = 0; r < _cloudlets.Size(); r++)
+    {
+        Entity* vehicle = _cloudlets[r];
+        vehicle->Simulate(deltaT, prec);
+        if (vehicle->ToDelete())
+        {
+            _cloudlets[r].Free();
         }
         else
         {
-            _cloudlets.Delete(i);
+            if (w != r)
+            {
+                _cloudlets[w] = std::move(_cloudlets[r]);
+            }
+            w++;
         }
     }
+    _cloudlets.Resize(w);
 }
 
 void World::SimulateAllVehicles(float deltaT, float noAccDeltaT, Entity* cameraVehicle)
@@ -1479,7 +1618,15 @@ void World::PerformSound(Entity* inside, float deltaT)
     s[4] = -1;
     v[4] = 0;
     const float thold = 0.1;
-    float rain = _scene.GetLandscape()->GetRainDensity() - thold;
+    // WINTER-SNOW: only falling WATER is heard as rain; snow muffles the world instead (fresh snow
+    // absorbs most of what reaches it), so the other loops drop by up to a third in a heavy fall.
+    float rain = _scene.GetLandscape()->GetLiquidRainDensity() - thold;
+    if (const float snowfall = _scene.GetLandscape()->GetSnowfallDensity(); snowfall > 0.0f)
+    {
+        const float muffle = 1.0f - 0.35f * std::min(snowfall, 1.0f);
+        for (int i = 0; i < 4; ++i)
+            v[i] *= muffle;
+    }
     if (rain >= 0 && vCoef > 0)
     {
         float coef = rain * (1 / (1 - thold));
@@ -1559,7 +1706,7 @@ void World::PerformSound(Entity* inside, float deltaT)
     // (OP) Tidewater's surf and distant-surf bed (@OP_TidewaterWildlife; silent without it)
     if (!menuBackdrop)
         UpdateSeaSoundscape(camPos, 0.0f);
-    GSoundScene->AdvanceEnvSounds();
+    GSoundScene->AdvanceEnvSounds(deltaT); // the beds glide (POSEIDON_ENV_GLIDE)
 #endif
 }
 
@@ -1595,6 +1742,13 @@ void World::AdjustSubdivisionGrid(float gridSize)
     float coefLog = log(LandGrid / gridSize) * invLog2;
     int coefLogInt = toInt(coefLog);
     saturate(coefLogInt, 0, 8);
+    // TERRAIN-HIRES: at least 12.5 m on a coarse land grid (Terrain Detail "low" = 50 m kept the raw facets)
+    if (TerrainHiresEnabled() && GLandscape && GLandscape->GetEnfusionSurfaceCount() == 0 &&
+        LandGrid > TerrainHiresMaxGrid * 1.5f)
+    {
+        const float maxGrid = TerrainReliefEnabled() ? TerrainReliefMaxGrid() : TerrainHiresMaxGrid;
+        coefLogInt = std::max(coefLogInt, int(std::ceil(std::log2(LandGrid / maxGrid) - 1e-3f)));
+    }
     const int requestedLog = coefLogInt;
     coefLogInt = BoundedTerrainSubdivision(LandRange, coefLogInt);
     LOG_DEBUG(World, "Terrain subdivision wanted: {} ({:.3f})", coefLogInt, coefLog);
@@ -1647,7 +1801,7 @@ void World::AdjustSubdivision(GameMode mode)
     }
     AdjustSubdivisionGrid(gridSize);
     SetVisibility(viewDist);
-    LOG_DEBUG(Core, "LOAD: AdjustSubdivision {}ms (grid={} vd={})", GetTickCount() - tSub, gridSize, viewDist);
+    LOG_INFO(Core, "LOAD: AdjustSubdivision {}ms (grid={} vd={})", GetTickCount() - tSub, gridSize, viewDist);
 }
 
 void World::ActivateAddons(const FindArrayRStringCI& addons)
@@ -1702,6 +1856,7 @@ bool World::CheckAddon(const ParamEntry& entry)
 
 void World::SwitchLandscape(const char* name)
 {
+    POSEIDON_ASSERT_MAIN(); // thread-role check (VBS1R c600e3d)
     DWORD t0 = GetTickCount();
     GSoundScene->Reset();
     GDebugger.NextAliveExpected(15 * 60 * 1000);
@@ -1739,6 +1894,9 @@ void World::SwitchLandscape(const char* name)
         const ParamEntry& cls = Pars >> "CfgWorlds" >> Glob.header.worldname;
         float grid = cls >> "LandGrid";
         DWORD tLoad = GetTickCount();
+        // GETREADY-001: load the new world's shapes in bulk mode, like the first world; the buffers
+        // come from the OptimizeAll of the mission start that follows (ShapeBank::BeginWorldLoad).
+        Shapes.BeginWorldLoad();
         land->LoadData(name, grid);
         LOG_INFO(Core, "World load phase: Landscape::LoadData {} ms -- '{}'", GetTickCount() - tLoad, name);
 
@@ -1764,6 +1922,8 @@ void World::SwitchLandscape(const char* name)
         GSand().Reset();
         GCraters().Reset();
         BuildingBreach::Reset();
+        WindowGlass::Reset();
+        GetWaterZones().Clear(); // WASSER-ZONEN: a mission's dry zones go with the mission
         Reset();
         land->FlushCache();
         if (!_map)
@@ -1794,6 +1954,7 @@ void World::SwitchLandscape(const char* name)
 
 void World::AddVehicle(Entity* vehicle)
 {
+    POSEIDON_ASSERT_MAIN(); // thread-role check (VBS1R c600e3d)
 #if LOG_ADD_REMOVE_VEHICLE
     LOG_DEBUG(World, "World::AddVehicle {}", (const char*)vehicle->GetDebugName());
 #endif
@@ -1802,6 +1963,7 @@ void World::AddVehicle(Entity* vehicle)
 }
 void World::RemoveVehicle(Entity* vehicle)
 {
+    POSEIDON_ASSERT_MAIN(); // thread-role check (VBS1R c600e3d)
 #if LOG_ADD_REMOVE_VEHICLE
     LOG_DEBUG(World, "World::RemoveVehicle {}", (const char*)vehicle->GetDebugName());
 #endif
@@ -1810,6 +1972,7 @@ void World::RemoveVehicle(Entity* vehicle)
 }
 void World::InsertVehicle(Entity* vehicle)
 {
+    POSEIDON_ASSERT_MAIN(); // thread-role check (VBS1R c600e3d)
 #if LOG_ADD_REMOVE_VEHICLE
     LOG_DEBUG(World, "World::InsertVehicle {}", (const char*)vehicle->GetDebugName());
 #endif
@@ -1818,6 +1981,7 @@ void World::InsertVehicle(Entity* vehicle)
 }
 void World::DeleteVehicle(Entity* vehicle)
 {
+    POSEIDON_ASSERT_MAIN(); // thread-role check (VBS1R c600e3d)
 #if LOG_ADD_REMOVE_VEHICLE
     LOG_DEBUG(World, "World::DeleteVehicle {}", (const char*)vehicle->GetDebugName());
 #endif
@@ -1827,6 +1991,7 @@ void World::DeleteVehicle(Entity* vehicle)
 
 void World::AddOutVehicle(Entity* vehicle)
 {
+    POSEIDON_ASSERT_MAIN(); // thread-role check (VBS1R c600e3d)
 #if LOG_ADD_REMOVE_VEHICLE
     LOG_DEBUG(World, "World::AddOutVehicle {}", (const char*)vehicle->GetDebugName());
 #endif
@@ -2158,6 +2323,9 @@ bool World::LoadBin(const char* name, int message)
     // 2026-10-19: "when i reset the map the holes are there"). Neither is in the save.
     GCraters().Reset();
     BuildingBreach::Reset();
+    WindowGlass::Reset();
+    // (WASSER-ZONEN: the dry zones are NOT cleared here: a retry does not run the mission's init again,
+    // and they are not in the save yet -- they stay as the running mission made them.)
     LSError err;
     {
         GDebugger.NextAliveExpected(15 * 60 * 1000);
@@ -2331,11 +2499,11 @@ LSError World::Serialize(ParamArchive& ar, int message)
     }
     DWORD tLand = GetTickCount();
     PARAM_CHECK(ar.Serialize("Landscape", *land, 1))
-    LOG_DEBUG(Core, "LOAD: Serialize Landscape {}ms", GetTickCount() - tLand);
+    LOG_INFO(Core, "LOAD: Serialize Landscape {}ms", GetTickCount() - tLand);
 
     DWORD tVeh = GetTickCount();
     PARAM_CHECK(SerializeVehicles(ar))
-    LOG_DEBUG(Core, "LOAD: SerializeVehicles {}ms", GetTickCount() - tVeh);
+    LOG_INFO(Core, "LOAD: SerializeVehicles {}ms", GetTickCount() - tVeh);
     PARAM_CHECK(ar.Serialize("SensorList", _sensorList, 1))
     // A save written without a SensorList subclass deserializes the SRef as null
     // (ParamArchive::Serialize sets value = nullptr when the named entry is absent). The
@@ -2401,6 +2569,7 @@ LSError World::Serialize(ParamArchive& ar, int message)
     PARAM_CHECK(AIGlobalSerialize(ar))
 
     PARAM_CHECK(ar.Serialize("Scripts", _scripts, 3))
+    PARAM_CHECK(Conquest::Serialize(ar)) // the war's own state; its squads and vehicles are saved above
 
     PARAM_CHECK(ar.Serialize("OnMapSingleClick", GMapOnSingleClick, 1, RString()))
 
@@ -2441,9 +2610,18 @@ LSError World::Serialize(ParamArchive& ar, int message)
         SetBaseDirectory(dir == GetUserMissionsBase(), dir);
         RString mission;
         PARAM_CHECK(ar.Serialize("mission", mission, 1, ""))
-        SetMission(world, mission);
+        // The subdirectory first: SetMission reads the mission's description.ext and stringtable from
+        // it. The two-argument form assumed "missions/", so a save of a mission anywhere else (a
+        // content pack's Missions/OpenPoseidon, a --test-mission folder) loaded without its
+        // description.ext -- and without the CfgConquest, briefing settings and the rest it holds.
         PARAM_CHECK(ar.Serialize("subdirectory", dir, 1, ""))
-        SetBaseSubdirectory(dir);
+        if (dir.GetLength() > 0)
+            SetMission(world, mission, dir);
+        else
+        {
+            SetMission(world, mission); // as before for a save without one
+            SetBaseSubdirectory(dir);
+        }
         PARAM_CHECK(ar.Serialize("filenameReal", Glob.header.filenameReal, 1, ""))
 
         ParseMission(false);
@@ -2466,11 +2644,11 @@ LSError World::Serialize(ParamArchive& ar, int message)
         GEngine->TextBank()->UnlockAllTextures();
         DWORD tPreload = GetTickCount();
         GEngine->TextBank()->Preload();
-        LOG_DEBUG(Core, "LOAD: TextBank Preload {}ms", GetTickCount() - tPreload);
+        LOG_INFO(Core, "LOAD: TextBank Preload {}ms", GetTickCount() - tPreload);
 
         DWORD tOpt = GetTickCount();
         Shapes.OptimizeAll();
-        LOG_DEBUG(Core, "LOAD: Shapes.OptimizeAll {}ms", GetTickCount() - tOpt);
+        LOG_INFO(Core, "LOAD: Shapes.OptimizeAll {}ms", GetTickCount() - tOpt);
 
         DisplayMap* map = dynamic_cast<DisplayMap*>((AbstractOptionsUI*)_map);
         if (map)
@@ -2478,7 +2656,7 @@ LSError World::Serialize(ParamArchive& ar, int message)
             map->UpdatePlan();
         }
 
-        LOG_DEBUG(Core, "LOAD: Final pass total {}ms", GetTickCount() - tFinal);
+        LOG_INFO(Core, "LOAD: Final pass total {}ms", GetTickCount() - tFinal);
         ProgressFinish();
     }
 

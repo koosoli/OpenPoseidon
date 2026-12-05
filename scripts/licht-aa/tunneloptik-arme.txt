@@ -1,0 +1,50 @@
+# Arme fuer MODE=tunneloptik (TunnelOptik.ps1): eine Zeile je Arm, erstes Wort = Name, danach name=wert-Paare.
+# LAMP_AMB / LAMP_GAIN: Lampen per SQF; alles andere: triRenderTune [name, wert] (Name beliebig, was der Build kennt).
+# Was ein Arm nicht nennt, steht wieder auf dem Standard des Builds (wird vor dem naechsten Arm zurueckgesetzt).
+
+baseline
+
+# "Cave-Look" (Farbgradierung/Entsaettigung der Hoehle) aus und an; "an" = Standard des Builds
+# (Namen aus der Auftragsbeschreibung; beim ersten Lauf pruefen, dass der Build sie kennt)
+cave-off      WGR_CAVE_GRADE=0 WGR_CAVE_DESAT=0
+cave-on       WGR_CAVE_GRADE=1
+
+# Umgebungslicht der Lampen (Lampenfarbe * Wert; Paket-Standard 0.02)
+lampamb-0.02  LAMP_AMB=0.02
+lampamb-0.05  LAMP_AMB=0.05
+lampamb-0.1   LAMP_AMB=0.1
+lampamb-0.2   LAMP_AMB=0.2
+
+# Dunst (Tunnel-Haze): Sigma
+haze-0        WGR_TUNNEL_HAZE_SIGMA=0
+haze-0.015    WGR_TUNNEL_HAZE_SIGMA=0.015
+haze-0.035    WGR_TUNNEL_HAZE_SIGMA=0.035
+
+# Belichtungsschluessel der Hoehle
+expo-0.05     WGR_CAVE_EXPOSURE_KEY=0.05
+expo-0.12     WGR_CAVE_EXPOSURE_KEY=0.12
+expo-0.18     WGR_CAVE_EXPOSURE_KEY=0.18
+
+# Lampenhelligkeit (Faktor auf die Ausgangswerte OP_TK_LB)
+lampgain-0.5  LAMP_GAIN=0.5
+lampgain-2    LAMP_GAIN=2
+
+# --- Platzhalter fuer die neuen Regler (Namen vom Engine-Agenten, vor dem Lauf eintragen/pruefen) ---
+# Die Zeilen mit "#" sind aus; Raute entfernen und den Namen setzen, sobald der Build ihn kennt.
+# fill-0.5      WGR_CAVE_FILL_GAIN=0.5
+# fill-1        WGR_CAVE_FILL_GAIN=1
+# ao-0.5        WGR_CAVE_LOCAL_AO_GAIN=0.5
+# ao-1          WGR_CAVE_LOCAL_AO_GAIN=1
+# ssgi-0.5      WGR_CAVE_SSGI_GAIN=0.5
+# ssgi-1        WGR_CAVE_SSGI_GAIN=1
+# vignette-0    WGR_CAVE_VIGNETTE=0
+# grain-0       WGR_CAVE_GRAIN=0
+# bloom-0.5     WGR_CAVE_BLOOM_INTENSITY=0.5
+
+# --- Lampen aus dem Unreal-Layout neu setzen (fab_lights.py layout.json stage.json lichter-neu.sqf) ---
+# Helligkeit aus Candela je Lichtart, Unreal-Reichweite und -Abfall, die zwei roten Spots als Kegel. Bleibt bis zum
+# Ende des Laufs aktiv, deshalb am Schluss.
+licht-neu          LIGHTS=lichter-neu.sqf
+licht-neu-amb0.1   LIGHTS=lichter-neu.sqf LAMP_AMB=0.1
+licht-neu-amb0.3   LIGHTS=lichter-neu.sqf LAMP_AMB=0.3
+licht-neu-gain2    LIGHTS=lichter-neu.sqf LAMP_GAIN=2

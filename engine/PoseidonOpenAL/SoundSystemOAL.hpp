@@ -3,6 +3,7 @@
 #include <Poseidon/Foundation/Common/Global.hpp>
 #include <Poseidon/Audio/IAudioSystem.hpp>
 #include <Poseidon/Audio/Shared/PcmCache.hpp>
+#include <Poseidon/Audio/Shared/AudioTaskTracker.hpp>
 #include <Poseidon/Audio/Core/VoiceHandle.hpp>
 #include <Poseidon/Foundation/Math/Math3D.hpp>
 #include <Poseidon/Foundation/Memory/MemFreeReq.hpp>
@@ -89,6 +90,9 @@ class SoundSystemOAL : public IAudioSystem
     // EAX/EFX state (DX8 parity: soundDX8.hpp:349-351,374-375)
     bool _eaxEnabled = false;
     bool _canEAX = false;
+    double _lastCommitTime = 0; // StopFaded fades run on this clock (VBS1 Remastered 7aa1038)
+    bool _canSpatializeStereo = false;
+    float _deafen = 0.0f; // SetDeafen: a blast close by dulls the output (listener gain) // AL_SOFT_source_spatialize (stereo buffers placed in 3D)
     unsigned int _efxSlot = 0;   // ALuint — auxiliary effect slot
     unsigned int _efxEffect = 0; // ALuint — EAX reverb effect
     SoundEnvironment _eaxEnv{SEPlain, 100.f, 0.5f}; // DX8:2010 default size=100
@@ -105,6 +109,9 @@ class SoundSystemOAL : public IAudioSystem
     // Surfaces the decoded-PCM cache in the memory-budget panel and lets the
     // global pressure path evict it (thread-safe CPU PCM — see PcmCache::Evict).
     Foundation::MemoryDomainProbe _pcmProbe;
+
+    // Async decode tasks: counted for teardown, last references freed on the main thread.
+    Audio::AudioTaskTracker _tasks;
 
     Vector3 _listenerPos;
     Vector3 _listenerVel;
@@ -208,12 +215,15 @@ class SoundSystemOAL : public IAudioSystem
 
     void SetListener(Vector3Par pos, Vector3Par vel, Vector3Par dir, Vector3Par up) override;
     Vector3 GetListenerPosition() const override { return _listenerPos; }
+    void DiagSounds(std::vector<DiagSound>& out, Vector3& listener) override; // the sound overlay
+    float DiagMasterGain() const override;
     void Commit() override;
     void Activate(bool active) override;
     void SetSimulationRunning(bool running) override;
     void SetEnvironment(const SoundEnvironment& env) override;
     float ListenerGainForTest() const { return _listenerGain; }
     bool ContextSuspendedForTest() const { return _contextSuspended; }
+    void StopStreamPumpForTest() { StopStreamThread(); }
 
     float GetCDVolume() const override { return _cdVolume; }
     void SetCDVolume(float v) override;
@@ -226,6 +236,7 @@ class SoundSystemOAL : public IAudioSystem
     void TerminatePreview() override;
     void StartCategoryPreview(WaveKind kind) override;
     void PreloadWave(const char* name) override;
+    void SetDeafen(float deaf) override;
     int WaveCacheEntries() const override { return static_cast<int>(_pcmCache.GetStats().entries); }
     int WaveCacheHits() const override { return static_cast<int>(_pcmCache.GetStats().hits); }
     void StartDevicePreview() override;

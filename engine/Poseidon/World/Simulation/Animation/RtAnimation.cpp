@@ -1,5 +1,7 @@
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/World/Simulation/Animation/RtAnimation.hpp>
+#include <Poseidon/Dev/Diag/OpDiag.hpp> // OpDiag hooks (from Open Malprave), empty unless POSEIDON_DIAG
+#include <chrono>
 #include <Poseidon/World/Simulation/Animation/CorpsePose.hpp>
 #include <Poseidon/Graphics/Core/Engine.hpp>
 #include <Poseidon/World/Entities/Infantry/Head.hpp>
@@ -157,6 +159,27 @@ void AnimationRTWeights::AddSelection(Shape* shape, int selIndex, int matrixInde
     }
     _selections.Add(selIndex);
     _needNormalize = true;
+}
+
+void AnimationRTWeights::SetSoleSelection(Shape* shape, int selIndex, int matrixIndex)
+{
+    if (selIndex < 0 || selIndex >= shape->NNamedSel())
+    {
+        return;
+    }
+    const NamedSelection& sel = shape->NamedSel(selIndex);
+    for (int si = 0; si < sel.Size(); si++)
+    {
+        const int index = sel[si];
+        if (index < 0 || index >= _data.Size())
+        {
+            continue;
+        }
+        AnimationRTWeight& entry = _data[index];
+        entry.Clear();
+        entry.Add(AnimationRTPair(matrixIndex, 1.0f));
+    }
+    _isSimple = true;
 }
 
 int AnimationRTWeights::ReplaceSelection(Shape* shape, int selIndex, int matrixIndex, int faceLo, int faceHi)
@@ -840,11 +863,17 @@ void AnimationRT::ReleaseLoadCount()
 
 void AnimationRT::Load(Skeleton* skelet, const char* file, bool reversed)
 {
+#if POSEIDON_DIAG
+    const auto diagT0 = std::chrono::steady_clock::now(); // OpDiag: the open reads the file too
+#endif
     QIFStreamB in;
     in.AutoOpen(file);
     if (in.fail() || in.rest() <= 0)
     {
         LOG_ERROR(Physics, "Animation {} not found or empty", file);
+#if POSEIDON_DIAG
+        Dev::OpDiag::OnAnimLoad(file, false, 0, 0, VZero);
+#endif
         // Synthesize a single identity keyframe so callers have a valid animation
         _phases.Realloc(1);
         _phases.Resize(1);
@@ -872,9 +901,17 @@ void AnimationRT::Load(Skeleton* skelet, const char* file, bool reversed)
         QIStream converted;
         converted.init(bmtr.data(), static_cast<int>(bmtr.size()));
         Load(converted, skelet, file, reversed);
-        return;
     }
-    Load(in, skelet, file, reversed);
+    else
+    {
+        Load(in, skelet, file, reversed);
+    }
+#if POSEIDON_DIAG
+    // OpDiag: every RTM read (anim_load) and its load time for the slow-frame load list
+    Dev::OpDiag::NoteLoad("anim", file,
+                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diagT0).count());
+    Dev::OpDiag::OnAnimLoad(file, true, _nPhases, _selections.Size(), _step);
+#endif
 }
 
 void AnimationRT::CombineTransform(const WeightInfo& weights, LODShape* lShape, int level, Matrix4Array& matrices,

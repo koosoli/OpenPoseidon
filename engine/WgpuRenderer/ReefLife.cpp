@@ -17,6 +17,7 @@
 // fans, rods, anemones) is baked into 8 phases instead of displaced in a vertex shader.
 
 #include "ReefLife.hpp"
+#include "RendererOwnerCheck.hpp" // thread-role check on direct wgr_* calls
 #include "EngineWgpu.hpp"
 #include "WildlifeWorld.hpp"
 #include <Poseidon/Core/Global.hpp>
@@ -881,7 +882,7 @@ void ReefLife::EnsureMeshes()
                         w.uv1 = w.uv;
                     }
                     const size_t mi = ((size_t(s) * Variants + v) * Lods + l) * Sway + ph;
-                    _meshes[mi] = wgr_mesh_create(_renderer, WgrSlice<WgrMeshVertex>(vtx), WgrSlice<uint32_t>(b.idx));
+                    _meshes[mi] = wgr_mesh_create(WGR_OWNED(_renderer), WgrSlice<WgrMeshVertex>(vtx), WgrSlice<uint32_t>(b.idx));
                     _indexCounts[mi] = uint32_t(b.idx.size());
                     tris += b.idx.size() / 3;
                 }
@@ -896,7 +897,7 @@ void ReefLife::EnsureMeshes()
                 q[0] = uint8_t(Clamp(c.r, 0, 1) * 255), q[1] = uint8_t(Clamp(c.g, 0, 1) * 255), q[2] = uint8_t(Clamp(c.b, 0, 1) * 255);
                 q[3] = 255;
             }
-        _textures.push_back(wgr_texture_create(_renderer, TW, TH, WGR_TEXTURE_RGBA8, 1, 0, px.data(), uint32_t(px.size())));
+        _textures.push_back(wgr_texture_create(WGR_OWNED(_renderer), TW, TH, WGR_TEXTURE_RGBA8, 1, 0, px.data(), uint32_t(px.size())));
     }
     LOG_INFO(Graphics, "Reef: {} species x {} variants x {} levels baked ({} triangles)", int(SpeciesCount), Variants, Lods, tris);
 }

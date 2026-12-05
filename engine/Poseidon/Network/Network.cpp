@@ -996,11 +996,12 @@ IndicesPlayerRole::IndicesPlayerRole()
     leader = -1;
     roleLocked = -1;
     player = -1;
+    description = -1;
 }
 
 void IndicesPlayerRole::Scan(NetworkMessageFormatBase* format){SCAN(index) SCAN(side) SCAN(group) SCAN(unit)
                                                                    SCAN(vehicle) SCAN(position) SCAN(leader)
-                                                                       SCAN(roleLocked) SCAN(player)}
+                                                                       SCAN(roleLocked) SCAN(player) SCAN(description)}
 
 // Create network message indices for PlayerRole class
 NetworkMessageIndices* GetIndicesPlayerRole()
@@ -1025,6 +1026,8 @@ NetworkMessageFormat& PlayerRole::CreateFormat(NetworkMessageClass cls, NetworkM
     format.Add("roleLocked", NDTBool, NCTNone, DEFVALUE(bool, false),
                DOC_MSG("Role is locked (only admin can assign this role)"));
     format.Add("player", NDTInteger, NCTNone, DEFVALUE(int, AI_PLAYER), DOC_MSG("Currently attached player"));
+    format.Add("description", NDTString, NCTNone, DEFVALUE(RString, ""),
+               DOC_MSG("Role name from the editor's MP description"));
     return format;
 }
 
@@ -1041,12 +1044,15 @@ TMError PlayerRole::TransferMsg(NetworkMessageContext& ctx)
     TMCHECK(ctx.IdxTransfer(indices->leader, leader))
     TMCHECK(ctx.IdxTransfer(indices->roleLocked, roleLocked))
     TMCHECK(ctx.IdxTransfer(indices->player, player))
+    TMCHECK(ctx.IdxTransfer(indices->description, description))
     return TMOK;
 }
 
 DEFINE_NET_MESSAGE(PublicVariable, PUB_VAR_MSG)
 
 DEFINE_NET_MESSAGE(DateTimeWeather, DATE_TIME_WEATHER_MSG)
+
+DEFINE_NET_MESSAGE(ArmorHit, ARMOR_HIT_MSG)
 
 DEFINE_NET_MESSAGE(GroupSynchronization, GROUP_SYNC_MSG)
 

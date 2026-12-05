@@ -1,41 +1,39 @@
-// DIAG-001 core: event log, frame stats, projectile tracking, damage bracket, time control, watched units.
+// OpDiag core: event log, frame stats, projectile tracking, time control, watched units.
 // Compiled only with POSEIDON_DIAG=1 (see OpDiag.hpp).
-//
-// Ported from Malprave (Dec's GPL fork of the same Poseidon source), engine/Poseidon/Dev/Diag/MwDiag.cpp.
-// Not ported: the Cry of Fear parts (undead health pool in "hit", melee sweep / hit / miss / melee_stuck
-// events) -- this engine has no undead or melee. Time control was rewritten to drive Oli's dev pause
-// (Dev/Diag/DiagPause.hpp) and fixed-step simulation instead of a second World::SetSimulationEnabled pause.
 //
 // events.jsonl - every line has "ev" (type), "t" (mission time, s), "rt" (real time since start, s),
 // "f" (frame number). Types and their fields:
-//   start      dir, cats, draw
-//   boot       ok, mission, errorLevel, reason (the problems recorded while loading, when it failed)
-//   addon      entry, owner              class used by the mission but not in its addOns[]
+//   boot       ok, mission, reason (the engine's worst error message while loading, when it failed)
+//   addon      entry, owner              class used by the mission but not in its addOns[] ("Access denied")
 //   script     pos, error                SQF/SQS error
 //   sound      what, name                a sound that could not be found or opened
-//   sound_play file, is3D, ok, n         (OpDiagPollers.cpp) a wave was opened
-//   shot       id, by, ammo, pos, vel, speed, elev, heading, target, targetDist, weapon
+//   shot       id, by, ammo, pos, vel    projectile's first simulation step
 //   impact     id, by, ammo, hit, pos, dir, dist, flight, path   projectile hit an object or the ground
 //   shot_end   id, by, ammo, reason, pos, dist, path             projectile gone without an impact
-//   hit        target, by, ammo, direct, pos, dist, val, before, after, delta, zones{}, dead
-//   death      unit, killer, dist, move
-//   move       unit, from, to            watched units and corpses (diag_watch), or every Man with "moveall"
+//   hit        target, by, ammo, direct, pos, dist, before, after, delta, zones{}, undead{}, dead
+//   melee      by, ammo, beg, end, r, candidates, hits  (one sweep); melee_hit by, target, ammo, pos, dist,
+//              angle, cof;  melee_miss by, target, why
+//   death      unit, killer
+//   move       unit, from, to            watched units only (diag_watch), or every Man with "moveall"
 //   frame_slow ms, phases{}, draws, vd
-//   perf       every real second: fps, avg, max, p95, draws, vd, vehicles, fast, units, groups, shots, paused
-//   mark       text                      from diag_mark (and pause / resume / step / seed)
-//   exit       frames
-// OpDiagPollers.cpp adds ai, stuck, spin, corpse, trail, sound_stats and crash.
+//   perf       every real second: fps, avg, max, p95, draws, vd, vehicles, fast, units, groups, shots
+//   mark       text                      from diag_mark
+//   OpDiag9:   dmg (undead damage path: path, why, zone, ammo, points, pool0, pool), melee_stuck (by, target, why,
+//              misses: the same miss 5 times running); cofSawer1: hitzone, stagger
+// round 2 (OpDiag2.patch, OpDiag2.cpp): sound_play, anim_load, anim_missing, skeleton, ai, stuck, spin,
+//   corpse, group_slow, vdsweep, crash; "shot" also has elev/heading/target/weapon; "frame_slow" lists the
+//   file loads done in that frame ("loads").
 
 #include <Poseidon/Dev/Diag/OpDiag.hpp>
 #include <Poseidon/Dev/Diag/OpDiagInternal.hpp>
+#include <Poseidon/Dev/Diag/DiagPause.hpp>
 
 #if POSEIDON_DIAG
 
 #include <Poseidon/Foundation/Platform/AppConfig.hpp>
+#include <Poseidon/Foundation/Framework/Log.hpp>
 #include <Poseidon/Foundation/Logging/Logging.hpp>
 #include <Poseidon/Core/Global.hpp>
-#include <Poseidon/Dev/Diag/DiagPause.hpp>
-#include <Poseidon/Dev/Diag/FrameProfiler.hpp>
 #include <Poseidon/World/World.hpp>
 #include <Poseidon/World/Scene/Object.hpp>
 #include <Poseidon/World/Entities/Vehicles/Vehicle.hpp>
@@ -44,6 +42,7 @@
 #include <Poseidon/World/Entities/Infantry/SoldierOld.hpp>
 #include <Poseidon/AI/VehicleAI.hpp>
 #include <Poseidon/AI/AI.hpp>
+#include <Poseidon/Network/NetworkObject.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -80,7 +79,8 @@ struct State
     long long frame = 0;
     std::map<std::string, long long> counts;
 
-    // time control: Dev::SetDiagPause is the pause; stepTicks are released one per frame through it
+    // time control (Open Poseidon): Dev::SetDiagPause (DiagPause.hpp) is the pause; stepTicks are released one
+    // fixed simulation tick per frame through it (World::Simulate BeginStepTick / EndStepTick)
     int stepTicks = 0;
 
     // per-second frame stats
@@ -110,7 +110,7 @@ double RealTime()
 
 double MissionTime()
 {
-    return Glob.time.toFloat();
+    return Glob.time - Poseidon::Foundation::Time(0);
 }
 
 void WriteLine(const std::string& line)
@@ -124,9 +124,40 @@ void WriteLine(const std::string& line)
     std::fflush(s.events); // the process may end with ExitProcess (no destructors)
 }
 
+void AppendNum(std::string& out, double v, const char* fmt = "%.6g")
+{
+    if (!std::isfinite(v))
+    {
+        out += "null";
+        return;
+    }
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), fmt, v);
+    out += buf;
+}
+
 void AppendVec(std::string& out, Vector3Par v)
 {
-    Json::AppendPos(out, v.X(), v.Y(), v.Z());
+    // engine X,Y(up),Z -> [x, z, height] like getPos
+    out += '[';
+    AppendNum(out, v.X(), "%.2f");
+    out += ',';
+    AppendNum(out, v.Z(), "%.2f");
+    out += ',';
+    AppendNum(out, v.Y(), "%.2f");
+    out += ']';
+}
+
+std::string ClassName(const Object* obj)
+{
+    if (!obj)
+        return std::string();
+    const Entity* ent = dyn_cast<Entity>(const_cast<Object*>(obj));
+    if (ent && ent->GetNonAIType())
+        return std::string((const char*)ent->GetNonAIType()->GetName());
+    if (obj->GetShape())
+        return std::string((const char*)obj->GetShape()->Name());
+    return std::string();
 }
 
 // ---- projectiles --------------------------------------------------------------------------------
@@ -140,6 +171,7 @@ struct ShotTrack
     Vector3 start = VZero;
     double startT = 0;
     std::vector<Vector3> path;
+    long long lastFrame = 0;
 };
 std::vector<ShotTrack> GShots;
 int GNextShotId = 1;
@@ -170,7 +202,7 @@ void AddPathPoint(ShotTrack& t, Vector3Par p)
     if (!t.path.empty() && t.path.back().Distance2(p) < 0.01f)
         return;
     t.path.push_back(p);
-    if (static_cast<int>(t.path.size()) > kMaxPath)
+    if ((int)t.path.size() > kMaxPath)
     {
         // keep the first point, thin out the rest
         std::vector<Vector3> thin;
@@ -208,19 +240,12 @@ void PushDraw(DrawItem&& it)
 // ---- watched units --------------------------------------------------------------------------------
 std::vector<OLink<Object>> GWatched;
 
-// last primary move seen per man (OnMoveTick); pruned when the man is gone
-struct MoveSeen
-{
-    OLink<Object> obj;
-    int id = -1;
-};
-std::vector<MoveSeen> GMoveSeen;
-
 } // namespace
 
 // ================================================================================================
 // lifetime
 
+// Open Poseidon: Start is Init's body with the settings passed in (the unit tests start the writer without AppConfig)
 bool Start(const std::string& dir, const std::string& cats, bool draw, bool keepGoing, float slowMs)
 {
     State& s = S();
@@ -229,11 +254,11 @@ bool Start(const std::string& dir, const std::string& cats, bool draw, bool keep
     s.dir = dir;
     std::error_code ec;
     std::filesystem::create_directories(s.dir, ec);
-    const std::string path = (std::filesystem::path(s.dir) / "events.jsonl").string();
+    std::string path = (std::filesystem::path(s.dir) / "events.jsonl").string();
     s.events = std::fopen(path.c_str(), "wb");
     if (!s.events)
     {
-        LOG_ERROR(Core, "diag: cannot write {}", path);
+        LOG_ERROR(Core, "OpDiag: cannot write {}", path);
         return false;
     }
     s.enabled = true;
@@ -259,23 +284,20 @@ bool Start(const std::string& dir, const std::string& cats, bool draw, bool keep
                 s.cats.insert(item);
     }
     s.start = Clock::now();
-    LOG_INFO(Core, "diag: events -> {} (cats {}, draw {}, slow {} ms)", path, cats.empty() ? "all" : cats.c_str(),
+    LOG_INFO(Core, "OpDiag: events -> {} (cats {}, draw {}, slow {} ms)", path, cats.empty() ? "all" : cats.c_str(),
              s.draw, s.slowMs);
     {
         Ev e("start");
         e.Str("dir", s.dir.c_str()).Str("cats", cats.empty() ? "all" : cats.c_str()).Bool("draw", s.draw);
     }
+    Internal::InitRound2();
     return true;
 }
 
 void Init()
 {
     const AppConfig& cfg = AppConfig::Instance();
-    if (cfg.GetDiagDir().empty())
-        return;
-    if (!Start(cfg.GetDiagDir(), cfg.GetDiagCats(), cfg.DiagDraw(), cfg.DiagKeepGoing(), cfg.DiagSlowMs()))
-        return;
-    Internal::InitPollers();
+    Start(cfg.GetDiagDir(), cfg.GetDiagCats(), cfg.DiagDraw(), cfg.DiagKeepGoing(), cfg.DiagSlowMs());
 }
 
 void Shutdown()
@@ -283,7 +305,7 @@ void Shutdown()
     State& s = S();
     if (!s.enabled)
         return;
-    Internal::ShutdownPollers();
+    Internal::ShutdownRound2();
     {
         Ev e("exit");
         e.Int("frames", s.runFrames);
@@ -291,27 +313,24 @@ void Shutdown()
     std::string sum = "{";
     sum += "\"frames\":" + std::to_string(s.runFrames);
     sum += ",\"avgMs\":";
-    Json::AppendNum(sum, s.runFrames ? s.runSumMs / static_cast<double>(s.runFrames) : 0, "%.3f");
+    AppendNum(sum, s.runFrames ? s.runSumMs / s.runFrames : 0, "%.3f");
     sum += ",\"maxMs\":";
-    Json::AppendNum(sum, s.runMaxMs, "%.3f");
+    AppendNum(sum, s.runMaxMs, "%.3f");
     sum += ",\"slowFrames\":" + std::to_string(s.runSlow);
     sum += ",\"realSeconds\":";
-    Json::AppendNum(sum, RealTime(), "%.1f");
+    AppendNum(sum, RealTime(), "%.1f");
     sum += ",\"events\":{";
+    bool first = true;
+    for (auto& kv : s.counts)
     {
-        std::lock_guard<std::mutex> lock(s.mutex);
-        bool first = true;
-        for (auto& kv : s.counts)
-        {
-            if (!first)
-                sum += ',';
-            first = false;
-            Json::AppendString(sum, kv.first.c_str());
-            sum += ':' + std::to_string(kv.second);
-        }
+        if (!first)
+            sum += ',';
+        first = false;
+        AppendJsonString(sum, kv.first.c_str());
+        sum += ':' + std::to_string(kv.second);
     }
     sum += "}}\n";
-    const std::string path = (std::filesystem::path(s.dir) / "summary.json").string();
+    std::string path = (std::filesystem::path(s.dir) / "summary.json").string();
     if (std::FILE* f = std::fopen(path.c_str(), "wb"))
     {
         std::fwrite(sum.data(), 1, sum.size(), f);
@@ -337,7 +356,7 @@ bool On(const char* cat)
     if (!s.enabled)
         return false;
     if (s.allCats)
-        return std::strcmp(cat, "moveall") != 0; // only when asked for
+        return std::strcmp(cat, "moveall") != 0 && std::strcmp(cat, "animall") != 0; // only when asked for
     return s.cats.count(cat) > 0;
 }
 
@@ -359,16 +378,30 @@ bool KeepGoingOnScriptError()
 // ================================================================================================
 // event writer
 
-std::string ClassName(const Object* obj)
+void AppendJsonString(std::string& out, const char* s)
 {
-    if (!obj)
-        return std::string();
-    const Entity* ent = dyn_cast<Entity>(const_cast<Object*>(obj));
-    if (ent && ent->GetNonAIType())
-        return std::string(static_cast<const char*>(ent->GetNonAIType()->GetName()));
-    if (obj->GetShape())
-        return std::string(static_cast<const char*>(obj->GetShape()->Name()));
-    return std::string();
+    out += '"';
+    for (const unsigned char* p = (const unsigned char*)(s ? s : ""); *p; p++)
+    {
+        switch (*p)
+        {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (*p < 0x20)
+                {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", *p);
+                    out += buf;
+                }
+                else
+                    out += (char)*p;
+        }
+    }
+    out += '"';
 }
 
 std::string ObjName(const Object* obj)
@@ -377,10 +410,10 @@ std::string ObjName(const Object* obj)
         return std::string();
     RString var = obj->GetVarName();
     if (var.GetLength() > 0)
-        return std::string(static_cast<const char*>(var));
+        return std::string((const char*)var);
     RString dbg = obj->GetDebugName();
     if (dbg.GetLength() > 0)
-        return std::string(static_cast<const char*>(dbg));
+        return std::string((const char*)dbg);
     return ClassName(obj);
 }
 
@@ -395,11 +428,11 @@ Ev::Ev(const char* type) : _active(S().enabled)
     }
     _buf.reserve(256);
     _buf += "{\"ev\":";
-    Json::AppendString(_buf, type);
+    AppendJsonString(_buf, type);
     _buf += ",\"t\":";
-    Json::AppendNum(_buf, MissionTime(), "%.3f");
+    AppendNum(_buf, MissionTime(), "%.3f");
     _buf += ",\"rt\":";
-    Json::AppendNum(_buf, RealTime(), "%.3f");
+    AppendNum(_buf, RealTime(), "%.3f");
     _buf += ",\"f\":" + std::to_string(s.frame);
 }
 
@@ -414,7 +447,7 @@ Ev::~Ev()
 void Ev::Key(const char* key)
 {
     _buf += ',';
-    Json::AppendString(_buf, key);
+    AppendJsonString(_buf, key);
     _buf += ':';
 }
 
@@ -423,7 +456,7 @@ Ev& Ev::Str(const char* key, const char* value)
     if (!_active)
         return *this;
     Key(key);
-    Json::AppendString(_buf, value);
+    AppendJsonString(_buf, value);
     return *this;
 }
 
@@ -432,7 +465,7 @@ Ev& Ev::Num(const char* key, double value)
     if (!_active)
         return *this;
     Key(key);
-    Json::AppendNum(_buf, value);
+    AppendNum(_buf, value);
     return *this;
 }
 
@@ -474,9 +507,9 @@ Ev& Ev::Obj(const char* key, const Object* obj)
         return *this;
     }
     _buf += "{\"name\":";
-    Json::AppendString(_buf, ObjName(obj).c_str());
+    AppendJsonString(_buf, ObjName(obj).c_str());
     _buf += ",\"cls\":";
-    Json::AppendString(_buf, ClassName(obj).c_str());
+    AppendJsonString(_buf, ClassName(obj).c_str());
     _buf += ",\"pos\":";
     AppendVec(_buf, obj->Position());
     _buf += '}';
@@ -522,8 +555,7 @@ void OnBoot(bool ok, const char* mission, int errorLevel)
     if (!ok)
     {
         std::lock_guard<std::mutex> lock(GProblemMutex);
-        reason =
-            "error level " + std::to_string(errorLevel) + (errorLevel >= 2 ? " (EMError: a load step failed)" : "");
+        reason = "error level " + std::to_string(errorLevel) + (errorLevel >= 2 ? " (EMError: a load step failed)" : "");
         if (GProblems.empty())
             reason += "; no addon, script or sound problem recorded";
         else
@@ -532,8 +564,7 @@ void OnBoot(bool ok, const char* mission, int errorLevel)
             for (size_t i = 0; i < GProblems.size(); i++)
                 reason += (i ? " | " : "") + GProblems[i];
         }
-        if (Enabled())
-            LOG_ERROR(Core, "diag: mission failed to load: {}", reason);
+        LOG_ERROR(Core, "OpDiag: mission failed to load: {}", reason);
     }
     if (!On("boot"))
         return;
@@ -573,21 +604,45 @@ void OnSoundMissing(const char* what, const char* name)
 
 void OnDeath(EntityAI* victim, EntityAI* killer)
 {
-    if (!Enabled())
-        return;
-    if (On("death"))
+    if (!On("death"))
     {
-        Ev e("death");
-        e.Obj("unit", victim).Obj("killer", killer);
-        if (victim && killer && killer != victim)
-            e.Num("dist", victim->Position().Distance(killer->Position()));
-        if (Man* m = dyn_cast<Man>(victim))
-            e.Str("move", Internal::MoveNameOf(m).c_str());
+        if (Enabled())
+            Internal::OnDeath2(victim);
+        return;
     }
-    Internal::OnDeathTracked(victim);
+    Ev e("death");
+    e.Obj("unit", victim).Obj("killer", killer);
+    if (victim && killer && killer != victim)
+        e.Num("dist", victim->Position().Distance(killer->Position()));
+    if (Man* m = dyn_cast<Man>(victim))
+        e.Str("move", m->DiagMoveName().c_str());
+    Internal::OnDeath2(victim);
     if (DrawEnabled() && victim)
         DrawLabel(victim->Position() + VUp * 2.0f, ("DEAD " + ObjName(victim)).c_str(), 0xff3030ff, 8);
 }
+
+void OnMove(Man* man, const char* prevMove, const char* newMove)
+{
+    if (!man)
+        return;
+    bool watched = Watching(man) || Internal::Corpse(man);
+    if (!(watched ? On("move") : On("moveall")))
+        return;
+    Ev e("move");
+    e.Obj("unit", man).Str("from", prevMove).Str("to", newMove);
+}
+
+// Open Poseidon: Man::AdvanceMoveQueue calls this every tick with the primary move (Open Malprave calls OnMove
+// from its melee bookkeeping instead); a change is passed on as OnMove
+namespace
+{
+struct MoveSeen
+{
+    OLink<Object> obj;
+    int id;
+};
+std::vector<MoveSeen> GMoveSeen;
+} // namespace
 
 void OnMoveTick(Man* man, int primaryMoveId)
 {
@@ -615,14 +670,14 @@ void OnMoveTick(Man* man, int primaryMoveId)
     const ManType* type = man->Type();
     RStringB from = prev >= 0 && type ? type->GetMoveName(static_cast<MoveId>(prev)) : RStringB("");
     RStringB to = primaryMoveId >= 0 && type ? type->GetMoveName(static_cast<MoveId>(primaryMoveId)) : RStringB("");
-    Ev e("move");
-    e.Obj("unit", man).Str("from", static_cast<const char*>(from)).Str("to", static_cast<const char*>(to));
+    OnMove(man, static_cast<const char*>(from), static_cast<const char*>(to));
 }
 
 void OnShotStep(Shot* shot)
 {
     if (!shot || !(On("shot") || DrawEnabled()))
         return;
+    State& s = S();
     ShotTrack* t = FindShot(shot);
     if (!t)
     {
@@ -635,7 +690,7 @@ void OnShotStep(Shot* shot)
         nt.raw = shot;
         nt.id = GNextShotId++;
         nt.by = ObjName(shot->GetOwner());
-        nt.ammo = shot->Type() ? std::string(static_cast<const char*>(shot->Type()->GetName())) : std::string();
+        nt.ammo = shot->Type() ? std::string((const char*)shot->Type()->GetName()) : std::string();
         nt.start = shot->Position();
         nt.startT = MissionTime();
         GShots.push_back(std::move(nt));
@@ -645,14 +700,14 @@ void OnShotStep(Shot* shot)
             Ev e("shot");
             e.Int("id", t->id).Str("by", t->by.c_str()).Str("ammo", t->ammo.c_str()).Vec("pos", shot->Position());
             e.Vec("vel", shot->Speed());
-            const Vector3 v = shot->Speed();
-            const float sp = v.Size();
+            Vector3 v = shot->Speed();
+            float sp = v.Size();
             e.Num("speed", sp);
             if (sp > 1e-3f)
             {
                 // elevation above the horizontal and compass heading of the launch: a bad aim shows at once
-                const float elev = std::asin(std::clamp(v.Y() / sp, -1.0f, 1.0f)) * (180.0f / 3.14159265f);
-                const float head = std::atan2(v.X(), v.Z()) * (180.0f / 3.14159265f);
+                float elev = asin(std::clamp(v.Y() / sp, -1.0f, 1.0f)) * (180.0f / 3.14159265f);
+                float head = atan2(v.X(), v.Z()) * (180.0f / 3.14159265f);
                 e.Num("elev", elev).Num("heading", head < 0 ? head + 360 : head);
             }
             if (EntityAI* owner = shot->GetOwner())
@@ -661,15 +716,29 @@ void OnShotStep(Shot* shot)
                 if (tgt && tgt->idExact)
                 {
                     e.Str("target", ObjName(tgt->idExact).c_str());
-                    e.Num("targetDist", tgt->idExact->Position().Distance(shot->Position()));
+                    Vector3 to = tgt->idExact->Position() - shot->Position();
+                    float d = to.Size();
+                    if (d > 1e-3f)
+                        e.Num("targetElev", asin(std::clamp(to.Y() / d, -1.0f, 1.0f)) * (180.0f / 3.14159265f));
+                    e.Num("targetDist", d);
+                    // (27 Nov 2026, bug 13) where the target is at the throw, its bearing, and which way the thrower's
+                    // body faces - a throw the wrong way shows against all three
+                    e.Vec("targetPos", tgt->idExact->Position());
+                    const float bearing = atan2(to.X(), to.Z()) * (180.0f / 3.14159265f);
+                    e.Num("targetBearing", bearing < 0 ? bearing + 360 : bearing);
                 }
                 else
                     e.Raw("target", "null");
-                const int sel = owner->SelectedWeapon();
+                {
+                    const Vector3 face = owner->Direction();
+                    const float body = atan2(face.X(), face.Z()) * (180.0f / 3.14159265f);
+                    e.Num("bodyHeading", body < 0 ? body + 360 : body);
+                }
+                int sel = owner->SelectedWeapon();
                 if (sel >= 0 && sel < owner->NMagazineSlots())
                 {
                     const MagazineSlot& slot = owner->GetMagazineSlot(sel);
-                    e.Str("weapon", slot._weapon ? static_cast<const char*>(slot._weapon->GetName()) : "");
+                    e.Str("weapon", slot._weapon ? (const char*)slot._weapon->GetName() : "");
                 }
             }
         }
@@ -677,6 +746,7 @@ void OnShotStep(Shot* shot)
     if (DrawEnabled() && !t->path.empty())
         DrawLine(t->path.back(), shot->Position(), 0xffe040c0, 3);
     AddPathPoint(*t, shot->Position());
+    t->lastFrame = s.frame;
 }
 
 void OnImpact(EntityAI* owner, Shot* shot, Object* directHit, Vector3Par pos, Vector3Par dir, const AmmoType* ammo)
@@ -696,7 +766,7 @@ void OnImpact(EntityAI* owner, Shot* shot, Object* directHit, Vector3Par pos, Ve
     {
         Ev e("impact");
         e.Int("id", t ? t->id : 0).Obj("by", owner);
-        e.Str("ammo", ammo ? static_cast<const char*>(ammo->GetName()) : "");
+        e.Str("ammo", ammo ? (const char*)ammo->GetName() : "");
         e.Obj("hit", directHit).Vec("pos", pos).Vec("dir", dir);
         if (t)
         {
@@ -731,9 +801,113 @@ void OnShotEnd(Shot* shot, const char* reason)
     t->raw = nullptr;
 }
 
-void OnFrameEnd(float totalMs, const float* phaseMs, int phaseCount, int drawCalls, float viewDistance)
+void OnMeleeSweep(Man* attacker, const AmmoType* ammo, Vector3Par beg, Vector3Par end, float radius, int candidates,
+                  int hits)
 {
-    Internal::TickCamera(); // diag_camera follows with or without --diag
+    if (DrawEnabled())
+    {
+        uint32_t c = hits > 0 ? 0xff30ff30 : 0xff3030ff;
+        DrawLine(beg, end, c, 4);
+        DrawCross(end, radius, c, 4);
+    }
+    if (!On("melee"))
+        return;
+    Ev e("melee");
+    e.Obj("by", attacker).Str("ammo", ammo ? (const char*)ammo->GetName() : "");
+    e.Vec("beg", beg).Vec("end", end).Num("r", radius).Int("candidates", candidates).Int("hits", hits);
+}
+
+// OpDiag9: "melee_stuck" - the same attacker missing the same living target for the same reason again and again
+// (job 161: the Sawer swung over a prone rifleman for 45 s, 15 identical misses, and nothing flagged it)
+struct MissRun
+{
+    OLink<Object> by, target;
+    std::string why;
+    int n = 0;
+};
+static std::vector<MissRun> s_missRuns;
+
+static void ForgetMissRuns(const Object* attacker)
+{
+    s_missRuns.erase(std::remove_if(s_missRuns.begin(), s_missRuns.end(),
+                                    [&](const MissRun& r) { return !r.by.GetLink() || r.by.GetLink() == attacker; }),
+                     s_missRuns.end());
+}
+
+void OnMeleeHit(Man* attacker, Object* target, const AmmoType* ammo, Vector3Par pos, bool coFPoints)
+{
+    ForgetMissRuns(attacker);
+    if (DrawEnabled())
+        DrawCross(pos, 0.25f, 0xff30ff30, 5);
+    if (!On("melee"))
+        return;
+    Ev e("melee_hit");
+    e.Obj("by", attacker).Obj("target", target).Str("ammo", ammo ? (const char*)ammo->GetName() : "");
+    e.Vec("pos", pos);
+    if (attacker && target)
+    {
+        Vector3 to = target->Position() - attacker->Position();
+        e.Num("dist", sqrt(to.X() * to.X() + to.Z() * to.Z()));
+        to[1] = 0;
+        float ang = 0;
+        if (to.SquareSize() > 1e-6f)
+        {
+            Vector3 d = attacker->Direction();
+            d[1] = 0;
+            if (d.SquareSize() > 1e-6f)
+                ang = acos(std::clamp(to.Normalized() * d.Normalized(), -1.0f, 1.0f)) * (180.0f / 3.14159265f);
+        }
+        e.Num("angle", ang);
+        e.Num("height", pos.Y() - target->Position().Y());
+    }
+    e.Bool("cof", coFPoints);
+}
+
+void OnMeleeNearMiss(Man* attacker, Object* target, const char* why)
+{
+    if (!On("melee"))
+        return;
+    {
+        Ev e("melee_miss");
+        e.Obj("by", attacker).Obj("target", target).Str("why", why);
+    }
+    if (!attacker || !target || target->IsDammageDestroyed())
+        return; // a corpse beside the swing is no stalemate
+    MissRun* run = nullptr;
+    for (MissRun& r : s_missRuns)
+        if (r.by.GetLink() == attacker && r.target.GetLink() == target)
+            run = &r;
+    if (!run)
+    {
+        s_missRuns.push_back(MissRun{});
+        run = &s_missRuns.back();
+        run->by = attacker;
+        run->target = target;
+    }
+    if (run->why != why)
+    {
+        run->why = why;
+        run->n = 0;
+    }
+    run->n++;
+    if (run->n == 5 || (run->n > 5 && run->n % 10 == 0))
+    {
+        Ev e("melee_stuck");
+        e.Obj("by", attacker).Obj("target", target).Str("why", why).Int("misses", run->n);
+        if (DrawEnabled())
+            DrawLabel(attacker->Position() + Vector3(0, 2.2f, 0), "MELEE STUCK", 0xff3030ff, 3);
+    }
+}
+
+static bool s_traceFrames = false;
+void SetFrameTrace(bool on)
+{
+    s_traceFrames = on;
+}
+
+void OnFrameEnd(float totalMs, const float* phaseMs, int phaseCount, int drawCalls, int landDrawCalls, int smallCulled,
+                float viewDistance)
+{
     State& s = S();
     if (!s.enabled)
         return;
@@ -747,40 +921,67 @@ void OnFrameEnd(float totalMs, const float* phaseMs, int phaseCount, int drawCal
     s.secDraws += drawCalls;
     s.secMs.push_back(totalMs);
 
+    static const char* kNames[] = {"setup",    "drw:init", "drw:prep", "land:gnd", "land:obj", "drw:land",
+                                   "drw:obj",  "drw:post", "hud",      "ai+veh",   "sound",    "swap"};
+    // (24 Nov 2026, research list item 3 - a Tracy substitute) diag_trace {on}: EVERY frame with its CPU phases, for
+    // perfetto_trace.py to lay beside the AI events (off by default: 60 lines a second)
+    if (s_traceFrames)
+    {
+        std::string ph = "{";
+        for (int i = 0; i < phaseCount && i < 12; i++)
+        {
+            if (i)
+                ph += ',';
+            AppendJsonString(ph, kNames[i]);
+            ph += ':';
+            AppendNum(ph, phaseMs[i], "%.3f");
+        }
+        ph += '}';
+        Ev e("frame");
+        e.Num("ms", totalMs).Raw("phases", ph.c_str()).Int("draws", drawCalls);
+    }
+
     if (totalMs >= s.slowMs)
     {
         s.runSlow++;
         if (On("frame"))
         {
             std::string ph = "{";
-            for (int i = 0; i < phaseCount; i++)
+            for (int i = 0; i < phaseCount && i < 12; i++)
             {
                 if (i)
                     ph += ',';
-                Json::AppendString(ph, FrameProfiler::PhaseName(i));
+                AppendJsonString(ph, kNames[i]);
                 ph += ':';
-                Json::AppendNum(ph, phaseMs[i], "%.2f");
+                AppendNum(ph, phaseMs[i], "%.2f");
             }
             ph += '}';
             Ev e("frame_slow");
-            e.Num("ms", totalMs).Raw("phases", ph.c_str()).Int("draws", drawCalls).Num("vd", viewDistance);
+            e.Num("ms", totalMs).Raw("phases", ph.c_str()).Int("draws", drawCalls).Int("landDraws", landDrawCalls);
+            e.Int("smallCulled", smallCulled).Num("vd", viewDistance);
+            std::string loads = Internal::TakeLoads();
+            if (loads.size() > 2)
+                e.Raw("loads", loads.c_str());
         }
     }
-    const double now = RealTime();
-    Internal::TickPollers(now);
+    Internal::TakeLoads(); // not a slow frame: drop this frame's loads
+    RewindRecord(); // (research item 4: the rewind recorder, 10 a second)
+    Internal::Tick2(RealTime());
+    Internal::VdFrame(totalMs, drawCalls, landDrawCalls);
 
+    double now = RealTime();
     if (now - s.secStart >= 1.0)
     {
         if (On("perf") && s.secFrames > 0)
         {
             std::vector<float> v = s.secMs;
             std::sort(v.begin(), v.end());
-            const float p95 = v[std::min(v.size() - 1, static_cast<size_t>(static_cast<double>(v.size()) * 0.95))];
+            float p95 = v[std::min(v.size() - 1, (size_t)(v.size() * 0.95))];
             int units = 0, groups = 0;
             if (GWorld)
             {
-                AICenter* centers[] = {GWorld->GetWestCenter(), GWorld->GetEastCenter(), GWorld->GetGuerrilaCenter(),
-                                       GWorld->GetCivilianCenter()};
+                AICenter* centers[] = {GWorld->GetWestCenter(), GWorld->GetEastCenter(),
+                                       GWorld->GetGuerrilaCenter(), GWorld->GetCivilianCenter()};
                 for (AICenter* c : centers)
                 {
                     if (!c)
@@ -801,7 +1002,7 @@ void OnFrameEnd(float totalMs, const float* phaseMs, int phaseCount, int drawCal
                     shots++;
             Ev e("perf");
             e.Num("fps", s.secFrames / (now - s.secStart)).Num("avg", s.secSumMs / s.secFrames).Num("max", s.secMaxMs);
-            e.Num("p95", p95).Num("draws", static_cast<double>(s.secDraws) / s.secFrames).Num("vd", viewDistance);
+            e.Num("p95", p95).Num("draws", (double)s.secDraws / s.secFrames).Num("vd", viewDistance);
             e.Int("vehicles", GWorld ? GWorld->NVehicles() : 0).Int("fast", GWorld ? GWorld->NFastVehicles() : 0);
             e.Int("units", units).Int("groups", groups).Int("shots", shots);
             e.Bool("paused", Paused());
@@ -835,6 +1036,7 @@ struct DamageScope::Impl
     float val, valRange;
     float before;
     std::vector<float> hits;
+    float undeadBefore = -1;
 };
 
 namespace
@@ -869,6 +1071,11 @@ DamageScope::DamageScope(Object* target, EntityAI* owner, const char* ammo, Vect
     _impl->valRange = valRange;
     _impl->before = target->GetTotalDammage();
     SnapshotHits(target, _impl->hits);
+#if OPDIAG_MALPRAVE_MONSTERS
+    if (Man* m = dyn_cast<Man>(target))
+        if (m->IsUndead())
+            _impl->undeadBefore = m->DiagUndeadPool();
+#endif
 }
 
 DamageScope::~DamageScope()
@@ -879,43 +1086,72 @@ DamageScope::~DamageScope()
     Object* target = _impl->target.GetLink();
     if (target)
     {
-        const float after = target->GetTotalDammage();
+        float after = target->GetTotalDammage();
         if (DrawEnabled() && after > _impl->before)
         {
             char buf[64];
             std::snprintf(buf, sizeof(buf), "%.2f", after - _impl->before);
             DrawLabel(_impl->pos, buf, 0xff60c0ff, 4);
         }
-        if (On("hit"))
+        // (the camera's hit readout wants the hit with only the overlay on, as the scope is armed - not just with the
+        // "hit" event logged; bug hunt 20 Nov 2026)
+        if (On("hit") || DrawEnabled())
         {
             EntityAI* owner = _impl->owner.GetLink();
             std::string zones = "{";
-            if (EntityAI* ai = dyn_cast<EntityAI>(target))
+            EntityAI* ai = dyn_cast<EntityAI>(target);
+            if (ai)
             {
                 const HitPointList& list = ai->GetType()->GetHitPoints();
                 bool first = true;
-                for (int i = 0; i < list.Size() && i < static_cast<int>(_impl->hits.size()); i++)
+                for (int i = 0; i < list.Size() && i < (int)_impl->hits.size(); i++)
                 {
-                    const float d = ai->GetHit(*list[i]) - _impl->hits[i];
-                    if (std::fabs(d) < 1e-4f)
+                    float d = ai->GetHit(*list[i]) - _impl->hits[i];
+                    if (fabs(d) < 1e-4f)
                         continue;
                     if (!first)
                         zones += ',';
                     first = false;
-                    Json::AppendString(zones, static_cast<const char*>(ai->HitpointName(i)));
+                    AppendJsonString(zones, (const char*)ai->HitpointName(i));
                     zones += ':';
-                    Json::AppendNum(zones, d, "%.3f");
+                    AppendNum(zones, d, "%.3f");
                 }
             }
             zones += '}';
-            Ev e("hit");
-            e.Obj("target", target).Obj("by", owner).Str("ammo", _impl->ammo.c_str());
-            e.Bool("direct", _impl->valRange < 0).Vec("pos", _impl->pos);
-            if (owner)
-                e.Num("dist", owner->Position().Distance(target->Position()));
-            e.Num("val", _impl->val).Num("before", _impl->before).Num("after", after);
-            e.Num("delta", after - _impl->before).Raw("zones", zones.c_str());
-            e.Bool("dead", target->IsDammageDestroyed());
+            if (On("hit"))
+            {
+                Ev e("hit");
+                e.Obj("target", target).Obj("by", owner).Str("ammo", _impl->ammo.c_str());
+                e.Bool("direct", _impl->valRange < 0).Vec("pos", _impl->pos);
+                if (owner)
+                    e.Num("dist", owner->Position().Distance(target->Position()));
+                e.Num("val", _impl->val).Num("before", _impl->before).Num("after", after);
+                e.Num("delta", after - _impl->before).Raw("zones", zones.c_str());
+#if OPDIAG_MALPRAVE_MONSTERS
+                if (_impl->undeadBefore >= 0)
+                {
+                    if (Man* m = dyn_cast<Man>(target))
+                    {
+                        std::string u = "{\"before\":";
+                        AppendNum(u, _impl->undeadBefore, "%.1f");
+                        u += ",\"after\":";
+                        AppendNum(u, m->DiagUndeadPool(), "%.1f");
+                        u += '}';
+                        e.Raw("undead", u.c_str());
+                    }
+                }
+#endif
+                e.Bool("dead", target->IsDammageDestroyed());
+            }
+            // (diag_camera's hit readout) hit points lost: the undead pool's, else the damage share
+            float lost = after - _impl->before;
+#if OPDIAG_MALPRAVE_MONSTERS
+            if (_impl->undeadBefore >= 0)
+                if (Man* m = dyn_cast<Man>(target))
+                    lost = _impl->undeadBefore - m->DiagUndeadPool();
+#endif
+            if (lost > 0)
+                Internal::NoteHit(owner, target, _impl->ammo.c_str(), zones.c_str(), lost, target->IsDammageDestroyed());
         }
     }
     delete _impl;
@@ -946,7 +1182,8 @@ void Watch(Object* obj, bool on)
 }
 
 // ================================================================================================
-// time control: the dev pause (DiagPause.hpp) is the pause; a step lets single fixed ticks through it
+// time control (Open Poseidon): the dev pause (DiagPause.hpp) is the pause; a step lets single fixed ticks
+// through it. Open Malprave filters the frame's deltaT instead (FilterDeltaT); Poseidon's fixed-step loop needs this.
 
 void Pause()
 {
@@ -1014,17 +1251,25 @@ void DrawLabel(Vector3Par p, const char* text, uint32_t rgba, float ttlSec)
     PushDraw(DrawItem{2, p, p, 0, rgba, RealTime() + ttlSec, std::string(text ? text : "")});
 }
 
+// used by OpDiagOverlay.cpp
 namespace Internal
 {
 void ForEachDrawItem(void (*fn)(int kind, Vector3Par a, Vector3Par b, float size, uint32_t rgba, const char* text,
                                 void* ctx),
                      void* ctx)
 {
-    const double now = RealTime();
+    double now = RealTime();
     GDraw.erase(std::remove_if(GDraw.begin(), GDraw.end(), [now](const DrawItem& d) { return d.until < now; }),
                 GDraw.end());
     for (const DrawItem& d : GDraw)
         fn(d.kind, d.a, d.b, d.size, d.rgba, d.text.c_str(), ctx);
+}
+
+void ForEachWatched(void (*fn)(Object* obj, void* ctx), void* ctx)
+{
+    for (const OLink<Object>& w : GWatched)
+        if (Object* o = w.GetLink())
+            fn(o, ctx);
 }
 
 std::vector<Object*> Watched()
@@ -1051,9 +1296,19 @@ long long FrameNo()
     return S().frame;
 }
 
+void Num(std::string& out, double v, const char* fmt)
+{
+    AppendNum(out, v, fmt);
+}
+
 void Vec(std::string& out, Vector3Par v)
 {
     AppendVec(out, v);
+}
+
+std::string DirOut()
+{
+    return S().dir;
 }
 
 void AddDraw(int kind, Vector3Par a, Vector3Par b, float size, uint32_t rgba, float ttl, const char* text)

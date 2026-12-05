@@ -82,9 +82,12 @@ public:
     void Advance(float seconds, float liquidRain, float overcast = 0.0f)
     {
         if (!enabled || !std::isfinite(seconds) || seconds <= 0.0f) return;
+        dustEnabled = DustRutsDefault(); // live, so triRenderTune flips it inside one run
+        Fade(seconds, liquidRain);
         // Test switch: POSEIDON_MUD_WETNESS=0..1 holds the soil at that wetness
         // (no waiting for rain to soak it, and mud testing without rain).
-        static const float forced = [] {
+        // (read each call, not cached: a harness flips it between scenes of one run)
+        const float forced = [] {
             float result = -1.0f;
 #ifdef _WIN32
             char* text = nullptr;
@@ -120,6 +123,76 @@ public:
     }
     float Wetness() const { return _wetness; }
     bool ContactActive() const { return enabled && _wetness > 0.15f; }
+
+    // ---- Dust ruts (port of VBS1 Remastered 2.4.0's "deformed ruts in soil, mud and dust", GPLv3;
+    // re-implemented against this field, no fork code). VISUAL ONLY: dry soil takes shallow ruts from
+    // wheels and belts, which the terrain already draws as real geometry (terrain.wgsl). Grip, rolling
+    // resistance and wheelspin keep reading ContactActive()/ContactDepth(), so nothing but the picture
+    // changes. The ruts are dust, not mud: pale, dry, and they blur away with wind and rain
+    // (Fade) where mud ruts stay.
+    // Dryness 1 = bone dry, 0 = the soil is wet enough that mud takes over (wetness 0.5).
+    float Dryness() const
+    {
+        const float t = std::clamp((_wetness - 0.15f) / 0.35f, 0.0f, 1.0f);
+        return 1.0f - t * t * (3.0f - 2.0f * t);
+    }
+    // POSEIDON_DUST_RUTS=0 turns it off (default ON since 2026-12-03, owner); POSEIDON_DUST_RUT_DEPTH sets the layer (metres).
+    static bool DustRutsDefault()
+    {
+        const char* v = std::getenv("POSEIDON_DUST_RUTS");
+        return !(v && v[0] == '0'); // default ON (owner 2026-12-03)
+    }
+    bool dustEnabled = DustRutsDefault();
+    float DustDepth() const
+    {
+        static const float layer = [] {
+            const char* v = std::getenv("POSEIDON_DUST_RUT_DEPTH");
+            const float d = v ? float(std::atof(v)) : 0.0f;
+            return std::isfinite(d) && d > 0.0f ? std::min(d, MaxDepth) : 0.09f;
+        }();
+        return enabled && dustEnabled ? layer * Dryness() : 0.0f;
+    }
+    bool DustActive() const { return DustDepth() > 0.004f; }
+    // May a wheel or belt leave a rut here at all (mud OR dust)? Footsteps keep ContactActive().
+    bool VisualContactActive() const { return ContactActive() || DustActive(); }
+    // Depth a fresh wheel pass presses (capacity): mud's, or dust's where the soil is drier.
+    float RutDepth() const { return std::max(ContactDepth(), DustDepth()); }
+    // Stamps made while this is set mark their chunks as dust (they fade); a mud stamp in the same
+    // chunk clears the mark for good.
+    void SetDustStamp(bool dust) { _stampDust = dust; }
+    // Dust ruts blur away: wind and settling dust half-erase one in ~3.5 minutes (POSEIDON_DUST_RUT_FADE
+    // seconds, 0 = never), rain washes them out several times faster. Cheap: runs every 3 s, only over
+    // chunks marked dust.
+    void Fade(float seconds, float liquidRain)
+    {
+        static const float tau = [] {
+            const char* v = std::getenv("POSEIDON_DUST_RUT_FADE");
+            const float t = v ? float(std::atof(v)) : 300.0f;
+            return std::isfinite(t) ? t : 300.0f;
+        }();
+        if (!enabled || tau <= 0.0f || !std::isfinite(seconds) || seconds <= 0.0f) return;
+        _fadeClock += seconds;
+        if (_fadeClock < 3.0f) return;
+        const float dt = _fadeClock;
+        _fadeClock = 0.0f;
+        liquidRain = std::isfinite(liquidRain) ? std::clamp(liquidRain, 0.0f, 1.0f) : 0.0f;
+        const float keep = std::exp(-dt * (1.0f + 6.0f * liquidRain) / tau);
+        bool changed = false;
+        for (auto it = _chunks.begin(); it != _chunks.end();)
+        {
+            if (!it->second.dust) { ++it; continue; }
+            bool any = false;
+            for (float& c : it->second.cells)
+            {
+                if (c == 0.0f) continue;
+                c *= keep;
+                if (std::abs(c) < 0.0015f) c = 0.0f; else any = true;
+                changed = true;
+            }
+            if (any) ++it; else it = _chunks.erase(it);
+        }
+        if (changed) ++_revision;
+    }
     // Thickness is capacity, not an automatic lowering of untouched terrain.
     // Changing capacity never clips previously stored depressions.
     bool SetLayerDepth(float metres)
@@ -180,7 +253,9 @@ public:
                 {
                     if (_chunks.size() >= MaxChunks) { ++_rejected; continue; }
                     it = _chunks.emplace(Key(cx, cz), Chunk{}).first;
+                    it->second.dust = _stampDust;
                 }
+                else if (!_stampDust) it->second.dust = false;
                 float& stored = it->second.cells[(iz - cz * ChunkSize) * ChunkSize + ix - cx * ChunkSize];
                 targets[targetCount++] = {ix, iz, stored + pressure * std::max(0.0f, value - stored)};
             }
@@ -231,7 +306,9 @@ public:
                 {
                     if (_chunks.size() >= MaxChunks) { ++_rejected; continue; }
                     it = _chunks.emplace(Key(cx, cz), Chunk{}).first;
+                    it->second.dust = _stampDust;
                 }
+                else if (!_stampDust) it->second.dust = false;
                 float& stored = it->second.cells[(iz - cz * ChunkSize) * ChunkSize + ix - cx * ChunkSize];
                 if (stored > 0.004f) continue;          // inside a rut: soil does not pile there
                 if (-value < stored - 0.000001f) { stored = -value; changed = true; }
@@ -327,7 +404,7 @@ public:
     }
 
 private:
-    struct Chunk { std::array<float, ChunkSize * ChunkSize> cells{}; };
+    struct Chunk { std::array<float, ChunkSize * ChunkSize> cells{}; bool dust = false; };
     static bool FinitePosition(float x, float z)
     {
         return std::isfinite(x) && std::isfinite(z) && std::abs(x) <= 1000000.0f && std::abs(z) <= 1000000.0f;
@@ -342,6 +419,8 @@ private:
     }
     std::unordered_map<uint64_t, Chunk> _chunks;
     float _wetness = 0.0f;
+    bool _stampDust = false;
+    float _fadeClock = 0.0f;
     float _layerDepth = DefaultLayerDepth;
     size_t _rejected = 0;
     uint64_t _revision = 0;

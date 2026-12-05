@@ -28,6 +28,7 @@ using namespace Poseidon;
 #include <Poseidon/Dev/Diag/PhysicsCorpus.hpp>
 #include <Poseidon/Dev/Diag/TerrainBrush.hpp>
 #include <Poseidon/Dev/Diag/CaveEditor.hpp>
+#include <Poseidon/Dev/Diag/AITab.hpp>
 #include <Poseidon/Foundation/Platform/AppConfig.hpp>
 #include <Poseidon/World/Terrain/TerrainCrater.hpp>
 #include <Poseidon/Dev/Diag/StreamingDiag.hpp>
@@ -41,6 +42,7 @@ using namespace Poseidon;
 #include <fstream>
 #include <Poseidon/Core/Version.hpp>
 #include <Poseidon/World/Terrain/Landscape.hpp>
+#include <Poseidon/AI/AISight.hpp>
 #include <Poseidon/Dev/Debug/DevPanelWidgets.hpp>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_keyboard.h>
@@ -100,6 +102,7 @@ using namespace Poseidon;
 #include <cstdlib>
 #include <string>
 #include <thread>
+#include <Poseidon/World/Scene/Camera/GameplayDof.hpp>
 
 namespace Poseidon
 {
@@ -1625,6 +1628,12 @@ void RegisterScreenshot(HarnessServer& hs)
             auto* result = cJSON_CreateObject();
             cJSON_AddNumberToObject(result, "rain", GLandscape->GetRainDensity());
             cJSON_AddNumberToObject(result, "overcast", GLandscape->GetOvercast());
+            // WINTER-SNOW: the precipitation's phase (PrecipitationPhase.hpp); rain stays the amount.
+            cJSON_AddBoolToObject(result, "winterSnow", PrecipitationPhase::Enabled());
+            cJSON_AddNumberToObject(result, "snowShare", PrecipitationPhase::CurrentSnowShare());
+            cJSON_AddNumberToObject(result, "snowfall", GLandscape->GetSnowfallDensity());
+            cJSON_AddNumberToObject(result, "snowDepth", GSnow().enabled ? GSnow().Depth() : 0.0f);
+            cJSON_AddNumberToObject(result, "flakeIntensity", GSnow().FallingIntensity());
             // Sky look is producer-owned: NextFrame/PushRenderParams update it
             // before queue publication; the consumer uses frame-owned copies.
             // Never read this plain getter from the harness TCP/worker thread.
@@ -1664,7 +1673,7 @@ void RegisterScreenshot(HarnessServer& hs)
             }
             cJSON_AddNumberToObject(result, "particleDensity", GRain.EffectiveDensity());
             cJSON_AddBoolToObject(result, "particleSnowflakes", GRain.Params().snowflakes);
-            cJSON_AddNumberToObject(result, "liquidRain", UniformWettingDensity(GLandscape->GetRainDensity(),
+            cJSON_AddNumberToObject(result, "liquidRain", UniformWettingDensity(GLandscape->GetLiquidRainDensity(),
                 GRain.EffectiveDensity(), GRain.Params().snowflakes));
               cJSON_AddNumberToObject(result, "fog", GLandscape->GetFog());
               cJSON_AddNumberToObject(result, "snowAdjustedFog", GSnow().RenderFog(GLandscape->GetFog()));
@@ -1673,6 +1682,9 @@ void RegisterScreenshot(HarnessServer& hs)
             cJSON_AddNumberToObject(result, "objectRange", GScene->GetObjectDrawDistance());
             cJSON_AddNumberToObject(result, "tacticalVisibility", GScene->GetTacticalVisibility());
             cJSON_AddNumberToObject(result, "selectedRange", ENGINE_CONFIG.tacticalZ);
+            cJSON_AddNumberToObject(result, "aiViewDistance", TACTICAL_VISIBILITY);
+            cJSON_AddBoolToObject(result, "aiDesignStock", AIDesignRange::StockMission());
+            cJSON_AddBoolToObject(result, "aiDesignEnabled", AIDesignRange::Enabled());
             return HarnessProtocol::JsonResponse(result);
         });
     hs.RegisterCommand({"weather_particles", "Query/set only local rain mode, density and snowflake diagnostics", {}},
@@ -1725,7 +1737,7 @@ void RegisterScreenshot(HarnessServer& hs)
             cJSON_AddBoolToObject(out, "snowflakes", GRain.Params().snowflakes);
             cJSON_AddNumberToObject(out, "effectiveDensity", GRain.EffectiveDensity());
             cJSON_AddNumberToObject(out, "weatherRain", GLandscape->GetRainDensity());
-            cJSON_AddNumberToObject(out, "liquidRain", UniformWettingDensity(GLandscape->GetRainDensity(),
+            cJSON_AddNumberToObject(out, "liquidRain", UniformWettingDensity(GLandscape->GetLiquidRainDensity(),
                 GRain.EffectiveDensity(), GRain.Params().snowflakes));
             return HarnessProtocol::JsonResponse(out);
         });
@@ -1803,6 +1815,32 @@ void RegisterScreenshot(HarnessServer& hs)
                            GEngine->Screenshot(path);
                            cJSON* resp = cJSON_CreateObject();
                            cJSON_AddStringToObject(resp, "path", path);
+                           return HarnessProtocol::JsonResponse(resp);
+                       });
+    // DOF-GAMEPLAY: switch the gameplay depth of field live (-1 = only read), so an A/B is the
+    // same frame of the same launch rather than two runs whose AI and clouds drifted apart.
+    // picture_samples >= 0 also sets the Picture Mode gather (0 = off, N = on with N samples at
+    // a 24 px ceiling) -- the pre-DOF-GAMEPLAY pass, for cost comparisons in the same launch.
+    hs.RegisterCommand({"dof_gameplay", "Set gameplay depth of field 0 off / 1 subtle / 2 cinematic",
+                        {{"mode", "int", false}, {"picture_samples", "int", false}}},
+                       [](const std::string&, cJSON* root) -> std::string
+                       {
+                           const int mode = HarnessProtocol::GetInt(root, "mode", -1);
+                           if (mode >= 0)
+                               SetGameplayDofMode(mode);
+                           const int picture = HarnessProtocol::GetInt(root, "picture_samples", -1);
+                           if (picture >= 0 && GEngine && GEngine->SupportsDepthOfField())
+                           {
+                               Engine::DepthOfFieldSettings d = GEngine->GetDepthOfFieldSettings();
+                               d.enabled = picture > 0;
+                               d.sampleCount = std::max(4, picture);
+                               d.maxBlurPixels = 24.0f;
+                               GEngine->SetDepthOfFieldSettings(d);
+                           }
+                           cJSON* resp = cJSON_CreateObject();
+                           cJSON_AddNumberToObject(resp, "mode", GetGameplayDofMode());
+                           cJSON_AddStringToObject(resp, "situation",
+                                                   GameplayDofSituationName(LastGameplayDofSituation()));
                            return HarnessProtocol::JsonResponse(resp);
                        });
 }
@@ -1970,6 +2008,216 @@ void RegisterSqf(HarnessServer& hs)
             cJSON_AddNumberToObject(resp, "eyeToHead", GLandscape->Visible(shooter->CameraPosition(), head, 0.12f, shooter, target, ObjIntersectView));
             cJSON_AddNumberToObject(resp, "aimHeight", aim.Y() - target->Position().Y());
             cJSON_AddNumberToObject(resp, "headHeight", head.Y() - target->Position().Y());
+            return HarnessProtocol::JsonResponse(resp);
+        });
+    // AI-SIGHT: what the sensor sees between two SQF-named units, with every factor separately, whatever
+    // the switches say ("obs"/"tgt" name global SQF variables). {"scan":[x,z,radius,step]} instead
+    // returns the grass cover and snow depth on a grid, for choosing test poses.
+    hs.RegisterCommand({"ai_sight_probe", "AI-SIGHT factors between two SQF-named units, or a grass/snow scan", {}},
+        [](const std::string&, cJSON* root) -> std::string {
+            if (!GWorld || !GLandscape || GWorld->GetMode() == GModeNetware)
+                return HarnessProtocol::ErrorResponse("singleplayer world required");
+            cJSON* resp = cJSON_CreateObject();
+            if (cJSON* scan = root ? cJSON_GetObjectItem(root, "scan") : nullptr; scan && cJSON_GetArraySize(scan) == 4)
+            {
+                const float cx = float(cJSON_GetArrayItem(scan, 0)->valuedouble), cz = float(cJSON_GetArrayItem(scan, 1)->valuedouble);
+                const float r = float(cJSON_GetArrayItem(scan, 2)->valuedouble), st = std::max(1.0f, float(cJSON_GetArrayItem(scan, 3)->valuedouble));
+                cJSON* rows = cJSON_AddArrayToObject(resp, "cells");
+                for (float z = cz - r; z <= cz + r && cJSON_GetArraySize(rows) < 20000; z += st)
+                    for (float x = cx - r; x <= cx + r; x += st)
+                    {
+                        cJSON* c = cJSON_CreateArray();
+                        cJSON_AddItemToArray(c, cJSON_CreateNumber(x));
+                        cJSON_AddItemToArray(c, cJSON_CreateNumber(z));
+                        cJSON_AddItemToArray(c, cJSON_CreateNumber(AISight::GrassCoverAt(x, z)));
+                        cJSON_AddItemToArray(c, cJSON_CreateNumber(GLandscape->SurfaceY(x, z)));
+                        cJSON_AddItemToArray(c, cJSON_CreateNumber(AISight::SnowDepthAt(x, z)));
+                        cJSON_AddItemToArray(rows, c);
+                    }
+                return HarnessProtocol::JsonResponse(resp);
+            }
+            // {"bushes":[x,z,radius]}: map bushes and hedges (shape name ker*/krovi*, and spruces smrk*) near a point, nearest first,
+            // as [x, z, model name, facing x, facing z]
+            if (cJSON* bq = root ? cJSON_GetObjectItem(root, "bushes") : nullptr; bq && cJSON_GetArraySize(bq) == 3)
+            {
+                const float cx = float(cJSON_GetArrayItem(bq, 0)->valuedouble), cz = float(cJSON_GetArrayItem(bq, 1)->valuedouble);
+                const float r = float(cJSON_GetArrayItem(bq, 2)->valuedouble);
+                const float grid = GLandscape->GetLandGrid();
+                const int n = GLandscape->GetLandRange();
+                const int x0 = std::max(0, int((cx - r) / grid)), x1 = std::min(n - 1, int((cx + r) / grid));
+                const int z0 = std::max(0, int((cz - r) / grid)), z1 = std::min(n - 1, int((cz + r) / grid));
+                std::vector<std::pair<float, Object*>> found;
+                for (int x = x0; x <= x1; x++)
+                    for (int z = z0; z <= z1; z++)
+                    {
+                        const ObjectList& list = GLandscape->GetObjects(z, x);
+                        for (int i = 0; i < list.Size(); i++)
+                        {
+                            Object* obj = list[i];
+                            if (!obj || !obj->GetShape())
+                                continue;
+                            const char* nm = obj->GetShape()->Name();
+                            if (!nm || !(std::strstr(nm, "ker") || std::strstr(nm, "krovi") || std::strstr(nm, "smrk")))
+                                continue;
+                            const float dx = obj->Position().X() - cx, dz = obj->Position().Z() - cz;
+                            if (dx * dx + dz * dz <= r * r)
+                                found.emplace_back(dx * dx + dz * dz, obj);
+                        }
+                    }
+                std::stable_sort(found.begin(), found.end(), [](const auto& l, const auto& rr) { return l.first < rr.first; });
+                cJSON* rows = cJSON_AddArrayToObject(resp, "bushes");
+                for (size_t i = 0; i < found.size() && i < 400; i++)
+                {
+                    Object* obj = found[i].second;
+                    cJSON* c = cJSON_CreateArray();
+                    cJSON_AddItemToArray(c, cJSON_CreateNumber(obj->Position().X()));
+                    cJSON_AddItemToArray(c, cJSON_CreateNumber(obj->Position().Z()));
+                    cJSON_AddItemToArray(c, cJSON_CreateString(obj->GetShape()->Name()));
+                    cJSON_AddItemToArray(c, cJSON_CreateNumber(obj->Direction().X()));
+                    cJSON_AddItemToArray(c, cJSON_CreateNumber(obj->Direction().Z()));
+                    cJSON_AddItemToArray(rows, c);
+                }
+                return HarnessProtocol::JsonResponse(resp);
+            }
+            const cJSON* on = root ? cJSON_GetObjectItem(root, "obs") : nullptr;
+            const cJSON* tn = root ? cJSON_GetObjectItem(root, "tgt") : nullptr;
+            if (!cJSON_IsString(on) || !cJSON_IsString(tn))
+                return HarnessProtocol::ErrorResponse("obs and tgt (SQF variable names) required");
+            GameState* gs = GWorld->GetGameState();
+            gs->BeginContext(&s_evalScope);
+            GameValue ov = gs->EvaluateMultiple(on->valuestring);
+            GameValue tv = gs->EvaluateMultiple(tn->valuestring);
+            gs->EndContext();
+            EntityAI* obs = ov.GetType() == GameObject ? dyn_cast<EntityAI>(static_cast<GameDataObject*>(ov.GetData())->GetObject().GetLink()) : nullptr;
+            EntityAI* tgt = tv.GetType() == GameObject ? dyn_cast<EntityAI>(static_cast<GameDataObject*>(tv.GetData())->GetObject().GetLink()) : nullptr;
+            if (!obs || !tgt)
+                return HarnessProtocol::ErrorResponse("both units must exist");
+            const Vector3 eye = obs->CameraPosition();
+            const Vector3 aim = tgt->AimingPosition();
+            const float dist = eye.Distance(aim);
+            cJSON_AddNumberToObject(resp, "dist", dist);
+            // world positions for the eye-view camera (x, height ASL, z): CWA has no eyePos/getPosASL
+            const Vector3 tHead = tgt->CameraPosition(), tFeet = tgt->Position();
+            for (const auto& [key, v] : {std::pair<const char*, Vector3>{"eye", eye}, {"tgtHead", tHead}, {"tgtFeet", tFeet}})
+            {
+                cJSON* a = cJSON_AddArrayToObject(resp, key);
+                cJSON_AddItemToArray(a, cJSON_CreateNumber(v.X()));
+                cJSON_AddItemToArray(a, cJSON_CreateNumber(v.Y()));
+                cJSON_AddItemToArray(a, cJSON_CreateNumber(v.Z()));
+                cJSON_AddItemToArray(a, cJSON_CreateNumber(GLandscape->SurfaceY(v.X(), v.Z())));
+            }
+            cJSON_AddNumberToObject(resp, "eyeAboveGround", eye.Y() - GLandscape->SurfaceY(eye.X(), eye.Z()));
+            cJSON_AddNumberToObject(resp, "headAboveGround", tgt->CameraPosition().Y() - GLandscape->SurfaceY(aim.X(), aim.Z()));
+            cJSON_AddNumberToObject(resp, "grassAtTarget", AISight::GrassCoverAt(aim.X(), aim.Z()));
+            cJSON_AddNumberToObject(resp, "snowAtTarget", AISight::SnowDepthAt(aim.X(), aim.Z()));
+            cJSON_AddNumberToObject(resp, "landView", GLandscape->Visible(obs, tgt));
+            {
+                // what the 2001 view test meets on the line: model, colour alpha (>= 0.4875 = solid), view density
+                CollisionBuffer hits;
+                GLandscape->ObjectCollision(hits, obs, tgt, eye, aim, 0.05f, ObjIntersectView);
+                cJSON* list = cJSON_AddArrayToObject(resp, "viewObstacles");
+                const Object* last = nullptr;
+                for (int i = 0; i < hits.Size() && cJSON_GetArraySize(list) < 12; i++)
+                {
+                    const Object* o = hits[i].object;
+                    if (!o || o == last || !o->GetShape())
+                        continue;
+                    last = o;
+                    cJSON* e = cJSON_CreateObject();
+                    cJSON_AddStringToObject(e, "model", o->GetShape()->Name());
+                    cJSON_AddNumberToObject(e, "alpha", o->GetShape()->Color().A8() * (1.0 / 255));
+                    cJSON_AddNumberToObject(e, "viewDensity", o->ViewDensity());
+                    cJSON_AddBoolToObject(e, "occludesView", o->OcclusionView());
+                    cJSON_AddItemToArray(list, e);
+                }
+            }
+            cJSON_AddNumberToObject(resp, "foliage", AISight::FoliageFactor(obs, tgt, true));
+            cJSON_AddNumberToObject(resp, "trees", AISight::Explain(obs, tgt, false).trees);
+            {
+                float tr[8], hh[8];
+                int ns[8];
+                const int n = AISight::FoliageLines(obs, tgt, tr, hh, ns);
+                cJSON* lines = cJSON_AddArrayToObject(resp, "foliageLines"); // [height above feet, transmittance, samples]
+                for (int i = 0; i < n; i++)
+                {
+                    cJSON* l = cJSON_CreateArray();
+                    cJSON_AddItemToArray(l, cJSON_CreateNumber(hh[i]));
+                    cJSON_AddItemToArray(l, cJSON_CreateNumber(tr[i]));
+                    cJSON_AddItemToArray(l, cJSON_CreateNumber(ns[i]));
+                    cJSON_AddItemToArray(lines, l);
+                }
+            }
+            if (AIUnit* unit = obs->CommanderUnit())
+            {
+                cJSON_AddNumberToObject(resp, "sensorVisibility", GWorld->Visibility(unit, tgt));
+                cJSON_AddNumberToObject(resp, "sensorAge", Glob.time - GWorld->VisibilityTime(unit, tgt));
+            }
+            const float fog = GSnow().RenderFog(GLandscape->GetFog());
+            cJSON_AddNumberToObject(resp, "weatherFog", fog);
+            cJSON_AddNumberToObject(resp, "tacticalRange", GScene->GetTacticalVisibility());
+            cJSON_AddNumberToObject(resp, "tacticalFogVis", 1 - GScene->TacticalFog8(eye.Distance2(aim)) * (1.0f / 255));
+            cJSON_AddNumberToObject(resp, "layeredFog", AISight::LayeredFogTransmittance(fog, dist, eye.Y() - GLandscape->SurfaceY(eye.X(), eye.Z()), aim.Y() - GLandscape->SurfaceY(aim.X(), aim.Z())));
+            cJSON_AddNumberToObject(resp, "snowfallFog", AISight::SnowfallTransmittance(GLandscape->GetFog(), fog, dist));
+            cJSON_AddNumberToObject(resp, "rainDensity", GLandscape->GetRainDensity());
+            const LightSun* sun = GScene->MainLight();
+            cJSON_AddNumberToObject(resp, "nightEffect", sun->NightEffect());
+            cJSON_AddNumberToObject(resp, "moonLight", sun->MoonLightAmount());
+            const float lux = AISight::TargetLux(aim);
+            cJSON_AddNumberToObject(resp, "lux", lux);
+            cJSON_AddNumberToObject(resp, "sightRange", AISight::SightRange(lux, false));
+            cJSON_AddNumberToObject(resp, "darkness", AISight::DarknessFactor(lux, dist, false));
+            cJSON_AddNumberToObject(resp, "legacyDark", 1.02f - sun->Ambient().Brightness() - sun->Diffuse().Brightness());
+            return HarnessProtocol::JsonResponse(resp);
+        });
+    hs.RegisterCommand({"ai_eye", "AI-EYE dev tool: select an AI (SQF variable) and switch its field-of-view fan",
+                        {{"obs", "string", false}, {"fan", "bool", false}, {"all", "bool", false}, {"radius", "float", false},
+                         {"stance", "int", false}, {"range", "float", false}, {"preview", "bool", false}}},
+        [](const std::string&, cJSON* root) -> std::string {
+            if (!GWorld)
+                return HarnessProtocol::ErrorResponse("no world");
+            EntityAI* obs = nullptr;
+            const cJSON* on = root ? cJSON_GetObjectItem(root, "obs") : nullptr;
+            if (cJSON_IsString(on))
+            {
+                GameState* gs = GWorld->GetGameState();
+                gs->BeginContext(&s_evalScope);
+                GameValue ov = gs->EvaluateMultiple(on->valuestring);
+                gs->EndContext();
+                obs = ov.GetType() == GameObject ? dyn_cast<EntityAI>(static_cast<GameDataObject*>(ov.GetData())->GetObject().GetLink()) : nullptr;
+            }
+            auto flag = [&](const char* k, bool d) { const cJSON* j = root ? cJSON_GetObjectItem(root, k) : nullptr; return j ? cJSON_IsTrue(j) : d; };
+            auto num = [&](const char* k, double d) { const cJSON* j = root ? cJSON_GetObjectItem(root, k) : nullptr; return cJSON_IsNumber(j) ? j->valuedouble : d; };
+            // runtime switches (both arms of an A/B in one launch)
+            if (const cJSON* j = root ? cJSON_GetObjectItem(root, "sightEnv") : nullptr; cJSON_IsBool(j))
+                AISight::SetEnvEnabled(cJSON_IsTrue(j));
+            if (const cJSON* j = root ? cJSON_GetObjectItem(root, "sightFoliage") : nullptr; cJSON_IsBool(j))
+                AISight::SetFoliageEnabled(cJSON_IsTrue(j));
+            Dev::SetAIEyeFan(obs, flag("fan", true), flag("all", false), float(num("radius", 200)), int(num("stance", 0)),
+                             float(num("range", 400)), flag("preview", false));
+            cJSON* resp = cJSON_CreateObject();
+            cJSON_AddBoolToObject(resp, "selected", obs != nullptr);
+            cJSON_AddBoolToObject(resp, "sightEnv", AISight::EnvEnabled());
+            cJSON_AddBoolToObject(resp, "sightFoliage", AISight::FoliageEnabled());
+            // the selected vehicle's magazines: name, muzzle speed, ammo simulation, config maxRange, AI-RANGE cap
+            if (obs)
+            {
+                cJSON* mags = cJSON_AddArrayToObject(resp, "magazines");
+                for (int i = 0; i < obs->NMagazineSlots(); ++i)
+                {
+                    const Magazine* m = obs->GetMagazineSlot(i)._magazine;
+                    if (!m || !m->_type)
+                        continue;
+                    const WeaponModeType* mode = obs->GetWeaponMode(i);
+                    const AmmoType* ammo = mode ? mode->_ammo : nullptr;
+                    cJSON* e = cJSON_CreateObject();
+                    cJSON_AddStringToObject(e, "magazine", m->_type->GetName());
+                    cJSON_AddNumberToObject(e, "initSpeed", m->_type->_initSpeed);
+                    cJSON_AddNumberToObject(e, "simulation", ammo ? int(ammo->_simulation) : -1);
+                    cJSON_AddNumberToObject(e, "maxRange", ammo ? ammo->maxRange : -1);
+                    cJSON_AddNumberToObject(e, "aiRangeCap", ammo && ammo->_simulation == AmmoShotShell ? AISight::UnguidedShellRange(m->_type->_initSpeed, ammo->GetName()) : -1);
+                    cJSON_AddItemToArray(mags, e);
+                }
+            }
             return HarnessProtocol::JsonResponse(resp);
         });
     hs.RegisterCommand({"ai_stress_state", "Passive infantry state near player (no AI decision evaluation)", {{"recordShots", "int", false}}},
@@ -2692,7 +2940,7 @@ void RegisterSnowProbe(HarnessServer& hs)
                 cJSON_AddNumberToObject(out,"weatherRain",GLandscape->GetRainDensity());
                 cJSON_AddNumberToObject(out,"effectiveParticleRain",GRain.EffectiveDensity());
                 cJSON_AddBoolToObject(out,"particleSnowflakes",GRain.Params().snowflakes);
-                cJSON_AddNumberToObject(out,"liquidRain",UniformWettingDensity(GLandscape->GetRainDensity(),
+                cJSON_AddNumberToObject(out,"liquidRain",UniformWettingDensity(GLandscape->GetLiquidRainDensity(),
                     GRain.EffectiveDensity(),GRain.Params().snowflakes));
                 const auto* sun=GScene ? GScene->MainLight() : nullptr;
                 cJSON_AddNumberToObject(out,"solarDrying",sun ? SunlightDryingExposure(
@@ -2983,6 +3231,7 @@ void RegisterSnowProbe(HarnessServer& hs)
             else if (std::strcmp(action, "reset-settings") == 0) snow.ResetSettings();
             else if (std::strcmp(action, "enable") == 0) snow.enabled = true;
             else if (std::strcmp(action, "disable") == 0) snow.enabled = false;
+            else if (std::strcmp(action, "still") == 0) snow.falling = false; // lying snow, nothing falling (AI-SIGHT)
             else if (std::strcmp(action, "storm") == 0) snow.ApplySnowstormPreset();
             else if (std::strcmp(action, "depth-limit") == 0)
             {
@@ -4159,6 +4408,26 @@ void RegisterKeyInjection(HarnessServer& hs)
                 event.motion.x = static_cast<float>(x);
                 event.motion.y = static_cast<float>(y);
             }
+            if (!SDL_PushEvent(&event)) return HarnessProtocol::ErrorResponse("mouse event rejected");
+            return HarnessProtocol::OkResponse();
+        });
+    hs.RegisterCommand({"mouse_wheel", "Inject an SDL mouse wheel step at a window position",
+                        {{"steps","int",true},{"x","int",true},{"y","int",true}}},
+        [](const std::string&, cJSON* root) -> std::string {
+            const int steps = HarnessProtocol::GetInt(root, "steps");
+            const int x = HarnessProtocol::GetInt(root, "x");
+            const int y = HarnessProtocol::GetInt(root, "y");
+            if (steps < -20 || steps > 20 || steps == 0)
+                return HarnessProtocol::ErrorResponse("wheel steps out of range");
+            if (!GEngine || x < 0 || y < 0 || x >= GEngine->Width() || y >= GEngine->Height())
+                return HarnessProtocol::ErrorResponse("window position out of range");
+            SDL_Event event{};
+            event.type = SDL_EVENT_MOUSE_WHEEL;
+            event.wheel.windowID = HarnessInputWindow();
+            event.wheel.y = static_cast<float>(steps);
+            event.wheel.direction = SDL_MOUSEWHEEL_NORMAL;
+            event.wheel.mouse_x = static_cast<float>(x);
+            event.wheel.mouse_y = static_cast<float>(y);
             if (!SDL_PushEvent(&event)) return HarnessProtocol::ErrorResponse("mouse event rejected");
             return HarnessProtocol::OkResponse();
         });

@@ -171,7 +171,10 @@ TEST_CASE("I-05: FontSystem shutdown clears FreeType caches before engine destru
     const size_t unloadPos = shutdown.find("void UnloadGameData(bool keepEngine)");
     REQUIRE(unloadPos != std::string::npos);
 
-    const size_t scanEnd = std::min(shutdown.size(), unloadPos + 2000);
+    // The whole function, not a fixed 2000 characters: comments added above DestroyEngine() pushed it
+    // past that window while the order itself stayed right.
+    const size_t functionEnd = shutdown.find("\n}\n", unloadPos);
+    const size_t scanEnd = functionEnd == std::string::npos ? shutdown.size() : functionEnd;
     const std::string region = shutdown.substr(unloadPos, scanEnd - unloadPos);
 
     const size_t clearFontCachePos = region.find("GEngine->ClearFontCache()");

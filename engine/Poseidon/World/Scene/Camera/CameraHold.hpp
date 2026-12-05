@@ -135,6 +135,17 @@ class CameraVehicle : public CameraHolder
     void SetAltitudeSpeedScaling(bool enabled) { _altitudeSpeedScaling = enabled; }
     void SetMouseLookRequiresRightButton(bool enabled) { _mouseLookRequiresRightButton = enabled; }
     void SetCrossHairs(bool enabled) { _crossHairs = enabled; }
+    // (OP) camAttach (owner, 2026-11-01: "following the a10 really is shaky"): held at `rel` in the object's heading
+    // frame (its pitch and roll left out) and aimed at `aim` in it, moved here every simulation step -- a script setting
+    // the camera by steps could not keep up with a fast plane. Cleared by camAttach objNull or a camCommit that moves it.
+    void Attach(Object* obj, Vector3Par rel, Vector3Par aim)
+    {
+        _attach = obj;
+        _attachRel = rel;
+        _attachAim = aim;
+    }
+    OLink<Object> _attach;
+    Vector3 _attachRel = VZero, _attachAim = VZero;
 
     void Simulate(float deltaT, SimulationImportance prec) override;
     // Whole world: switch between the Earth and moon frames / re-centre on the moon (EarthMoonFrame.hpp).

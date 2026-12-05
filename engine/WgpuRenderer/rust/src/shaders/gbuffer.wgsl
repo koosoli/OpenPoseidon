@@ -18,6 +18,26 @@ fn oct_encode(n_in: vec3<f32>) -> vec2<f32> {
     return select(n.xy, folded, n.z < 0.0);
 }
 
+// REFLECT-001 R.6d: a mark carried in the code itself, so the screen-space reflection trace
+// marches only the pixels whose surface reflects (paint, chrome, glass) and not the ground and
+// sky around them, with no extra target. x moves from [-1, 1] to +-[1.25, 2]; Rg16Float keeps
+// it to ~0.001 there (an angle error well under a tenth of a degree). Every consumer of the
+// prepass normal undoes it (oct_unmark here; gtao.wgsl and gtao_blur.wgsl inline).
+fn oct_mark(e: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(select(-1.0, 1.0, e.x >= 0.0) * (1.25 + 0.75 * abs(e.x)), e.y);
+}
+
+fn oct_marked(e: vec2<f32>) -> bool {
+    return abs(e.x) > 1.125;
+}
+
+fn oct_unmark(e: vec2<f32>) -> vec2<f32> {
+    if (abs(e.x) > 1.125) {
+        return vec2<f32>(sign(e.x) * min((abs(e.x) - 1.25) / 0.75, 1.0), e.y);
+    }
+    return e;
+}
+
 // Inverse of oct_encode: vec2 in [-1,1] -> unit vector. Kept alongside the encoder so
 // the first screen-space consumer has it ready.
 fn oct_decode(e: vec2<f32>) -> vec3<f32> {

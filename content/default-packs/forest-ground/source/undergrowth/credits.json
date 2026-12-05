@@ -1,0 +1,22 @@
+{
+ "fern": {
+  "name": "Fern 02",
+  "source": "https://polyhaven.com/a/fern_02",
+  "licence": "CC0 1.0"
+ },
+ "sprigs": {
+  "name": "Nettle Plant",
+  "source": "https://polyhaven.com/a/nettle_plant",
+  "licence": "CC0 1.0"
+ },
+ "bark": {
+  "name": "Pine Sapling Small",
+  "source": "https://polyhaven.com/a/pine_sapling_small",
+  "licence": "CC0 1.0"
+ },
+ "litter": {
+  "name": "Scattered Leaves 007",
+  "source": "https://ambientcg.com/view?id=ScatteredLeaves007",
+  "licence": "CC0 1.0"
+ }
+}

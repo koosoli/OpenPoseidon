@@ -1,4 +1,5 @@
 #include <Poseidon/World/Terrain/CraterField.hpp>
+#include <Poseidon/Foundation/Threads/ThreadRole.hpp> // thread-role checks (VBS1R c600e3d)
 #include <chrono>
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/Core/Config/EngineConfig.hpp>
@@ -8,6 +9,7 @@
 #include <Poseidon/World/World.hpp>
 #include <Poseidon/Graphics/Core/Engine.hpp>
 #include <Poseidon/World/Terrain/Landscape.hpp>
+#include <Poseidon/World/Terrain/Roads.hpp>
 #include <Poseidon/World/Terrain/EarthStreamingMode.hpp>
 #include <Poseidon/World/Terrain/EarthFreeFlight.hpp>
 #include <Poseidon/World/Terrain/SimulationResidencyState.hpp>
@@ -15,6 +17,8 @@
 #include <Poseidon/World/Scene/Thing.hpp>
 #include <Poseidon/AI/EntityAIType.hpp>
 #include <Poseidon/World/Weather/WindModel.hpp>
+#include <Poseidon/World/Weather/LightningDirector.hpp>
+#include <Poseidon/World/Model/ModelCache.hpp>
 #include <Poseidon/World/Weather/MudField.hpp>
 #include <Poseidon/World/Weather/SandField.hpp>
 #include <Poseidon/World/Weather/RainWaterField.hpp>
@@ -43,6 +47,7 @@
 #include <functional>
 #include <memory>
 #include <unordered_set>
+#include <Poseidon/World/Scene/ObjectClasses.hpp>
 #include <typeinfo>
 #include <utility>
 #include <Poseidon/Foundation/Containers/Array2D.hpp>
@@ -278,6 +283,7 @@ void Landscape::Init()
 
     _texture.Clear();
     _a3TerrainMaterials.Clear();
+    _armaRoadsShape.clear();
     _rvmatCellMaterials = false;
     SetTexture(0, "landtext\\mo.pac");
     // empty landscape
@@ -290,6 +296,41 @@ void Landscape::Init()
         }
     }
     // empty object list
+    // FLOAT-TREES (owner 2026-11-09, Kolgujev and the desert island after other worlds in one session):
+    // this is how a world switch drops the previous world's objects, and it used to bypass the renderer.
+    // Every static object the GPU-driven retained scene had admitted kept its instance (and its forest
+    // proxy trees) after the Object died, so the next world drew the previous world's forests at that
+    // world's positions and heights -- voxel far forest floating in the air, gone at the near hand-over
+    // because the dead object's own LODs no longer draw there. The retained map also kept the dangling
+    // Object* keys, so a new object allocated at a freed address was refused as "already in". Tell the
+    // engine first, exactly as a single removal does (RemoveObject / ReleaseObjects).
+    // WORLD-LEAK (owner 2026-11-23, sara then Everon): the residue before and after, so a log says
+    // what this switch released and proves nothing of the previous world is left behind.
+    const Engine::WorldResidue residueBefore = GEngine ? GEngine->GetWorldResidue() : Engine::WorldResidue{};
+    int retainedDropped = 0;
+    if (GEngine)
+    {
+        for (x = 0; x < _landRange; x++)
+        {
+            for (z = 0; z < _landRange; z++)
+            {
+                const ObjectList& list = _objects(x, z);
+                for (int i = 0; i < list.Size(); i++)
+                {
+                    if (Object* obj = list[i])
+                    {
+                        GEngine->SceneObjectRemoved(obj);
+                        ++retainedDropped;
+                    }
+                }
+            }
+        }
+    }
+    if (retainedDropped > 0)
+    {
+        LOG_INFO(Core, "World switch: {} objects of the previous world released from the renderer's retained scene",
+                 retainedDropped);
+    }
     for (x = 0; x < _landRange; x++)
     {
         for (z = 0; z < _landRange; z++)
@@ -298,9 +339,24 @@ void Landscape::Init()
         }
     }
     ClearNativeFarResidency();
+    if (GEngine && residueBefore.Total() > 0)
+    {
+        const Engine::WorldResidue after = GEngine->GetWorldResidue();
+        LOG_INFO(Core,
+                 "World switch residue: before retained {} proxy parents {} far {} clutter {} far proxy rows {}; "
+                 "after retained {} proxy parents {} far {} clutter {} far proxy rows {}",
+                 residueBefore.retainedObjects, residueBefore.proxyParents, residueBefore.farObjects,
+                 residueBefore.clutterObjects, residueBefore.farProxyRows, after.retainedObjects, after.proxyParents,
+                 after.farObjects, after.clutterObjects, after.farProxyRows);
+        if (after.Total() > 0)
+            LOG_WARN(Core, "World switch: {} renderer entries of the previous world survived the release",
+                     after.Total());
+    }
     _modernRequiredObjects.clear();
     _modernLogicalOnlyObjects.clear();
     _modernObjectPlacements.clear();
+    _modernPlacementsFollowTerrain = false;
+    _modernRoadPlacements.clear();
     _modernObjectCells.clear();
     _enfusionDoors.Clear();
     _enfusionGlass.Clear();
@@ -514,6 +570,7 @@ static const WeatherBasic* GetWeatherBasics(int& count)
 void Weather::Init()
 {
     _thunderBoltTime = Glob.time - 1;
+    Lightning::GLightning().Reset(); // LIGHTNING-002: no flash or thunder outlives its mission
     _overcastSetSky = -1.0;
     _overcastSetClouds = -1.0;
     _fogSet = 0.0f;
@@ -525,6 +582,7 @@ void Weather::Init()
     _rainDensity = 0;
     _rainDensityWanted = 0;
     _rainDensitySpeed = 1;
+    _rainScripted = false;
     _windSpeed = VZero;
     _lastWindSpeedChange = Glob.time;
     _gust = VZero;
@@ -542,6 +600,7 @@ void Weather::SetRain(float density, float time)
     saturateMax(time, 0.001);
     _rainDensityWanted = density;
     _rainDensitySpeed = fabs(_rainDensityWanted - _rainDensity) / time;
+    _rainScripted = true;
 }
 
 void Weather::SetOvercast(Landscape* land, float overcast)
@@ -641,21 +700,43 @@ void Weather::MoveClouds(float deltaT)
 
     // simulate rain
     float maxRain = _overcastSetClouds * 1.5 - 1;
+    if (_rainScripted)
+    {
+        // Rain set by the mission goes where it was set and stays there: no random walk away
+        // from it under heavy cloud, no forced dry under light cloud. Thunder follows the rain.
+        float delta = _rainDensityWanted - _rainDensity;
+        Limit(delta, -_rainDensitySpeed * deltaT, +_rainDensitySpeed * deltaT);
+        _rainDensity += delta;
+        saturate(_rainDensity, 0, 1);
+        maxRain = std::min(maxRain, _rainDensity);
+    }
     if (maxRain > 0.01)
     {
-        if (fabs(_rainDensityWanted - _rainDensity) < 1e-6)
+        if (!_rainScripted && fabs(_rainDensityWanted - _rainDensity) < 1e-6)
         {
             saturate(maxRain, 0, 1);
             _rainDensityWanted = _rainDensity + (GRandGen.RandomValue() - 0.5) * 0.5 * maxRain;
             saturate(_rainDensityWanted, 0, maxRain);
             _rainDensitySpeed = (GRandGen.RandomValue() + 0.1) * 0.01;
         }
-        float delta = _rainDensityWanted - _rainDensity;
-        Limit(delta, -_rainDensitySpeed * deltaT, +_rainDensitySpeed * deltaT);
-        _rainDensity += delta;
-        saturate(_rainDensity, 0, 1);
+        if (!_rainScripted)
+        {
+            // LIGHTNING-002: a storm cell overhead pulls the rain up (the downpour under a
+            // thunderstorm's core); the overcast's own random walk carries on round it.
+            if (Lightning::Enabled())
+            {
+                const float pull = Lightning::GLightning().RainPull();
+                if (pull > 0.05f)
+                    _rainDensityWanted = std::max(_rainDensityWanted, std::min(maxRain, 1.0f) * (0.3f + 0.7f * pull));
+            }
+            float delta = _rainDensityWanted - _rainDensity;
+            Limit(delta, -_rainDensitySpeed * deltaT, +_rainDensitySpeed * deltaT);
+            _rainDensity += delta;
+            saturate(_rainDensity, 0, 1);
+        }
         const float thold = 0.4;
-        if (maxRain >= thold)
+        // LIGHTNING-002: the storm director replaces the 2001 bolt (POSEIDON_LIGHTNING=0 restores it)
+        if (maxRain >= thold && !Lightning::Enabled())
         {
             // there is a chance of thunderbolt
             float thunderBoltDensity = (maxRain - thold) * (1 / (1 - thold));
@@ -724,42 +805,36 @@ void Weather::MoveClouds(float deltaT)
             }
         }
     }
-    else
+    else if (!_rainScripted)
     {
         _rainDensityWanted = 0;
         _rainDensity = 0;
         _rainDensitySpeed = 0.01;
     }
+    if (Lightning::Enabled())
+    {
+        // runs every tick, storm or not: live flashes finish and their thunder still arrives
+        Lightning::GLightning().Update(_overcastSetClouds, _rainScripted ? _rainDensity : 1.0f);
+    }
 
     {
-        // night and weather visibility
-        float rainVisibility = (1 - _rainDensity) * TACTICAL_VISIBILITY + 350 * _rainDensity;
-        // night: very limited visibility
-        const LightSun* sun = GLOB_SCENE->MainLight();
-        float nightVisibility = sun->GetDiffuse().R() * 4;
-        float fogVisibility = 1.0f - _fogSet * 0.95f;
-        saturate(nightVisibility, 0.75f, 1);
-
-        float noFogVisibility = rainVisibility * nightVisibility;
-
-        float defaultFogDistance = floatMin(900, noFogVisibility) * fogVisibility;
-        float currentFogDistance = noFogVisibility * fogVisibility;
-
-        float tacRange = defaultFogDistance;
-        const float defFogThold = 0.6f;
-        if (fogVisibility > defFogThold)
-        {
-            float iFactor = (fogVisibility - defFogThold) * (1.0f / (1.0f - defFogThold));
-            tacRange = iFactor * currentFogDistance + (1 - iFactor) * defaultFogDistance;
-        }
-
+        // night and weather visibility (the 2001 formula, AIDesignRange::TacticalRange):
         // when fog is very dense
         // (corresponding to <300 m with 900 m viewdistance, daytime and no rain)
         // it should be related to default visibility (900 m)
         // when there is no fog, it should be related to user-selected visibility
-
-        saturate(tacRange, 0.1, 1e6);
-        GLOB_SCENE->SetTacticalVisibility(tacRange, tacRange);
+        //
+        // AI-DESIGN-RANGE: twice. The display fog range follows the rendered view distance; the AI's tactical
+        // visibility follows the AI view distance (TACTICAL_VISIBILITY), which for a stock mission is the one
+        // it was designed for. Off, or for any other mission, the two are the same number, as before.
+        const LightSun* sun = GLOB_SCENE->MainLight();
+        const float diffuseR = sun->GetDiffuse().R();
+        const float renderRange = AIDesignRange::TacticalRange(ENGINE_CONFIG.tacticalZ, _rainDensity, diffuseR, _fogSet);
+        const float aiVD = TACTICAL_VISIBILITY;
+        const float aiRange = aiVD < ENGINE_CONFIG.tacticalZ
+                                  ? AIDesignRange::TacticalRange(aiVD, _rainDensity, diffuseR, _fogSet)
+                                  : renderRange;
+        GLOB_SCENE->SetTacticalVisibility(aiRange, renderRange);
     }
 
     if (Glob.time > _lastWindSpeedChange + 5)
@@ -1019,7 +1094,7 @@ void Landscape::CreateNearVBuffers(float cx, float cz, float radius)
             segi->_needsGPU = false;
             created++;
         });
-    LOG_DEBUG(Core, "LOAD: CreateNearVBuffers: {} segs (radius={})", created, radius);
+    LOG_INFO(Core, "LOAD: CreateNearVBuffers: {} segs (radius={})", created, radius);
 }
 
 void Landscape::FlushCache()
@@ -1062,6 +1137,8 @@ void Landscape::HeightChange(int x, int z, float y)
     const float before=inRange?GetData(x,z):std::numeric_limits<float>::quiet_NaN();
     SetData(x, z, y);
     ++_heightRevision;
+    // Generated road ways: batch successive edits into one ribbon refresh at the next draw.
+    _roadWayGeometryDirty = true;
     // Publish only actual committed finite vertex changes. Brush/crater callers
     // reach this after their successful physics patch, never before it.
     const float committed=inRange?GetData(x,z):std::numeric_limits<float>::quiet_NaN();
@@ -1129,6 +1206,7 @@ void Landscape::Dim(int x, int z, int rx, int rz, float landGrid)
     _soundMap.Dim(x, z);
     _tex.Dim(x, z);
     _objects.Dim(x, z);
+    ResetObjectBlocks();
     // _terrain, not _land
     _random.Dim(x, z);
 
@@ -1581,8 +1659,70 @@ void Landscape::SetTexture(int i, const char* name)
     }
 }
 
+// PERF-WALK-BLOCKS: the landscapes whose cell arrays are tracked (a cell finds its owner by address).
+namespace
+{
+struct ObjectBlockOwner
+{
+    Landscape* land = nullptr;
+    const ObjectList* base = nullptr;
+    size_t cells = 0;
+    int xRange = 0;
+};
+std::vector<ObjectBlockOwner>& ObjectBlockOwners()
+{
+    static std::vector<ObjectBlockOwner> owners;
+    return owners;
+}
+bool ObjectBlocksEnabled()
+{
+    static const bool enabled = [] {
+        const char* v = std::getenv("POSEIDON_DRAW_WALK_BLOCKS");
+        return !(v && v[0] == '0');
+    }();
+    return enabled;
+}
+} // namespace
+
+void NoteObjectCellOccupancy(const ObjectList* cell, int delta)
+{
+    for (const ObjectBlockOwner& owner : ObjectBlockOwners())
+        if (cell >= owner.base && cell < owner.base + owner.cells)
+        {
+            const size_t i = static_cast<size_t>(cell - owner.base);
+            const int x = static_cast<int>(i % owner.xRange), z = static_cast<int>(i / owner.xRange);
+            Landscape& land = *owner.land;
+            const size_t b = static_cast<size_t>(z >> Landscape::ObjectBlockShift) * land._objectBlocksX +
+                             (x >> Landscape::ObjectBlockShift);
+            if (b < land._objectBlockCount.size())
+                land._objectBlockCount[b] += delta;
+            return;
+        }
+}
+
+void Landscape::ResetObjectBlocks()
+{
+    auto& owners = ObjectBlockOwners();
+    std::erase_if(owners, [this](const ObjectBlockOwner& o) { return o.land == this; });
+    _objectBlockCount.clear();
+    _objectBlocksX = 0;
+    const int xr = _objects.GetXRange(), zr = _objects.GetYRange();
+    if (!ObjectBlocksEnabled() || xr <= 0 || zr <= 0)
+        return;
+    const int bx = (xr + (1 << ObjectBlockShift) - 1) >> ObjectBlockShift;
+    const int bz = (zr + (1 << ObjectBlockShift) - 1) >> ObjectBlockShift;
+    _objectBlockCount.assign(static_cast<size_t>(bx) * bz, 0);
+    for (int z = 0; z < zr; ++z)
+        for (int x = 0; x < xr; ++x)
+            if (!_objects(x, z).Null())
+                ++_objectBlockCount[static_cast<size_t>(z >> ObjectBlockShift) * bx + (x >> ObjectBlockShift)];
+    _objectBlocksX = bx;
+    owners.push_back({this, &_objects(0, 0), static_cast<size_t>(xr) * zr, xr});
+}
+
 Landscape::~Landscape()
 {
+    std::erase_if(ObjectBlockOwners(), [this](const ObjectBlockOwner& o) { return o.land == this; });
     _modernPendingOwnerPrimaryTextures.reset();
     ResetModernSimulationResidency();
     ClearNativeFarResidency();
@@ -1911,6 +2051,41 @@ float Landscape::SurfaceY(float x, float z, float* rdX, float* rdY, Texture** te
     }
 }
 
+// RDW-IDX (13.11.2026): call fn(face offset, face index) for the roadway faces whose x/z box holds modelPos -- from
+// the shape's face grid (Shape::GetRoadwayFaceIndex) when the faces cannot move, else for every face as before.
+// The grid lists each cell's faces in face order, so the callers below see the same faces in the same order and
+// return exactly what the full loop returned. POSEIDON_ROADWAY_INDEX=0 switches it off (A/B measurements).
+template <class Fn>
+static void ForRoadwayFacesAt(const Object* obj, const Shape* shape, int level, Vector3Par modelPos, Fn&& fn)
+{
+    static const bool useIndex = []
+    {
+        const char* v = std::getenv("POSEIDON_ROADWAY_INDEX");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    const Shape::RoadwayFaceIndex* idx = useIndex && !obj->IsAnimated(level) ? shape->GetRoadwayFaceIndex() : nullptr;
+    if (idx)
+    {
+        const int cx = toIntFloor((modelPos.X() - idx->x0) * idx->invCell);
+        const int cz = toIntFloor((modelPos.Z() - idx->z0) * idx->invCell);
+        if (cx < 0 || cz < 0 || cx >= idx->nx || cz >= idx->nz)
+        {
+            return; // outside the x/z box of every face
+        }
+        const int c = cz * idx->nx + cx;
+        for (int k = idx->start[c]; k < idx->start[c + 1]; k++)
+        {
+            fn(Offset(idx->items[k * 2]), idx->items[k * 2 + 1]);
+        }
+        return;
+    }
+    int fi = 0;
+    for (Offset f = shape->BeginFaces(), e = shape->EndFaces(); f < e; shape->NextFace(f), fi++)
+    {
+        fn(f, fi);
+    }
+}
+
 float Landscape::RoadSurfaceY(float xC, float zC, float* dX, float* dZ, Texture** texture) const
 {
     if (EarthStreaming::Enabled()) return SurfaceY(xC, zC, dX, dZ, texture);
@@ -1945,12 +2120,70 @@ float Landscape::RoadSurfaceY(float xC, float zC, float* dX, float* dZ, Texture*
     float maxDX = 0, maxDZ = 0;
     Texture* maxTexture = nullptr;
     Point3 ret;
+    // one roadway object: the highest of its faces under the point
+    auto scanRoadway = [&](Object* obj)
+    {
+        // check bounding box collision
+        LODShape* lShape = obj->GetShape();
+        if (!lShape)
+        {
+            return;
+        }
+        Shape* shape = lShape->RoadwayLevel();
+        if (!shape)
+        {
+            return;
+        }
+        float oRad = lShape->BoundingSphere();
+        float distXZ2 = (obj->Position() - pos).SquareSizeXZ();
+        if (distXZ2 > oRad * oRad)
+        {
+            return;
+        }
+        Matrix4Val invTransform = obj->GetInvTransform();
+        obj->Animate(lShape->FindRoadwayLevel());
+
+        // roadway ready - check collision
+        // has top and sometimes side polygons
+        // many polygons can incide if we look from the top
+        Vector3 modelPos = invTransform.FastTransform(Point3(xC, 0, zC));
+        shape->InitPlanes();
+        shape->RecalculateNormalsAsNeeded();
+        ForRoadwayFacesAt(obj, shape, lShape->FindRoadwayLevel(), modelPos,
+                          [&](Offset f, int fi)
+                          {
+                              const Poly& face = shape->Face(f);
+                              const Plane& plane = shape->GetPlane(fi);
+                              float pdX, pdZ;
+                              if (face.InsideFromTop(*shape, plane, modelPos, &modelPos[1], &pdX, &pdZ))
+                              {
+                                  // the face is not sure to be a triangle
+                                  if (shape->GetOrHints() & ClipLandOn)
+                                  {
+                                      if (maxY <= landY)
+                                      {
+                                          maxTexture = face.GetTexture();
+                                          maxY = landY;
+                                          maxDX = sdX;
+                                          maxDZ = sdZ;
+                                          ret = Vector3(xC, landY, zC);
+                                      }
+                                  }
+                                  else if (maxY <= modelPos[1])
+                                  {
+                                      maxY = modelPos[1], maxDX = pdX, maxDZ = pdZ;
+                                      maxTexture = face.GetTexture();
+                                      ret = obj->PositionModelToWorld(modelPos);
+                                  }
+                              }
+                          });
+        obj->Deanimate(lShape->FindRoadwayLevel());
+    };
     // scan for roads
     for (int z = zMin; z <= zMax; z++)
     {
         for (int x = xMin; x <= xMax; x++)
         {
-            Point3 pos(xC, 0, zC);
             const ObjectList& list = _objects(x, z);
             const ObjectListFull* fullList = list.GetList();
             if (!fullList)
@@ -1961,72 +2194,38 @@ float Landscape::RoadSurfaceY(float xC, float zC, float* dX, float* dZ, Texture*
             for (int i = 0; i < n; i++)
             {
                 Object* obj = fullList->GetRoadwayObject(i);
-                if (!obj)
+                if (obj)
                 {
-                    continue; // no collisions with roads
+                    scanRoadway(obj);
                 }
-                // check bounding box collision
-                LODShape* lShape = obj->GetShape();
-                if (!lShape)
-                {
-                    continue;
-                }
-                Shape* shape = lShape->RoadwayLevel();
-                if (!shape)
-                {
-                    continue;
-                }
-                float oRad = lShape->BoundingSphere();
-                float distXZ2 = (obj->Position() - pos).SquareSizeXZ();
-                if (distXZ2 > oRad * oRad)
-                {
-                    continue;
-                }
-                Matrix4Val invTransform = obj->GetInvTransform();
-                obj->Animate(lShape->FindRoadwayLevel());
-
-                // roadway ready - check collision
-                // has top and sometimes side polygons
-                // many polygons can incide if we look from the top
-                Vector3 modelPos = invTransform.FastTransform(Point3(xC, 0, zC));
-                int fi = 0;
-                shape->InitPlanes();
-                shape->RecalculateNormalsAsNeeded();
-                for (Offset f = shape->BeginFaces(), e = shape->EndFaces(); f < e; shape->NextFace(f), fi++)
-                {
-                    const Poly& face = shape->Face(f);
-                    const Plane& plane = shape->GetPlane(fi);
-                    float pdX, pdZ;
-                    if (face.InsideFromTop(*shape, plane, modelPos, &modelPos[1], &pdX, &pdZ))
-                    {
-                        // the face is not sure to be a triangle
-                        if (shape->GetOrHints() & ClipLandOn)
-                        {
-                            if (maxY <= landY)
-                            {
-                                maxTexture = face.GetTexture();
-                                maxY = landY;
-                                maxDX = sdX;
-                                maxDZ = sdZ;
-                                ret = Vector3(xC, landY, zC);
-                            }
-                        }
-                        else if (maxY <= modelPos[1])
-                        {
-                            maxY = modelPos[1], maxDX = pdX, maxDZ = pdZ;
-                            maxTexture = face.GetTexture();
-                            ret = obj->PositionModelToWorld(modelPos);
-                        }
-                    }
-                }
-                obj->Deanimate(lShape->FindRoadwayLevel());
             }
         }
+    }
+    // (OP) and the long ones, wherever they stand (Landscape::AddWideRoadway)
+    for (int i = 0; i < _wideRoadways.Size(); i++)
+    {
+        if (Object* longOne = _wideRoadways[i].GetLink())
+            scanRoadway(longOne); // (again if the cells above held it: the highest contact wins either way)
     }
 
     // Malprave terrainHole3: in a hole with no roadway under the point, the hole's floor (its lowest roadway point)
     // stands in for the missing ground, so nothing falls through a gap in a floor or under a wall
     float holeFloor = 0;
+    // Generated road ways (.ways sidecar, RoadWays.cpp): a terrain-following surface carrying
+    // the donor's roadway texture, so sounds, dust and grip are the road's. Legacy raised
+    // roadways and bridges still win when they sit above it. No-op without a sidecar.
+    {
+        Texture* wayTexture = nullptr;
+        const float wayY = landY + RoadWaySurfaceOffset;
+        if (GRoadNet && wayY >= maxY && GRoadNet->WaySurface(xC, zC, 0.f, &wayTexture))
+        {
+            if (texture)
+                *texture = wayTexture;
+            if (dX)
+                *dX = sdX, *dZ = sdZ;
+            return wayY;
+        }
+    }
     bool inHole = false, holeChecked = false;
     if (maxY >= -1e3)
     {
@@ -2096,6 +2295,80 @@ float Landscape::RoadSurfaceY(Vector3Par pos, float* dX, float* dZ, Texture** te
     Texture* maxTexture = nullptr;
     Point3 ret;
     Object* dXdZRelToObj = nullptr;
+    // one roadway object: the highest of its faces under the point
+    auto scanRoadway = [&](Object* o)
+    {
+        // check bounding box collision
+        LODShape* lShape = o->GetShape();
+        if (!lShape)
+        {
+            return;
+        }
+        Shape* shape = lShape->RoadwayLevel();
+        if (!shape)
+        {
+            return;
+        }
+        float oRad = lShape->BoundingSphere();
+        float distXZ2 = (o->Position() - pos).SquareSizeXZ();
+        if (distXZ2 > oRad * oRad)
+        {
+            return;
+        }
+        Matrix4Val invTransform = o->GetInvTransform();
+        // roadway ready - check collision
+        // has top and sometimes side polygons
+        // many polygons can incide if we look from the top
+        Vector3 modelPos = invTransform.FastTransform(pos);
+        o->Animate(lShape->FindRoadwayLevel());
+        shape->InitPlanes();
+        // note: plane may be animated in some cases
+        // it may be necessary to recalculate it
+        shape->RecalculateNormalsAsNeeded();
+        ForRoadwayFacesAt(o, shape, lShape->FindRoadwayLevel(), modelPos,
+                          [&](Offset f, int fi)
+                          {
+                              const Poly& face = shape->Face(f);
+                              const Plane& plane = shape->GetPlane(fi);
+                              float pdX, pdZ;
+                              if (face.InsideFromTop(*shape, plane, modelPos, &modelPos[1], &pdX, &pdZ))
+                              {
+                                  // the face is not sure to be a triangle
+                                  if (shape->GetOrHints() & ClipLandOn)
+                                  {
+                                      if (maxY <= landY)
+                                      {
+                                          maxTexture = face.GetTexture();
+                                          maxY = landY;
+                                          maxDX = sdX;
+                                          maxDZ = sdZ;
+                                          ret = Vector3(pos.X(), landY, pos.Z());
+                                          if (obj)
+                                          {
+                                              *obj = o;
+                                          }
+                                      }
+                                  }
+                                  else
+                                  {
+                                      Vector3 wPos = o->PositionModelToWorld(modelPos);
+                                      if (wPos[1] <= pos.Y() && maxY <= wPos[1])
+                                      {
+                                          // create normal, transform it, calculate dX, dZ as atan
+                                          maxY = wPos[1], maxDX = pdX, maxDZ = pdZ;
+                                          maxTexture = face.GetTexture();
+                                          dXdZRelToObj = o;
+                                          ret = wPos;
+                                          if (obj)
+                                          {
+                                              *obj = o;
+                                          }
+                                      }
+                                  }
+                              }
+                          });
+        o->Deanimate(lShape->FindRoadwayLevel());
+    };
     // scan for roads
     for (int z = zMin; z <= zMax; z++)
     {
@@ -2111,87 +2384,39 @@ float Landscape::RoadSurfaceY(Vector3Par pos, float* dX, float* dZ, Texture** te
             for (int i = 0; i < n; i++)
             {
                 Object* o = fullList->GetRoadwayObject(i);
-                if (!o)
+                if (o)
                 {
-                    continue; // no collisions with roads
+                    scanRoadway(o);
                 }
-                // check bounding box collision
-                LODShape* lShape = o->GetShape();
-                if (!lShape)
-                {
-                    continue;
-                }
-                Shape* shape = lShape->RoadwayLevel();
-                if (!shape)
-                {
-                    continue;
-                }
-                float oRad = lShape->BoundingSphere();
-                float distXZ2 = (o->Position() - pos).SquareSizeXZ();
-                if (distXZ2 > oRad * oRad)
-                {
-                    continue;
-                }
-                Matrix4Val invTransform = o->GetInvTransform();
-                // roadway ready - check collision
-                // has top and sometimes side polygons
-                // many polygons can incide if we look from the top
-                Vector3 modelPos = invTransform.FastTransform(pos);
-                int fi = 0;
-                o->Animate(lShape->FindRoadwayLevel());
-                shape->InitPlanes();
-                // note: plane may be animated in some cases
-                // it may be necessary to recalculate it
-                shape->RecalculateNormalsAsNeeded();
-                for (Offset f = shape->BeginFaces(), e = shape->EndFaces(); f < e; shape->NextFace(f), fi++)
-                {
-                    const Poly& face = shape->Face(f);
-                    const Plane& plane = shape->GetPlane(fi);
-                    float pdX, pdZ;
-                    if (face.InsideFromTop(*shape, plane, modelPos, &modelPos[1], &pdX, &pdZ))
-                    {
-                        // the face is not sure to be a triangle
-                        if (shape->GetOrHints() & ClipLandOn)
-                        {
-                            if (maxY <= landY)
-                            {
-                                maxTexture = face.GetTexture();
-                                maxY = landY;
-                                maxDX = sdX;
-                                maxDZ = sdZ;
-                                ret = Vector3(pos.X(), landY, pos.Z());
-                                if (obj)
-                                {
-                                    *obj = o;
-                                }
-                            }
-                        }
-                        else
-                        {
-                            Vector3 wPos = o->PositionModelToWorld(modelPos);
-                            if (wPos[1] <= pos.Y() && maxY <= wPos[1])
-                            {
-                                // create normal, transform it, calculate dX, dZ as atan
-                                maxY = wPos[1], maxDX = pdX, maxDZ = pdZ;
-                                maxTexture = face.GetTexture();
-                                dXdZRelToObj = o;
-                                ret = wPos;
-                                if (obj)
-                                {
-                                    *obj = o;
-                                }
-                            }
-                        }
-                    }
-                }
-                o->Deanimate(lShape->FindRoadwayLevel());
             }
         }
+    }
+    // (OP) and the long ones, wherever they stand (Landscape::AddWideRoadway)
+    for (int i = 0; i < _wideRoadways.Size(); i++)
+    {
+        if (Object* longOne = _wideRoadways[i].GetLink())
+            scanRoadway(longOne); // (again if the cells above held it: the highest contact wins either way)
     }
 
     // Malprave terrainHole3: in a hole with no roadway under the point, the hole's floor (its lowest roadway point)
     // stands in for the missing ground, so nothing falls through a gap in a floor or under a wall
     float holeFloor = 0;
+    // Generated road ways: see the (x, z) overload. A way is terrain, not an Object.
+    {
+        Texture* wayTexture = nullptr;
+        const float wayY = landY + RoadWaySurfaceOffset;
+        if (GRoadNet && pos.Y() >= wayY - 0.75f && wayY >= maxY &&
+            GRoadNet->WaySurface(pos.X(), pos.Z(), 0.f, &wayTexture))
+        {
+            if (texture)
+                *texture = wayTexture;
+            if (dX)
+                *dX = sdX, *dZ = sdZ;
+            if (obj)
+                *obj = nullptr;
+            return wayY;
+        }
+    }
     bool inHole = false, holeChecked = false;
     if (maxY >= -1e3)
     {
@@ -2264,6 +2489,20 @@ float Landscape::RoadSurfaceY(Vector3Par pos, float* dX, float* dZ, Texture** te
         *obj = nullptr;
     }
     return landY;
+}
+
+void Landscape::AddWideRoadway(Object* obj)
+{
+    for (int i = 0; i < _wideRoadways.Size();)
+    {
+        if (_wideRoadways[i].GetLink() == obj)
+            return;
+        if (!_wideRoadways[i].GetLink())
+            _wideRoadways.Delete(i);
+        else
+            ++i;
+    }
+    _wideRoadways.Add(OLink<Object>(obj));
 }
 
 float Landscape::RoadSurfaceYAboveWater(Vector3Par pos, float* dX, float* dZ, Texture** texture) const
@@ -2432,6 +2671,7 @@ struct LoadProfileSpan
 
 void Landscape::AddObject(Object* obj, int* xr, int* zr, bool avoidRecalculation, bool registerVisual)
 {
+    POSEIDON_ASSERT_MAIN(); // thread-role check (VBS1R c600e3d)
     int x, z;
     SelectObjectList(x, z, obj->Position().X(), obj->Position().Z());
     if (xr)
@@ -2466,6 +2706,7 @@ void Landscape::AddObject(Object* obj, int* xr, int* zr, bool avoidRecalculation
 
 void Landscape::Recalculate()
 {
+    POSEIDON_ASSERT_MAIN(); // thread-role check (VBS1R c600e3d)
     for (int zz = 0; zz < _landRange; zz++)
     {
         for (int xx = 0; xx < _landRange; xx++)
@@ -2480,6 +2721,7 @@ void Landscape::Recalculate()
 
 void Landscape::RemoveObject(Object* obj)
 {
+    POSEIDON_ASSERT_MAIN(); // thread-role check (VBS1R c600e3d)
     // GPU-driven rendering (docs/gpu-culling-and-depth-plan.md Stage 3b): drop this object
     // from a GPU-driven backend's retained scene before it leaves. No-op unless enabled.
     if (GEngine)
@@ -2554,6 +2796,7 @@ void Landscape::RemoveObject(Object* obj)
 
 void Landscape::MoveObject(Object* obj, const Matrix4& transform)
 {
+    POSEIDON_ASSERT_MAIN(); // thread-role check (VBS1R c600e3d)
     int xl, zl;
     SelectObjectList(xl, zl, obj->Position().X(), obj->Position().Z());
     ObjectList& list = _objects(xl, zl);
@@ -2647,6 +2890,7 @@ void Landscape::MoveObject(Object* obj, const Matrix4& transform)
 
 void Landscape::MoveObject(Object* obj, Vector3Par pos)
 {
+    POSEIDON_ASSERT_MAIN(); // thread-role check (VBS1R c600e3d)
     int xl, zl;
     SelectObjectList(xl, zl, obj->Position().X(), obj->Position().Z());
     ObjectList& list = _objects(xl, zl);
@@ -2742,6 +2986,7 @@ void Landscape::MoveObject(Object* obj, Vector3Par pos)
 
 void Landscape::InitObjectVehicles()
 {
+    POSEIDON_ASSERT_MAIN(); // thread-role check (VBS1R c600e3d)
     // Two costs hide in this walk and only counting separates them: the number of
     // objects visited (cheap per item, enormous in total on a streamed world) and
     // the number whose GetShape() had to resolve. A bare millisecond figure cannot
@@ -3042,6 +3287,36 @@ bool IsA3StaticMarkerLightSource(const char* modelName)
     return modelName && ContainsNoCase(modelName, "a3\\");
 }
 
+// ARMA-LAMPS: an Arma 1/2 street lamp (class=streetlamp, its bulb at the memory point "light":
+// lampa_sidl, lamp_small_ep1, ...). Its config class (Land_lampa_sidl, simulation "lamp") lives
+// in the Arma config, which CWA's vehicle bank does not hold, so NewObject made it a plain object
+// and the 418 lamps of Chernarus and 435 of Takistan never lit. It gets the same static light
+// as an Arma 3 lamp; like every local light it is dropped by day. OP_ARMA_LAMPS=0 = off.
+bool ArmaStreetLampsOn()
+{
+    static const bool on = []
+    {
+        const char* e = std::getenv("OP_ARMA_LAMPS");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
+bool IsArmaStreetLamp(const LODShapeWithShadow* shape, const char* modelName)
+{
+    static const RStringB streetlamp("streetlamp");
+    return ArmaStreetLampsOn() && shape && modelName && shape->GetPropertyClass() == streetlamp &&
+           ContainsNoCase(modelName, "ca\\") && !ContainsNoCase(modelName, "a3\\");
+}
+
+bool IsStaticMarkerLightSource(const Object* obj, const LODShapeWithShadow* shape, const char* modelName)
+{
+    if (IsA3StaticMarkerLightSource(modelName))
+        return true;
+    // a lamp the vehicle bank did know is a StreetLamp with its own light already
+    return IsArmaStreetLamp(shape, modelName) && !dynamic_cast<const StreetLamp*>(obj);
+}
+
 // Imported A3 world objects do not instantiate CfgVehicles' MarkerLights yet. Their models
 // nevertheless retain the authored light_*_pos memory points. Turn those into invisible point
 // lights so the existing WGPU local-light path illuminates terrain and nearby geometry; the
@@ -3051,8 +3326,9 @@ bool IsA3StaticMarkerLightSource(const char* modelName)
 void AddA3StaticMarkerLights(Object* obj, LODShapeWithShadow* shape, const char* modelName,
                              RefArray<LightPoint>& ownedLights)
 {
-    if (!obj || !shape || !IsA3StaticMarkerLightSource(modelName))
+    if (!obj || !shape || !IsStaticMarkerLightSource(obj, shape, modelName))
         return;
+    const bool streetLamp = !IsA3StaticMarkerLightSource(modelName);
     Shape* memory = shape->MemoryLevel();
     if (!memory || !GLOB_SCENE)
         return;
@@ -3065,8 +3341,9 @@ void AddA3StaticMarkerLights(Object* obj, LODShapeWithShadow* shape, const char*
     for (int i = 0; i < memory->NNamedSel() && emitted < 8; ++i)
     {
         const char* pointName = memory->NamedSel(i).Name();
-        if (!ContainsNoCase(pointName, "light") ||
-            !(ContainsNoCase(pointName, "_pos") || ContainsNoCase(pointName, "position")))
+        const bool lampBulb = streetLamp && _stricmp(pointName, "light") == 0;
+        if (!lampBulb && (streetLamp || !ContainsNoCase(pointName, "light") ||
+                          !(ContainsNoCase(pointName, "_pos") || ContainsNoCase(pointName, "position"))))
             continue;
         if (!shape->MemoryPointExists(pointName))
             continue;
@@ -3082,6 +3359,15 @@ void AddA3StaticMarkerLights(Object* obj, LODShapeWithShadow* shape, const char*
     }
     if (emitted > 0 && std::getenv("WGR_STATIC_LIGHT_TRACE"))
         LOG_INFO(World, "A3 static marker lights: model={} emitted={}", modelName, emitted);
+    if (emitted > 0 && streetLamp)
+    {
+        static std::unordered_set<std::string> reported;
+        static int lit = 0;
+        ++lit;
+        if (reported.size() < 16 && reported.insert(modelName).second)
+            LOG_INFO(World, "ARMA-LAMPS: street lamp {} lit at its 'light' point ({} lamps lit so far; "
+                            "OP_ARMA_LAMPS=0 = off)", modelName, lit);
+    }
 }
 
 } // namespace
@@ -3113,6 +3399,10 @@ Object* Landscape::ObjectCreate(int id, const char* name, const Matrix4& transfo
                                 bool avoidRecalculation, bool preserveAuthoredElevation, bool registerVisual)
 {
     const ShapeBank::CpuOnlyLoadScope cpuOnly(!registerVisual);
+    // the visual pack may carry several geometry variants of this model; the placement's position
+    // picks one (ModelCache::VariantFor; the plain name when there are none)
+    const std::string variant = ModelCache::VariantFor(name, transform.Position().X(), transform.Position().Z());
+    name = variant.c_str();
     // create object based on Class hint in LOD 0
     Ref<LODShapeWithShadow> shape;
     {
@@ -3194,7 +3484,7 @@ Object* Landscape::ObjectCreateFromShape(int id, LODShapeWithShadow* shape, cons
     {
         // Rejected model families never produce marker lights. Avoid creating
         // and immediately erasing an empty owner node for every such admission.
-        if (IsA3StaticMarkerLightSource(name))
+        if (IsStaticMarkerLightSource(obj, shape, name))
         {
             RefArray<LightPoint>& lights = _modernObjectLightOwners[id];
             AddA3StaticMarkerLights(obj, shape, name, lights);
@@ -3221,7 +3511,7 @@ void Landscape::RegisterModernObjectVisual(Object* object)
     if (GEngine)
         GEngine->SceneObjectCreated(object);
     auto* shape = object->GetShape();
-    if (shape && IsA3StaticMarkerLightSource(shape->Name()))
+    if (shape && IsStaticMarkerLightSource(object, shape, shape->Name()))
     {
         auto& lights = _modernObjectLightOwners[object->ID()];
         AddA3StaticMarkerLights(object, shape, shape->Name(), lights);

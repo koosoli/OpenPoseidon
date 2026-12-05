@@ -1,0 +1,495 @@
+{
+  "api": 1,
+  "comment": "TEX-UPGRADE (2026-11-21): photographed CC0 replacements for retail OBJECT textures (rocks, cliffs, walls), baked by scripts/default-content/bake_object_set.py from the ground-format sets in source/ground-pbr (Poly Haven, CC0) and bound by material-overrides.json (upgradeSwitch, default ON, =0 = retail; WGR_TEX_UPGRADE=0 all). repeats = copies of the base set per retail UV tile across a super-tile of size px (default 2048); variant / amount = a second set in wrapped noise patches with a height blend; target = the retail texture's mean sRGB, tone = how far the photo is graded toward it (0 = photo, 1 = retail mean); macro = brightness/hue swing over the super-tile; the height goes into the normal map's R channel, which the object shader's parallax reads. OFP-BUILDINGS-V2 (2026-11-23): entries with pack \"fab-buildings\" belong to the separate compiled-only @OP_FabBuildings (Fab Standard License; Build-FabBuildings.ps1 bakes them from the converted Megascans sets on the owner machine, D:\\OpenPoseidonAssets\fab\\converted-buildings); Build-DefaultContent.ps1 skips them. motif = laid on the retail layout (bake_building_motif.py) instead of square repeats.",
+  "sets": [
+    {
+      "name": "obj_rock_pale",
+      "retail": "data\\skala_piskovec2.pac",
+      "base": "rock_pale",
+      "variant": "rock_grey",
+      "amount": 0.45,
+      "repeats": 4,
+      "target": [
+        129.0,
+        118.0,
+        113.0
+      ],
+      "tone": 0.8,
+      "saturation": 0.8,
+      "macro": 0.18,
+      "aoStrength": 0.6,
+      "normalStrength": 1.2,
+      "seed": 11
+    },
+    {
+      "name": "obj_rock_dark",
+      "retail": "data\\skala_piskovec3.pac",
+      "base": "rock_quarry",
+      "variant": "cliff_dark",
+      "amount": 0.4,
+      "repeats": 2,
+      "target": [
+        90.0,
+        82.0,
+        78.0
+      ],
+      "tone": 0.8,
+      "saturation": 0.8,
+      "macro": 0.18,
+      "aoStrength": 0.6,
+      "normalStrength": 1.2,
+      "seed": 12
+    },
+    {
+      "name": "obj_cliff_slate",
+      "retail": "o\\skal\\kamen04.pac",
+      "base": "cliff_dark",
+      "variant": "rock_lichen",
+      "amount": 0.35,
+      "repeats": 4,
+      "target": [
+        74.0,
+        72.0,
+        71.0
+      ],
+      "tone": 0.8,
+      "saturation": 0.8,
+      "macro": 0.18,
+      "aoStrength": 0.6,
+      "normalStrength": 1.2,
+      "seed": 13
+    },
+    {
+      "name": "obj_cliff_sandstone",
+      "retail": "o\\skal\\kamen05.pac",
+      "base": "rock_brown",
+      "variant": "rock_orange",
+      "amount": 0.2,
+      "repeats": 2,
+      "target": [
+        149.0,
+        118.0,
+        89.0
+      ],
+      "tone": 1.0,
+      "saturation": 0.8,
+      "macro": 0.1,
+      "aoStrength": 0.3,
+      "normalStrength": 1.2,
+      "seed": 14
+    },
+    {
+      "name": "obj_wall_drystone",
+      "retail": "data\\kamennazed.pac",
+      "base": "wall_drystone",
+      "repeats": 2,
+      "target": [
+        81.0,
+        76.0,
+        76.0
+      ],
+      "tone": 0.7,
+      "saturation": 0.8,
+      "macro": 0.12,
+      "aoStrength": 0.5,
+      "normalStrength": 1.0,
+      "seed": 15
+    },
+    {
+      "name": "fab_brick_pier",
+      "retail": "data\\2_sloup_cihl_n.pac",
+      "pack": "fab-buildings",
+      "motif": "pier_brick",
+      "base": "fpier_brick",
+      "courses": 14,
+      "size": 2048,
+      "target": [
+        139.0,
+        136.4,
+        124.1
+      ],
+      "tone": 0.8,
+      "hue": 0.3,
+      "saturation": 0.85,
+      "dirt": 0.35,
+      "retailDirt": 1.6,
+      "aoStrength": 0.3,
+      "seed": 42
+    },
+    {
+      "name": "fab_brick_ruin",
+      "retail": "data\\zbor_dum_zdivo.pac",
+      "pack": "fab-buildings",
+      "motif": "scan_tile",
+      "base": "fbrick_rough_old",
+      "out": [
+        512,
+        1024
+      ],
+      "rx": 0.5,
+      "ry": 1,
+      "target": [
+        165.2,
+        137.4,
+        119.0
+      ],
+      "tone": 0.4,
+      "hue": 0.3,
+      "dirt": 0.25,
+      "retailDirt": 0.6,
+      "aoStrength": 0.3,
+      "seed": 43
+    },
+    {
+      "name": "fab_brick_ruin_total",
+      "retail": "data\\zbor_dum_total_zdivo.pac",
+      "pack": "fab-buildings",
+      "motif": "scan_tile",
+      "base": "fbrick_rough_old",
+      "out": [
+        512,
+        2048
+      ],
+      "rx": 1,
+      "ry": 4,
+      "target": [
+        91.6,
+        86.2,
+        74.9
+      ],
+      "tone": 0.4,
+      "hue": 0.3,
+      "dirt": 0.25,
+      "retailDirt": 0.6,
+      "aoStrength": 0.3,
+      "antitile": true,
+      "seed": 44
+    },
+    {
+      "name": "fab_stone_wall",
+      "retail": "data\\kameny.pac",
+      "pack": "fab-buildings",
+      "motif": "scan_tile",
+      "base": "fb_stone_b",
+      "out": [
+        1024,
+        1024
+      ],
+      "rx": 1,
+      "ry": 1,
+      "target": [
+        108.5,
+        102.7,
+        97.1
+      ],
+      "tone": 0.4,
+      "hue": 0.3,
+      "dirt": 0.2,
+      "retailDirt": 0.6,
+      "aoStrength": 0.3,
+      "seed": 50
+    },
+    {
+      "name": "fab_floor_boards",
+      "retail": "data\\podlaha_prkna_h.pac",
+      "pack": "fab-buildings",
+      "motif": "scan_tile",
+      "base": "fb_floor_a",
+      "out": [
+        1024,
+        1024
+      ],
+      "rx": 1,
+      "ry": 1,
+      "target": [
+        93.1,
+        91.4,
+        83.3
+      ],
+      "tone": 0.4,
+      "hue": 0.3,
+      "dirt": 0.2,
+      "retailDirt": 0.6,
+      "aoStrength": 0.3,
+      "seed": 51
+    },
+    {
+      "name": "fab_planks_worn",
+      "retail": "data\\prkna_dalsi.pac",
+      "pack": "fab-buildings",
+      "motif": "scan_tile",
+      "base": "fb_planks_b",
+      "out": [
+        1024,
+        1024
+      ],
+      "rx": 1,
+      "ry": 1,
+      "target": [
+        106.7,
+        98.1,
+        89.6
+      ],
+      "tone": 0.4,
+      "hue": 0.3,
+      "dirt": 0.2,
+      "retailDirt": 0.6,
+      "aoStrength": 0.3,
+      "seed": 52,
+      "rot90": true
+    },
+    {
+      "name": "fab_planks_dark",
+      "retail": "data\\k1_stara_prkna.pac",
+      "pack": "fab-buildings",
+      "motif": "scan_tile",
+      "base": "fb_darkplanks_a",
+      "out": [
+        1024,
+        1024
+      ],
+      "rx": 1,
+      "ry": 1,
+      "target": [
+        57.2,
+        58.1,
+        55.1
+      ],
+      "tone": 0.4,
+      "hue": 0.3,
+      "dirt": 0.2,
+      "retailDirt": 0.6,
+      "aoStrength": 0.3,
+      "seed": 53,
+      "rot90": true
+    },
+    {
+      "name": "fab_boards_rough",
+      "retail": "data\\drevo_dirkate.pac",
+      "pack": "fab-buildings",
+      "motif": "scan_tile",
+      "base": "fb_rough_a",
+      "out": [
+        1024,
+        1024
+      ],
+      "rx": 1,
+      "ry": 1,
+      "target": [
+        84.6,
+        78.5,
+        70.2
+      ],
+      "tone": 0.4,
+      "hue": 0.3,
+      "dirt": 0.2,
+      "retailDirt": 0.6,
+      "aoStrength": 0.3,
+      "seed": 54
+    },
+    {
+      "name": "fab_concrete",
+      "retail": "data\\beton_universal.pac",
+      "pack": "fab-buildings",
+      "motif": "scan_tile",
+      "base": "fb_concrete_b",
+      "out": [
+        1024,
+        1024
+      ],
+      "rx": 1,
+      "ry": 1,
+      "target": [
+        106.5,
+        101.1,
+        95.5
+      ],
+      "tone": 0.4,
+      "hue": 0.3,
+      "dirt": 0.2,
+      "retailDirt": 0.6,
+      "aoStrength": 0.3,
+      "seed": 55
+    },
+    {
+      "name": "fab_concrete_top",
+      "retail": "data\\beton_top.pac",
+      "pack": "fab-buildings",
+      "motif": "scan_tile",
+      "base": "fb_concrete_b",
+      "out": [
+        1024,
+        1024
+      ],
+      "rx": 1,
+      "ry": 1,
+      "target": [
+        99.1,
+        92.5,
+        85.1
+      ],
+      "tone": 0.4,
+      "hue": 0.3,
+      "dirt": 0.2,
+      "retailDirt": 0.6,
+      "aoStrength": 0.3,
+      "seed": 56
+    },
+    {
+      "name": "fab_plaster",
+      "retail": "data\\dum2_patro_stena.pac",
+      "pack": "fab-buildings",
+      "motif": "scan_tile",
+      "base": "fb_plaster_b",
+      "out": [
+        1024,
+        1024
+      ],
+      "rx": 1,
+      "ry": 1,
+      "target": [
+        167.9,
+        169.3,
+        171.9
+      ],
+      "tone": 0.4,
+      "hue": 0.3,
+      "dirt": 0.2,
+      "retailDirt": 0.6,
+      "aoStrength": 0.3,
+      "seed": 57
+    },
+    {
+      "name": "fab_plaster_damaged",
+      "retail": "data\\omlacena_bocni_zed.pac",
+      "pack": "fab-buildings",
+      "motif": "scan_tile",
+      "base": "fb_damaged_a",
+      "out": [
+        2048,
+        2048
+      ],
+      "rx": 10,
+      "ry": 10,
+      "target": [
+        130.4,
+        117.1,
+        115.5
+      ],
+      "tone": 0.4,
+      "hue": 0.3,
+      "dirt": 0.2,
+      "retailDirt": 0.6,
+      "aoStrength": 0.3,
+      "antitile": true,
+      "courses": 14,
+      "antitileScans": [
+        {
+          "base": "fb3_brickworn",
+          "share": 0.4
+        }
+      ],
+      "seed": 58
+    },
+    {
+      "name": "fab_metal_corrugated",
+      "retail": "data\\c_s_stecha_plech.pac",
+      "pack": "fab-buildings",
+      "motif": "scan_tile",
+      "base": "fb_metal_b",
+      "out": [
+        1024,
+        512
+      ],
+      "rx": 2,
+      "ry": 1,
+      "target": [
+        127.7,
+        125.9,
+        128.3
+      ],
+      "tone": 0.4,
+      "hue": 0.3,
+      "dirt": 0.2,
+      "retailDirt": 0.6,
+      "aoStrength": 0.3,
+      "seed": 59,
+      "rot90": true
+    },
+    {
+      "name": "fab_concrete_stained",
+      "retail": "o\\hous\\zalchat_beton.pac",
+      "pack": "fab-buildings",
+      "motif": "scan_tile",
+      "base": "fb3_stainedconcrete",
+      "out": [
+        1024,
+        1024
+      ],
+      "rx": 1,
+      "ry": 1,
+      "target": [
+        115.6,
+        110.1,
+        105.9
+      ],
+      "tone": 0.4,
+      "hue": 0.3,
+      "dirt": 0.0,
+      "retailDirt": 0.4,
+      "aoStrength": 0.3,
+      "seed": 99,
+      "sourceArchive": "AddOns\\O.pbo"
+    },
+    {
+      "name": "fab_concrete_rough",
+      "retail": "o\\hous\\dumpod_beton.pac",
+      "pack": "fab-buildings",
+      "motif": "scan_tile",
+      "base": "fb3_roughconcrete",
+      "out": [
+        1024,
+        1024
+      ],
+      "rx": 1,
+      "ry": 1,
+      "target": [
+        68.9,
+        68.5,
+        67.7
+      ],
+      "tone": 0.4,
+      "hue": 0.3,
+      "dirt": 0.0,
+      "retailDirt": 0.4,
+      "aoStrength": 0.3,
+      "seed": 99,
+      "sourceArchive": "AddOns\\O.pbo"
+    },
+    {
+      "name": "fab_plaster_wall",
+      "retail": "o\\hous\\zidka01.pac",
+      "pack": "fab-buildings",
+      "motif": "scan_tile",
+      "base": "fb_plaster_b",
+      "out": [
+        1024,
+        1024
+      ],
+      "rx": 1,
+      "ry": 1,
+      "target": [
+        121.2,
+        115.6,
+        103.8
+      ],
+      "tone": 0.4,
+      "hue": 0.3,
+      "dirt": 0.0,
+      "retailDirt": 0.4,
+      "aoStrength": 0.3,
+      "seed": 99,
+      "sourceArchive": "AddOns\\O.pbo"
+    }
+  ]
+}

@@ -18,9 +18,8 @@ foreach ($dir in @($generated, $stage)) {if (Test-Path -LiteralPath $dir) {Remov
 New-Item -ItemType Directory -Force $generated, $stage, (Join-Path $pack 'AddOns') | Out-Null
 & $Python "$PSScriptRoot/default-content/generate_tidewater_boat.py" --mesh "$source/source/tidewater_boat_mesh.bin.gz" --out $generated
 if ($LASTEXITCODE -ne 0) {throw 'Tidewater boat generation failed'}
-$expected=@('config.cpp','tidewater_boat.p3d')
-Copy-Item -LiteralPath "$generated/config.cpp" -Destination "$stage/config.cpp"
-Copy-Item -LiteralPath "$generated/tidewater_boat.p3d" -Destination "$stage/tidewater_boat.p3d"
+$expected=@('config.cpp','tidewater_boat.p3d','tidewater_ensign.p3d')
+foreach ($name in $expected) {Copy-Item -LiteralPath "$generated/$name" -Destination "$stage/$name"}
 # the generator lists its textures by PAA format (opaque DXT1; DXT5 for the glass and the traps' cut-out netting)
 $textures=Get-Content -LiteralPath "$generated/textures.json" -Raw | ConvertFrom-Json
 foreach ($format in @('DXT1','DXT5')) {

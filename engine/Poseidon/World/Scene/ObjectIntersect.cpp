@@ -1,4 +1,5 @@
 #include <Poseidon/World/Effects/BuildingBreach.hpp>
+#include <Poseidon/World/Effects/BreakablePillar.hpp>
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/World/Scene/CargoSurface.hpp>
 
@@ -574,8 +575,14 @@ void Object::Intersect(CollisionBuffer& result, Object* with, const FrameBase& t
         thisShape->RecalculateGeomComponentsAsNeeded();
         withShape->RecalculateGeomComponentsAsNeeded();
 
+        const int thisGeomLevel = thisShape->FindGeometryLevel();
         for (int iThis = 0; iThis < thisShape->GetGeomComponents().Size(); iThis++)
         {
+            // FOREST-DESTRUCT: a fallen tree of a forest block no longer collides
+            if (_partsRemoved && ComponentRemoved(thisGeomLevel, iThis))
+            {
+                continue;
+            }
             const ConvexComponent& cThis = *thisShape->GetGeomComponents()[iThis];
 // check cThis with "with" bsphere
 #if PERF_ISECT
@@ -591,6 +598,10 @@ void Object::Intersect(CollisionBuffer& result, Object* with, const FrameBase& t
 
             for (int iWith = 0; iWith < withShape->GetGeomComponents().Size(); iWith++)
             {
+                if (with->PartsRemoved() && with->ComponentRemoved(withShape->FindGeometryLevel(), iWith))
+                {
+                    continue;
+                }
                 const ConvexComponent& cWith = *withShape->GetGeomComponents()[iWith];
                 // check this and with bounding sphere
 
@@ -846,6 +857,11 @@ void Object::Intersect(const FrameBase& pos, CollisionBuffer& result, Vector3Par
 
     for (int iThis = 0; iThis < cc->Size(); iThis++)
     {
+        // FOREST-DESTRUCT: a fallen tree of a forest block stops nothing (bullets, view, geometry lines)
+        if (_partsRemoved && ComponentRemoved(geomLevel, iThis))
+        {
+            continue;
+        }
         const ConvexComponent& cThis = *cc->Get(iThis);
         // check intersection will all convex components
         // check line beg..end with all cThis faces
@@ -931,6 +947,9 @@ void Object::Intersect(const FrameBase& pos, CollisionBuffer& result, Vector3Par
         // BOOM-002: the stretch of the line inside this component runs through a wall breach:
         // the wall is not there any more, for bullets, shells and sight alike
         if (BuildingBreach::AnyBreach() && BuildingBreach::PassesThroughHole(this, b, e))
+            goto NotInside;
+        // FRACTURE-002: a breakable pillar is a box to this test; where its blocks have gone, it is not there
+        if (BreakablePillar::Any() && BreakablePillar::PassesThrough(this, b, e))
             goto NotInside;
         {
             // b,e interval is intersection

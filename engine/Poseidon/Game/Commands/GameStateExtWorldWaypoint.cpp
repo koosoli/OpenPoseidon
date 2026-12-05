@@ -820,7 +820,26 @@ GameValue WaypointAttachObject(const GameState* state, GameValuePar oper1, GameV
     if (!wp)
         return NOTHING;
 
-    wp->idStatic = toInt((float)oper2);
+    if (oper2.GetType() == GameObject)
+    {
+        // Arma 2+: waypointAttachObject also takes the object itself (GroundSupport's evac waypoints attach a
+        // helper object). A map object keeps its static id; a mission vehicle is attached like
+        // waypointAttachVehicle; anything else leaves the waypoint as it was.
+        Object* obj = GetObject(oper2);
+        if (!obj)
+            return NOTHING;
+        if (GLandscape && GLandscape->FindObject(obj->ID()) == obj)
+            wp->idStatic = obj->ID();
+        else
+            for (int i = 0; i < vehiclesMap.Size(); i++)
+                if (obj == vehiclesMap[i])
+                {
+                    wp->id = i;
+                    break;
+                }
+    }
+    else
+        wp->idStatic = toInt((float)oper2);
 
     GetNetworkManager().UpdateObject(group);
 
@@ -978,6 +997,25 @@ GameValue WaypointSetTimeout(const GameState* state, GameValuePar oper1, GameVal
     return NOTHING;
 }
 
+// Arma 2: setWaypointVisible [grp, i] true/false -- shown as a mission waypoint is shown by
+// default (showWaypoint "EASY") or never; waypointVisible reads it back.
+GameValue WaypointSetVisible(const GameState* state, GameValuePar oper1, GameValuePar oper2)
+{
+    AIGroup* group = nullptr;
+    ArcadeWaypointInfo* wp = GetWaypoint(state, oper1, &group);
+    if (!wp)
+        return NOTHING;
+    wp->showWP = static_cast<bool>(oper2) ? ShowEasy : ShowNever;
+    GetNetworkManager().UpdateObject(group);
+    return NOTHING;
+}
+
+GameValue WaypointGetVisible(const GameState* state, GameValuePar oper1)
+{
+    const ArcadeWaypointInfo* wp = GetWaypoint(state, oper1);
+    return GameValue(wp && wp->showWP != ShowNever);
+}
+
 GameValue WaypointShow(const GameState* state, GameValuePar oper1, GameValuePar oper2)
 {
     AIGroup* group = nullptr;
@@ -991,4 +1029,88 @@ GameValue WaypointShow(const GameState* state, GameValuePar oper1, GameValuePar 
     GetNetworkManager().UpdateObject(group);
 
     return NOTHING;
+}
+
+// ---------------------------------------------------------------------------------------
+// Arma 2/3 waypoint getters: what the setters above store, read back. A waypoint that does not exist
+// answers what the game answers for one that changes nothing.
+// ---------------------------------------------------------------------------------------
+static const ArcadeWaypointInfo* FindWaypoint(GameValuePar oper)
+{
+    const GameArrayType& array = oper;
+    if (array.Size() < 2 || array[0].GetType() != GameGroup || array[1].GetType() != GameScalar)
+        return nullptr;
+    AIGroup* grp = GetGroup(array[0]);
+    const int i = toInt((float)array[1]);
+    if (!grp || i < 0 || i >= grp->NWaypoints())
+        return nullptr;
+    return &grp->GetWaypoint(i);
+}
+
+static GameValue EnumText(const RStringB& name, const char* fallback)
+{
+    return GameValue(RString(name.GetLength() > 0 ? (const char*)name : fallback));
+}
+
+GameValue WaypointGetType(const GameState*, GameValuePar oper1)
+{
+    const ArcadeWaypointInfo* wp = FindWaypoint(oper1);
+    return wp ? EnumText(Poseidon::Foundation::FindEnumName(wp->type), "MOVE") : GameValue(RString("MOVE"));
+}
+
+GameValue WaypointGetSpeed(const GameState*, GameValuePar oper1)
+{
+    const ArcadeWaypointInfo* wp = FindWaypoint(oper1);
+    return wp ? EnumText(Poseidon::Foundation::FindEnumName(wp->speed), "UNCHANGED") : GameValue(RString("UNCHANGED"));
+}
+
+GameValue WaypointGetBehaviour(const GameState*, GameValuePar oper1)
+{
+    const ArcadeWaypointInfo* wp = FindWaypoint(oper1);
+    return wp ? EnumText(Poseidon::Foundation::FindEnumName(wp->combat), "UNCHANGED") : GameValue(RString("UNCHANGED"));
+}
+
+GameValue WaypointGetCombatMode(const GameState*, GameValuePar oper1)
+{
+    const ArcadeWaypointInfo* wp = FindWaypoint(oper1);
+    return wp ? EnumText(Poseidon::Foundation::FindEnumName(wp->combatMode), "NO CHANGE") : GameValue(RString("NO CHANGE"));
+}
+
+GameValue WaypointGetFormation(const GameState*, GameValuePar oper1)
+{
+    const ArcadeWaypointInfo* wp = FindWaypoint(oper1);
+    return wp ? EnumText(Poseidon::Foundation::FindEnumName(wp->formation), "NO CHANGE") : GameValue(RString("NO CHANGE"));
+}
+
+GameValue WaypointGetTimeout(const GameState* state, GameValuePar oper1)
+{
+    const ArcadeWaypointInfo* wp = FindWaypoint(oper1);
+    GameValue value = state->CreateGameValue(GameArray);
+    GameArrayType& a = value;
+    a.Add(GameValue(wp ? wp->timeoutMin : 0.0f));
+    a.Add(GameValue(wp ? wp->timeoutMid : 0.0f));
+    a.Add(GameValue(wp ? wp->timeoutMax : 0.0f));
+    return value;
+}
+
+GameValue WaypointGetStatements(const GameState* state, GameValuePar oper1)
+{
+    const ArcadeWaypointInfo* wp = FindWaypoint(oper1);
+    GameValue value = state->CreateGameValue(GameArray);
+    GameArrayType& a = value;
+    a.Add(GameValue(wp && wp->expCond.GetLength() > 0 ? wp->expCond : RString("true")));
+    a.Add(GameValue(wp ? wp->expActiv : RString()));
+    return value;
+}
+
+GameValue WaypointGetScript(const GameState*, GameValuePar oper1)
+{
+    const ArcadeWaypointInfo* wp = FindWaypoint(oper1);
+    return GameValue(wp ? wp->script : RString());
+}
+
+GameValue WaypointGetDescription(const GameState*, GameValuePar oper1)
+{
+    const ArcadeWaypointInfo* wp = FindWaypoint(oper1);
+    return GameValue(wp ? wp->description : RString());
 }

@@ -12,6 +12,15 @@
 
 const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
+// SUN-EXPO: the sun disc is radiance of thousands against a scene whose brightest legitimate
+// surface (sunlit snow, white wall) is ~20. Its 2x2-tap luminance moves the log average with
+// every sub-pixel change in disc coverage and so the iris pumped with the eye-adaptation period
+// (owner: low sun over the Everon sea flickers). While SUN_MASK is 1 each metered sample is
+// clamped to SUN_LUM, so the disc counts as "very bright sky" and not as its radiance.
+// Rewritten to 0.0 at pipeline build by WGR_EXPOSURE_SUN_MASK=0 (the old behaviour).
+const SUN_MASK: f32 = 1.0;
+const SUN_LUM: f32 = 40.0;
+
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -70,7 +79,8 @@ fn meter_weight(uv: vec2<f32>) -> f32 {
 @fragment
 fn fs_lum_first(in: VsOut) -> @location(0) vec4<f32> {
     let c = textureSampleLevel(src, src_samp, in.uv, 0.0).rgb;
-    let lum = max(dot(max(c, vec3<f32>(0.0)), LUMA), 1e-5);
+    var lum = max(dot(max(c, vec3<f32>(0.0)), LUMA), 1e-5);
+    if (SUN_MASK > 0.5) { lum = min(lum, SUN_LUM); }
     let w = meter_weight(in.uv);
     return vec4<f32>(log2(lum) * w, w, 0.0, 0.0);
 }

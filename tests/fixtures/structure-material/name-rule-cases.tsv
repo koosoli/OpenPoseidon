@@ -1,0 +1,49 @@
+# BREAK-MAT-1: texture name -> what the NAME RULE alone gives (no tables, no model).
+# Read by tests/unit/engine/Poseidon/World/Effects/test_structure_material.cpp AND by
+# scripts/destruction/structure_material_report.py --check, so the C++ rules and the script stay the same.
+# Columns (tab separated): texture   expected   [note]
+#   expected: a class name; "!class" = anything but that class; "-" = no rule matches
+data\piskovec.pac	stone	Sandstein: "kov" steckt in pis-kov-ec (Audit 2.4)
+data\piskovec.pac	!sheet_metal
+data\maskovaci_sit_new.paa	none	Tarnnetz, nicht "kov"
+o\hous\nabrezi01.pac	stone	Kai: "rez" steckt in nab-rez-i
+o\hous\nabrezi01.pac	!sheet_metal
+data\sloup_bily_orez.pac	!sheet_metal	"rez" steckt in o-rez
+data\plech_zink_uni.pac	sheet_metal
+data\stodola_tramy.paa	wood	"tra" darf nicht Gras sein
+data\kostel_t_tramy.paa	wood
+data\hospoda_okno.pac	brick_plastered	Fassadenatlas mit Fenster, kein Glas
+data\hospoda_okno.pac	!glass
+data\plot_beton_01_side.pac	concrete	Betonzaun: Stoffwort vor Objektwort
+data\dvere+futra1.pac	wood
+data\cihldum.pac	brick
+data\zelezobeton_panel.paa	concrete	Stahlbeton vor Eisen
+data\strecha_tasky.pac	roof_tile
+data\plechbud_strech.pac	sheet_metal	Blechdach
+data\kamennazed.pac	stone
+data\pytle_front.pac	sandbag
+data\sand_fortress.pac	sandbag
+data\dum_mesto_dlazdice.pac	tile
+data\dum_mesto_kachl.pac	tile
+data\jezek_texture.pac	steel
+data\rustbarel.pac	sheet_metal
+data\rez_trubka.pac	sheet_metal
+data\tank_m_02_frt.pac	armor_steel
+data\sklad_zed.pac	brick_plastered	sklad (Lager) ist kein Glas
+data\panel01.pac	concrete
+data\hang_vrata.pac	sheet_metal
+data\hang_dvere_out.pac	wood
+data\rocket_launcher.paa	!stone
+data\oldwood.pac	wood
+data\letokruhy.pac	wood
+o\hous\vlnityplot02.pac	sheet_metal	Wellblechzaun
+data\hlinik_plech.paa	sheet_metal	Aluminium
+data\hlina_val.paa	earth
+data\tapeta_kytky.pac	plaster
+data\stena_in_1.pac	plaster
+data\asfaltka.paa	none
+data\kmn_zd01.pac	stone
+data\podezdivka1.pac	stone
+data\skala_piskovec2.pac	stone
+data\glass_door.paa	glass
+data\xyz123.paa	-

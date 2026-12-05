@@ -1,0 +1,49 @@
+; VBS1R sweep 2 (scripts/Capture-Vbs1rSweep2.ps1), every A/B in one run. Everon, 15:30 on 21 June.
+;  missile: an AA and a Hellfire across the view at ~200 m, POSEIDON_FAST_MISSILE_HIDE 0 then 1
+;  exhaust: jeep1 pulling away, POSEIDON_EXHAUST_BLUE 0 then 1
+player setPos [4700, 3700, 0]
+~8
+; ---- fast missiles: camera on a field looking north, missiles cross 200 m out heading east
+_g = triTerrainHeight [3500, 4000]
+_c = triFreeFlyPose format ["[3500,4000,%1] az 0 el 2", _g + 3]
+~6
+_arm = 0
+#missiles
+? _arm == 1 : _r = triRenderTune ["POSEIDON_FAST_MISSILE_HIDE", 1]
+_m = "AA" camCreate [3330, 4200, _g + 12]
+_m setDir 90
+_m setVelocity [600, 0, 0]
+_k = "Hellfire" camCreate [3330, 4215, _g + 18]
+_k setDir 90
+_k setVelocity [450, 0, 0]
+~0.25
+triLog format ["MISSILES arm %1: %2", _arm, triShots]
+triScreenshot format ["missile_%1_a", ["shown", "hidden"] select _arm]
+~0.1
+triScreenshot format ["missile_%1_b", ["shown", "hidden"] select _arm]
+~3
+_arm = _arm + 1
+? _arm < 2 : goto "missiles"
+_r = triRenderTune ["POSEIDON_FAST_MISSILE_HIDE"]
+; ---- exhaust: jeep1 pulls away north from 5300,4000, camera behind and beside it
+_arm = 0
+#exhaust
+? _arm == 1 : _r = triRenderTune ["POSEIDON_EXHAUST_BLUE", 1]
+jeep1 setDir 0
+jeep1 setPos [5300, 4000, 0]
+jeep1 setVelocity [0, 0, 0]
+_c = triFreeFlyPose format ["[5292,3984,%1] az 12 el -6", (triTerrainHeight [5292, 3984]) + 2.5]
+~4
+jeep1 engineOn true
+jeep1 doMove [5300, 4700]
+~2.5
+triScreenshot format ["exhaust_%1_a", ["grey", "blue"] select _arm]
+~1.5
+triScreenshot format ["exhaust_%1_b", ["grey", "blue"] select _arm]
+~2
+_arm = _arm + 1
+? _arm < 2 : goto "exhaust"
+_r = triRenderTune ["POSEIDON_EXHAUST_BLUE"]
+_r = triRenderTune ["mark_end", 1]
+~2
+triEndTest

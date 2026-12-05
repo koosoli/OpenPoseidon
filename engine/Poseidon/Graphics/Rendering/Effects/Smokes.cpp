@@ -1,9 +1,16 @@
 
+#include <Poseidon/World/Effects/BlastWaves.hpp>
+#include <Poseidon/Game/Scripting/Scripts.hpp> // CurrentScriptName (triDropStats)
 #include <Poseidon/Core/Config/EngineConfig.hpp>
+#include <Poseidon/World/Weather/AirflowField.hpp>
 #include <cstdlib>
+#include <cstring>
 #include <algorithm>
 #include <Poseidon/World/Effects/SmokeWorldQuery.hpp> // SMK-030: room lookup + contained step
 #include <Poseidon/World/Effects/FireVolumes.hpp> // FIRE-001
+#include <Poseidon/World/Effects/CameraShake.hpp> // BOOM-SHAKE
+#include <Poseidon/World/Scene/DecalStreak.hpp> // BOOM-BLUR
+#include <Poseidon/World/Effects/GrassFire.hpp>  // GRASS-FIRE
 #include <Poseidon/Graphics/Rendering/Effects/Smokes.hpp>
 #include <Poseidon/Graphics/Rendering/Effects/SmokeVolumetric.hpp> // SMK-038 system selector
 #include <Poseidon/World/Scene/Scene.hpp>
@@ -27,6 +34,26 @@
 using namespace Poseidon;
 namespace Poseidon
 {
+
+// SMOKE-HUE (WGR_PTCL_AMBHUE=1 restores the old tint): the ambient light a puff gets. The sun's
+// ambient is the blue of the sky dome (~1.17 1.21 1.41 at noon), but a puff in the air is also lit
+// from below by the ground and inside by sunlight scattered through it, so its shaded side is near
+// grey, not sky blue: a clear sky turned smoke blue, the more so the more blasts piled up.
+// The hue is taken out, the luminance kept. Ported from VBS1 Remastered (GPLv3) 00848eb / a27b8b0.
+static Color CloudletAmbient(ColorVal a)
+{
+    static const bool keepHue = []
+    {
+        const char* e = std::getenv("WGR_PTCL_AMBHUE");
+        return e && *e && *e != '0';
+    }();
+    if (keepHue)
+    {
+        return a;
+    }
+    const float y = 0.2126f * a.R() + 0.7152f * a.G() + 0.0722f * a.B();
+    return Color(y, y, y, a.A());
+}
 using Poseidon::Foundation::Time;
 
 #define DEBUG_NAME(x) (x) ? (const char*)(x)->GetDebugName() : "<null>"
@@ -95,6 +122,28 @@ static bool HardObjectsNear(Vector3Par pos)
 // Cost: one geography array read per spawn, and the room query only when the cell holds a
 // solid object at all. This is a per-SPAWN query, not per step -- the reason SMK-031's
 // per-step version of the same lookup is off by default.
+// SMOKE-WIND: seconds the air a puff rides in takes to follow a change of the wind (a time
+// constant: two thirds of the way after one, ~92 % after 2.5 of them). POSEIDON_SMOKE_WIND_RELAX
+// overrides it for A/B (0.1 .. 20 s).
+static float LegacySmokeWindRelax()
+{
+    static const float relax = []
+    {
+        if (const char* v = std::getenv("POSEIDON_SMOKE_WIND_RELAX"))
+            return std::clamp(static_cast<float>(std::atof(v)), 0.1f, 20.0f);
+        return 1.2f;
+    }();
+    return relax;
+}
+
+// The share of the gap to the wind closed in one step: dt / (tau + dt), the implicit-Euler
+// form of exp(-dt / tau) -- stable at any step, no exp per puff.
+static float LegacySmokeWindBlend(float deltaT)
+{
+    const float tau = LegacySmokeWindRelax();
+    return deltaT > 0.0f ? deltaT / (tau + deltaT) : 0.0f;
+}
+
 static Vector3 LegacySmokeWind(Vector3Par pos, float coef)
 {
     if (GLandscape == nullptr)
@@ -397,8 +446,13 @@ void SmokeSourceVehicle::Simulate(float deltaT, SimulationImportance prec)
         };
         const float ignition = ramp(_exploded ? 1.5f : 2.0f, _exploded ? 4.5f : 6.0f, since);
         if (ignition > 0.0f)
+        {
             ReportFireVolume(this, Vector3(p.X(), std::max(ground, Position().Y() - 1.2f), p.Z()), radius,
                              _inOutDensity * ignition, 0.5f, FireKindWreck);
+            // GRASS-FIRE: burning fuel and tyres on dry grass set it alight within a few seconds
+            if (GrassFireEnabled() && p.Y() - ground < 3.0f)
+                IgniteGrass(Vector3(p.X(), ground, p.Z()), radius + 1.0f, 0.004f * ignition);
+        }
         // the column rises out of the fire itself, from the same bed as the flames (it stood on the
         // hull's top and read as smoke hanging over the wreck -- owner, 2026-10-13); the probes
         // that keep it out of walls start outside the hull (FireVolumes ProbeSolids)
@@ -946,6 +1000,16 @@ void Cloudlet::Simulate(float deltaT, SimulationImportance prec)
     }
     // simulate acceleration
     _speed[1] += _accY * deltaT;
+    // BLAST-AIR: another explosion's blast wave shoves the puff (outdoors); the side friction below
+    // brakes it back to the drift afterwards
+    if (_roomId < 0)
+    {
+        const Vector3 gust = GAirflow.SampleBlast(Position());
+        if (gust.SquareSize() > 0.01f)
+        {
+            _speed += (gust - _speed) * std::min(deltaT * 6.0f, 1.0f) * 0.6f;
+        }
+    }
     if (_smokeShadow && GLandscape != nullptr && _roomId < 0)
     {
         // FIRE-002: smoke in the air drifts with the wind as it is NOW. The 2001 puff took the
@@ -953,13 +1017,43 @@ void Cloudlet::Simulate(float deltaT, SimulationImportance prec)
         // so a change of wind never reached the smoke already up (owner, 2026-10-13). The
         // horizontal speed relaxes toward the current wind instead of toward zero (a room's
         // smoke, _roomId >= 0, still feels none).
+        //
+        // SMOKE-WIND (owner, 2026-11-17: grenade smoke already up kept drifting the old way after
+        // the wind turned): that relaxation was a linear brake of at most 0.6 m/s^2 per axis, so a
+        // reversed 5 m/s wind took ~13 s to reach the puff -- longer than most puffs live. The
+        // velocity is now split into the AIR the puff rides in and its own motion through it:
+        // the air relaxes toward the current wind exponentially (LegacySmokeWindRelax, ~1.2 s),
+        // the own motion (burst, spread, blast shove) brakes exactly as before. In a steady
+        // wind the air IS the wind and this is the old law to the bit.
         const Vector3 wind = GLandscape->GetWind() * 0.8f;
+        if (!_airInit)
+        {
+            _airInit = true;
+            _airX = wind.X();
+            _airZ = wind.Z();
+        }
         const float rate = floatMax(floatMax(_xFriction, _zFriction), 0.6f) * deltaT;
-        _speed[0] += std::clamp(wind.X() - _speed[0], -rate, rate);
-        _speed[2] += std::clamp(wind.Z() - _speed[2], -rate, rate);
+        float relX = _speed[0] - _airX;
+        float relZ = _speed[2] - _airZ;
+        relX -= std::clamp(relX, -rate, rate);
+        relZ -= std::clamp(relZ, -rate, rate);
+        const float k = LegacySmokeWindBlend(deltaT);
+        _airX += (wind.X() - _airX) * k;
+        _airZ += (wind.Z() - _airZ) * k;
+        _speed[0] = _airX + relX;
+        _speed[2] = _airZ + relZ;
     }
     else
     {
+        // SMOKE-WIND: rifle smoke's side speed is the wind -- the wind as it is now, not the one
+        // at the muzzle when the shot was fired (outdoors; a room's smoke feels none)
+        if (_sideWindCoef >= 0.0f && _roomId < 0 && GLandscape != nullptr)
+        {
+            const Vector3 wind = GLandscape->GetWind() * _sideWindCoef;
+            const float k = LegacySmokeWindBlend(deltaT);
+            _xSpeed0 += (wind.X() - _xSpeed0) * k;
+            _zSpeed0 += (wind.Z() - _zSpeed0) * k;
+        }
         // Brake towards the side speed the source asked for (SetSideSpeed). Every legacy
         // source asks for 0, 0, so for them this is the original braking to a standstill;
         // rifle smoke asks for the wind at the muzzle and drifts off with it.
@@ -1165,7 +1259,7 @@ void Cloudlet::Simulate(float deltaT, SimulationImportance prec)
             // plume reading as one flat grey decal.
             const float depth = 1.0f - age;
             const float occ = 1.0f - shading.selfShadow * depth;
-            Color scene = sun->Ambient() * shading.ambient + sun->Diffuse() * (wrap * occ * shading.diffuse);
+            Color scene = CloudletAmbient(sun->Ambient()) * shading.ambient + sun->Diffuse() * (wrap * occ * shading.diffuse);
             scene.SetA(1.0f);
             const Color unlit(1.0f, 1.0f, 1.0f, 1.0f);
             color = color * (scene * lit + unlit * (1.0f - lit));
@@ -1189,7 +1283,9 @@ bool Cloudlet::SampleShadow(CloudletShadowSample& out) const
     {
         return false;
     }
-    out.pos = Position();
+    // where the puff is DRAWN this frame (REN-INTERP-001), not where the last tick left it: the
+    // volumetric smoke that takes it otherwise steps on with the ticks while the camera glides
+    out.pos = RenderTransform().Position();
     out.radius = floatMax(_drawScale, 0.05f);
     out.density = density;
     // FIRE-002: what the puff looks like, as a scattering albedo for the volumetric renderer
@@ -1674,6 +1770,9 @@ void WeaponCloudsSource::Simulate(Vector3Par pos, Vector3Par speed, float densit
         {
             Vector3Val wind = LegacySmokeWind(pos, _windCoef); // SMK-033
             cloudlet->SetSideSpeed(wind.X(), wind.Z(), _sideFriction, _sideFriction);
+            // SMOKE-WIND: and keeps following it (LegacySmokeWind is zero indoors: none there)
+            if (wind.SquareSize() > 1e-6f)
+                cloudlet->SetSideWindCoef(_windCoef);
         }
         else
         {
@@ -1969,7 +2068,8 @@ void Crater::Simulate(float deltaT, SimulationImportance prec)
         _delete = true;
         return;
     }
-    if (_isSmoke)
+    // SMOKE-LESS: a big burst's crater smoke is the volumetric fire's where that draws it
+    if (_isSmoke && !BlastSpritesReplaced(Position()))
     {
         _smoke1.Simulate(Position(), Speed(), deltaT, prec);
         _smoke2.Simulate(Position(), Speed(), deltaT, prec);
@@ -2417,17 +2517,37 @@ static const RStringB& GetExplosionName()
 
 DEFINE_CASTING(Explosion)
 
+// SMOKE-LESS: a rocket or shell that strikes an object goes off at hit x 0.001 (the ground: x 0.003),
+// 0.3 to 0.6 for the usual ones, and had no fireball below 0.5 -- only the sprite cloud. From 0.3 up
+// the burst is the volumetric one; a hand grenade (0.25) still flashes and throws dust.
+static constexpr float FireballMinSize = 0.3f;
+
+// WGR_DUDEX_VFX=1: MrDudeX's smoke/fire/spark look (renderer fire/mod.rs dudex_vfx). Owner, 2026-11-18
+// "lass unseren rauch": off by default, so BLAST-FLASH and its 30 Hz light are his look only.
+static bool DudexVfx()
+{
+    static const bool on = []
+    {
+        const char* v = std::getenv("WGR_DUDEX_VFX");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 Explosion::Explosion(LODShapeWithShadow* shape, Vehicle* owner, float duration)
     : Vehicle(nullptr, VehicleTypes.New(GetExplosionName()), -1), _soundDone(false), _exSize(duration), _owner(owner)
 {
-    SetSimulationPrecision(1.0 / 5);
+    // BLAST-FLASH (WGR_DUDEX_VFX=1): 30 steps a second, not 5 -- the flash lives a tenth of a second
+    SetSimulationPrecision(DudexVfx() ? 1.0 / 30 : 1.0 / 5);
     float coef = (1.0 / 0.6) * _exSize;
     float invCoef = 1.0 / coef;
     _fire.Load(Pars >> "CfgCloudlets" >> "Explosion");
     _fire.SetSize(_fire.GetSize(), coef * _fire.GetSourceSize());
-    _fire.SetInterval(Square(invCoef) * _fire.GetInterval());
+    // SMOKE-LESS: fewer of the 2001 sprite puffs by the blast-smoke share
+    _fire.SetInterval(Square(invCoef) * _fire.GetInterval() / BlastSmokeAmount());
     _fire.Start(duration * 0.05);
-    _minLightTime = 0.2;
+    // BLAST-FLASH (WGR_DUDEX_VFX=1): the light outlives the burst by its afterglow
+    _minLightTime = DudexVfx() ? 0.9 : 0.2;
 }
 
 Explosion::~Explosion() = default;
@@ -2435,13 +2555,23 @@ Explosion::~Explosion() = default;
 void Explosion::Simulate(float deltaT, SimulationImportance prec)
 {
     _minLightTime -= deltaT;
+    // BOOM-SHAKE: the blast's pressure wave reaches the camera and jolts the view
+    if (!_shakeSent)
+    {
+        _shakeSent = true;
+        AddCameraShake(Position(), _exSize);
+        // SHOCKWAVE (WGR_SHOCKWAVE): and the shell of air it compresses (BlastWaves.hpp)
+        BlastWaves::Instance().AddExplosion(Position(), _exSize);
+    }
     // FIRE-001: a big blast (a shell, a rocket: size 0.5 .. 1) also gets a short volumetric
     // fireball on the ground under it. Grenades and small charges (size 0.25 .. 0.5) do not:
     // they flash and throw dust, they do not burn.
     if (!_fireVolumeSpawned && FireVolumesEnabled())
     {
         _fireVolumeSpawned = true;
-        if (_exSize >= 0.5f)
+        LOG_INFO(World, "Explosion: size {:.2f} at [{:.1f},{:.1f},{:.1f}], fireball {}", _exSize, Position().X(),
+                 Position().Y(), Position().Z(), _exSize >= FireballMinSize ? "yes" : "no");
+        if (_exSize >= FireballMinSize)
         {
             const Vector3 p = Position();
             const float ground = GLandscape ? GLandscape->SurfaceY(p.X(), p.Z()) : p.Y();
@@ -2450,13 +2580,35 @@ void Explosion::Simulate(float deltaT, SimulationImportance prec)
             // against it: the ball's centre half a radius up
             // (owner, 2026-10-18: "the fireball needs to be bigger") -- free: the solver box is a
             // fixed cell count whatever its size, so a bigger ball costs the same to simulate
-            const float radius = 1.2f + 2.8f * size;
+            // SMOKE-LESS (r30: a shell's ball stood 7 m across over the pillar for two seconds, an even
+            // orange balloon): below a blast-smoke share of 1 the ball is 0.62 of that across and burns
+            // 0.6 as long -- a flash and a roll of fire, then its smoke.
+            const bool less = BlastSmokeAmount() < 0.99f;
+            const float radius = (1.2f + 2.8f * size) * (less ? 0.62f : 1.0f);
             // a burst against a wall or in the air is a ball where it went off (owner, 2026-10-19:
             // "when i shoot at a wall, the fireball can not come from the ground"); one at the
             // ground sits on it
             const bool raised = p.Y() - ground > 1.0f;
             const float baseY = raised ? p.Y() : std::max(ground + 0.5f * radius, p.Y() - 1.5f);
-            SpawnFireVolume(Vector3(p.X(), baseY, p.Z()), radius, 0.6f, 0.6f + 0.8f * size, FireKindExplosion);
+            // (the soot stays near its share: it is what laces the fire dark, and it thins fast now)
+            SpawnFireVolume(Vector3(p.X(), baseY, p.Z()), radius, 0.6f * std::max(BlastSmokeAmount(), 0.75f),
+                            (0.6f + 0.8f * size) * (less ? 0.6f : 1.0f), FireKindExplosion);
+            // GRASS-FIRE: a fireball on dry grass sets it alight here and there (a shell goes off a
+            // metre or so up: "raised" is for a wall or an air burst)
+            if (p.Y() - ground < 4.0f)
+                IgniteGrass(Vector3(p.X(), ground, p.Z()), std::max(0.5f * radius, 2.5f), 0.3f + 0.3f * size);
+            // FIRE-SMOULDER (WGR_FIRE_SMOULDER=seconds): the crater goes on smoking, less and less,
+            // grey-brown burnt earth and charge residue rather than the fireball's black soot
+            // (SMOKE-LESS: only a burst at the ground leaves a smoking crater; one a few metres up a
+            // wall left a dark smudge standing beside it -- r30)
+            if (FireSmoulderSeconds() > 0.0f && p.Y() - ground < (less ? 1.0f : 4.0f))
+            {
+                // a metre up: at the ground the crater's own rim and the debris probe as solids
+                // round the source and nothing it gives off survives
+                static const float crater[4] = {0.11f, 0.10f, 0.088f, 1.3f};
+                SpawnSmoulderVolume(Vector3(p.X(), ground + 1.0f, p.Z()), 0.45f * radius,
+                                    FireSmoulderSeconds() * (0.6f + 0.4f * size), crater);
+            }
         }
     }
 
@@ -2466,6 +2618,12 @@ void Explosion::Simulate(float deltaT, SimulationImportance prec)
     }
     else
     {
+        // SMOKE-LESS: the burst's sprite cloud only where the volumetric fireball does not stand in for it
+        // (a hand grenade too: its "black cloud" through r31 was this sprite cloud, drawn through the
+        // froxel grid -- not its thrown earth, which three builds of thinning never changed)
+        const bool volumetric = BlastSpritesReplaced(Position());
+        if (_fire.Active() && volumetric)
+            _fire.Start(-1.0f);
         if (_fire.Active())
         {
             _fire.Simulate(Position(), Speed(), _exSize * 0.7, deltaT);
@@ -2493,12 +2651,47 @@ void Explosion::Simulate(float deltaT, SimulationImportance prec)
         }
         if (_light)
         {
-            float intensity = 1.0;
-            saturateMax(intensity, 0);
-            _light->SetPosition(Position());
-            _light->SetDiffuse(ExploColor * intensity);
-            _light->SetAmbient(ExploAmbient * intensity);
-            _light->SetBrightness(10 * _exSize);
+            // BLAST-FLASH (VFX project, 2026-11-21; reference: RedefineFX rocket launcher, frame by frame):
+            // the first two tenths of a second wash the whole wall round the hit orange -- a white-yellow
+            // flash that drops within a tenth of a second, then the fireball's orange glow for half a
+            // second more. The 2001 light was white 1.0 with a 500 m reach and, not marked visible by
+            // day, drew nothing in daylight at all (r70: no light on the wall). Intensity in the colour,
+            // reach 6-16 m, the day boost of the fire lights (SmokeVolume::UpdateFireLight).
+            // POSEIDON_BLAST_FLASH=gain (default 0 = the 2001 light; 4 under WGR_DUDEX_VFX=1 -- r73 at 14
+            // washed the whole wall white). The env var overrides either default.
+            static const float flashGain = []
+            {
+                const char* v = std::getenv("POSEIDON_BLAST_FLASH");
+                return v && *v ? std::max(0.0f, float(std::atof(v))) : (DudexVfx() ? 4.0f : 0.0f);
+            }();
+            _flashAge += deltaT;
+            if (flashGain > 0.0f)
+            {
+                float dayBoost = 2.5f;
+                if (GScene && GScene->MainLight())
+                    dayBoost = 2.5f - 1.5f * std::clamp(GScene->MainLight()->NightEffect(), 0.0f, 1.0f);
+                const float size = std::clamp(_exSize, 0.15f, 1.5f);
+                const float hot = std::exp(-_flashAge / 0.07f);
+                const float glow = 0.22f * std::exp(-_flashAge / 0.45f);
+                const float intensity = flashGain * size * dayBoost * (hot + glow);
+                // white-yellow while it flashes, orange as it glows
+                const float w = std::clamp(hot / (hot + glow + 1e-4f), 0.0f, 1.0f);
+                const Color tint(1.0f, 0.55f + 0.33f * w, 0.18f + 0.5f * w, 1.0f);
+                _light->SetDaylightVisible(true);
+                _light->SetPosition(Position());
+                _light->SetDiffuse(tint * intensity);
+                _light->SetAmbient(tint * (0.15f * intensity));
+                _light->SetBrightness((6.0f + 10.0f * size) / 50.0f);
+            }
+            else
+            {
+                float intensity = 1.0;
+                saturateMax(intensity, 0);
+                _light->SetPosition(Position());
+                _light->SetDiffuse(ExploColor * intensity);
+                _light->SetAmbient(ExploAmbient * intensity);
+                _light->SetBrightness(10 * _exSize);
+            }
         }
     }
     else
@@ -2880,7 +3073,20 @@ void CParticle::Draw(int level, ClipFlags clipFlags, const FrameBase& frame)
     switch (_Type)
     {
         case PT_Billboard:
-            DrawDecal(level, clipFlags, frame);
+            // BOOM-BLUR: what flies fast is drawn as a streak (WGR_PARTICLE_BLUR=0: off)
+            if (ParticleBlurShutter() > 0.0f && _MoveVelocity.SquareSize() > 36.0f)
+            {
+                DecalStreak& streak = CurrentDecalStreak();
+                streak.velocity = _MoveVelocity;
+                streak.exposure = ParticleBlurShutter() / 60.0f;
+                streak.active = true;
+                DrawDecal(level, clipFlags, frame);
+                streak.active = false;
+            }
+            else
+            {
+                DrawDecal(level, clipFlags, frame);
+            }
             break;
         case PT_SpaceObject:
             base::Draw(level, clipFlags, frame);
@@ -2903,6 +3109,15 @@ bool GetVector3(Vector3& ret, GameValuePar oper)
     ret[1] = Array[2];
     ret[2] = Array[1];
     return true;
+}
+
+bool GetParticlePosition(Vector3& position, GameValuePar value, bool modelRelative)
+{
+    if (value.GetType() != GameArray)
+    {
+        return false;
+    }
+    return modelRelative ? GetVector3(position, value) : ::GetPos(position, value);
 }
 
 bool GetColor(Color& ret, GameValuePar oper)
@@ -3134,7 +3349,7 @@ GameValue ParticleDrop(const GameState* state, GameValuePar oper1)
         }
         if (Array[5].GetType() == GameArray)
         {
-            if (!GetVector3(Position, Array[5]))
+            if (!GetParticlePosition(Position, Array[5], true))
             {
                 state->SetError(EvalGen);
                 return GameValue();
@@ -3164,7 +3379,7 @@ GameValue ParticleDrop(const GameState* state, GameValuePar oper1)
         }
         else
         {
-            if (!::GetPos(Position, Array[5]))
+            if (!GetParticlePosition(Position, Array[5], false))
             {
                 state->SetError(EvalGen);
                 return GameValue();
@@ -3178,6 +3393,7 @@ GameValue ParticleDrop(const GameState* state, GameValuePar oper1)
         CParticle* Particle = new CParticle(shape, Array[1], ParticleType, Array[3], Array[4], Position, MoveVelocity,
                                             Array[7], Array[8], Array[9], Array[10], Size, PColor, AnimationPhase,
                                             Array[14], Array[15], Array[16], Array[17]);
+        Particle->_dropScript = CurrentScriptName(); // (from Open Malprave: triDropStats)
         GLOB_WORLD->AddCloudlet(Particle);
     }
 

@@ -14,4 +14,12 @@ Display* CreateWholeWorldDisplay(ControlsContainer* parent);
 // the mission to WholeWorldEditorMission() first. False with `error` when the restart could not start.
 bool RelaunchWholeWorldEditor(double latitude, double longitude, std::string& error);
 std::string WholeWorldEditorMission();
+// "Start in the jet (in the air)": the F-16C (OP_F16, the @OP_Jet pack) when the config has it, else the A10.
+std::string WholeWorldJetClass();
+// The start mission the menu writes (earth-preview.abel/mission.sqm): the soldier at the chosen place (jetClass
+// empty), or the player as the pilot of jetClass placed flying there.
+std::string WholeWorldMissionSqm(const std::string& jetClass);
+// jet_start.sqs, run from the start mission's init.sqs with the jet start: the plane up to 1500 m above the
+// ground, level, at `speed` m/s.
+std::string WholeWorldJetStartSqs(double speed);
 } // namespace Poseidon

@@ -1,3 +1,4 @@
+#include <Poseidon/World/Entities/Vehicles/CrashLog.hpp> // VEH-CRASH diagnostic
 #include <Poseidon/World/Model/ShapeAdapter.hpp>
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/World/Entities/Vehicles/Transport.hpp>
@@ -403,6 +404,7 @@ void Transport::HitBy(EntityAI* killer, float howMuch, RString ammo)
 
 void Transport::Destroy(EntityAI* killer, float overkill, float minExp, float maxExp)
 {
+    CrashLog::Death(*this, killer);
     base::Destroy(killer, overkill, minExp, maxExp);
     DammageCrew(killer, overkill, "");
     GLOB_WORLD->RemoveSensor(this);
@@ -558,7 +560,9 @@ void Transport::ReactToDammage()
         }
     }
 
-    if (Glob.time > _explosionTime)
+    // allowDamage false: no crash explosion either (CE2_Pathfinder lands its scripted C-130s
+    // with "this allowDamage false"; the touchdown's crash timer blew the first one up)
+    if (Glob.time > _explosionTime && GetAllowDammage())
     {
         if (GetRawTotalDammage() < 1)
         {
@@ -983,7 +987,12 @@ bool Transport::SimulateUnits(float deltaT)
         else if (commanderUnit->GetPerson()->IsRemotePlayer())
         {
         }
-        else
+        // cwr issue #21 / CWR-CE #174, as fixed in VBS1 Remastered (GPLv3) e367673: the AI
+        // commander also ran on a client's remote copy of the vehicle, where it sends SCFire into
+        // the copy's own radio, FireShell "fires" without a shell and the owner receives
+        // NMTFireWeapon + AskForAmmo - a phantom shot that eats a round and raises Fired.
+        // Run him only where his unit is local, as the gunner branch below already does.
+        else if (commanderUnit->IsLocal())
         {
             AICommander(commanderUnit, deltaT);
         }
@@ -1753,6 +1762,11 @@ void Transport::Refuel(float ammount)
 
 void Transport::Simulate(float deltaT, SimulationImportance prec)
 {
+    // smoke launchers / flare dispenser: a salvo's grenades, the AI's reactions (VehicleSmoke.cpp)
+    if (_countermeasures)
+    {
+        _countermeasures->Simulate(deltaT);
+    }
     // Whole World: vehicles spawn at the fixture's height and the streamed ground arrives later (and can be
     // replaced by a finer patch); set one found below the ground back onto it, as Man::Simulate does.
     if (EarthStreaming::Enabled() && IsInLandscape() && !IsDammageDestroyed())
@@ -2023,6 +2037,15 @@ LODShapeWithShadow* Transport::GetOpticsModel(Person* person)
 
 bool Transport::GetForceOptics(Person* person) const
 {
+    // Arma 1: turned in, the first-person view is the optic; third person stays free
+    if (!person || !GWorld || GWorld->IsCameraExternal())
+        return false;
+    if (person == _driver)
+        return Type()->_a1DriverForceOptics && _driverHidden >= 0.5f && Type()->_driverOpticsModel;
+    if (person == _gunner)
+        return Type()->_a1GunnerForceOptics && _gunnerHidden >= 0.5f && Type()->_gunnerOpticsModel;
+    if (person == _commander)
+        return Type()->_a1CommanderForceOptics && _commanderHidden >= 0.5f && Type()->_commanderOpticsModel;
     return false;
 }
 
@@ -2137,7 +2160,11 @@ void Transport::Draw(int level, ClipFlags clipFlags, const FrameBase& pos)
                 // vehicle gunner optics are a 4:3 vignette — stretch when bars off.
                 const bool preserve4x3 = AspectRatio::ArePillarboxBarsEnabled();
                 Draw2D(oShape, 0, GetOpticsColor(person), /*preserveAspect4x3*/ preserve4x3);
-                Object::DrawWidescreenPillarbox();
+
+                // optics use alpha blending, while open sights use alpha cutout.
+                // preserving the 4:3 aspect ratio for optics adds black pillarboxes on the sides
+                if (preserve4x3 && oShape->LevelOpaque(0)->HasBlendSections())
+                    Object::DrawWidescreenPillarbox();
             }
         }
     }
@@ -2934,8 +2961,9 @@ bool Transport::GetProxyCamera(Matrix4& transf, CameraType camType) const
         static const bool camTrace = std::getenv("WGR_PROXYCAM_TRACE") != nullptr;
         if (camTrace)
         {
+            // (once per vehicle type and level: a crewman turned out sees through another level than turned in)
             static std::unordered_set<const void*> logged;
-            if (logged.insert(static_cast<const void*>(Type())).second)
+            if (logged.insert(static_cast<const void*>(reinterpret_cast<const char*>(Type()) + level)).second)
             {
                 const Vector3 p0 = proxy->transform.Position();
                 const Vector3 pe = transf.Position();

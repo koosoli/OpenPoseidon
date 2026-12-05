@@ -14,8 +14,8 @@
 //   elevation_url = https://.../{z}/{x}/{y}.png             POSEIDON_EARTH_ELEVATION_URL (custom only)
 //   elevation_format = terrarium | terrain-rgb              POSEIDON_EARTH_ELEVATION_FORMAT (custom only)
 //   elevation_key = ...                                     POSEIDON_EARTH_ELEVATION_KEY
-//   content = none | overpass                               (3D buildings, roads, forests from OpenStreetMap)
-//   content_url = https://overpass-api.de/api/interpreter   POSEIDON_EARTH_CONTENT_OVERPASS
+//   content = none | openfreemap | overpass-main | overpass  (3D buildings, roads, forests from OpenStreetMap)
+//   content_url = https://overpass-api.de/api/interpreter   POSEIDON_EARTH_CONTENT_OVERPASS(_MAIN)
 //
 // URL templates are web-mercator XYZ tiles: {z} {x} {y}, {-y} for TMS row order, {q} for a Bing-style
 // quadkey, {s} for an a/b/c subdomain, {key} for the API key. Imagery none keeps the built-in sources
@@ -102,7 +102,21 @@ struct Config
     std::string imageryId = "esri", imageryUrl, imageryKey;
     int imageryMaxZoom = 0;
     std::string elevationId = "terrarium", elevationUrl, elevationFormat, elevationKey;
-    std::string contentId = "none", contentUrl = "https://overpass-api.de/api/interpreter";
+    // content: none | openfreemap (keyless vector tiles, POSEIDON_EARTH_CONTENT_VECTOR) | overpass-main (main roads
+    // only, one Overpass request per ~40 km tile, POSEIDON_EARTH_CONTENT_OVERPASS_MAIN) | overpass (contentUrl)
+    // Default since version 3 (2026-11-16, owner): OpenFreeMap (1.2 s against Overpass's 60 s, the same roads
+    // within 1 %). Overpass stays one menu click away.
+    std::string contentId = "openfreemap", contentUrl = "https://overpass-api.de/api/interpreter";
+    // live_weather: the real weather at the real place (EarthLiveWeather). Off unless the player turns it on in
+    // the Whole World menu (owner, 2026-11-21): the session starts with the mission's weather.
+    bool liveWeather = false;
+    // ground: materials | tint | photo (the Whole World menu's Ground button, EARTH-MATERIAL-GROUND).
+    //   materials: the calibrated material ground, no photograph, imagery not downloaded below zoom 5 (default)
+    //   tint:      the material ground tinted by the photograph (strength GroundTint), imagery downloaded
+    //   photo:     the old photograph ground (WGR_EARTH_MATERIAL_GROUND=0), imagery downloaded
+    // A file without the key (written before version 5) means materials. The WGR_EARTH_MATERIAL_* variables still
+    // override it in the renderer, for A/Bs.
+    std::string groundId = "materials";
     Source Imagery() const;
     Source Elevation() const;
 };
@@ -120,10 +134,31 @@ inline std::filesystem::path ConfigPath(const std::filesystem::path& cache)
     return cache / "providers.cfg";
 }
 
+// The Whole World menu's content button: none -> openfreemap -> overpass-main -> overpass -> none. An id the menu does
+// not know (a hand-edited file) starts the cycle again from "none".
+inline std::string NextContent(const std::string& id)
+{
+    return id == "none" ? "openfreemap" : id == "openfreemap" ? "overpass-main" : id == "overpass-main" ? "overpass" : "none";
+}
+
+// The Whole World menu's ground button: materials -> tint -> photo -> materials. An unknown id counts as "materials".
+inline std::string NormalGround(const std::string& id)
+{
+    return id == "tint" || id == "photo" ? id : "materials";
+}
+inline std::string NextGround(const std::string& id)
+{
+    const std::string n = NormalGround(id);
+    return n == "materials" ? "tint" : n == "tint" ? "photo" : "materials";
+}
+inline bool GroundIsMaterial(const std::string& id) { return NormalGround(id) != "photo"; }
+inline float GroundTint(const std::string& id) { return NormalGround(id) == "tint" ? 0.5f : 0.0f; }
+
 inline Config Load(const std::filesystem::path& cache)
 {
     Config c;
     bool versioned = false;
+    int version = 0;
     if (std::ifstream file(ConfigPath(cache)); file)
     {
         std::string line;
@@ -136,7 +171,7 @@ inline Config Load(const std::filesystem::path& cache)
             if (eq == std::string::npos)
                 continue;
             const std::string name = Trim(line.substr(0, eq)), value = Trim(line.substr(eq + 1));
-            if (name == "version") versioned = true;
+            if (name == "version") { versioned = true; version = std::atoi(value.c_str()); }
             else if (name == "imagery") c.imageryId = value;
             else if (name == "imagery_url") c.imageryUrl = value;
             else if (name == "imagery_key") c.imageryKey = value;
@@ -147,11 +182,20 @@ inline Config Load(const std::filesystem::path& cache)
             else if (name == "elevation_key") c.elevationKey = value;
             else if (name == "content") c.contentId = value;
             else if (name == "content_url" && !value.empty()) c.contentUrl = value;
+            else if (name == "ground") c.groundId = NormalGround(value);
+            else if (name == "live_weather") c.liveWeather = value == "1" || value == "on" || value == "true";
         }
     }
     // Files written before version 2 saved the old default ("none") without anyone choosing it.
     if (!versioned && c.imageryId == "none")
         c.imageryId = "esri";
+    // Files written before version 3 saved "content = none" as the default of the time.
+    if (version < 3 && c.contentId == "none")
+        c.contentId = "openfreemap";
+    // Version 3 wrote "live_weather = 1" as its default without anyone choosing it; from version 4 the value
+    // in the file is the player's own choice.
+    if (version < 4)
+        c.liveWeather = false;
     const auto env = [](const char* name, std::string& target)
     {
         if (const char* v = std::getenv(name); v && *v)
@@ -182,7 +226,7 @@ inline bool Save(const std::filesystem::path& cache, const Config& c)
     if (!file)
         return false;
     file << "# OpenPoseidon whole-world providers (written by the main menu; see EarthProviders.hpp)\n"
-         << "version = 2\n"
+         << "version = 5\n"
          << "imagery = " << c.imageryId << "\n"
          << "imagery_url = " << c.imageryUrl << "\n"
          << "imagery_key = " << c.imageryKey << "\n";
@@ -193,7 +237,9 @@ inline bool Save(const std::filesystem::path& cache, const Config& c)
          << "elevation_format = " << c.elevationFormat << "\n"
          << "elevation_key = " << c.elevationKey << "\n"
          << "content = " << c.contentId << "\n"
-         << "content_url = " << c.contentUrl << "\n";
+         << "content_url = " << c.contentUrl << "\n"
+         << "live_weather = " << (c.liveWeather ? 1 : 0) << "\n"
+         << "ground = " << NormalGround(c.groundId) << "\n";
     return bool(file);
 }
 

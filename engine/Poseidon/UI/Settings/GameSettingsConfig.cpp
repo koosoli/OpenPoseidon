@@ -1,5 +1,6 @@
 #include <Poseidon/UI/Settings/GameSettingsConfig.hpp>
 #include <Poseidon/UI/Settings/ViewDistance.hpp>
+#include <Poseidon/UI/Editor/EditorStyle.hpp>
 
 #include <Poseidon/UI/Locale/SupportedLanguages.hpp>
 
@@ -113,6 +114,7 @@ void ApplyToRuntime(const GameSettingsConfig& cfg)
     ENGINE_CONFIG.blood = cfg.blood;
     SelectedPreferredViewDistanceStorage() = ClampPreferredViewDistance(cfg.preferredViewDistance);
     RespectMissionViewDistanceStorage() = cfg.respectMissionViewDistance;
+    EditorStyle::SetSetting(cfg.editorStyle);
     if (GScene)
         GScene->SetPreferredViewDistance(SelectedPreferredViewDistanceStorage());
 }
@@ -144,6 +146,7 @@ void GameSettingsConfig::LoadDefaults(const Environment& env)
     blood = true;
     preferredViewDistance = kDefaultViewDistance;
     respectMissionViewDistance = false;
+    editorStyle = EditorStyle::kExtended;
 }
 
 bool GameSettingsConfig::Normalize()
@@ -178,6 +181,12 @@ bool GameSettingsConfig::Normalize(const Environment& env)
         changed = true;
     }
 
+    if (editorStyle != EditorStyle::kClassic && editorStyle != EditorStyle::kExtended)
+    {
+        editorStyle = EditorStyle::kExtended;
+        changed = true;
+    }
+
     return changed;
 }
 
@@ -202,6 +211,8 @@ bool GameSettingsConfig::Load(const std::string& path)
         preferredViewDistance = (float)*entry;
     if (auto* entry = cfg.FindEntry("respectMissionViewDistance"))
         respectMissionViewDistance = (bool)*entry;
+    if (auto* entry = cfg.FindEntry("editorStyle"))
+        editorStyle = (int)*entry;
 
     return true;
 }
@@ -215,6 +226,7 @@ bool GameSettingsConfig::Save(const std::string& path) const
     cfg.Add("blood", blood);
     cfg.Add("preferredViewDistance", preferredViewDistance);
     cfg.Add("respectMissionViewDistance", respectMissionViewDistance);
+    cfg.Add("editorStyle", editorStyle);
 
     return WriteSettingsFile(path, cfg);
 }
@@ -283,6 +295,7 @@ void SaveGameSettings()
     cfg.blood = ENGINE_CONFIG.blood;
     cfg.preferredViewDistance = GetSelectedPreferredViewDistance();
     cfg.respectMissionViewDistance = GetRespectMissionViewDistance();
+    cfg.editorStyle = EditorStyle::Setting();
 
     if (!cfg.Save(path))
     {

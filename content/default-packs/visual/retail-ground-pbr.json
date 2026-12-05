@@ -1,0 +1,12 @@
+{
+  "api": 1,
+  "comment": "OFP-GROUND-PBR (2026-11-28): every retail ground layer of the OFP islands gets an ARH (AO / roughness / height) and a _nohq normal derived from its own image (bake_retail_ground_pbr.py). Bohemia-derived, APL-SA: built from the owner's retail install into @OP_RetailHD only (Build-RetailHDPack.ps1), never committed as pixels. The engine binds them by the layer's retail path (TerrainWgpu.cpp, WGR_OFP_GROUND_PBR).",
+  "skipPrefixes": ["data"],
+  "worlds": [
+    {"name": "eden", "wrp": "Worlds\\eden.wrp"},
+    {"name": "abel", "wrp": "Worlds\\abel.wrp"},
+    {"name": "cain", "wrp": "Worlds\\cain.wrp"},
+    {"name": "intro", "wrp": "Worlds\\intro.wrp"},
+    {"name": "noe", "wrp": "noe.wrp", "archive": "AddOns\\Noe.pbo"}
+  ]
+}

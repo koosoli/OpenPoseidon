@@ -1,4 +1,5 @@
 
+#include <Poseidon/World/Scene/Camera/CamRecord.hpp> // (from Open Malprave: the camera recorder)
 #include <Poseidon/World/Scene/Camera/CameraHold.hpp>
 #include <Poseidon/IO/ParamFile/ParamFile.hpp>
 #include <Poseidon/IO/Serialization/ParamArchive.hpp>
@@ -426,6 +427,22 @@ float FreeFlyFollow(float deltaT, float tau)
 
 void CameraVehicle::Simulate(float deltaT, SimulationImportance prec)
 {
+    if (_attach)
+    {
+        // camAttach: the object's heading frame, its up kept up
+        Matrix4 frame = _attach->ModelToWorld();
+        if (std::abs(frame.Direction().Y()) < 0.99f)
+            frame.SetDirectionAndUp(frame.Direction(), VUp);
+        Move(frame.FastTransform(_attachRel));
+        _movePos = VZero;
+        // the speed of what it follows: REN-INTERP-001 draws the camera between ticks only while each tick's move is
+        // within what its speed allows (Object::RenderTransform), and with no speed a camera on a plane moving 2 m a
+        // tick snapped from tick to tick -- judder, where the plane itself was drawn smoothly
+        _speed = _attach->ObjectSpeed();
+        _target = frame.FastTransform(_attachAim);
+        _oldTarget = nullptr;
+        _lastTgtPos = _target._pos;
+    }
     if (_harnessDrift.SquareSize() > 0.0f)
         Move(Position() + _harnessDrift * deltaT);
     if (_harnessYawRate != 0.0f)
@@ -886,6 +903,16 @@ void CameraVehicle::Simulate(float deltaT, SimulationImportance prec)
                 snprintf(buf, sizeof(buf), "%s camCommit 0\r\n", myName);
                 f.write(buf, strlen(buf));
             }
+            // (from Open Malprave, debug idea 18) and as a test step in <game>\_mw\camrec.txt (CamRecord.cpp);
+            // dev builds only (written only when the _mw folder exists)
+#if POSEIDON_DIAG
+            {
+                Vector3 tgt = _target._target ? _target._target->Position()
+                                              : (_target._pos.SquareSize() > 0.5 ? _target._pos
+                                                                                 : Position() + Direction() * 10.0f);
+                CamRecordWrite("camera tool", Position(), tgt, _lastFov);
+            }
+#endif
 
             {
                 snprintf(buf, sizeof(buf), "@camCommitted _camera\r\n");
@@ -922,6 +949,7 @@ void CameraVehicle::Commit(float time)
     // commit all settings
     if (_set._camPos)
     {
+        _attach = nullptr; // (a camAttach ends where the script moves the camera itself)
         _movePos = _camPos;
         _movePosTime = cTime;
         _set._camPos = false;

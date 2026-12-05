@@ -43,9 +43,19 @@ Display* CreateContentDisplay(ControlsContainer* parent, int idc);
 // An Arma 3 screen a script opens (createDisplay / createDialog) that this engine runs natively,
 // in place of the scripts behind it (Arma3Screens.cpp); null for any other class.
 Display* CreateScriptDisplay(ControlsContainer* parent, const char* className);
+// Arma 3's Virtual Arsenal (RscDisplayArsenal, BIS_fnc_arsenal's "Open"), run natively
+// (Arma3Arsenal.cpp); null when Arma 3 is not mounted. Needs Arma 3's config only, not its menu.
+Display* CreateArsenalDisplay(ControlsContainer* parent);
+// The virtual mission.sqm of Arma 3's Arsenal scenario (missions_f_bootcamp Scenarios\Arsenal.VR),
+// "" when it is not mounted.
+std::string ArsenalMission();
 
 // ctrlSetText / ctrlSetStructuredText / ctrlText on a control of an Arma 3 screen (they are not CWA's
 // CStatic and the like though their types read alike); false for any other control.
+// Arma 2's structured text (type 13) in a CWA display (createDialog, cutRsc): Arma 3's label,
+// placed at the control's own x/y/w/h. CWA has no control of this type and dropped it.
+::Control* CreateStructuredText(ControlsContainer* parent, int idc, const ParamEntry& cls);
+
 bool SetControlText(IControl* control, const RString& text);
 bool ControlText(IControl* control, RString& text);
 
@@ -59,6 +69,10 @@ namespace Script
 constexpr int kFirst = 300000;
 bool IsControl(float handle);
 int Create(int display, const RString& className, int idc, int group); // -1 when the class is unknown
+// The same from a config class in hand (a title resource's own controls): its idc, its place.
+int CreateFromConfig(int display, const ParamEntry& cls, int group);
+// The control types Create makes: static and picture (0), structured text (13), controls groups.
+bool CanCreate(int type);
 bool Delete(int control);
 int Find(int display, int idc);    // displayCtrl: -1 when it has none of ours
 int FindInGroup(int group, int idc); // controlsGroupCtrl
@@ -117,6 +131,7 @@ enum class Action
     Missions,    // its scenarios, showcases and challenges
     Tutorials,   // its tutorials and VR training
     Options,     // CWA's Options screen (Video, Audio, Controls, Game)
+    Arsenal,     // the Virtual Arsenal scenario (ArsenalMission)
     Unavailable, // with a message: needs what this engine does not have
 };
 

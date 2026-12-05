@@ -1,0 +1,6 @@
+; Nebel unter der Erde schwaecher (-0,1)
+fbNb = tunnelHaze - 0.1
+?(fbNb < 0.05): fbNb = 0
+setTunnelHaze fbNb
+hint format ["Nebel unter der Erde: %1 (0 = aus, 1 = Fab-Vergleich, hoechstens 3)", tunnelHaze]
+exit

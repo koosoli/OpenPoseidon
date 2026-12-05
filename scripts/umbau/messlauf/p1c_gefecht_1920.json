@@ -1,0 +1,41 @@
+{
+ "name": "p1c_gefecht_1920",
+ "build": "bin_33c7807",
+ "expectCommit": "33c7807",
+ "reps": 3,
+ "resolutions": [
+  "1920x1080"
+ ],
+ "scenes": [
+  {
+   "id": "gm",
+   "mission": "EveronGefechtMess.eden",
+   "timeout": 220
+  }
+ ],
+ "commonEnv": {
+  "POSEIDON_FPS_CAP": "0",
+  "POSEIDON_VSYNC": "0",
+  "WGR_FRAME_STATS": "1"
+ },
+ "arms": [
+  {
+   "id": "basis"
+  },
+  {
+   "id": "diag",
+   "env": {
+    "WGR_GPU_REGIONS_ALL": "1",
+    "WGR_RENDER_CALL_CPU_TIMINGS": "1",
+    "WGR_DIRECT_CLASS": "1",
+    "WGR_SUBMIT_SPLIT": "1"
+   }
+  }
+ ],
+ "calib": {
+  "build": "bin_ee4b0dd",
+  "expectCommit": "ee4b0dd",
+  "scene": "gm",
+  "res": "1920x1080"
+ }
+}

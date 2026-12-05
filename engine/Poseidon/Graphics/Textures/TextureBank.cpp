@@ -1,4 +1,6 @@
 #include <Poseidon/Core/Application.hpp>
+#include <Poseidon/Dev/Diag/OpDiag.hpp> // OpDiag hooks (from Open Malprave), empty unless POSEIDON_DIAG
+#include <chrono>
 #include <Poseidon/Graphics/Textures/TextureBank.hpp>
 #include <Poseidon/Graphics/Core/Engine.hpp>
 #include <Poseidon/IO/ParamFileExt.hpp>
@@ -340,7 +342,17 @@ Ref<Texture> GlobLoadTexture(RStringB name)
         AnimatedTexture* animated = GlobLoadTextureAnimated(name);
         return animated->Get(0);
     }
+#if POSEIDON_DIAG
+    // OpDiag: texture (header) load time for the slow-frame load list
+    const auto diagT0 = std::chrono::steady_clock::now();
+    Ref<Texture> diagTex = GLOB_ENGINE->TextBank()->Load(name);
+    const double diagMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - diagT0).count();
+    if (diagMs > 0.2)
+        ::Poseidon::Dev::OpDiag::NoteLoad("texture", (const char*)name, diagMs);
+    return diagTex;
+#else
     return GLOB_ENGINE->TextBank()->Load(name);
+#endif
 }
 Ref<Texture> GlobLoadTextureInterpolated(RStringB n1, RStringB n2, float factor)
 {

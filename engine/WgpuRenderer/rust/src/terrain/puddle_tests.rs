@@ -15,7 +15,7 @@ fn ground_puddles_compose_with_the_real_terrain_bindings() {
 
 #[test]
 fn ground_puddles_keep_existing_uniform_and_material_layouts() {
-    assert_eq!(std::mem::size_of::<WgrTerrainParams>(), 88);
+    assert_eq!(std::mem::size_of::<WgrTerrainParams>(), 104);
     assert_eq!(std::mem::offset_of!(WgrTerrainParams, _pad1), 72);
     assert_eq!(std::mem::offset_of!(WgrTerrainParams, _pad2), 76);
     assert_eq!(std::mem::size_of::<WgrTerrainMaterial>(), 384);
@@ -100,4 +100,20 @@ fn puddle_roof_admission_uses_raw_geometry_not_artistic_ambient_controls() {
         && !admission.contains("frame.skyvis.w"));
     assert!(src.contains("let local_sky_visibility = interior_sky_ao(in.world_pos + frame.cam_pos.xyz, n)"),
         "existing ambient shading must retain its artistic AO controls");
+}
+
+// PERF-TERRAIN-DRY (2026-11-07): the dry twin states wetness and puddles as constants after the last
+// thing that could raise them (the rut water), so the compiler drops the wet-soil and puddle shading
+// from it. Terrain::dry_now admits the twin only when both are exactly 0, so no pixel changes.
+#[test]
+fn dry_twin_states_wetness_and_puddles_as_zero_before_the_wet_shading() {
+    let src = include_str!("terrain.wgsl");
+    let zero = "if (wet_ground == 0u) { soil_wet = 0.0; rain_puddle = 0.0; }";
+    let at = src.find(zero).expect("the dry twin must fold wetness and puddles to 0");
+    let rut = src.find("rain_puddle = max(rain_puddle, rut_water * 0.85);").unwrap();
+    assert!(rut < at, "after the last write that can raise them (rut water)");
+    let wet_branch = src[at..].find("if (soil_wet > 0.0) {").map(|i| i + at).unwrap();
+    let puddle_branch = src[at..].find("if (rain_puddle > 0.0) {").map(|i| i + at).unwrap();
+    assert!(at < wet_branch && at < puddle_branch, "before the shading it removes");
+    assert_eq!(src.matches(zero).count(), 1);
 }

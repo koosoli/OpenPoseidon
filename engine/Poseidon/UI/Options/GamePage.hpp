@@ -39,7 +39,10 @@ class GamePage : public ScrollListPage
             kRowBlood = 4,
             kRowSubtitles = 5,
             kRowRadioSubtitles = 6,
-            kRowCount = 7,
+            // Classic / Vanilla (MrDudeX, 2026-12-01): switches back to the stock Cold War Assault look
+            kRowVanillaHeader = 7,
+            kRowEditorStyle = 8, // the mission editor: Classic (default) / Extended (VBS), EditorStyle.hpp
+            kRowCount = 9,
         };
 
         int RowCount() const override { return kRowCount; }
@@ -57,6 +60,8 @@ class GamePage : public ScrollListPage
 
         mutable std::array<std::string, 2> m_toggleText;
         mutable std::array<const char*, 2> m_toggleOptions{};
+        mutable std::array<std::string, 2> m_editorStyleText;
+        mutable std::array<const char*, 2> m_editorStyleOptions{};
     };
 
     GameProvider m_game;

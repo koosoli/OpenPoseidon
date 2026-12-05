@@ -44,6 +44,11 @@ struct ArcadeUnitInfo
 	RString init;
 	AutoArray<RString> markers;
 	AutoArray<int> synchronizations; // Arma 2: ids of the objects it is synchronized with
+	// the editor's "MP description": the name the multiplayer lobby shows for this unit's role
+	// instead of its class's displayName; "" = the class's (description= in mission.sqm, written
+	// only when set, so the stock game reads our missions and ignores it). From the VBS1
+	// Remastered fork's editor.
+	RString description;
 
 	ArcadeUnitInfo();
 	ArcadeUnitInfo(const ArcadeUnitInfo &src);
@@ -136,6 +141,8 @@ struct ArcadeIntel : public SerializeClass
 	int day;
 	int hour;
 	int minute;
+	//! December lays snow on the island (and lets it fall under heavy cloud); off for a green December
+	bool winterSnow;
 
 	RString briefingName;
 	RString briefingDescription;
@@ -170,6 +177,9 @@ struct ArcadeTemplate : public SerializeClass
 	bool showCompass;
 	bool showNotepad;
 	bool showGPS;
+	// Menu switch P1-5: the script dialect saved with the mission ("cwa", "arma1", "arma2",
+	// "arma3"), empty when none was saved (then the mission's folder decides).
+	RString scriptDialect;
 	
 	int nextSyncId;
 	int nextVehId;

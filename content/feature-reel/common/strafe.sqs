@@ -1,0 +1,24 @@
+; A strafing run: the plane put 1.6 km from its target, diving at it, its gun firing as it comes, and the run's hits
+; walking up the ground towards and past the target.
+; [plane, [x, y] target, approach heading degrees, ammo for the hits] exec "strafe.sqs"
+_p = _this select 0
+_t = _this select 1
+_h = _this select 2
+_ammo = _this select 3
+_sx = (_t select 0) - 1600 * (sin _h)
+_sy = (_t select 1) - 1600 * (cos _h)
+_p setPos [_sx, _sy, 260]
+_p setDir _h
+; 130 m/s, a dive of about 9 degrees
+_p setVelocity [128 * (sin _h), 128 * (cos _h), -20]
+_p flyInHeight 60
+~8
+_i = 0
+#burst
+? _i >= 14 : exit
+_p fire ((weapons _p) select 0)
+_d = -90 + 15 * _i
+_s = _ammo camCreate [(_t select 0) + _d * (sin _h) + (random 10) - 5, (_t select 1) + _d * (cos _h) + (random 10) - 5, 0.3]
+_i = _i + 1
+~0.12
+goto "burst"

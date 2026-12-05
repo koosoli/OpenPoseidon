@@ -110,14 +110,18 @@ static RString ArmaSlotName(const MagazineSlot& slot, RString displayName)
     if (!Poseidon::Arma1Compat::Active() || !slot._weapon || !slot._muzzle)
         return displayName;
     const char* weapon = slot._weapon->GetName();
-    if (_strnicmp(weapon, "A1x_", 4) != 0 || stricmp(slot._muzzle->GetName(), weapon) != 0)
+    // Arma 3: a weapon on a carrier of several muzzles (the MX 3GL on CWA's M16 with its M203)
+    // names its first, the rifle, after itself too -- the HUD said "M16"
+    const bool firstMuzzle = Poseidon::Arma1Compat::Generation() >= 3 && slot._weapon->_muzzles.Size() > 1 &&
+                             slot._weapon->_muzzles[0] == slot._muzzle;
+    if (_strnicmp(weapon, "A1x_", 4) != 0 || (stricmp(slot._muzzle->GetName(), weapon) != 0 && !firstMuzzle))
         return displayName;
     RString name = slot._weapon->GetDisplayName();
     if (name.GetLength() == 0)
         return displayName;
     const Magazine* magazine = slot._magazine;
-    if (magazine && magazine->_type && slot._mode > 0 && slot._mode < magazine->_type->_modes.Size())
-        name = name + RString(" (") + RString(magazine->_type->_modes[slot._mode]->GetName()) + RString(")");
+    if (const WeaponModeType* mode = magazine && slot._mode > 0 ? SlotMode(magazine->_type, slot._muzzle, slot._mode) : nullptr)
+        name = name + RString(" (") + RString(mode->GetName()) + RString(")");
     return name;
 }
 
@@ -1528,9 +1532,9 @@ void InGameUI::DrawUnitInfo(EntityAI* vehicle)
         if (magazine)
         {
             const MagazineType* type = magazine->_type;
-            if (type && slot._mode >= 0 && slot._mode < type->_modes.Size())
+            if (type)
             {
-                mode = type->_modes[slot._mode];
+                mode = SlotMode(type, slot._muzzle, slot._mode);
             }
         }
         if (mode)
@@ -1547,6 +1551,7 @@ void InGameUI::DrawUnitInfo(EntityAI* vehicle)
                 else
                 {
                     reload = (magazine->_reloadMagazine + magazine->_reload) / mode->_reloadTime;
+                    saturateMax(reload, 0); // the countdown may sit just below zero (FireCadence)
                 }
 
                 // reserve magazines

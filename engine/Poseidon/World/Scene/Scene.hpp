@@ -202,6 +202,7 @@ class Scene
     // fog functions for different types of objects
     FogFunction _fog, _skyFog, _shadowFog, _tacticalFog;
     float _tacticalVisibility;                    // AI sensors
+    float _tacticalFogBuiltFor{-1e9f};            // _tacticalVisibility the _tacticalFog table was built for
     float _rainRange;                             // display boundaries main control
     float _fogMaxRange, _fogMinRange;             // display boundaries
     // FAR-001: the view-distance-derived display fog range, kept alongside the
@@ -321,6 +322,11 @@ class Scene
     float GetTacticalVisibility() const { return _tacticalVisibility; }
 
     float GetLodInvWidth() const { return _lodInvWidth; }
+    // ARMA-GREY-BOXES: the inverse width the SUB-PIXEL visibility test uses (not the LOD choice).
+    // The framerate governor coarsens _lodInvWidth up to 16x; used for visibility that turned
+    // "too small to see" into a size-dependent distance cull, and the far tier drew grey boxes
+    // where the real models had been. WGR_SUBPIXEL_GOVERNED=1 = the old coupled value.
+    float GetVisibilityInvWidth() const;
     // The governor's last decision, for the capture JSON (REN-VEG-004): what it measured, what
     // it estimated, and the complexity it estimated from. Diagnostic only; nothing reads them.
     struct GovernorTrace
@@ -343,6 +349,15 @@ class Scene
     float _governorWhatIfBase = 0.0f;    // the _lodInvWidth the last what-if ladder was measured at
     float _governorWhatIfScale[4] = {};  // ascending scales of the ladder (0.5, 0.71, 1.41, 2.0)
     int   _governorWhatIfTris[4] = {};   // retained triangles at those scales
+    // FOREST-RELOAD (SceneDraw.cpp AdjustComplexity, WGR_LOD_GOVERNOR_STABLE): refine only inside the
+    // measured what-if ladder, one readback at a time, and not again past a detail that overloaded here.
+    int    _govRefineHold = 0;          // frames left before the next refine step may be taken
+    float  _govLastRefineFrom = 0.0f;   // _lodInvWidth before the most recent refine step
+    double _govLastRefineTime = 0.0;    // when that step was taken (steady clock, s)
+    float  _govRefineLimit = 0.0f;      // finest detail allowed while the limit holds
+    double _govRefineLimitUntil = 0.0;  // the limit holds until then (steady clock, s)
+    int    _govRefineFailures = 0;      // repeated overloads at the same place double the hold
+    Vector3 _govLimitPos = VZero;       // camera position the limit was learned at
 
   public:
     float GetSmokeGeneralization() const;

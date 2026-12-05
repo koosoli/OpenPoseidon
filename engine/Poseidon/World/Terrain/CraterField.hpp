@@ -83,6 +83,7 @@ public:
     static constexpr float CellSize = 0.25f;       // 128 m near window
     static constexpr float FarCellSize = 1.0f;     // 512 m far window
     static constexpr int FarRatio = 4;
+    static constexpr float BurntMark = 0.1f;       // GRASS-FIRE: the fire byte of grass burnt out
     static constexpr float MaxDepth = 6.0f;        // the deepest offset ever stored (and uploaded)
     static constexpr float MaxRise = 1.5f;         // the highest heap
     static constexpr size_t MaxChunks = 12288;     // ~1,300 shell craters before new ones are refused
@@ -206,6 +207,55 @@ public:
         return changed;
     }
 
+    /// GRASS-FIRE: grass burnt off over the square [x0, x0 + size) x [z0, z0 + size): scorch only,
+    /// no soil and no height (terrain.wgsl draws charred stubble and ash where scorch has no soil
+    /// under it, and grass placement grows nothing there). The edge is ragged, so a field of burnt
+    /// cells does not show its 2 m squares. `fire` 0..1 is set (not raised) over the square itself
+    /// -- the flames on it now, 0 once it is out -- and terrain.wgsl draws the glowing front there.
+    /// Every cell it touches keeps at least BurntMark in that byte: the shaders draw burnt grass
+    /// only there, never where a crater's own scorch lies between its rays of thrown soil.
+    /// Returns false when nothing changed.
+    bool Burn(float x0, float z0, float size, float amount, uint32_t seed, float fire = 0.0f)
+    {
+        if (!enabled || !std::isfinite(x0) || !std::isfinite(z0) || std::abs(x0) > 1e6f || std::abs(z0) > 1e6f)
+            return false;
+        const float pad = size * 0.3f;
+        const int ix0 = int(std::floor((x0 - pad) / CellSize)), ix1 = int(std::floor((x0 + size + pad) / CellSize));
+        const int iz0 = int(std::floor((z0 - pad) / CellSize)), iz1 = int(std::floor((z0 + size + pad) / CellSize));
+        const float cx = x0 + size * 0.5f, cz = z0 + size * 0.5f;
+        bool changed = false;
+        for (int iz = iz0; iz <= iz1; ++iz)
+            for (int ix = ix0; ix <= ix1; ++ix)
+            {
+                const float wx = (ix + 0.5f) * CellSize, wz = (iz + 0.5f) * CellSize;
+                // distance outside the square in units of its half size, frayed per cell
+                const float dx = std::abs(wx - cx) / (size * 0.5f), dz = std::abs(wz - cz) / (size * 0.5f);
+                const float out = std::max(dx, dz);
+                const float fray = Hash01(seed ^ uint32_t(ix * 73856093) ^ uint32_t(iz * 19349663), 11);
+                const float edge = std::clamp((1.0f + 0.6f * fray - out) / 0.5f, 0.0f, 1.0f);
+                if (edge <= 0.0f) continue;
+                const float s = amount * edge * (0.75f + 0.25f * Hash01(seed ^ uint32_t(ix * 83492791) ^ uint32_t(iz), 12));
+                Chunk* chunk = ChunkFor(ix, iz, true);
+                if (!chunk) { ++_rejected; continue; }
+                const int i = (iz - FloorChunk(iz) * ChunkSize) * ChunkSize + ix - FloorChunk(ix) * ChunkSize;
+                const float before = chunk->scorch[i];
+                chunk->scorch[i] = std::clamp(std::max(before, s), 0.0f, 1.0f);
+                changed |= chunk->scorch[i] != before;
+                // the flames on the square only: squares do not overlap, so a neighbour going out
+                // cannot put this one's flames out; the frayed edge round it is marked burnt
+                const float f = out < 1.0f ? std::max(std::clamp(fire, 0.0f, 1.0f), BurntMark)
+                                           : std::max(chunk->fire[i], BurntMark);
+                if (chunk->fire[i] != f)
+                {
+                    chunk->fire[i] = f;
+                    changed = true;
+                }
+            }
+        if (changed)
+            ++_revision;
+        return changed;
+    }
+
     /// The shared geometry contract (cell-centre bilinear), copied exactly by terrain.wgsl.
     float HeightOffsetAt(float x, float z) const
     {
@@ -258,12 +308,14 @@ public:
         return out;
     }
 
-    /// Material packing: soil and scorch quantised to 0..255 each, one exact integer in a float.
-    static float PackMaterial(float soil, float scorch)
+    /// Material packing: soil, scorch and GRASS-FIRE flames quantised to 0..255 each, one exact
+    /// integer in a float (soil + 256 * scorch + 65536 * fire < 2^24).
+    static float PackMaterial(float soil, float scorch, float fire = 0.0f)
     {
         const int s = int(std::lround(std::clamp(soil, 0.0f, 1.0f) * 255.0f));
         const int k = int(std::lround(std::clamp(scorch, 0.0f, 1.0f) * 255.0f));
-        return float(s + 256 * k);
+        const int f = int(std::lround(std::clamp(fire, 0.0f, 1.0f) * 255.0f));
+        return float(s + 256 * k + 65536 * f);
     }
 
     /// GPU views, MudField's packing: [originX, originZ, cell, MaxDepth] then 512*512 row-major
@@ -293,7 +345,7 @@ public:
             for (int cz = 0; cz < ChunkSize / ratio; ++cz)
                 for (int cx = 0; cx < ChunkSize / ratio; ++cx)
                 {
-                    float sum = 0.0f, soil = 0.0f, scorch = 0.0f;
+                    float sum = 0.0f, soil = 0.0f, scorch = 0.0f, fire = 0.0f;
                     for (int dz = 0; dz < ratio; ++dz)
                         for (int dx = 0; dx < ratio; ++dx)
                         {
@@ -301,10 +353,11 @@ public:
                             sum += chunk.height[i];
                             soil = std::max(soil, chunk.soil[i]);
                             scorch = std::max(scorch, chunk.scorch[i]);
+                            fire = std::max(fire, chunk.fire[i]);
                         }
                     const int i = fx0 / ratio + cx, j = fz0 / ratio + cz;
                     data[4 + j * WindowSize + i] = std::clamp(sum / float(ratio * ratio), -MaxDepth, MaxRise);
-                    data[view + 4 + j * WindowSize + i] = PackMaterial(soil, scorch);
+                    data[view + 4 + j * WindowSize + i] = PackMaterial(soil, scorch, fire);
                 }
         }
         data[3] = data[view + 3] = any ? MaxDepth : 0.0f;
@@ -317,6 +370,7 @@ private:
         std::array<float, ChunkSize * ChunkSize> height{};
         std::array<float, ChunkSize * ChunkSize> soil{};
         std::array<float, ChunkSize * ChunkSize> scorch{};
+        std::array<float, ChunkSize * ChunkSize> fire{}; //!< GRASS-FIRE: flames on it now
     };
     static int FloorChunk(int cell) { return cell >= 0 ? cell / ChunkSize : -((-cell + ChunkSize - 1) / ChunkSize); }
     static uint64_t Key(int cx, int cz) { return (uint64_t(uint32_t(cx)) << 32) | uint32_t(cz); }

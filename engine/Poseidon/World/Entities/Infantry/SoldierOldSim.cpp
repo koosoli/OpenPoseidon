@@ -127,7 +127,7 @@ bool Man::SimulateAnimations(float& turn, float& moveX, float& moveZ, float delt
 #if 1
         ActionMap* map = Type()->GetActionMap(_primaryMove.id);
         sprintf(buf + strlen(buf), " deg %d", map ? map->GetUpDegree() : ManPosStand);
-        AnimationRT* pri = Type()->GetAnimation(_primaryMove.id);
+        AnimationRT* pri = MoveAnimation(_primaryMove.id);
         sprintf(buf + strlen(buf), " %s - Prim %s:%.2f, Sec %s:%.2f, PCoef %.2f ",
                 pri ? (const char*)pri->Name() : "nullptr", NAME_T(Type(), _primaryMove.id), _primaryTime,
                 NAME_T(Type(), _secondaryMove.id), _secondaryTime, _primaryFactor);
@@ -427,15 +427,27 @@ void Man::UpdatePlatform()
 {
     Ship* ship = nullptr;
     const AIUnit* unit = Brain();
+    const char* why = "in a vehicle or swimming"; // (OP) for the log: why he is no longer on her deck
+    float deckHeight = 0.0f;
     if (Ship::DeckShips() > 0 && GLandscape && IsInLandscape() && !_swimming && !_ladderBuilding &&
         !(unit && unit->GetVehicleIn()))
     {
         Object* support = nullptr;
-        const float y = GLandscape->RoadSurfaceY(Position() + VUp * 0.5f, nullptr, nullptr, nullptr, &support);
+        float y = GLandscape->RoadSurfaceY(Position() + VUp * 0.5f, nullptr, nullptr, nullptr, &support);
         ship = support ? dyn_cast<Ship>(support) : nullptr;
+        // (OP) the ship he stands on, asked herself: on the New Jersey's foredeck, 60 m from her middle, the road search
+        // found her one frame and only the sea floor the next, and each miss let her sail out from under him
+        if (!ship && _platform)
+            if (Ship* on = dyn_cast<Ship>(_platform.GetLink()); on && on->DeckY(Position() + VUp * 0.5f, y))
+                ship = on;
+        why = ship ? "" : "no deck under him";
+        deckHeight = Position().Y() - y;
         // on the deck or close above it (a step, a jump); well above it he is no longer standing there
         if (ship && Position().Y() - y > 1.5f)
+        {
             ship = nullptr;
+            why = "high over her deck";
+        }
         static const bool diag = std::getenv("POSEIDON_BOAT_DIAG") != nullptr;
         if (diag && (ship || _platform) && Brain() && Brain()->IsPlayer())
         {
@@ -461,8 +473,17 @@ void Man::UpdatePlatform()
     if (ship)
         ship->AddRider(this);
     _platform = ship;
-    LOG_INFO(World, "{} {} a boat deck ({})", (const char*)GetDebugName(), ship ? "stands on" : "left",
-             (const char*)(ship ? ship : old)->GetDebugName());
+    // (OP) where on her and why: the owner's "when i walk on deck i still glitch through it" (2026-10-28) left only
+    // these two words in his log
+    const Object* ref = ship ? static_cast<const Object*>(ship) : old;
+    const Vector3 local = ref ? ref->GetInvTransform().FastTransform(Position()) : Vector3(VZero);
+    if (ship)
+        LOG_INFO(World, "{} stands on a boat deck ({}) at {:.1f},{:.1f},{:.1f} on her", (const char*)GetDebugName(),
+                 (const char*)ship->GetDebugName(), local.X(), local.Y(), local.Z());
+    else
+        LOG_INFO(World, "{} left a boat deck ({}) at {:.1f},{:.1f},{:.1f} on her: {} ({:.2f} m over it), swimming {} falling {}",
+                 (const char*)GetDebugName(), (const char*)old->GetDebugName(), local.X(), local.Y(), local.Z(), why,
+                 deckHeight, _swimming, (bool)_falling);
 }
 
 bool Man::CarryOnPlatform(Ship* ship, const Matrix4& delta)
@@ -519,6 +540,31 @@ void Man::Simulate(float deltaT, SimulationImportance prec)
         }
     }
     UpdatePlatform();
+    // A trail through the grass for the AI's men too, as the player leaves one (owner, 2026-10-27). From the
+    // simulation, not the footstep: AI men far enough from the camera skip the animated footsteps, and the first
+    // try from there pressed the grass once in a whole test. Near the camera only (150 m), a press every 3 m,
+    // 1.5 m wide: the renderer's ring of 256 grass tracks is shared with the player's own trail and the shell
+    // craters, and a squad of twelve pressing every 2 m used it all up in 40 m of walking. So men walking in file
+    // share one trail: no press within 1.2 m of one of the last AI presses.
+    if (!_isDead && GEngine && GScene && GWorld && GWorld->PlayerOn() != this && IsInLandscape() && !IsSwimming() &&
+        (!Brain() || !Brain()->GetVehicleIn()) && // moving: 3 m from the last press (a man walks by animation,
+        (Position() - _grassTrailAt).SquareSizeXZ() > 3.0f * 3.0f && // his Speed() stays near zero)
+        (Position() - GScene->GetCamera()->Position()).SquareSizeXZ() < 150.0f * 150.0f)
+    {
+        static Vector3 recent[48];
+        static unsigned presses = 0;
+        _grassTrailAt = Position();
+        bool trodden = false;
+        for (unsigned i = 0; i < std::min(presses, 48u) && !trodden; ++i)
+            trodden = (recent[i] - Position()).SquareSizeXZ() < 1.2f * 1.2f;
+        if (!trodden)
+        {
+            GEngine->AddGrassImpact(Position(), 1.5f);
+            recent[presses % 48] = Position();
+            if (++presses % 50 == 1)
+                LOG_INFO(Graphics, "AI grass trail: {} presses so far", presses);
+        }
+    }
     if (!_isDead && !IsDammageDestroyed() && IsInLandscape()) PrepareAutomaticInfantryTerrain();
     if (!_isDead && !IsDammageDestroyed() && IsInLandscape()) _automaticDeathEligible = true;
     if (_automaticCorpsePose && _automaticCorpsePose->pending)
@@ -1544,6 +1590,7 @@ void Man::SetFace(RString name, const PlayerIdentityKey& player)
                     wname.skeleton = Type()->_moveType->GetSkeleton();
                     _a2HeadWeights = WeigthBank.New(wname);
                     Type()->_moveType->GetSkeleton()->Prepare(_a2Head, *_a2HeadWeights);
+                    BindArma2Eyes();
                 }
             }
             else
@@ -1556,6 +1603,56 @@ void Man::SetFace(RString name, const PlayerIdentityKey& player)
     _head.SetFace(Type()->_head, IsWoman(), _shape, name, playerKey);
 }
 
+// Arma 2's eyeballs: selections l_eye / r_eye of the head model, which are no bones of the man's
+// skeleton (Arma 2 turns them itself, Grimaces >> Eyes), so Skeleton::Prepare leaves their
+// vertices unweighted and they stayed at the rest pose while the head moved -- behind the
+// opened lids the sockets were empty. They are bound to the head bone here, only where no
+// vertex of the selection has a weight already. OP_A2_EYEBALLS=0: left as they were.
+void Man::BindArma2Eyes()
+{
+    static const bool on = [] {
+        const char* e = std::getenv("OP_A2_EYEBALLS");
+        return !(e && *e == '0');
+    }();
+    const int head = Type()->_headMatIndex;
+    if (!on || !_a2Head || !_a2HeadWeights || head < 0)
+        return;
+    static int told = 0;
+    for (int level = 0; level < _a2Head->NLevels(); level++)
+    {
+        Shape* shape = _a2Head->Level(level);
+        if (!shape)
+            continue;
+        AnimationRTWeights& weights = (*_a2HeadWeights)[level];
+        if (weights.Size() != shape->NPos())
+            continue;
+        bool bound = false;
+        for (const char* name : {"l_eye", "r_eye"})
+        {
+            const int sel = shape->FindNamedSel(name);
+            if (sel < 0)
+                continue;
+            const NamedSelection& vertices = shape->NamedSel(sel);
+            int weighted = 0;
+            for (int v = 0; v < vertices.Size(); v++)
+                if (weights[vertices[v]].Size() > 0)
+                    ++weighted;
+            if (vertices.Size() == 0 || weighted > 0)
+                continue;
+            weights.AddSelection(shape, sel, head);
+            bound = true;
+            if (told < 6)
+            {
+                ++told;
+                LOG_INFO(Graphics, "Arma 2 head {} level {}: {} ({} vertices, none weighted) bound to the head bone",
+                         (const char*)_a2Head->GetName(), level, name, vertices.Size());
+            }
+        }
+        if (bound)
+            weights.Normalize();
+    }
+}
+
 void Man::SetGlasses(RString name)
 {
     if (name.GetLength() <= 0)
@@ -1563,6 +1660,29 @@ void Man::SetGlasses(RString name)
         Fail("Glasses");
         name = "None";
     }
+    // --arma2: an Arma 2 man's glasses are a model of their own (CfgGlasses >> model)
+    if (const std::string model = Poseidon::Arma1Compat::Arma2GlassesModel(Type()->GetName(), _shape->GetName(), name);
+        !model.empty())
+    {
+        const RString shape = ::GetShapeName(RString(model.c_str()));
+        if (!_a2Glasses || stricmp(_a2Glasses->GetName(), shape) != 0)
+            // not turned at load: placed by the body's (already turned) nvg_head proxy; turned,
+            // their lenses pointed into the head (T01, bb4161f: drawn at eye height, unseen).
+            // OP_A2_GLASSES_REVERSED=1 turns them like the head.
+            _a2Glasses = QIFStreamB::FileExist(shape)
+                             ? Shapes.New(shape, std::getenv("OP_A2_GLASSES_REVERSED") && *std::getenv("OP_A2_GLASSES_REVERSED") == '1' && Type()->_shapeReversed, true)
+                             : nullptr;
+        if (!_a2Glasses)
+            LOG_WARN(Physics, "Arma 2 glasses model {} not found", (const char*)shape);
+        else
+            LOG_INFO(Physics, "Arma 2: {} wears glasses '{}' ({})", (const char*)GetDebugName(), (const char*)name,
+                     (const char*)shape);
+        return;
+    }
+    if (_a2Glasses)
+        LOG_INFO(Physics, "Arma 2: {} takes off glasses '{}' for '{}'", (const char*)GetDebugName(),
+                 (const char*)_a2Glasses->GetName(), (const char*)name);
+    _a2Glasses = nullptr;
     _head.SetGlasses(Type()->_head, _shape, name);
 }
 
@@ -1685,6 +1805,7 @@ void Man::Init(Matrix4Par pos)
     _cameraPositionWorld = CalculateCameraPosition(pos);
     base::Init(pos);
     ScanNVG();
+    PickA3IdentityGoggles();
 }
 
 bool Man::IsOnLadder(Building* obj, int ladder) const

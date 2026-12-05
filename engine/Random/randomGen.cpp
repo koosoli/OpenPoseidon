@@ -1,6 +1,12 @@
 #include <cstdio>
+#include <Poseidon/Foundation/Threads/ThreadRole.hpp> // thread-role checks (VBS1R c600e3d)
 #include <cstdlib>
+#ifdef _MSC_VER
 #include <intrin.h> // _ReturnAddress, for the POSEIDON_RNG_TRACE diagnostic
+#define POSEIDON_RETURN_ADDRESS() _ReturnAddress()
+#else
+#define POSEIDON_RETURN_ADDRESS() __builtin_return_address(0)
+#endif
 #include <Random/randomGen.hpp>
 #include <Poseidon/Foundation/Framework/AppFrame.hpp>
 
@@ -50,6 +56,7 @@ float RandomGenerator::RandomValue(int seed) const
 
 float RandomGenerator::RandomValue() const
 {
+    POSEIDON_ASSERT_NOT_WORKER(); // thread-role check (VBS1R c600e3d)
     // Roadmap 4.1 audit: until now only SetSeed carried this guard, so the guard could
     // not fire for the case it was written for. A worker that reached the sequential
     // stream would overwhelmingly DRAW from it, not re-seed it -- and `_seed++` here is
@@ -80,7 +87,7 @@ float RandomGenerator::RandomValue() const
         }();
         if (_sequentialDraws >= w.lo && _sequentialDraws < w.hi)
         {
-            std::printf("[rngtrace] draw=%llu ret=%p\n", _sequentialDraws, _ReturnAddress());
+            std::printf("[rngtrace] draw=%llu ret=%p\n", _sequentialDraws, POSEIDON_RETURN_ADDRESS());
         }
     }
     return _valueTable(_seed++) * (1.0 / static_cast<double>(RandomTable::Size));

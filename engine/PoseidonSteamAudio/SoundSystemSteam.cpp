@@ -164,6 +164,15 @@ SoundSystemSteam::SoundSystemSteam()
 
 SoundSystemSteam::~SoundSystemSteam()
 {
+    // Finish the worker decodes that use this system, then free here what they
+    // handed back (VBS1 Remastered 6300f26, see AudioTaskTracker.hpp).
+    if (Audio::AudioRacefixEnabled())
+    {
+        if (int n = _tasks.WaitIdle())
+            LOG_INFO(Audio, "waited for {} audio decode task(s) before teardown", n);
+        _tasks.Drain();
+    }
+
     StopStreamThread();
 
     _soundReady = false;
@@ -357,6 +366,8 @@ void SoundSystemSteam::SetListener(Vector3Par pos, Vector3Par vel, Vector3Par di
 
 void SoundSystemSteam::Commit()
 {
+    _tasks.Drain(); // last references the decode workers handed back (main thread)
+
     if (!_soundReady)
         return;
 
@@ -1088,6 +1099,30 @@ void SoundSystemSteam::ProcessPreview()
 }
 
 // --- Factory ----------------------------------------------------------------------
+
+void SoundSystemSteam::DiagSounds(std::vector<DiagSound>& out, Vector3& listener)
+{
+    std::lock_guard<std::recursive_mutex> lk(_audioMutex);
+    listener = _listenerPos;
+    for (WaveSteam* wave : _waves)
+    {
+        if (!wave || !wave->DiagIsPlaying() || wave->IsMuted())
+            continue;
+        DiagSound s;
+        s.id = wave;
+        s.name = wave->Name();
+        s.is3D = wave->Get3D();
+        s.pos = wave->GetPosition();
+        s.kind = wave->GetKind();
+        s.peak = wave->DiagLevel(_listenerPos);
+        out.push_back(s);
+    }
+}
+
+float SoundSystemSteam::DiagMasterGain() const
+{
+    return _mixer ? _mixer->MasterGain() : 1.f;
+}
 
 IAudioSystem* CreateSoundSystemSteam()
 {

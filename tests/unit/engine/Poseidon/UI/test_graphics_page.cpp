@@ -13,8 +13,8 @@ namespace
 // enum is private to GraphicsPage, so these tests address rows by raw index
 // and every insertion into the middle of the list shifts the tail.  Current
 // order: 0 preset, 1 terrain, 2 objectLod, 3 shadow, 4 particles, 5 grass,
-// 6 vsync, 7 fpsCap, 8 brightness, 9 gamma, 10 advanced(header),
-// 11 antiAliasing, 12 supersampling, 13 multitexturing.  If a row is added,
+// 6 reflections, 7 effects, 8 vsync, 9 fpsCap, 10 brightness, 11 gamma,
+// 12 advanced(header), 13 antiAliasing, 14 supersampling, 15 multitexturing.  If a row is added,
 // the failures here are index drift, not behaviour -- renumber, do not delete.
 class TestableGraphicsPage : public GraphicsPage
 {
@@ -71,13 +71,13 @@ TEST_CASE("GraphicsPage brightness and gamma rows show values, not percentages",
     TestableGraphicsPage page;
     auto& p = page.Provider();
 
-    // Rows 7/8 are Brightness/Gamma; an unmounted page holds the cfg defaults.
-    REQUIRE(p.SliderValueText(8) != nullptr);
-    CHECK(std::string(p.SliderValueText(8)) == "1.6");
+    // Rows 9/10 are Brightness/Gamma; an unmounted page holds the cfg defaults.
     REQUIRE(p.SliderValueText(9) != nullptr);
-    CHECK(std::string(p.SliderValueText(9)) == "1.2");
+    CHECK(std::string(p.SliderValueText(9)) == "1.6");
+    REQUIRE(p.SliderValueText(10) != nullptr);
+    CHECK(std::string(p.SliderValueText(10)) == "1.2");
 
-    CHECK(p.SliderValueText(6) == nullptr);
+    CHECK(p.SliderValueText(7) == nullptr);
 }
 
 TEST_CASE("GraphicsPage fps-cap index mapping falls back to unlimited for unknown values", "[UI][GraphicsPage]")
@@ -130,15 +130,15 @@ TEST_CASE("GraphicsPage anti-aliasing rows round-trip through the provider", "[U
     // carries whatever graphics.cfg says (MSAA 4x here read as index 2 and failed a
     // bare ==0 for months). Round-trip explicit values in both directions instead of
     // assuming this machine's defaults.
-    p.SetRowValue(11, 0);
-    CHECK(p.RowValue(11) == 0);
-    p.SetRowValue(12, 0);
-    CHECK(p.RowValue(12) == 0);
+    p.SetRowValue(13, 0);
+    CHECK(p.RowValue(13) == 0);
+    p.SetRowValue(14, 0);
+    CHECK(p.RowValue(14) == 0);
 
-    p.SetRowValue(11, 2);
-    CHECK(p.RowValue(11) == 2);
-    p.SetRowValue(12, 4);
-    CHECK(p.RowValue(12) == 4);
+    p.SetRowValue(13, 2);
+    CHECK(p.RowValue(13) == 2);
+    p.SetRowValue(14, 4);
+    CHECK(p.RowValue(14) == 4);
 }
 
 TEST_CASE("GraphicsPage offers the manual terrain tier last", "[UI][GraphicsPage]")
@@ -163,13 +163,13 @@ TEST_CASE("GraphicsPage multitexturing row is a boolean defaulting to on", "[UI]
     TestableGraphicsPage page;
     auto& p = page.Provider();
 
-    CHECK(p.RowKind(13) == OptionsScrollList::KindBoolean);
-    CHECK(p.RowValue(13) == 1);
+    CHECK(p.RowKind(15) == OptionsScrollList::KindBoolean);
+    CHECK(p.RowValue(15) == 1);
 
-    p.SetRowValue(13, 0);
-    CHECK(p.RowValue(13) == 0);
-    p.SetRowValue(13, 1);
-    CHECK(p.RowValue(13) == 1);
+    p.SetRowValue(15, 0);
+    CHECK(p.RowValue(15) == 0);
+    p.SetRowValue(15, 1);
+    CHECK(p.RowValue(15) == 1);
 }
 
 // A focusable divider would strand keyboard nav on a row with no value to change.
@@ -178,6 +178,46 @@ TEST_CASE("GraphicsPage advanced divider is an unfocusable header", "[UI][Graphi
     TestableGraphicsPage page;
     auto& p = page.Provider();
 
-    CHECK(p.RowKind(10) == OptionsScrollList::KindHeader);
-    CHECK_FALSE(OptionsScrollList::CanRowReceiveFocus(p.RowKind(10)));
+    CHECK(p.RowKind(12) == OptionsScrollList::KindHeader);
+    CHECK_FALSE(OptionsScrollList::CanRowReceiveFocus(p.RowKind(12)));
+}
+
+// REFLECT-001 R.5: Off / Low / Medium / High / Very high, a tier row in the preset bundles.
+TEST_CASE("GraphicsPage reflections row offers five steps and joins the preset", "[UI][GraphicsPage]")
+{
+    TestableGraphicsPage page;
+    auto& p = page.Provider();
+
+    CHECK(p.RowFor(6).count == 5);
+    CHECK(p.RowValue(6) == 4); // default Very high (Ultra preset)
+    CHECK(p.RowValue(0) == GraphicsConfig::PresetUltra);
+
+    p.SetRowValue(6, 2);
+    CHECK(p.RowValue(6) == 2);
+    CHECK(p.RowValue(0) == GraphicsConfig::PresetCustom);
+
+    p.SetRowValue(0, GraphicsConfig::PresetLow);
+    CHECK(p.RowValue(6) == 1);
+    p.SetRowValue(0, GraphicsConfig::PresetHigh);
+    CHECK(p.RowValue(6) == 3);
+}
+
+// PERF-EFFECTS: Low / High, a tier row in the preset bundles (Low preset -> Low, the rest -> High).
+TEST_CASE("GraphicsPage effects row offers Low and High and joins the preset", "[UI][GraphicsPage]")
+{
+    TestableGraphicsPage page;
+    auto& p = page.Provider();
+
+    CHECK(p.RowFor(7).count == 2);
+    CHECK(p.RowValue(7) == 1); // default High (Ultra preset)
+    CHECK(p.RowValue(0) == GraphicsConfig::PresetUltra);
+
+    p.SetRowValue(7, 0);
+    CHECK(p.RowValue(7) == 0);
+    CHECK(p.RowValue(0) == GraphicsConfig::PresetCustom);
+
+    p.SetRowValue(0, GraphicsConfig::PresetLow);
+    CHECK(p.RowValue(7) == 0);
+    p.SetRowValue(0, GraphicsConfig::PresetMedium);
+    CHECK(p.RowValue(7) == 1);
 }

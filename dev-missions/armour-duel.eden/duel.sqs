@@ -1,0 +1,58 @@
+; ARMOUR-DUEL (vehicle armour port, 2026-12-03): two M1A1s and a T-72 side by side (x 5052 / 5061 / 5070, z 3980) on the open
+; ground west of the Morton cafe on Everon, all facing south to the camera; stock Shell120 rounds fired by script
+; (coordinates east, north, up).  Shell height h maps to the model's own frame, so the heights are those the first run measured:
+;   1) down the west-most-but-one M1A1's rear into the turret bustle (h 2.1 then 1.8; run 2 at 2.9 / 2.7 went over the turret): the ammunition VENTS, the crew would live
+;   2) three grazing shells along the first M1A1's east flank (7 to 10 deg off the plate): RICOCHET
+;   3) one shell square into the T-72's east flank: PENETRATION, the spall cone, the modules (fuel, carousel)
+; CAMERA (POSEIDON_FREEFLY_AGL=1): 5061 3964 3.2 0 -1.  Verdicts are in the engine log (POSEIDON_ARMOUR_LOG=1).
+; Pictures: pre, bus_*, ric1_* ric2_* ric3_*, pen_*
+~10
+triScreenshot "pre"
+; 1) the bustle
+_s = "Shell120" camCreate [5061, 4005, 2.1]
+_s setVelocity [0, -900, 0]
+~0.1
+triScreenshot "bus_a"
+~0.4
+triScreenshot "bus_b"
+~1
+triScreenshot "bus_c"
+~2.5
+triScreenshot "bus_d"
+~4
+triScreenshot "bus_e"
+; the second, a little lower, in case the first went over or through the bustle
+_s = "Shell120" camCreate [5061, 4005, 1.8]
+_s setVelocity [0, -900, 0]
+~6
+; 2) the first M1A1's east flank is at x = 5053.9; the shells start 14 m south of it and converge on it
+_k = 0
+#ric
+_lat = 1.8 + _k * 0.4
+_sx = 5053.9 + _lat
+_dx = -_lat / 14
+_n = sqrt (_dx * _dx + 1)
+_s = "Shell120" camCreate [_sx, 3966, 2.0]
+_s setVelocity [900 * _dx / _n, 900 / _n, 0]
+~0.1
+triScreenshot format ["ric%1_a", _k + 1]
+~0.3
+triScreenshot format ["ric%1_b", _k + 1]
+~2
+_k = _k + 1
+? _k < 3 : goto "ric"
+; 3) square into the T-72's east flank (x = 5071.9)
+_s = "Shell120" camCreate [5100, 3980, 1.75]
+_s setVelocity [-900, 0, 0]
+~0.1
+triScreenshot "pen_a"
+~0.4
+triScreenshot "pen_b"
+~1.5
+triScreenshot "pen_c"
+~3
+triScreenshot "pen_d"
+~6
+triScreenshot "pen_e"
+~1
+triEndTest

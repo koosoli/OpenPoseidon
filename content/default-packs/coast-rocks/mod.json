@@ -1,0 +1,6 @@
+{
+  "name": "OpenPoseidon Coast Rocks",
+  "version": "0.1.0",
+  "defaultContentApi": "1",
+  "description": "Poly Haven's CC0 shore-rock scans (boulders, stone beds, outcrops, shelves, a reef) in the shallows, the surf and on the beaches, placed by the terrain (COAST-ROCKS, CoastRocks.cpp). Opt-in: OP_COAST_ROCKS=1."
+}

@@ -10,6 +10,7 @@
 #include <Evaluator/express.hpp>
 #include <Poseidon/Core/Global.hpp>
 #include <Poseidon/World/Terrain/Landscape.hpp>
+#include <Poseidon/World/Effects/WindowGlass.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -132,5 +133,40 @@ GameValue TriEnfusionGlassCensus(const GameState*)
     char text[96];
     std::snprintf(text, sizeof(text), "panes %zu broken %zu", GLandscape ? GLandscape->EnfusionGlass().Count() : size_t(0),
                   GLandscape ? GLandscape->EnfusionGlass().BrokenCount() : size_t(0));
+    return GameValue(text);
+}
+
+// WGR_WINDOW_GLASS: scripted hits on OFP building panes (World/Effects/WindowGlass.hpp), through the
+// same code a round's flight and a blast take. Positions are [x, z, y] like the commands above.
+//   triWindowGlassShoot [x, z, y, tx, tz, ty] -> panes broken on the line from the first point to the second
+//   triWindowGlassBlast [x, z, y, r]          -> buildings whose glass the blast reached
+//   triWindowGlassCensus                      -> "broken N"
+GameValue TriWindowGlassShoot(const GameState*, GameValuePar arg)
+{
+    const GameArrayType& args = arg;
+    if (args.Size() < 6)
+        return GameValue(-1.0f);
+    for (int i = 0; i < 6; ++i)
+        if (args[i].GetType() != GameScalar)
+            return GameValue(-1.0f);
+    const Vector3 from(static_cast<float>(args[0]), static_cast<float>(args[2]), static_cast<float>(args[1]));
+    const Vector3 to(static_cast<float>(args[3]), static_cast<float>(args[5]), static_cast<float>(args[4]));
+    return GameValue(static_cast<float>(WindowGlass::BreakAlongSegment(from, to, nullptr)));
+}
+
+GameValue TriWindowGlassBlast(const GameState*, GameValuePar arg)
+{
+    const GameArrayType& args = arg;
+    if (args.Size() < 4 || args[0].GetType() != GameScalar || args[1].GetType() != GameScalar ||
+        args[2].GetType() != GameScalar || args[3].GetType() != GameScalar)
+        return GameValue(-1.0f);
+    const Vector3 centre(static_cast<float>(args[0]), static_cast<float>(args[2]), static_cast<float>(args[1]));
+    return GameValue(static_cast<float>(WindowGlass::BreakInRadius(centre, static_cast<float>(args[3]), nullptr)));
+}
+
+GameValue TriWindowGlassCensus(const GameState*)
+{
+    char text[48];
+    std::snprintf(text, sizeof(text), "broken %d", WindowGlass::BrokenPanes());
     return GameValue(text);
 }

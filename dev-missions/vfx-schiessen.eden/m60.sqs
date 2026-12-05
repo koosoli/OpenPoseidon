@@ -1,0 +1,14 @@
+; VFX-Testmission: Ausruestung M60. Das M60 belegt in CWA den Gewehr- und den Werferplatz, deshalb
+; laesst es sich nicht aus der Kiste nehmen, solange man einen Werfer traegt.
+_u = _this select 1
+removeAllWeapons _u
+_u addMagazine "M60"
+_u addMagazine "M60"
+_u addMagazine "M60"
+_u addMagazine "M60"
+_u addMagazine "M60"
+_u addWeapon "M60"
+_u addMagazine "HandGrenade"
+_u addMagazine "HandGrenade"
+_u selectWeapon "M60"
+exit

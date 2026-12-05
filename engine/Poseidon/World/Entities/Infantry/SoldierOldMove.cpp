@@ -7,8 +7,10 @@
 #include <Poseidon/World/Effects/MudSpray.hpp>
 #include <Poseidon/World/Weather/SandContact.hpp>
 #include <Poseidon/World/Weather/SandField.hpp>
+#include <Poseidon/World/Terrain/GroundDents.hpp>
 #include <Poseidon/World/Entities/Infantry/GroundBootEvents.hpp>
 #include <Poseidon/Core/Application.hpp>
+#include <Poseidon/Game/Conquest/ConquestReferee.hpp>
 #include <Poseidon/Input/InputSubsystem.hpp>
 #include <limits.h>
 #include <stdio.h>
@@ -110,6 +112,11 @@ void Man::ProcessMoveFunction(ActionContextBase* context)
         }
         break;
         case MFDead:
+            if (_deathBloodDone)
+            {
+                break;
+            }
+            _deathBloodDone = true;
             if (ENGINE_CONFIG.blood && GRandGen.RandomValue() <= 0.3f)
             {
                 // Some lightweight/demo worlds do not preload the optional
@@ -224,9 +231,16 @@ void Man::EmitGroundBootContact(bool left, SimulationImportance prec)
             {
                 Ref<Mark> mark = new Mark(shape, 0.25f, timeToLive);
                 mark->SetBootRelief(mudChanged || sandChanged);
+                // FOOTPRINT-POM-DECAL: over a pressed print the decal only darkens it
+                mark->SetOverDent(!mudChanged && !sandChanged && GroundDents::Compiled());
                 mark->SetDirectionAndUp(Direction(), VUp);
                 mark->SetPosition(pos);
                 GWorld->AddAnimal(mark);
+                // FOOTPRINT-POM: the print presses into the parallax relief for the decal's lifetime (wet
+                // mud and sand have real geometry for it already)
+                if (!mudChanged && !sandChanged)
+                    GGroundDents().AddBoot(pos.X(), pos.Z(), Direction().X(), Direction().Z(),
+                                           Glob.time.toFloat(), GroundDents::Lifetime());
             }
         }
         if (trace)
@@ -259,6 +273,29 @@ bool Man::AdvanceMoveQueue(float deltaT, float adjustSpeed, float& moveX, float&
         const RString done = _animDonePending;
         _animDonePending = RStringB();
         OnEvent(EEAnimDone, done);
+    }
+    // Diagnostic (2026-10-28, Arma 1 "stuck after dropping the weapon"; OP_MOVE_DIAG=1): the
+    // player's move state every 2 s -- the held transition never reached its end in a1drop2
+    static const bool moveDiag = [] {
+        const char* e = getenv("OP_MOVE_DIAG");
+        return e && *e == '1';
+    }();
+    if (moveDiag && QIsManual())
+    {
+        static float lastLog = -1e10f;
+        if (Glob.time.toFloat() - lastLog > 2.0f)
+        {
+            lastLog = Glob.time.toFloat();
+            LOG_INFO(Physics,
+                     "MOVEDIAG {} t={:.3f} f={:.3f} sec={} st={:.3f} dt={:.4f} adj={:.3f} queue={} [{}..{}] external={} "
+                     "extQueue={} force={} stillEnd={} ctx={}",
+                     NAME_T(Type(), _primaryMove.id), _primaryTime, _primaryFactor, NAME_T(Type(), _secondaryMove.id),
+                     _secondaryTime, deltaT, adjustSpeed, _queueMove.Size(),
+                     _queueMove.Size() > 0 ? NAME_T(Type(), _queueMove[0].id) : "-",
+                     _queueMove.Size() > 0 ? NAME_T(Type(), _queueMove[_queueMove.Size() - 1].id) : "-",
+                     NAME_T(Type(), _externalMove.id), _externalQueue.Size(), NAME_T(Type(), _forceMove.id),
+                     NAME_T(Type(), _stillMoveQueueEnd), _primaryMove.context ? 1 : 0);
+        }
     }
 
     const MoveInfo* prim = Type()->GetMoveInfo(_primaryMove.id);
@@ -786,7 +823,7 @@ bool Man::ReloadMagazine(int slotIndex, int iMagazine)
             context->param3 = muzzleID;
 
             // RELOAD-LAYER: the player's reload from the action menu keeps him free to move.
-            reloadOk = StartReloadOnUpperBody(magazine->_type, context, false, false) ||
+            reloadOk = StartReloadOnUpperBody(magazine->_type, context, false, false, slot._weapon) ||
                        unit->GetPerson()->PlayAction(magazine->_type->_reloadAction, context);
             if (reloadOk)
             {
@@ -1256,6 +1293,10 @@ void Man::KilledBy(EntityAI* owner)
         default:
             Fail("Respawn mode");
         case RespawnNone:
+            // Conquest: the war goes on while the player's side has soldiers -- the player continues in
+            // command or in another soldier, and the game's death camera (onPlayerKilled.sqs) must not run.
+            if (player && GWorld->GetMode() != GModeNetware && Poseidon::Conquest::OnRealPlayerDead())
+                break;
             if (player)
             {
                 if (GWorld->GetMode() != GModeNetware)

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
+#include <Poseidon/Game/Compat/ArmaWorldConfig.hpp>
 
 #include <Evaluator/express.hpp>
 
@@ -24,6 +25,7 @@
 void Arma2StartStallMonitor(); // GameStateExtA2.cpp (Arma 2 test mode only)
 void Arma3InstallFunctionLibrary(); // GameStateExtA3Functions.cpp
 void Arma3RegisterScriptCommands(); // GameStateExtA3.cpp
+void Arma3RegisterForArma2();       // GameStateExtA3.cpp
 
 namespace Poseidon::Arma1Compat
 {
@@ -187,7 +189,7 @@ std::vector<fs::path> Arma2AddonFolders(const fs::path& r)
 // Tank, Enoch + Contact, AoW, Kart, Curator = Zeus, ...). Steam installs them all into the
 // Arma 3 folder. Creator DLCs (GM, EF, RF, WS, ...) ship encrypted .ebo archives only the
 // original game opens: those are counted and logged, never read. Workshop and @mod folders
-// are not Arma 3's own content and are left alone.
+// are not Arma 3's own content and are left alone unless OP_A3_MODS names them.
 std::vector<fs::path> Arma3AddonFolders(const fs::path& r)
 {
     std::vector<fs::path> out;
@@ -213,6 +215,38 @@ std::vector<fs::path> Arma3AddonFolders(const fs::path& r)
     }
     std::sort(dlcs.begin(), dlcs.end());
     out.insert(out.end(), dlcs.begin(), dlcs.end());
+    // OP_A3_MODS: mod folders the player chose (Steam Workshop or @mod folders, ';'-separated), each mounted
+    // after Arma 3's own with its Addons folder (configs, terrains and the mission archives they carry). Read
+    // only, never copied; without the variable no mod is touched.
+    if (const char* mods = std::getenv("OP_A3_MODS"); mods && *mods)
+    {
+        std::string list(mods);
+        size_t start = 0;
+        while (start <= list.size())
+        {
+            const size_t end = std::min(list.find(';', start), list.size());
+            std::string one = list.substr(start, end - start);
+            while (!one.empty() && (one.back() == ' ' || one.back() == '\\' || one.back() == '/'))
+                one.pop_back();
+            while (!one.empty() && one.front() == ' ')
+                one.erase(one.begin());
+            if (!one.empty())
+            {
+                const fs::path mod(one);
+                bool found = false;
+                for (const char* sub : {"Addons", "addons"})
+                    if (fs::is_directory(mod / sub, ec))
+                    {
+                        out.push_back(mod / sub);
+                        found = true;
+                        break;
+                    }
+                if (!found)
+                    LOG_WARN(Mission, "Arma 3: OP_A3_MODS entry {} has no Addons folder", one);
+            }
+            start = end + 1;
+        }
+    }
     return out;
 }
 
@@ -242,7 +276,8 @@ bool CwrModMounted()
 }
 
 void MountFolder(const fs::path& folder, bool missionBanks, const char* remountPrefix = nullptr,
-                 const char* missionRoot = nullptr)
+                 const char* missionRoot = nullptr, std::set<std::string>* seenStems = nullptr,
+                 bool onlyUnseen = false)
 {
     std::error_code ec;
     if (!fs::is_directory(folder, ec))
@@ -260,6 +295,13 @@ void MountFolder(const fs::path& folder, bool missionBanks, const char* remountP
         // Arma 1's own cwr.bat starts the game with -mod=@CWR).
         if (Lower(it->path().filename().string()).rfind("cwr_", 0) == 0 && !CwrModMounted())
             continue;
+        if (seenStems)
+        {
+            const std::string stem = Lower(it->path().stem().string());
+            if (onlyUnseen && seenStems->count(stem))
+                continue;
+            seenStems->insert(stem);
+        }
         pbos.push_back(it->path());
     }
     std::sort(pbos.begin(), pbos.end());
@@ -606,6 +648,7 @@ void MountArchives()
         ::Arma3InstallFunctionLibrary();
     }
     GameState::s_emptyStatementKeepsValue = true;
+    GameState::s_nilAssignmentKeepsLocal = Generation() == 2;
     if (Generation() == 3)
     {
         // Arma 3: every scenario, showcase, campaign and challenge sits in
@@ -621,12 +664,33 @@ void MountArchives()
     }
     else if (Generation() == 2)
     {
+        ::Arma3RegisterForArma2();
         // Arma 2 keeps its campaigns and scenarios inside AddOns\missions*.pbo. Operation
         // Arrowhead and its DLCs add folders of their own; later mounts are searched first.
         const std::vector<fs::path>& roots = Arma2Roots();
+        std::set<std::string> stems;
         for (const fs::path& r : roots)
             for (const fs::path& folder : Arma2AddonFolders(r))
-                MountFolder(folder, false);
+                MountFolder(folder, false, nullptr, nullptr, &stems);
+        // Steam's current Operation Arrowhead install keeps the DLCs -- British Armed Forces,
+        // Private Military Company, Army of the Czech Republic -- as plain archives in its
+        // Common folder (air_d_baf, characters_pmc, wheeled_acr, missions_baf, ...), next to
+        // its own copies of Arma 2's base archives (ca, air, characters, ... -- other sizes).
+        // Only the archives no other folder has are mounted; the base game stays Arma 2's own.
+        // OP_A2_COMMON=0: none of them.
+        static const bool common = [] {
+            const char* e = std::getenv("OP_A2_COMMON");
+            return !(e && *e == '0');
+        }();
+        if (common)
+            for (const fs::path& r : roots)
+            {
+                const size_t before = AllBankPrefixesMutable().size();
+                MountFolder(r / "Common", false, nullptr, nullptr, &stems, true);
+                if (AllBankPrefixesMutable().size() > before)
+                    LOG_INFO(Mission, "{}: {} archives of {} that no other folder has (DLCs)", Label(),
+                             AllBankPrefixesMutable().size() - before, (r / "Common").string());
+            }
         for (const fs::path& r : roots)
         {
             MountFolder(r / "Missions", true, nullptr, "arma2\\missions");
@@ -676,6 +740,8 @@ void RegisterWorldClasses()
         bool located = false;
         float latitude = 0.0f;
         float longitude = 0.0f;
+        // the world's own class in the Arma config (ARMA-WORLD-CFG)
+        const ParamEntry* source = nullptr;
     };
     std::vector<World> worlds;
     if (Generation() >= 2)
@@ -707,6 +773,7 @@ void RegisterWorldClasses()
             }
             std::string description = std::string(Label()) + " / " + (const char*)w.GetName();
             World world{name, wrp, description};
+            world.source = &w;
             const ParamEntry* lat = w.FindEntry("latitude");
             const ParamEntry* lon = w.FindEntry("longitude");
             if (Generation() >= 3 && lat && lon && !lat->IsClass() && !lat->IsArray() && !lon->IsClass() &&
@@ -731,7 +798,7 @@ void RegisterWorldClasses()
             {"A1_Intro", "\\ca\\desert\\intro.wrp", "Arma 1 / Rahmadi desert"},
         };
     }
-    for (const World& world : worlds)
+    for (World& world : worlds)
     {
         if (!QIFStreamB::FileExist(world.wrp.c_str() + 1))
             continue;
@@ -768,6 +835,22 @@ void RegisterWorldClasses()
             names->Clear();
         }
         cls->SetBase(eden->GetClassInterface());
+        if (!world.source && ConfigRoot())
+            if (const ParamEntry* own = ConfigRoot()->FindEntry("CfgWorlds"))
+            {
+                const std::string ownName = world.name.rfind("A1_", 0) == 0 ? world.name.substr(3) : world.name;
+                world.source = own->FindEntryNoInheritance(ownName.c_str());
+            }
+        if (world.source && world.source->IsClass() && WorldConfigEnabled())
+        {
+            const WorldConfigApplied a = ApplyArmaWorldEntries(*cls, *world.source, Generation() <= 2 && EnvSoundsEnabled());
+            LOG_INFO(Mission,
+                     "{}: world class '{}' takes its own map data: {} place names ({} other locations), grid {}, "
+                     "airfield {} (+{} secondary), start time {}, {} ambient loops (OP_ARMA_WORLD_CFG=0 / "
+                     "OP_ARMA_ENV_SOUNDS=0 = off)",
+                     Label(), world.name, a.names, a.namesSkipped, a.grid ? "yes" : "no", a.ils ? "yes" : "no",
+                     a.secondaryAirports, a.startTime ? "yes" : "no", a.envSounds);
+        }
         if (cfgList)
         {
             const ParamAccessMode listAccess = cfgList->GetAccessMode();
@@ -816,14 +899,33 @@ RString ResolveVehicleClass(const RString& className)
     // dogs, snakes, rabbits, fish) derive from Man; carried by a CWA class they became
     // walking civilians in the fields. Until animal models and moves are in, they are left
     // out -- Arma 3's first, then Arma 2's.
-    // Arma 3's are now placed with their own model as a still object (a static CWA thing
-    // carries it, so it does not walk the fields as a civilian); their moves are not in yet.
+    // Arma 3's that walk are carried like Arma 2's (below); fish, turtles, birds and insects,
+    // and any whose model or moves do not load, stand still with their own model on a static
+    // CWA thing, so they do not walk the fields as civilians.
     if (Arma3IsAnimal(className))
     {
         const ParamEntry* vehicles = Pars.FindEntry("CfgVehicles");
-        const char* still = vehicles && vehicles->FindEntry("House") ? "House" : nullptr;
         static std::set<std::string> reported;
         const bool first = reported.insert(Lower(className.Data())).second;
+        // One that walks: its own model and moves on CWA's civilian, run by its agent tasks
+        // (AnimalMainTask -> BIS_fnc_animalBehaviour), as Arma 2's animals are. OP_A2_ANIMALS=0
+        // keeps every animal still.
+        static const bool walk = [] {
+            const char* e = std::getenv("OP_A2_ANIMALS");
+            return !(e && *e == '0');
+        }();
+        if (walk && Arma3WalksAsMan(className) && vehicles && vehicles->FindEntry("Civilian"))
+        {
+            const RString own = Arma1ModelClass(className, RString("Civilian"));
+            if (own.GetLength() > 4 && _strnicmp(own.Data(), "A1x_", 4) == 0)
+            {
+                if (first)
+                    LOG_INFO(Mission, "{}: animal '{}' walks with its own model and moves on CWA 'Civilian'", Label(),
+                             className.Data());
+                return own;
+            }
+        }
+        const char* still = vehicles && vehicles->FindEntry("House") ? "House" : nullptr;
         if (!still)
         {
             if (first)
@@ -831,8 +933,10 @@ RString ResolveVehicleClass(const RString& className)
             return RString();
         }
         if (first)
-            LOG_INFO(Mission, "{}: animal '{}' stands still with its own model on CWA '{}' (no animal moves yet)",
-                     Label(), className.Data(), still);
+            LOG_INFO(Mission, "{}: animal '{}' stands still with its own model on CWA '{}' ({})", Label(),
+                     className.Data(), still,
+                     !Arma3WalksAsMan(className) ? "it swims or flies" : walk ? "its model or moves could not be loaded"
+                                                                              : "OP_A2_ANIMALS=0");
         return Arma1ModelClass(className, RString(still));
     }
     if (Generation() == 2)
@@ -904,8 +1008,8 @@ RString ResolveVehicleClass(const RString& className)
             {"m119", {"M2StaticMG"}},     {"2b14", {"M2StaticMG"}},           {"m252", {"M2StaticMG"}},
             {"searchlight", {"M2StaticMG"}}, {"igla", {"M2StaticMG"}},        {"stinger_pod", {"M2StaticMG"}},
             {"rhib", {"BoatW"}},          {"zodiac", {"BoatW"}},              {"pbx", {"BoatW"}},
-            {"smallboat", {"BoatW"}},     {"fishing_boat", {"BoatW"}},        {"tt650", {"Kolo"}},
-            {"m1030", {"Kolo"}},          {"motorcycle", {"Kolo"}},           {"old_bike", {"Kolo"}},
+            {"smallboat", {"BoatW"}},     {"fishing_boat", {"BoatW"}},        {"tt650", {"Jawa", "Kolo"}},
+            {"m1030", {"Jawa", "Kolo"}},  {"motorcycle", {"Jawa", "Kolo"}},           {"old_bike", {"Kolo"}},
             {"mmt", {"Kolo"}},
         };
         const std::string lower = Lower(className.Data());
@@ -979,6 +1083,15 @@ std::map<std::string, std::string>& ResolvedMagazineNames()
 
 RString ResolveMagazineClass(const RString& className)
 {
+    // An Arma vehicle cannon's magazine rebuilt as A1m_<magazine> (Arma1VehicleWeaponsText) is that class:
+    // the mortar fires "8Rnd_82mm_Mo_shells" ordered by commandArtilleryFire from its A1m_ magazine.
+    if (Active() && className.GetLength() > 0 && _strnicmp(className.Data(), "A1", 2) != 0)
+        if (const ParamEntry* weapons = Pars.FindEntry("CfgWeapons"))
+        {
+            const std::string generated = "A1m_" + std::string(className.Data());
+            if (weapons->FindEntry(generated.c_str()))
+                return RString(generated.c_str());
+        }
     // OFP/CWA keeps magazines in CfgWeapons as well.
     RString cwa = ResolveFrom("CfgWeapons", className, MagazineAliases());
     // A carrier that is a weapon with magazines of its own (CWA's Beretta and Tokarev take
@@ -1021,8 +1134,10 @@ RString ScriptClassName(const RString& engineName)
 
 RString ScriptMagazineName(const RString& unitClass, const RString& cwaMagazine)
 {
-    // A generated magazine is shown under its Arma name on any unit.
-    if (Active() && _strnicmp(cwaMagazine.Data(), "A1x_", 4) == 0)
+    // A generated magazine is shown under its Arma name on any unit -- a vehicle cannon's A1m_ too
+    // (Arma1VehicleWeaponsText): getArtilleryAmmo and magazines said "A1m_8Rnd_82mm_Mo_shells" for the
+    // mortar, a name no Arma 3 script knows (ResolveMagazineClass takes the Arma name back to it).
+    if (Active() && (_strnicmp(cwaMagazine.Data(), "A1x_", 4) == 0 || _strnicmp(cwaMagazine.Data(), "A1m_", 4) == 0))
         return RString(cwaMagazine.Data() + 4);
     if (!Active() || cwaMagazine.GetLength() == 0 || _strnicmp(unitClass.Data(), "A1x_", 4) != 0)
         return cwaMagazine;
@@ -1109,6 +1224,21 @@ bool ScriptWeaponMatches(const char* engineName, const RString& scriptName)
         return false;
     const RString resolved = ResolveFrom("CfgWeapons", scriptName, WeaponAliases(), false, true);
     return _stricmp(engineName, resolved.Data()) == 0;
+}
+
+int Arma3MuzzleIndex(const char* engineWeapon, const RString& scriptMuzzle)
+{
+    if (!Active() || Generation() != 3 || !engineWeapon || _strnicmp(engineWeapon, "A1x_", 4) != 0 ||
+        scriptMuzzle.GetLength() == 0)
+        return -1;
+    const ParamEntry* weapon = FindConfigClass("CfgWeapons", engineWeapon + 4);
+    const ParamEntry* muzzles = weapon && weapon->IsClass() ? weapon->FindEntry("muzzles") : nullptr;
+    if (!muzzles || !muzzles->IsArray())
+        return -1;
+    for (int i = 0; i < muzzles->GetSize(); i++)
+        if (_stricmp(((RStringB)(*muzzles)[i]).Data(), scriptMuzzle.Data()) == 0)
+            return i;
+    return -1;
 }
 
 void FilterMissionAddons(FindArrayRStringCI& addOns)

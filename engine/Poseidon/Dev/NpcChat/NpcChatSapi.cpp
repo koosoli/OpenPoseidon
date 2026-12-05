@@ -148,6 +148,7 @@ std::vector<SapiVoiceInfo> SapiVoiceList()
         const std::string first = language.substr(0, language.find(';'));
         // Every English LCID ends in 09 (409 US, 809 UK, c09 AU, 1009 CA...).
         info.english = first.size() >= 2 && first.compare(first.size() - 2, 2, "09") == 0;
+        info.us = first == "409";
         out.push_back(info);
         token->Release();
     }
@@ -155,7 +156,7 @@ std::vector<SapiVoiceInfo> SapiVoiceList()
 }
 
 bool SapiSpeakToWav(const std::string& text, const std::string& voice, int rate, std::string& wav,
-                    std::string& error)
+                    std::string& error, int pitch)
 {
     ComScope com;
     ISpVoice* sp = nullptr;
@@ -197,9 +198,19 @@ bool SapiSpeakToWav(const std::string& text, const std::string& voice, int rate,
         SUCCEEDED(stream->SetBaseStream(memory, SPDFID_WaveFormatEx, &format)) &&
         SUCCEEDED(sp->SetOutput(stream, TRUE)))
     {
-        // SPF_IS_NOT_XML: the text came from a language model; it must not drive SAPI markup.
-        const std::wstring wide = Widen(text);
-        if (SUCCEEDED(sp->Speak(wide.c_str(), SPF_DEFAULT | SPF_IS_NOT_XML, nullptr)))
+        // SPF_IS_NOT_XML: the text came from a language model; it must not drive SAPI markup. A pitch is the one
+        // tag of ours: the text inside it escaped, so it still drives nothing.
+        std::wstring wide = Widen(text);
+        DWORD flags = SPF_DEFAULT | SPF_IS_NOT_XML;
+        if (pitch != 0)
+        {
+            std::wstring escaped;
+            for (wchar_t c : wide)
+                escaped += c == L'&' ? L"&amp;" : c == L'<' ? L"&lt;" : c == L'>' ? L"&gt;" : std::wstring(1, c);
+            wide = L"<pitch absmiddle=\"" + std::to_wstring(pitch < -10 ? -10 : pitch > 10 ? 10 : pitch) + L"\">" + escaped + L"</pitch>";
+            flags = SPF_DEFAULT | SPF_IS_XML;
+        }
+        if (SUCCEEDED(sp->Speak(wide.c_str(), flags, nullptr)))
         {
             sp->WaitUntilDone(30000);
             HGLOBAL global = nullptr;
@@ -240,7 +251,7 @@ std::vector<SapiVoiceInfo> SapiVoiceList()
     return {};
 }
 
-bool SapiSpeakToWav(const std::string&, const std::string&, int, std::string&, std::string& error)
+bool SapiSpeakToWav(const std::string&, const std::string&, int, std::string&, std::string& error, int)
 {
     error = "Windows voices are only available on Windows";
     return false;

@@ -1,0 +1,18 @@
+# GROVE-FROM-MEGAPLANTS S1 variant of ../forest/forest-birch.species (design notes section 5):
+# hanging sprays: flat but vertical; the droop stays.
+# S1 only: flat sprays (level flatten=, leaves face_up=); growth as today.
+# Not used by any recipe of the default packs (default off until the owner has seen the sheets).
+# GROVE-LOOK2 round 8: level-1 length x0.87 and leaf clump +0.1 over round 7 (gaps between crowns: offline
+# lit floor of the Everon stand 0.195 -> 0.344, docs/handover/GROVE-LOOK2.md round 8).
+# Forest-grown birch (Betula pendula) for the Poseidon forest: the CWA birch (tree_str_briza) at
+# the engine pack's 20 m. Slim white stem, light hanging crown in the upper half.
+# Base species: solstice-cwa-briza.
+height 20
+trunk radius=0.19 flare=0.3 gnarl=0.05
+crown round
+bark birch_bark
+level per_metre=3 span=0.45..0.98 angle=50..27 length=0.209 taper=0.3 radius=0.5 upturn=0.2 droop=0.05 gnarl=0.45 whorl=0
+level per_metre=3 span=0.2..0.95 angle=45..45 length=0.5 taper=0.3 radius=0.5 upturn=0 droop=0.45 gnarl=0.45 whorl=0
+level per_metre=6 span=0.2..1 angle=30..30 length=0.4 taper=0.3 radius=0.6 upturn=0 droop=0.6 gnarl=0.5 whorl=0 flatten=0.5
+terminal on
+leaves birch_leaves per_metre=36 length=0.045..0.07 width=0.7 variants=0.5,0.3,0.15,0.05 normals=0.5 clump=0.55 clump_size=1.6 clump_vertical=8 clump_keep=0.4 face_up=0.2

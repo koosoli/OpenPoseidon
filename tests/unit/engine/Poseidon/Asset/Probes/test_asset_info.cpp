@@ -403,6 +403,24 @@ TEST_CASE("InspectFile returns info for existing file", "[tools][file]")
     CHECK(info.modifiedTime > 0);
 }
 
+// Licence-restricted packs (the development guidelines rule 1g): the tools refuse to unpack an op_fab_* bank or export a model marked
+// op_licence=fab-standard
+TEST_CASE("Licence-restricted prefixes are op_fab_ and nothing else", "[tools][pbo][licence]")
+{
+    CHECK(IsLicenceRestrictedPrefix("op_fab_forest"));
+    CHECK(IsLicenceRestrictedPrefix("\\OP_FAB_Beech\\"));
+    CHECK(IsLicenceRestrictedPrefix("op_fab_"));
+    CHECK_FALSE(IsLicenceRestrictedPrefix(""));
+    CHECK_FALSE(IsLicenceRestrictedPrefix("op_forest_ground"));
+    CHECK_FALSE(IsLicenceRestrictedPrefix("op_fa"));
+    CHECK_FALSE(IsLicenceRestrictedPrefix("ca\\op_fab_x"));
+    CHECK(IsLicenceRestrictedProperty("fab-standard"));
+    CHECK(IsLicenceRestrictedProperty("FAB-Standard"));
+    CHECK_FALSE(IsLicenceRestrictedProperty("cc0"));
+    CHECK_FALSE(IsLicenceRestrictedProperty(""));
+    CHECK_THAT(std::string(LicenceRestrictedMessage), ContainsSubstring("may not be extracted"));
+}
+
 TEST_CASE("InspectFile returns invalid for non-existent file", "[tools][file]")
 {
     AssetFileInfo info = InspectFile("/nonexistent/file.txt");

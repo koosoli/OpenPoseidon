@@ -22,23 +22,25 @@ struct TierBundle
     GraphicsConfig::Tier shadow;
     GraphicsConfig::Tier particles;
     GraphicsConfig::Tier grass;
+    GraphicsConfig::Tier reflections;
+    GraphicsConfig::Tier effects; // PERF-EFFECTS: Low or High only
 };
 constexpr TierBundle kTierBundles[4] = {
     // Low — grass Off. It is 28.6% of the GPU frame at Ultra, so it is the
     // first thing a Low preset should stop paying for.
     {GraphicsConfig::TierLow, GraphicsConfig::TierLow, GraphicsConfig::TierOff, GraphicsConfig::TierOff,
-     GraphicsConfig::TierOff},
+     GraphicsConfig::TierOff, GraphicsConfig::TierLow, GraphicsConfig::TierLow},
     // Medium
     {GraphicsConfig::TierMedium, GraphicsConfig::TierMedium, GraphicsConfig::TierLow, GraphicsConfig::TierLow,
-     GraphicsConfig::TierLow},
+     GraphicsConfig::TierLow, GraphicsConfig::TierMedium, GraphicsConfig::TierHigh},
     // High
     {GraphicsConfig::TierHigh, GraphicsConfig::TierHigh, GraphicsConfig::TierMedium, GraphicsConfig::TierLow,
-     GraphicsConfig::TierHigh},
+     GraphicsConfig::TierHigh, GraphicsConfig::TierHigh, GraphicsConfig::TierHigh},
     // Ultra — every row at the top. Shadow and particles are ON/OFF only at the engine
     // (GraphicsApply.cpp), so those two are honest labelling rather than added quality;
     // terrain, object LOD and grass are the rows with teeth.
     {GraphicsConfig::TierUltra, GraphicsConfig::TierUltra, GraphicsConfig::TierUltra, GraphicsConfig::TierUltra,
-     GraphicsConfig::TierUltra},
+     GraphicsConfig::TierUltra, GraphicsConfig::TierUltra, GraphicsConfig::TierHigh},
 };
 
 bool IsValidTier(int v, bool allowOff)
@@ -139,6 +141,13 @@ bool GraphicsConfig::Migrate(int refreshHz)
         renderScale = 1.0f;
     }
 
+    // v4: Cinematic depth of field is the default (owner 2026-11-18). The key shipped one day
+    // earlier with a default of Off, and Save writes every key, so a v3 file's 0 is the old
+    // default as often as a choice -- it is taken as never set. Subtle (1) was never a default,
+    // so it was chosen and stays. From v4 on, a saved Off is the user's and survives.
+    if (version < 4 && depthOfField == 0)
+        depthOfField = 2;
+
     version = kVersion;
     return true;
 }
@@ -175,6 +184,8 @@ void GraphicsConfig::ApplyPresetToTiers(Preset preset)
     shadowQuality = b.shadow;
     particlesQuality = b.particles;
     grassQuality = b.grass;
+    reflectionQuality = b.reflections;
+    effectsQuality = b.effects;
 }
 
 GraphicsConfig::Preset GraphicsConfig::DerivePresetFromTiers() const
@@ -183,7 +194,8 @@ GraphicsConfig::Preset GraphicsConfig::DerivePresetFromTiers() const
     {
         const TierBundle& b = kTierBundles[p];
         if (terrainDetail == b.terrain && objectLod == b.objectLod && shadowQuality == b.shadow &&
-            particlesQuality == b.particles && grassQuality == b.grass)
+            particlesQuality == b.particles && grassQuality == b.grass && reflectionQuality == b.reflections &&
+            effectsQuality == b.effects)
             return static_cast<Preset>(p);
     }
     return PresetCustom;
@@ -228,6 +240,21 @@ bool GraphicsConfig::Normalize(const Environment& /*env*/)
     if (!IsValidTier(grassQuality, /*allowOff=*/true))
     {
         grassQuality = TierUltra;
+        changed = true;
+    }
+    if (!IsValidTier(reflectionQuality, /*allowOff=*/true))
+    {
+        reflectionQuality = TierUltra;
+        changed = true;
+    }
+    if (effectsQuality != TierLow && effectsQuality != TierHigh)
+    {
+        effectsQuality = TierHigh;
+        changed = true;
+    }
+    if (depthOfField < 0 || depthOfField > 2)
+    {
+        depthOfField = 2; // the default (Cinematic)
         changed = true;
     }
 
@@ -291,6 +318,17 @@ bool GraphicsConfig::Load(const std::string& path)
         particlesQuality = static_cast<Tier>((int)*e);
     if (auto* e = cfg.FindEntry("grassQuality"))
         grassQuality = static_cast<Tier>((int)*e);
+    // REFLECT-001 R.5: a file from before the row has no key. Take the value the saved preset
+    // bundles, so adding the row does not turn a saved Low/Medium/High/Ultra preset into Custom.
+    if (auto* e = cfg.FindEntry("reflectionQuality"))
+        reflectionQuality = static_cast<Tier>((int)*e);
+    else if (qualityPreset >= PresetLow && qualityPreset <= PresetUltra)
+        reflectionQuality = kTierBundles[qualityPreset].reflections;
+    // PERF-EFFECTS: same for a file from before this row.
+    if (auto* e = cfg.FindEntry("effectsQuality"))
+        effectsQuality = static_cast<Tier>((int)*e);
+    else if (qualityPreset >= PresetLow && qualityPreset <= PresetUltra)
+        effectsQuality = kTierBundles[qualityPreset].effects;
     if (auto* e = cfg.FindEntry("vsync"))
         vsync = static_cast<VsyncMode>((int)*e);
     if (auto* e = cfg.FindEntry("fpsCap"))
@@ -309,6 +347,8 @@ bool GraphicsConfig::Load(const std::string& path)
         upscalerQuality = (int)*e;
     if (auto* e = cfg.FindEntry("fsrSharpness"))
         fsrSharpness = (float)*e;
+    if (auto* e = cfg.FindEntry("depthOfField"))
+        depthOfField = (int)*e;
     if (auto* e = cfg.FindEntry("dlssSharpen"))
         dlssSharpen = (int)*e;
     if (auto* e = cfg.FindEntry("jitterPhases"))
@@ -321,6 +361,20 @@ bool GraphicsConfig::Load(const std::string& path)
         enfusionTintMultiply = (int)*e;
     if (auto* e = cfg.FindEntry("enfusionMultiLayers"))
         enfusionMultiLayers = (int)*e;
+    if (auto* e = cfg.FindEntry("treeSet"))
+        treeSet = (int)*e;
+    if (auto* e = cfg.FindEntry("forestGround"))
+        forestGround = (int)*e;
+    if (auto* e = cfg.FindEntry("undergrowth"))
+        undergrowth = (int)*e;
+    if (auto* e = cfg.FindEntry("fabForest"))
+        fabForest = (int)*e;
+    if (auto* e = cfg.FindEntry("groveSingles"))
+        groveSingles = (int)*e;
+    if (auto* e = cfg.FindEntry("barkPom"))
+        barkPom = (int)*e;
+    if (auto* e = cfg.FindEntry("farForestHaze"))
+        farForestHaze = (int)*e;
     if (auto* e = cfg.FindEntry("multitexturing"))
         multitexturing = (int)*e != 0;
     if (auto* e = cfg.FindEntry("brightness"))
@@ -340,6 +394,8 @@ bool GraphicsConfig::Save(const std::string& path) const
     cfg.Add("shadowQuality", static_cast<int>(shadowQuality));
     cfg.Add("particlesQuality", static_cast<int>(particlesQuality));
     cfg.Add("grassQuality", static_cast<int>(grassQuality));
+    cfg.Add("reflectionQuality", static_cast<int>(reflectionQuality));
+    cfg.Add("effectsQuality", static_cast<int>(effectsQuality));
     cfg.Add("vsync", static_cast<int>(vsync));
     cfg.Add("fpsCap", fpsCap);
     cfg.Add("alphaToCoverage", alphaToCoverage ? 1 : 0);
@@ -349,12 +405,20 @@ bool GraphicsConfig::Save(const std::string& path) const
     cfg.Add("dlssMode", dlssMode);
     cfg.Add("upscalerQuality", upscalerQuality);
     cfg.Add("fsrSharpness", fsrSharpness);
+    cfg.Add("depthOfField", depthOfField);
     cfg.Add("dlssSharpen", dlssSharpen);
     cfg.Add("jitterPhases", jitterPhases);
     cfg.Add("enfusionCompressedTextures", enfusionCompressedTextures);
     cfg.Add("enfusionLayerTint", enfusionLayerTint);
     cfg.Add("enfusionTintMultiply", enfusionTintMultiply);
     cfg.Add("enfusionMultiLayers", enfusionMultiLayers);
+    cfg.Add("treeSet", treeSet);
+    cfg.Add("forestGround", forestGround);
+    cfg.Add("undergrowth", undergrowth);
+    cfg.Add("fabForest", fabForest);
+    cfg.Add("groveSingles", groveSingles);
+    cfg.Add("barkPom", barkPom);
+    cfg.Add("farForestHaze", farForestHaze);
     cfg.Add("multitexturing", multitexturing ? 1 : 0);
     cfg.Add("brightness", brightness);
     cfg.Add("gamma", gamma);

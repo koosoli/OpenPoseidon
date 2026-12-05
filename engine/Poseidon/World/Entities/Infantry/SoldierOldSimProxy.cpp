@@ -1,4 +1,9 @@
 #include <Poseidon/World/Entities/Infantry/SoldierOldCommon.hpp>
+#include <Poseidon/World/Entities/Infantry/ManAnimSets.hpp>
+#include <Poseidon/Dev/Diag/OpDiag.hpp> // OpDiag hooks (from Open Malprave), empty unless POSEIDON_DIAG
+#include <Poseidon/IO/ParamFileExt.hpp>
+#include <algorithm>
+#include <map>
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
 #include <Poseidon/World/Weather/MudField.hpp>
 #include <Poseidon/Graphics/Rendering/Effects/MuzzleBurst.hpp> // BOOM-005
@@ -25,7 +30,10 @@
 #include <Poseidon/Foundation/platform.hpp>
 #include <Random/randomGen.hpp>
 
+
+#include <cctype>
 #include <chrono>
+#include <cstring>
 #include <cstdint>
 #include <set>
 #include <unordered_map>
@@ -36,6 +44,8 @@ namespace Poseidon
 {
 using namespace Foundation;
 using Foundation::EnumName;
+
+static bool A3GearReachesNeck(const LODShape* gear); // below, with AllVerticesWeighted
 
 bool Man::CastProxyShadow(int level, int index) const
 {
@@ -63,6 +73,19 @@ Matrix4 HeldModelSourceOrigin(const LODShapeWithShadow* drawn)
     if (!drawn || drawn->AnimationOrigin().SquareSize() < 1e-8f)
         return MIdentity;
     return Matrix4(MTranslation, -drawn->AnimationOrigin());
+}
+
+// Does a proxy's name end with `tail` (lower case, "weapon_slots\top"), whatever its case?
+bool ProxyNameEndsWith(const char* name, const RString& tail)
+{
+    const size_t n = name ? std::strlen(name) : 0, t = tail.GetLength();
+    if (t == 0 || n < t)
+        return false;
+    const char* end = name + (n - t);
+    for (size_t i = 0; i < t; i++)
+        if (std::tolower(static_cast<unsigned char>(end[i])) != static_cast<unsigned char>(tail.Data()[i]))
+            return false;
+    return n == t || end[-1] == '\\' || end[-1] == '/';
 }
 
 // OP_A2_PROXYLOG=1, first person: where the view-pilot LOD's arms, fingers and collar land
@@ -461,6 +484,7 @@ void Man::DrawProxies(int level, ClipFlags clipFlags, const Matrix4& transform, 
         int matIndex = wg[0].GetSel();
 
         const WeaponType* weapon = nullptr;
+        const WeaponType* held = nullptr; // the weapon drawn here, for its Arma 3 attachments
         LODShapeWithShadow* pshape = nullptr;
         const AnimationAnimatedTexture* animFire = nullptr;
         const int gearSlot = type->A3GearSlotOf(level, i);
@@ -468,15 +492,86 @@ void Man::DrawProxies(int level, ClipFlags clipFlags, const Matrix4& transform, 
         {
             // Arma 3: the head and what the class wears. In first person neither the head
             // nor the helmet is drawn in front of the eye.
-            const bool onHead = gearSlot == ManType::A3GearHead || gearSlot == ManType::A3GearHeadgear;
+            const bool onHead = gearSlot == ManType::A3GearHead || gearSlot == ManType::A3GearHeadgear ||
+                                gearSlot == ManType::A3GearGoggles || gearSlot == ManType::A3GearNVG;
             if (onHead && (!_showHead || level == type->_insideView))
                 continue;
+            // A body without an \proxies\nvg placeholder (C_man_1's poloshirt, the arsenal man) showed no night
+            // vision goggles at all: there they are skinned to his head bones, drawn once with his head.
+            if (gearSlot == ManType::A3GearHead)
+            {
+                bool nvgSlot = false;
+                for (int k = 0; k < sShape->NProxies() && !nvgSlot; k++)
+                    nvgSlot = type->A3GearSlotOf(level, k) == ManType::A3GearNVG;
+                LODShapeWithShadow* nvg = _a3GearSet[ManType::A3GearNVG] ? _a3GearShape[ManType::A3GearNVG].GetRef()
+                                                                         : type->_a3Gear[ManType::A3GearNVG].GetRef();
+                if (!nvgSlot && nvg)
+                {
+                    const bool drawn = DrawSkinnedA3Gear(ManType::A3GearNVG, nvg, level, transform, dist2, z2, lights);
+                    static int told = 0;
+                    if (told < 8)
+                    {
+                        ++told;
+                        LOG_INFO(Graphics, "Arma 3: {} has no NVG placeholder at level {}; {} skinned to the head: {}",
+                                 (const char*)_shape->GetName(), level, (const char*)nvg->GetName(), drawn);
+                    }
+                }
+            }
             // the head of his face (CfgFaces >> head) where he has one, else the class's
             pshape = gearSlot == ManType::A3GearHead ? (_a2Head ? _a2Head.GetRef() : proxy.obj->GetShape())
                      : _a3GearSet[gearSlot]           ? _a3GearShape[gearSlot].GetRef()
                                                       : type->_a3Gear[gearSlot].GetRef();
             if (!pshape)
                 continue; // nothing worn there
+            // OP_A3_GEARLOG=1: once per worn model, where it lies against the body and the head (Arma 3 helmets sat
+            // 4-5 cm low when skinned, goggles inside the head; rigid, the goggles did not show at all)
+            static const bool gearLog = [] {
+                const char* e = std::getenv("OP_A3_GEARLOG");
+                return e && *e == '1';
+            }();
+            if (gearLog)
+            {
+                static std::set<const LODShape*> told;
+                if (told.insert(pshape).second && told.size() < 40)
+                {
+                    const Matrix4 at = AnimateProxyMatrix(level, proxy);
+                    const auto v = [](Vector3Par x) { return fmt::format("{:.3f},{:.3f},{:.3f}", x.X(), x.Y(), x.Z()); };
+                    LOG_INFO(Graphics,
+                             "A3 gear slot {} {}: AO {} BC {} min {} max {} reversed {} | body {} AO {} BC {} reversed {} | "
+                             "head {} AO {} | proxy '{}' at {} up {} dir {}",
+                             gearSlot, (const char*)pshape->GetName(), v(pshape->AnimationOrigin()),
+                             v(pshape->BoundingCenter()), v(pshape->Min()), v(pshape->Max()),
+                             (pshape->Remarks() & REM_REVERSED) != 0, (const char*)_shape->GetName(),
+                             v(_shape->AnimationOrigin()), v(_shape->BoundingCenter()),
+                             (_shape->Remarks() & REM_REVERSED) != 0,
+                             _a2Head ? (const char*)_a2Head->GetName() : "-", _a2Head ? v(_a2Head->AnimationOrigin()) : "-",
+                             (const char*)proxy.name, v(at.Position()), v(at.DirectionUp()), v(at.Direction()));
+                }
+            }
+            // his head skinned like an Arma 2 head (neck and collar follow his neck and spine), and what
+            // he wears, skinned to his bones where the model is weighted to them
+            if (gearSlot == ManType::A3GearHead && _a2Head && pshape == _a2Head.GetRef() &&
+                DrawArma2Head(level, transform, dist2, z2, lights, true))
+                continue;
+            // Helmets, goggles and NVG stay rigid on the head bone: skinned like the vest (placed by the models'
+            // animation origins) a helmet sat 4-5 cm low over the eyes and the goggles inside the face (VR, d5752c8).
+            static const bool skinHeadGear = [] {
+                const char* e = std::getenv("OP_A3_SKIN_HEADGEAR");
+                return e && *e == '1';
+            }();
+            const bool headGear = gearSlot == ManType::A3GearHeadgear || gearSlot == ManType::A3GearGoggles ||
+                                  gearSlot == ManType::A3GearNVG;
+            // ... except what also hangs on the neck or shoulders (balaclavas, scarves, the CSAT helmet's neck
+            // guard): rigid on the head it stood off the collar whenever he turned or bent his head
+            // ... and the night vision goggles: rigid at \proxies\nvg they hung up to 0.9 m above his head, unseen
+            if (gearSlot != ManType::A3GearHead &&
+                (!headGear || skinHeadGear || gearSlot == ManType::A3GearNVG || A3GearReachesNeck(pshape)) &&
+                DrawSkinnedA3Gear(gearSlot, pshape, level, transform, dist2, z2, lights))
+                continue;
+            // night vision goggles are modelled in the man's frame, not at the proxy: rigid there they hung about a
+            // metre above his head (ENVG-II in tests_seat4_fb8c452). Not skinned at this LOD: not drawn at all.
+            if (gearSlot == ManType::A3GearNVG)
+                continue;
         }
         else if (matIndex == type->_rpgMatIndex)
         {
@@ -504,6 +599,7 @@ void Man::DrawProxies(int level, ClipFlags clipFlags, const Matrix4& transform, 
                         }
                     }
                 }
+                held = weapon;
                 weapon = nullptr; // store only primary weapon
             }
         }
@@ -595,6 +691,8 @@ void Man::DrawProxies(int level, ClipFlags clipFlags, const Matrix4& transform, 
         {
             continue;
         }
+        if (!held)
+            held = weapon;
 
         Matrix4 animTransform = AnimateProxyMatrix(level, proxy);
 
@@ -744,13 +842,46 @@ void Man::DrawProxies(int level, ClipFlags clipFlags, const Matrix4& transform, 
             }
         }
 
+        // VBS1R weapon reload (ManAnimSets.hpp): a reload animation that carries the magazine (bone vbs1r_mag) hides
+        // the model's own magazine while it is out of the well and draws the loose one (vbs1rMagModel) on the bone
+        ManAnimSets::MagazineDraw magDraw{false, false};
+        Matrix4 magLocal = MIdentity;
+        if (held && pshape == held->_model.GetRef() && held->_vbs1rMag && ReloadAnimating())
+        {
+            Matrix4 rel = MIdentity;
+            int boneState = 0;
+            if (MagazineBoneRelative(rel, boneState, matIndex))
+            {
+                magDraw = ManAnimSets::PlanMagazineDraw(true, true, static_cast<ManAnimSets::MagBoneState>(boneState));
+                if (magDraw.drawLooseMagazine)
+                {
+                    // the weapon is drawn as transform * gun * P * U * S (P: the proxy's placement, U * S: the held
+                    // model's origin fix-ups, the mirror of a reversed model); the magazine as the same with the bone's
+                    // offset from the gun in between: pTransform * (U S)^-1 * P^-1 * rel * P * (U S)
+                    Object* obj = proxy.obj;
+                    Matrix4 P = obj->Transform();
+                    P.SetPosition(P.FastTransform(obj->GetShape()->BoundingCenter()));
+                    Matrix4 US = HeldModelPlaceholderUndo(proxy);
+                    if (pshape->Remarks() & REM_REVERSED)
+                        US = US * Matrix4(MScale, -1, +1, -1);
+                    US = US * HeldModelSourceOrigin(pshape);
+                    const Matrix4 USinv(MInverseGeneral, US);
+                    magLocal = USinv * Matrix4(MInverseGeneral, P) * rel * P * US;
+                }
+            }
+        }
+
         Shape* shape = pshape->LevelOpaque(pLevel);
         int shapeSpec = shape->Special();
         const bool isCockpitProxy = (level == type->_insideView || GWorld->GetCameraType() == CamGunner);
         // The parent's blend census does not include the held weapon. Submit its
         // complete cockpit mesh once, rather than losing displays/glass when the
         // soldier has no blend pass of its own.
-        if (isCockpitProxy && GSectionFilter == SectionClassFilter::BlendOnly)
+        // Arma 3 goggles: frame and lenses share one alpha texture (*_ca.paa) and the man has no blend pass of his
+        // own, so in the opaque pass they never showed (VR, G_Combat, OP_A3_GEARLOG: placed like the helmet on the
+        // same proxy, yet invisible). Drawn whole, once, as the Arma 2 glasses are.
+        const bool wholeGear = gearSlot == ManType::A3GearGoggles;
+        if ((isCockpitProxy || wholeGear) && GSectionFilter == SectionClassFilter::BlendOnly)
             continue;
         const SectionClassFilter savedFilter = GSectionFilter;
         if (isCockpitProxy)
@@ -758,6 +889,8 @@ void Man::DrawProxies(int level, ClipFlags clipFlags, const Matrix4& transform, 
             shapeSpec |= NoDropdown | FogDisabled;
             GSectionFilter = SectionClassFilter::All;
         }
+        else if (wholeGear)
+            GSectionFilter = SectionClassFilter::All;
         const render::PassKindHint savedHint = GEngine->GetPassKindHint();
         if (isCockpitProxy)
         {
@@ -766,8 +899,85 @@ void Man::DrawProxies(int level, ClipFlags clipFlags, const Matrix4& transform, 
             // interior and must keep the full sky ambient (MAT-052 follow-up).
             GEngine->SetPassKindHint(render::PassKindHint::FirstPersonBody);
         }
+        // Arma 3: this class's colours on a weapon model several classes share (MX and MX Black), set
+        // every draw so the last man's colour does not stay on the model
+        if (weapon && pshape == weapon->_model.GetRef())
+            for (const WeaponType::A3Colour& colour : weapon->_a3Colours)
+                colour.selection.SetTexture(pshape, pLevel, colour.texture);
         shape->PrepareTextures(z2, shapeSpec);
+        if (magDraw.hideModelMagazine)
+            held->_magSection.Hide(pshape, pLevel);
         shape->Draw(this, lights, ClipAll, shapeSpec, pTransform, invPTransform);
+        if (magDraw.hideModelMagazine)
+            held->_magSection.Unhide(pshape, pLevel);
+        if (magDraw.drawLooseMagazine)
+        {
+            LODShapeWithShadow* mshape = held->_vbs1rMag;
+            const Matrix4 mTransform = pTransform * magLocal;
+            int mLevel = level == type->_insideView ? mshape->FindSpecLevel(VIEW_PILOT) : -1;
+            if (mLevel < 0)
+                mLevel = GScene->LevelFromDistance2(mshape, dist2, mTransform.Scale(), mTransform.Direction(),
+                                                    GScene->GetCamera()->Direction());
+            if (mLevel != LOD_INVISIBLE && mLevel >= 0)
+            {
+                Shape* ms = mshape->LevelOpaque(mLevel);
+                const int mSpec = ms->Special() | (shapeSpec & (NoDropdown | FogDisabled));
+                ms->PrepareTextures(z2, mSpec);
+                ms->Draw(this, lights, ClipAll, mSpec, mTransform, mTransform.InverseScaled());
+            }
+        }
+        // a model hung at a slot proxy of the weapon model, placed as the held weapon is on its own proxy
+        const auto drawAtSlot = [&](LODShapeWithShadow* ashape, const ProxyObject& slot)
+        {
+            Matrix4 aTransform = pTransform * slot.obj->Transform() * HeldModelPlaceholderUndo(slot);
+            if (ashape->Remarks() & REM_REVERSED)
+                aTransform = aTransform * Matrix4(MScale, -1, +1, -1);
+            aTransform = aTransform * HeldModelSourceOrigin(ashape);
+            int aLevel = level == type->_insideView ? ashape->FindSpecLevel(VIEW_PILOT) : -1;
+            if (aLevel < 0)
+                aLevel = GScene->LevelFromDistance2(ashape, dist2, aTransform.Scale(), aTransform.Direction(),
+                                                    GScene->GetCamera()->Direction());
+            if (aLevel == LOD_INVISIBLE || aLevel < 0)
+                return;
+            Shape* ashapeLevel = ashape->LevelOpaque(aLevel);
+            if (!ashapeLevel)
+                return;
+            const int aSpec = ashapeLevel->Special() | (shapeSpec & (NoDropdown | FogDisabled));
+            ashapeLevel->PrepareTextures(z2, aSpec);
+            ashapeLevel->Draw(this, lights, ClipAll, aSpec, aTransform, aTransform.InverseScaled());
+        };
+        // Arma 3: what the weapon wears on its slots (optic, pointer, muzzle device, bipod), each
+        // at its slot proxy in the weapon model
+        const std::vector<WeaponType::A3Attachment>* attachments = held ? &A3AttachmentsOf(held) : nullptr;
+        if (attachments && !attachments->empty() && pshape == held->_model.GetRef())
+        {
+            for (int k = 0; k < shape->NProxies(); k++)
+            {
+                const ProxyObject& slot = shape->Proxy(k);
+                if (!slot.obj)
+                    continue;
+                for (const WeaponType::A3Attachment& attachment : *attachments)
+                    if (attachment.shape && ProxyNameEndsWith(slot.name, attachment.proxy))
+                        drawAtSlot(attachment.shape, slot);
+            }
+        }
+        // Arma 3: the loaded magazine at the weapon's magazine slot. Since 1.94 its rifles have no
+        // magazine of their own in the model; the magazine's modelSpecial hangs at the magazineslot
+        // proxy (248 of 447 weapons showed none, audit 2026-12-01)
+        if (weapon && pshape == weapon->_model.GetRef() && !magDraw.hideModelMagazine)
+            if (LODShapeWithShadow* mshape = A3LoadedMagazineShape(weapon))
+                for (int k = 0; k < shape->NProxies(); k++)
+                {
+                    const ProxyObject& slot = shape->Proxy(k);
+                    if (slot.obj && ProxyNameEndsWith(slot.name, RString("weapon_slots\\magazineslot")))
+                    {
+                        drawAtSlot(mshape, slot);
+                        static std::set<const LODShape*> told;
+                        if (told.size() < 20 && told.insert(mshape).second)
+                            LOG_INFO(Graphics, "Arma 3: magazine {} drawn at the magazine slot of {}",
+                                     (const char*)mshape->GetName(), (const char*)weapon->GetName());
+                    }
+                }
         GSectionFilter = savedFilter;
         GEngine->SetPassKindHint(savedHint);
     }
@@ -778,18 +988,238 @@ void Man::DrawProxies(int level, ClipFlags clipFlags, const Matrix4& transform, 
     _mGunFireFrames--;
 }
 
+bool Man::A3OpticEye(const WeaponType* weapon, Vector3& eye) const
+{
+    if (!weapon || !weapon->_model)
+        return false;
+    for (const WeaponType::A3Attachment& attachment : A3AttachmentsOf(weapon))
+    {
+        LODShapeWithShadow* optic = attachment.shape;
+        if (!optic || !ProxyNameEndsWith("weapon_slots\\top", attachment.proxy))
+            continue;
+        // the optic's camera point: "eye" on Arma 3's sights (OpticsModes' memoryPointCamera)
+        Shape* opticMem = optic->MemoryLevel();
+        const char* point = opticMem && opticMem->FindNamedSel("eye") >= 0         ? "eye"
+                            : opticMem && opticMem->FindNamedSel("opticview") >= 0 ? "opticview"
+                                                                                   : nullptr;
+        if (!point)
+            return false;
+        // its slot in the weapon model, at the LOD the first-person view draws
+        int level = weapon->_model->FindSpecLevel(VIEW_PILOT);
+        if (level < 0)
+            level = 0;
+        const Shape* shape = weapon->_model->LevelOpaque(level);
+        for (int k = 0; shape && k < shape->NProxies(); k++)
+        {
+            const ProxyObject& slot = shape->Proxy(k);
+            if (!slot.obj || !ProxyNameEndsWith(slot.name, attachment.proxy))
+                continue;
+            // DrawProxies' chain for the attachment, less the weapon's own placement
+            Matrix4 t = slot.obj->Transform() * HeldModelPlaceholderUndo(slot);
+            if (optic->Remarks() & REM_REVERSED)
+                t = t * Matrix4(MScale, -1, +1, -1);
+            t = t * HeldModelSourceOrigin(optic);
+            eye = t.FastTransform(opticMem->NamedPosition(point));
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+LODShapeWithShadow* Man::A3LoadedMagazineShape(const WeaponType* weapon) const
+{
+    static const bool on = [] {
+        const char* e = std::getenv("OP_A3_MAGAZINE_MODEL");
+        return !(e && *e == '0');
+    }();
+    if (!on || !weapon || Arma1Compat::Generation() != 3)
+        return nullptr;
+    const MagazineType* loaded = nullptr;
+    for (int i = 0; i < NMagazineSlots() && !loaded; i++)
+    {
+        const MagazineSlot& s = GetMagazineSlot(i);
+        if (s._weapon == weapon && s._magazine)
+            loaded = s._magazine->_type;
+    }
+    if (!loaded)
+        return nullptr;
+    // its Arma 3 magazine (A1x_30Rnd_65x39_caseless_mag -> 30Rnd_65x39_caseless_mag) -> the model it
+    // hangs at the slot: CfgMagazines modelSpecial with modelSpecialIsProxy=1; null when it has none
+    // never destroyed: a static map would release its shapes after the renderer at exit (0xC0000005 in
+    // wgr_uploader_mesh_destroy, tests_wpnfunc_373a190)
+    static auto& shapes = *new std::map<std::string, Ref<LODShapeWithShadow>>();
+    const RString name = Arma1Compat::ScriptMagazineName(RString(Type()->GetName()), RString(loaded->GetName()));
+    std::string key = (const char*)name;
+    for (char& c : key)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    auto [it, inserted] = shapes.try_emplace(key);
+    if (inserted)
+        if (const ParamEntry* mag = Arma1Compat::FindConfigClass("CfgMagazines", name); mag && mag->IsClass())
+        {
+            const ParamEntry* proxy = mag->FindEntry("modelSpecialIsProxy");
+            const ParamEntry* special = mag->FindEntry("modelSpecial");
+            const RString model =
+                special && !special->IsClass() && !special->IsArray() ? RString((RStringB)*special) : RString();
+            if (proxy && !proxy->IsClass() && !proxy->IsArray() && (int)*proxy == 1 && model.GetLength() > 0)
+                if (Ref<LODShapeWithShadow> shape = Shapes.New(::GetShapeName(model), false, true))
+                {
+                    shape->SetAutoCenter(false);
+                    shape->CalculateMinMax();
+                    it->second = shape;
+                }
+        }
+    return it->second;
+}
+
+bool Man::A3WeaponSilenced(const WeaponType* weapon) const
+{
+    if (!weapon || Arma1Compat::Generation() != 3)
+        return false;
+    // item class (lower case) -> whether its ItemInfo selects the silenced sound (soundTypeIndex=1)
+    static std::map<std::string, bool> silencers;
+    for (const WeaponType::A3Attachment& a : A3AttachmentsOf(weapon))
+    {
+        std::string key = (const char*)a.item;
+        for (char& c : key)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        auto [it, inserted] = silencers.try_emplace(key, false);
+        if (inserted)
+            if (const ParamEntry* cls = Arma1Compat::FindConfigClass("CfgWeapons", a.item); cls && cls->IsClass())
+                if (const ParamEntry* info = cls->FindEntry("ItemInfo"); info && info->IsClass())
+                    if (const ParamEntry* index = info->FindEntry("soundTypeIndex");
+                        index && !index->IsClass() && !index->IsArray())
+                        it->second = (int)*index == 1;
+        if (it->second)
+            return true;
+    }
+    return false;
+}
+
+const std::vector<WeaponType::A3Attachment>& Man::A3AttachmentsOf(const WeaponType* weapon) const
+{
+    for (const A3WeaponItems& set : _a3WeaponItems)
+        if (set.weapon && set.weapon == weapon)
+            return set.items;
+    return weapon->_a3Attachments;
+}
+
+bool Man::SetA3WeaponItem(int kind, const RString& item, bool add)
+{
+    static const int masks[3] = {MaskSlotPrimary, MaskSlotSecondary, MaskSlotHandGun};
+    if (kind < 0 || kind > 2 || item.GetLength() == 0)
+        return false;
+    const WeaponType* weapon = nullptr;
+    for (int i = 0; i < NWeaponSystems() && !weapon; i++)
+        if (const WeaponType* w = GetWeaponSystem(i); w && (w->_weaponType & masks[kind]))
+            weapon = w;
+    if (!weapon)
+        return false;
+    A3WeaponItems& set = _a3WeaponItems[kind];
+    if (set.weapon != weapon)
+    {
+        // a new weapon in this hand: start from what it wears by its class
+        set.weapon = weapon;
+        set.items = weapon->_a3Attachments;
+    }
+    std::vector<WeaponType::A3Attachment>& items = set.items;
+    if (!add)
+    {
+        items.erase(std::remove_if(items.begin(), items.end(),
+                                   [&](const WeaponType::A3Attachment& a) { return stricmp(a.item, item) == 0; }),
+                    items.end());
+        return true;
+    }
+    std::string proxy, model;
+    if (!Arma1Compat::Arma3ItemAttachment(item, proxy, model))
+        return false;
+    Ref<LODShapeWithShadow> shape = Shapes.New(::GetShapeName(RString(model.c_str())), false, true);
+    if (!shape)
+        return false;
+    shape->SetAutoCenter(false);
+    shape->CalculateMinMax();
+    // one item per slot: the new one takes the slot
+    items.erase(std::remove_if(items.begin(), items.end(),
+                               [&](const WeaponType::A3Attachment& a) { return stricmp(a.proxy, proxy.c_str()) == 0; }),
+                items.end());
+    items.push_back({RString(proxy.c_str()), shape, item});
+    return true;
+}
+
+// Whether every vertex of a gear or head LOD is weighted to his skeleton (cached per model and LOD): a skinned
+// draw leaves an unweighted vertex where the model stores it, at standing height whatever his pose.
+// Arma 3: whether a head or face item is weighted beyond the head too -- to the neck, spine3 or a shoulder -- by the
+// named selections of its first LOD (the bones it is weighted to). OP_A3_SKIN_NECKGEAR=0: never.
+static bool A3GearReachesNeck(const LODShape* gear)
+{
+    static const bool on = [] {
+        const char* e = std::getenv("OP_A3_SKIN_NECKGEAR");
+        return !(e && *e == '0');
+    }();
+    if (!on || !gear || gear->NLevels() <= 0 || Arma1Compat::Generation() != 3)
+        return false;
+    static std::map<const LODShape*, bool> known;
+    if (const auto it = known.find(gear); it != known.end())
+        return it->second;
+    bool reaches = false;
+    if (const Shape* shape = gear->Level(0))
+        for (const char* bone : {"neck", "neck1", "spine3", "leftshoulder", "rightshoulder"})
+        {
+            const int i = shape->FindNamedSel(bone);
+            reaches = reaches || (i >= 0 && shape->NamedSel(i).Size() > 0);
+        }
+    known[gear] = reaches;
+    static int told = 0;
+    if (reaches && told < 60)
+    {
+        ++told;
+        LOG_INFO(Graphics, "Arma 3 gear {}: weighted to the neck or shoulders, skinned with the body",
+                 (const char*)gear->GetName());
+    }
+    return reaches;
+}
+
+static bool AllVerticesWeighted(const LODShape* model, int level, const AnimationRTWeights& weights, int nPos)
+{
+    static std::map<std::pair<const LODShape*, int>, bool> known;
+    const auto key = std::make_pair(model, level);
+    if (const auto it = known.find(key); it != known.end())
+        return it->second;
+    int unweighted = weights.Size() < nPos ? nPos : 0;
+    for (int v = 0; v < nPos && unweighted == 0; v++)
+        if (weights[v].Size() <= 0)
+            ++unweighted;
+    const bool all = unweighted == 0;
+    known[key] = all;
+    static int told = 0;
+    if (!all && told < 12)
+    {
+        ++told;
+        LOG_INFO(Graphics, "Arma 3 gear {} level {}: not every vertex weighted to the skeleton, drawn rigid",
+                 (const char*)model->GetName(), level);
+    }
+    return all;
+}
+
 // An Arma 2 head model is skinned to the same skeleton as the body and modelled in the
 // body's source coordinates. It is drawn moved by the head bone as one piece: the face does
 // not move its own bones (no grimaces, no lip sync) and the neck seam follows the head.
-void Man::DrawArma2Head(int level, const Matrix4& transform, float dist2, float z2, const LightList& lights)
+bool Man::DrawArma2Head(int level, const Matrix4& transform, float dist2, float z2, const LightList& lights,
+                        bool arma3Head)
 {
     const ManType* type = Type();
-    // an Arma 3 man's head is drawn by his head proxy (the gear proxies), this one or not
-    if (Arma1Compat::Generation() >= 3)
-        return;
+    // An Arma 3 man's head is drawn from his head proxy (the gear proxies): skinned here when it is called from
+    // there (arma3Head), else by the proxy as one rigid piece on the head bone. Rigid, his neck stood off his collar
+    // whenever the neck bent away from the head. OP_A3_RIGID_HEAD=1 keeps the rigid proxy.
+    static const bool rigidA3Head = [] {
+        const char* e = std::getenv("OP_A3_RIGID_HEAD");
+        return e && *e == '1';
+    }();
+    if ((Arma1Compat::Generation() >= 3) != arma3Head || (arma3Head && rigidA3Head))
+        return false;
     if (!_a2Head || !_showHead || type->_headMatIndex < 0 || level == type->_insideView ||
         _shape->Resolution(level) >= 900.0f)
-        return;
+        return false;
     MATRIX_4_ARRAY(matrix, 128);
     PrepareCorrectedPose(level, matrix);
     const Matrix4 bone = type->_headMatIndex < matrix.Size() ? matrix[type->_headMatIndex] : Matrix4(MIdentity);
@@ -806,6 +1236,8 @@ void Man::DrawArma2Head(int level, const Matrix4& transform, float dist2, float 
     }();
     const bool skinned = skin && _a2HeadWeights && matrix.Size() > 0 && type->_moveType &&
                          type->_moveType->GetSkeleton() && matrix.Size() <= type->_moveType->GetSkeleton()->NBones();
+    if (arma3Head && !skinned)
+        return false; // the rigid proxy places it as it always has
     MATRIX_4_ARRAY(headMatrix, 128);
     if (skinned)
     {
@@ -829,6 +1261,230 @@ void Man::DrawArma2Head(int level, const Matrix4& transform, float dist2, float 
                 LOG_INFO(Graphics, "Arma 2 lip sync: {} opens the mouth ({:.2f})", (const char*)GetDebugName(), mouth);
             }
         }
+        // Arma 2's face: the grimace RTM of his head for his behaviour (Neutral, Aware, Combat ...),
+        // posing the face bones (brows, lids, mouth) with the head at rest; the head bone then
+        // carries the posed face
+        MATRIX_4_ARRAY(faceMatrix, 128);
+        if (arma3Head)
+        {
+            // Arma 3's face: short clips of the face bones (brows, lids, mouth), drawn one after another at random
+            // by weight from his behaviour's face (CfgHeads >> Grimaces >> AwareFace ... anims[], the AI's
+            // animsAI[]); a clip runs its phases at OP_A3_FACE_FPS (default 30) frames a second. Without them his
+            // face kept the shape it is modelled in, eyes wide open and never blinking.
+            static const float fps = [] {
+                const char* e = std::getenv("OP_A3_FACE_FPS");
+                const float f = e ? static_cast<float>(atof(e)) : 30.0f;
+                return f > 1.0f ? f : 30.0f;
+            }();
+            const RStringB mode = _head.GetMimicMode();
+            const float into = Glob.time - _a3FaceStart;
+            if (mode != _a2GrimaceMode || !_a2Grimace || into >= _a3FaceLength || into < 0.0f)
+            {
+                _a2GrimaceMode = mode;
+                _a2Grimace = nullptr;
+                _a3FaceStart = Glob.time;
+                _a3FaceLength = 2.0f; // no clip: look again in a while
+                const Person* player = GWorld ? GWorld->GetRealPlayer() : nullptr;
+                const auto clips = Poseidon::Arma1Compat::Arma3HeadFaceAnims(
+                    Type()->GetName(), _shape->GetName(), (const char*)GetInfo()._face, (const char*)mode,
+                    player != this);
+                float total = 0.0f;
+                for (const auto& [rtm, weight] : clips)
+                    total += weight;
+                if (total > 0.0f)
+                {
+                    // the draw's own generator: the simulation's must not depend on what is drawn
+                    static uint32_t seed = 0x9e3779b9u;
+                    seed = seed * 1664525u + 1013904223u;
+                    float pick = total * static_cast<float>(seed >> 8) / static_cast<float>(1u << 24);
+                    size_t k = 0;
+                    while (k + 1 < clips.size() && pick >= clips[k].second)
+                        pick -= clips[k++].second;
+                    AnimationRTName an;
+                    an.name = GetAnimationName(RString(clips[k].first.c_str()));
+                    an.skeleton = const_cast<Skeleton*>(skeleton);
+                    _a2Grimace = AnimationRTBank.New(an);
+                    const int phases = _a2Grimace ? _a2Grimace->GetNPhases() : 0;
+                    if (phases <= 0)
+                        _a2Grimace = nullptr;
+                    else
+                        _a3FaceLength = std::clamp(static_cast<float>(phases) / fps, 0.5f, 30.0f);
+                    static int told = 0;
+                    if (told < 16)
+                    {
+                        ++told;
+                        LOG_INFO(Graphics, "Arma 3 face {}: '{}' plays {} ({} phases, {:.1f} s, {} clips)",
+                                 (const char*)GetDebugName(), (const char*)mode, clips[k].first, phases,
+                                 _a3FaceLength, clips.size());
+                    }
+                }
+            }
+            if (_a2Grimace)
+                _a2Grimace->PrepareMatrices(faceMatrix, std::clamp((Glob.time - _a3FaceStart) / _a3FaceLength, 0.0f, 1.0f),
+                                            1.0f);
+        }
+        else
+        {
+            const RStringB mode = _head.GetMimicMode();
+            if (mode != _a2GrimaceMode)
+            {
+                _a2GrimaceMode = mode;
+                _a2Grimace = nullptr;
+                if (!Poseidon::Arma1Compat::Arma2HeadEyelids(Type()->GetName(), _shape->GetName(),
+                                                             (const char*)GetInfo()._face, _a2LidUp, _a2LidDown))
+                    _a2LidUp = _a2LidDown = 0.0f;
+                const std::string file = Poseidon::Arma1Compat::Arma2HeadGrimace(
+                    Type()->GetName(), _shape->GetName(), (const char*)GetInfo()._face, (const char*)mode);
+                if (!file.empty())
+                {
+                    AnimationRTName an;
+                    an.name = GetAnimationName(RString(file.c_str()));
+                    an.skeleton = const_cast<Skeleton*>(skeleton);
+                    _a2Grimace = AnimationRTBank.New(an);
+                    static int told = 0;
+                    if (told < 12)
+                    {
+                        ++told;
+                        LOG_INFO(Graphics, "Arma 2 face {}: '{}' wears {}{}", (const char*)GetDebugName(),
+                                 (const char*)mode, file, _a2Grimace ? "" : " (not loaded)");
+                    }
+                }
+            }
+            if (_a2Grimace)
+                _a2Grimace->PrepareMatrices(faceMatrix, 0.0f, 1.0f);
+        }
+        // The face RTMs pose the whole man (all 128 bones, the head included), so a face bone
+        // is taken relative to the RTM's own head and then carried by the man's head bone
+        const bool grimace = faceMatrix.Size() == matrix.Size() && type->_headMatIndex < faceMatrix.Size();
+        const Matrix4 faceHeadInverse = grimace ? faceMatrix[type->_headMatIndex].InverseGeneral() : Matrix4(MIdentity);
+        // Arma 2's lip sync (Grimaces >> Lipsync): the speech's .lip value (0..7) picks one of the
+        // head's viseme RTMs (Neutral, a, e2, f, m, y, v, i), blended into the face bones by the
+        // weights of class LipMask (mouth and jaw 0.75, cheeks, nose, brows 0.5). Like the
+        // grimaces, the visemes pose the whole man and are taken relative to their own head.
+        if (_a2VisemeCount < 0)
+        {
+            _a2VisemeCount = 0;
+            const std::vector<std::string> files = Poseidon::Arma1Compat::Arma2HeadVisemes(
+                Type()->GetName(), _shape->GetName(), (const char*)GetInfo()._face);
+            for (size_t k = 0; k < files.size() && k < 8; k++)
+            {
+                AnimationRTName an;
+                an.name = GetAnimationName(RString(files[k].c_str()));
+                an.skeleton = const_cast<Skeleton*>(skeleton);
+                _a2Visemes[k] = AnimationRTBank.New(an);
+                if (!_a2Visemes[k])
+                    break;
+                _a2VisemeCount = static_cast<int>(k) + 1;
+            }
+            static int told = 0;
+            if (told < 4 && !files.empty())
+            {
+                ++told;
+                LOG_INFO(Graphics, "Arma 2 lip sync {}: {} of {} visemes loaded ({} ... {})", (const char*)GetDebugName(),
+                         _a2VisemeCount, files.size(), files.front(), files.back());
+            }
+        }
+        static std::vector<float> lipWeight;
+        static const Skeleton* lipSkeleton = nullptr;
+        if (lipSkeleton != skeleton && _a2VisemeCount > 0)
+        {
+            lipSkeleton = skeleton;
+            lipWeight.assign(skeleton->NBones(), 0.0f);
+            const auto mask = Poseidon::Arma1Compat::Arma2LipMask();
+            for (int b = 0; b < skeleton->NBones(); b++)
+            {
+                const char* bn = skeleton->GetBone(b);
+                for (const auto& [maskBone, w] : mask)
+                    if (bn && stricmp(bn, maskBone.c_str()) == 0)
+                        lipWeight[b] = w;
+            }
+        }
+        int viseme = -1;
+        if (_a2VisemeCount > 0 && _head._lipInfo)
+        {
+            int phase = -1;
+            if (_head._lipInfo->GetPhase(phase) && phase >= 0 && phase < _a2VisemeCount)
+                viseme = phase;
+        }
+        MATRIX_4_ARRAY(visemeMatrix, 128);
+        if (viseme >= 0)
+            _a2Visemes[viseme]->PrepareMatrices(visemeMatrix, 0.0f, 1.0f);
+        const bool lipsync = viseme >= 0 && visemeMatrix.Size() == matrix.Size() &&
+                             type->_headMatIndex < visemeMatrix.Size() && lipWeight.size() >= static_cast<size_t>(matrix.Size());
+        const Matrix4 visemeHeadInverse =
+            lipsync ? visemeMatrix[type->_headMatIndex].InverseGeneral() : Matrix4(MIdentity);
+        if (lipsync)
+        {
+            mouth = 0.0f; // the visemes shape the mouth; no generic jaw drop on top
+            static int told = 0;
+            if (told < 20 && viseme > 0)
+            {
+                ++told;
+                LOG_INFO(Graphics, "Arma 2 lip sync {}: viseme {}", (const char*)GetDebugName(), viseme);
+            }
+        }
+        static const bool mimic = [] {
+            const char* e = std::getenv("OP_A2_MIMIC");
+            return !(e && *e == '0');
+        }();
+        Vector3 mimicOffset[6];
+        for (int k = 0; k < 6; k++)
+        {
+            const Vector3 o = mimic ? _head.MimicOffset(k) : VZero;
+            mimicOffset[k] = Vector3(o.X(), o.Y(), 0);
+        }
+        static int mimicTold = 0;
+        if (mimic && mimicTold < 10 && (mimicOffset[0].SquareSize() + mimicOffset[3].SquareSize()) > 1e-6f)
+        {
+            ++mimicTold;
+            LOG_INFO(Graphics, "Arma 2 mimic {} ({}): lBrow {:.4f} {:.4f} lMouth {:.4f} {:.4f} mMouth {:.4f} {:.4f}",
+                     (const char*)GetDebugName(), (const char*)_head.GetMimicMode(), mimicOffset[0].X(),
+                     mimicOffset[0].Y(), mimicOffset[3].X(), mimicOffset[3].Y(), mimicOffset[4].X(), mimicOffset[4].Y());
+        }
+        static bool bonesListed = false;
+        if (!bonesListed)
+        {
+            bonesListed = true;
+            std::string list;
+            for (int i = 0; i < skeleton->NBones(); i++)
+                list += std::string(" ") + (const char*)skeleton->GetBone(i);
+            LOG_INFO(Graphics, "Arma 2 head skeleton ({} bones):{}", skeleton->NBones(), list);
+        }
+        // Arma 2's eyes (Grimaces >> Eyes): the heads are modelled with the lids shut; the lids
+        // stand open by eyelidUpStartAngle / eyelidDownStartAngle while the eyes look ahead, each
+        // turned about its own eye's centre (memory points l_eye_center / r_eye_center) across the
+        // head -- upper lid up, lower lid down. The eyes do not look around or blink yet.
+        Matrix4 lidUp[2], lidDown[2];
+        const bool lids = (_a2LidUp > 0.0f || _a2LidDown > 0.0f) && _a2Head->MemoryPointExists("l_eye_center") &&
+                          _a2Head->MemoryPointExists("r_eye_center");
+        if (lids)
+        {
+            // the head faces +z (turned): a lid's front edge goes up when +z turns towards +y
+            const auto opening = [](float angle, bool upward)
+            {
+                Matrix4 r(MRotationX, angle);
+                const float y = r.Rotate(Vector3(0, 0, 1)).Y();
+                if ((y > 0.0f) != upward)
+                    r = Matrix4(MRotationX, -angle);
+                return r;
+            };
+            const Matrix4 up = opening(_a2LidUp, true);
+            const Matrix4 down = opening(_a2LidDown, false);
+            const Vector3 centre[2] = {_a2Head->MemoryPoint("l_eye_center"), _a2Head->MemoryPoint("r_eye_center")};
+            for (int s = 0; s < 2; s++)
+            {
+                lidUp[s] = Matrix4(MTranslation, centre[s]) * up * Matrix4(MTranslation, -centre[s]);
+                lidDown[s] = Matrix4(MTranslation, centre[s]) * down * Matrix4(MTranslation, -centre[s]);
+            }
+            static int told = 0;
+            if (told < 4)
+            {
+                ++told;
+                LOG_INFO(Graphics, "Arma 2 eyelids {}: open by {:.2f} (up) / {:.2f} (down) rad about l_eye {:.3f} {:.3f} {:.3f}, r_eye {:.3f} {:.3f} {:.3f}",
+                         (const char*)GetDebugName(), _a2LidUp, _a2LidDown, centre[0].X(), centre[0].Y(), centre[0].Z(),
+                         centre[1].X(), centre[1].Y(), centre[1].Z());
+            }
+        }
         const Matrix4 jawOpen(MTranslation, Vector3(0, -0.012f * mouth, 0));
         const Matrix4 cornerOpen(MTranslation, Vector3(0, -0.006f * mouth, 0));
         headMatrix.Resize(matrix.Size());
@@ -838,7 +1494,48 @@ void Man::DrawArma2Head(int level, const Matrix4& transform, float dist2, float 
             const char* name = boneName;
             const bool own = name && (_strnicmp(name, "spine", 5) == 0 || _strnicmp(name, "neck", 4) == 0 ||
                                       stricmp(name, "head") == 0 || stricmp(name, "pelvis") == 0);
-            headMatrix[i] = fromBody * (own ? matrix[i] : bone) * toBody;
+            Matrix4 rel = grimace ? faceHeadInverse * faceMatrix[i] : Matrix4(MIdentity);
+            if (lipsync && !own && lipWeight[i] > 0.0f)
+            {
+                const float w = lipWeight[i];
+                const Matrix4 lip = visemeHeadInverse * visemeMatrix[i];
+                Matrix4 blend;
+                blend.SetOrientation(rel.Orientation() * (1.0f - w) + lip.Orientation() * w);
+                blend.SetPosition(rel.Position() * (1.0f - w) + lip.Position() * w);
+                rel = blend;
+            }
+            headMatrix[i] = fromBody * (own ? matrix[i] : bone * rel) * toBody;
+            // the mimic (CfgMimics: smile, hurt, angry ...): brows and mouth corners moved in
+            // the head's own frame, as CWA moves its heads' brow and mouth selections
+            if (mimic && !grimace && name && !own)
+            {
+                int which = -1;
+                if (_strnicmp(name, "eyebrow_l", 9) == 0)
+                    which = 0;
+                else if (stricmp(name, "forehead_m") == 0)
+                    which = 1;
+                else if (_strnicmp(name, "eyebrow_r", 9) == 0)
+                    which = 2;
+                else if (stricmp(name, "lip_lc") == 0)
+                    which = 3;
+                else if (stricmp(name, "lip_upm") == 0 || stricmp(name, "lip_lwm") == 0)
+                    which = 4;
+                else if (stricmp(name, "lip_rc") == 0)
+                    which = 5;
+                if (which >= 0)
+                    headMatrix[i] = headMatrix[i] * Matrix4(MTranslation, mimicOffset[which]);
+            }
+            if (lids && name && !own)
+            {
+                if (stricmp(name, "eye_upl") == 0)
+                    headMatrix[i] = headMatrix[i] * lidUp[0];
+                else if (stricmp(name, "eye_upr") == 0)
+                    headMatrix[i] = headMatrix[i] * lidUp[1];
+                else if (stricmp(name, "eye_lwl") == 0)
+                    headMatrix[i] = headMatrix[i] * lidDown[0];
+                else if (stricmp(name, "eye_lwr") == 0)
+                    headMatrix[i] = headMatrix[i] * lidDown[1];
+            }
             if (mouth > 0.0f && name && !own)
             {
                 if (_strnicmp(name, "jaw", 3) == 0 || stricmp(name, "chin") == 0 || _strnicmp(name, "lip_lw", 6) == 0)
@@ -852,17 +1549,67 @@ void Man::DrawArma2Head(int level, const Matrix4& transform, float dist2, float 
     const int pLevel = GScene->LevelFromDistance2(_a2Head, dist2, pTransform.Scale(), pTransform.Direction(),
                                                   GScene->GetCamera()->Direction());
     if (pLevel < 0 || pLevel == LOD_INVISIBLE)
-        return;
+        return pLevel == LOD_INVISIBLE;
     if (_head._texture)
         _a2HeadFace.SetTexture(_a2Head, pLevel, _head._texture);
     Shape* shape = _a2Head->LevelOpaque(pLevel);
     if (!shape)
-        return;
+        return false;
+    // every vertex weighted, or the unweighted ones would stay where the model stores them
+    if (arma3Head && !AllVerticesWeighted(_a2Head.GetRef(), pLevel, (*_a2HeadWeights)[pLevel], shape->NPos()))
+        return false;
     if (skinned)
         AnimationRT::ApplyMatrices(*_a2HeadWeights, _a2Head, pLevel, headMatrix);
     int spec = shape->Special();
     shape->PrepareTextures(z2, spec);
     shape->Draw(this, lights, ClipAll, spec, pTransform, pTransform.InverseScaled());
+    // his glasses: one rigid piece on the head bone, moved from the glasses' stored
+    // coordinates into the body's like the head
+    if (_a2Glasses)
+    {
+        // Where they sit: their bridge (the middle of their front, the highest z of their box --
+        // they face the turned head's +z, temples behind) 2 cm in front of the middle of the
+        // head model's own eyes (memory points l_eye_center / r_eye_center), carried rigidly by
+        // the head bone like the head itself. The glasses carry no memory points and the head
+        // no proxy for them (diagnostics, T01): this fits them to each head's eyes rather than
+        // reading a mount from the data.
+        const Vector3 gMin = _a2Glasses->Min();
+        const Vector3 gMax = _a2Glasses->Max();
+        const Vector3 bridge((gMin.X() + gMax.X()) * 0.5f, (gMin.Y() + gMax.Y()) * 0.5f, gMax.Z());
+        Vector3 eyes(0, 0, 0);
+        if (_a2Head->MemoryPointExists("l_eye_center") && _a2Head->MemoryPointExists("r_eye_center"))
+            eyes = (_a2Head->MemoryPoint("l_eye_center") + _a2Head->MemoryPoint("r_eye_center")) * 0.5f;
+        else if (_a2Head->MemoryPointExists("pilot"))
+            eyes = _a2Head->MemoryPoint("pilot");
+        const Matrix4 place = toBody * Matrix4(MTranslation, eyes + Vector3(0, 0, 0.02f) - bridge);
+        const Matrix4 gTransform = transform * bone * place;
+        const int gLevel = GScene->LevelFromDistance2(_a2Glasses, dist2, gTransform.Scale(), gTransform.Direction(),
+                                                      GScene->GetCamera()->Direction());
+        static int reported = 0;
+        if (reported < 4)
+        {
+            ++reported;
+            const Vector3 c = gTransform.FastTransform((_a2Glasses->Min() + _a2Glasses->Max()) * 0.5f);
+            const Vector3 eye = transform.FastTransform(GetHeadCenter());
+            LOG_INFO(Graphics, "Arma 2 glasses {} on {}: level {} of {}, centre at head centre + {:.3f} {:.3f} {:.3f}",
+                     (const char*)_a2Glasses->GetName(), (const char*)GetDebugName(), gLevel, _a2Glasses->NLevels(),
+                     c.X() - eye.X(), c.Y() - eye.Y(), c.Z() - eye.Z());
+        }
+        if (gLevel >= 0 && gLevel != LOD_INVISIBLE)
+            if (Shape* glasses = _a2Glasses->LevelOpaque(gLevel))
+            {
+                int gSpec = glasses->Special();
+                glasses->PrepareTextures(z2, gSpec);
+                // their one section is an alpha texture (frame and lenses share it, *_ca.paa): drawn
+                // in the opaque pass only by its opaque+cutout filter it never showed (T01 37b8023,
+                // placed 6 cm in front of Miles' head centre and unseen); drawn whole here
+                const SectionClassFilter savedFilter = GSectionFilter;
+                GSectionFilter = SectionClassFilter::All;
+                glasses->Draw(this, lights, ClipAll, gSpec, gTransform, gTransform.InverseScaled());
+                GSectionFilter = savedFilter;
+            }
+    }
+    return true;
 }
 
 // An Arrowhead backpack (CfgVehicles >> man >> backpack >> model) is skinned to the man's
@@ -1200,7 +1947,10 @@ bool Man::Optics3DSelected() const
 
 bool Man::LooksThroughSights(Person* person) const
 {
-    return person == this && Optics3DSelected();
+    // (OP) or the view is his (a script's switchCamera onto him, the feature reel's riflemen): the same 3D sights, and
+    // the same 7 cm near plane (World.cpp) -- with the zoomed view's 16 cm one the AK-47's notch, 15 cm from the eye,
+    // and the receiver under it were cut away (owner, 2026-11-01: "ak47 is clipping when looking throw the iron sides")
+    return (person == this || GWorld->CameraOn() == this) && Optics3DSelected();
 }
 
 LODShapeWithShadow* Man::GetOpticsModel(Person* person)
@@ -1750,6 +2500,10 @@ MovesType::MovesType(const MovesTypeName& name)
         LOG_INFO(World, "Slow MovesType build: {} {:.1f} ms | {} moves {:.1f} prepare {:.1f} face {:.1f}",
                  shape ? (const char*)shape->GetName() : "", ms(tStart, tEnd), _moves.Size(), ms(tStart, tMoves),
                  ms(tMoves, tPrepare), ms(tPrepare, tEnd));
+#if POSEIDON_DIAG
+    // OpDiag: skeleton bones that have no named selection in this model (those parts never animate)
+    Dev::OpDiag::OnSkeletonPrepare(_name.motionType->GetSkeleton(), shape);
+#endif
 }
 
 MovesType::~MovesType() = default;
@@ -2144,7 +2898,7 @@ void ManType::InitShape()
     // Arma 3 gear: the models the class wears (see _a3Gear) and, per LOD, which of the
     // man's placeholder proxies draws which. Nothing for any other man.
     const bool arma3 = Arma1Compat::Active() && Arma1Compat::Generation() >= 3;
-    static const char* const gearKeys[A3GearN] = {nullptr, "a3Headgear", "a3Vest", "a3Backpack"};
+    static const char* const gearKeys[A3GearN] = {nullptr, "a3Headgear", "a3Vest", "a3Backpack", "a3Goggles", "a3NVG"};
     for (int g = 0; g < A3GearN; g++)
     {
         _a3Gear[g] = nullptr;
@@ -2196,7 +2950,9 @@ void ManType::InitShape()
             const std::string leaf = slash == std::string::npos ? name : name.substr(slash + 1);
             const bool gearProxy = name.find("\\proxies\\") != std::string::npos;
             int slot = -1;
-            if (name.find("\\heads\\") != std::string::npos)
+            // the head: \heads\..., or a placeholder \proxies\head_male (C_man_1's poloshirt, the arsenal man), which
+            // drew as an empty placeholder in place of his face
+            if (name.find("\\heads\\") != std::string::npos || (gearProxy && leaf.rfind("head_", 0) == 0))
                 slot = A3GearHead;
             else if (gearProxy && leaf == "headgear")
                 slot = A3GearHeadgear;
@@ -2204,6 +2960,10 @@ void ManType::InitShape()
                 slot = A3GearVest;
             else if (gearProxy && leaf == "backpack")
                 slot = A3GearBackpack;
+            else if (gearProxy && leaf == "glasses")
+                slot = A3GearGoggles;
+            else if (gearProxy && leaf == "nvg")
+                slot = A3GearNVG;
             // kept even where the class wears nothing there: a script may dress him (Man::SetA3Gear)
             _a3GearProxySlot[l][p] = static_cast<signed char>(slot);
         }
@@ -2436,16 +3196,22 @@ void Man::SetA3Gear(int slot, const RString& itemClass)
     _a3GearClass[slot] = itemClass;
     if (itemClass.GetLength() == 0)
         return;
-    // headgear and vests are CfgWeapons items (their worn model is ItemInfo's uniformModel), a
-    // backpack a CfgVehicles class; their colours are hiddenSelections / hiddenSelectionsTextures
+    // headgear, vests and night vision are CfgWeapons items (their worn model is ItemInfo's
+    // uniformModel; goggles flipped up, as worn when not looked through, its modelOff), a
+    // backpack a CfgVehicles class, goggles a CfgGlasses class; their colours are
+    // hiddenSelections / hiddenSelectionsTextures
     const bool backpack = slot == ManType::A3GearBackpack;
-    const ParamEntry* cls = Arma1Compat::FindConfigClass(backpack ? "CfgVehicles" : "CfgWeapons", itemClass);
+    const bool glasses = slot == ManType::A3GearGoggles;
+    const ParamEntry* cls =
+        Arma1Compat::FindConfigClass(backpack ? "CfgVehicles" : glasses ? "CfgGlasses" : "CfgWeapons", itemClass);
     if (!cls || !cls->IsClass())
         return;
-    const ParamEntry* info = backpack ? nullptr : cls->FindEntry("ItemInfo");
+    const ParamEntry* info = backpack || glasses ? nullptr : cls->FindEntry("ItemInfo");
     if (info && !info->IsClass())
         info = nullptr;
-    RString model = PlainText(info, "uniformModel");
+    RString model = slot == ManType::A3GearNVG ? PlainText(info, "modelOff") : RString();
+    if (model.GetLength() == 0)
+        model = PlainText(info, "uniformModel");
     if (model.GetLength() == 0)
         model = PlainText(cls, "model");
     if (model.GetLength() == 0)
@@ -2476,6 +3242,627 @@ void Man::SetA3Gear(int slot, const RString& itemClass)
         colour.selection.Init(_a3GearShape[slot], (RStringB)(*sels)[i], nullptr);
         colour.texture = texture;
     }
+}
+
+namespace
+{
+// The Arma 3 class behind a man's (generated) class, for what it wears.
+const ParamEntry* A3ClassOf(const ManType* type)
+{
+    if (!type || Arma1Compat::Generation() < 3)
+        return nullptr;
+    const ParamEntry* cls = Arma1Compat::FindConfigClass("CfgVehicles", Arma1Compat::ScriptClassName(type->GetName()));
+    return cls && cls->IsClass() ? cls : nullptr;
+}
+
+// A config path compared as the engine finds the file: lower case, no leading backslash, no ".p3d"
+std::string PathKey(const RString& path)
+{
+    std::string s = (const char*)path;
+    for (char& c : s)
+        c = c == '/' ? '\\' : static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (!s.empty() && s[0] == '\\')
+        s.erase(0, 1);
+    if (s.size() > 4 && s.compare(s.size() - 4, 4, ".p3d") == 0)
+        s.resize(s.size() - 4);
+    return s;
+}
+
+// Whether two soldier classes are the same body: one model in the same colours
+bool SameBody(const ParamEntry* a, const ParamEntry* b)
+{
+    if (!a || !b)
+        return false;
+    if (PathKey(PlainText(a, "model")) != PathKey(PlainText(b, "model")))
+        return false;
+    const ParamEntry* ta = a->FindEntry("hiddenSelectionsTextures");
+    const ParamEntry* tb = b->FindEntry("hiddenSelectionsTextures");
+    const int na = ta && ta->IsArray() ? ta->GetSize() : 0;
+    const int nb = tb && tb->IsArray() ? tb->GetSize() : 0;
+    if (na != nb)
+        return false;
+    for (int i = 0; i < na; i++)
+        if (PathKey((RStringB)(*ta)[i]) != PathKey((RStringB)(*tb)[i]))
+            return false;
+    return true;
+}
+} // namespace
+
+RString Man::A3GearClass(int slot) const
+{
+    if (slot <= ManType::A3GearHead || slot >= ManType::A3GearN)
+        return RString();
+    if (_a3GearSet[slot])
+        return _a3GearClass[slot];
+    // what his class wears (as ManType's _a3Gear): the bag, else the headgear (ItemInfo type
+    // 605), the vest (701) or the night vision goggles (616) among its linkedItems
+    const ParamEntry* cls = A3ClassOf(Type());
+    if (!cls)
+        return RString();
+    if (slot == ManType::A3GearBackpack)
+        return PlainText(cls, "backpack");
+    const ParamEntry* items = cls->FindEntry("linkedItems");
+    if (slot == ManType::A3GearGoggles)
+    {
+        // goggles his class lists among its linkedItems (a CfgGlasses class, the VR protagonist's
+        // G_Goggles_VR); else his face's (identityTypes), which this engine does not pick
+        for (int i = 0; items && items->IsArray() && i < items->GetSize(); i++)
+        {
+            const RString item = (RStringB)(*items)[i];
+            if (const ParamEntry* glasses = Arma1Compat::FindConfigClass("CfgGlasses", item); glasses && glasses->IsClass())
+                return item;
+        }
+        return RString();
+    }
+    const int wanted = slot == ManType::A3GearHeadgear ? 605 : slot == ManType::A3GearVest ? 701 : 616;
+    for (int i = 0; items && items->IsArray() && i < items->GetSize(); i++)
+    {
+        const RString item = (RStringB)(*items)[i];
+        const ParamEntry* weapon = Arma1Compat::FindConfigClass("CfgWeapons", item);
+        const ParamEntry* info = weapon && weapon->IsClass() ? weapon->FindEntry("ItemInfo") : nullptr;
+        const ParamEntry* type = info && info->IsClass() ? info->FindEntry("type") : nullptr;
+        if (type && !type->IsClass() && !type->IsArray() && (int)*type == wanted)
+            return item;
+    }
+    return RString();
+}
+
+int Man::A3SlotOfItem(const RString& item)
+{
+    if (item.GetLength() == 0)
+        return -1;
+    const ParamEntry* cls = Arma1Compat::FindConfigClass("CfgWeapons", item);
+    if (!cls || !cls->IsClass())
+        return -1;
+    std::string sim = (const char*)PlainText(cls, "simulation");
+    for (char& c : sim)
+        c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (sim == "itemmap")
+        return 608;
+    if (sim == "itemcompass")
+        return 609;
+    if (sim == "itemwatch")
+        return 610;
+    if (sim == "itemradio")
+        return 611;
+    if (sim == "itemgps") // the GPS and the UAV terminals
+        return 612;
+    return -1;
+}
+
+std::vector<RString> Man::A3Items() const
+{
+    if (_a3ItemsSet)
+        return _a3Items;
+    std::vector<RString> items;
+    const ParamEntry* cls = A3ClassOf(Type());
+    const ParamEntry* linked = cls ? cls->FindEntry("linkedItems") : nullptr;
+    for (int i = 0; linked && linked->IsArray() && i < linked->GetSize(); i++)
+    {
+        const RString item = (RStringB)(*linked)[i];
+        if (A3SlotOfItem(item) >= 0)
+            items.push_back(item);
+    }
+    return items;
+}
+
+bool Man::SetA3Item(const RString& itemName, bool add)
+{
+    const int slot = A3SlotOfItem(itemName);
+    if (slot < 0)
+        return false;
+    // the config's own spelling, as assignedItems answers it ("ItemRadio" in assignedItems is
+    // case-sensitive; an Eden inventory may write "itemradio")
+    const ParamEntry* cls = Arma1Compat::FindConfigClass("CfgWeapons", itemName);
+    const RString item = cls ? RString(cls->GetName()) : itemName;
+    std::vector<RString> items = A3Items();
+    // one item per slot: the one there gives way (linkItem "ItemGPS" over a terminal)
+    items.erase(std::remove_if(items.begin(), items.end(),
+                               [&](const RString& i) {
+                                   return add ? A3SlotOfItem(i) == slot : stricmp(i, item) == 0;
+                               }),
+                items.end());
+    if (add)
+        items.push_back(item);
+    _a3Items = std::move(items);
+    _a3ItemsSet = true;
+    return true;
+}
+
+void Man::PickA3IdentityGoggles()
+{
+    if (Arma1Compat::Generation() < 3 || _a3GearSet[ManType::A3GearGoggles])
+        return;
+    const ParamEntry* cls = A3ClassOf(Type());
+    const ParamEntry* types = cls ? cls->FindEntry("identityTypes") : nullptr;
+    if (!types || !types->IsArray() || A3GearClass(ManType::A3GearGoggles).GetLength() > 0)
+        return;
+    std::vector<std::string> mine;
+    std::string key;
+    for (int i = 0; i < types->GetSize(); i++)
+    {
+        std::string t = (const char*)(RStringB)(*types)[i];
+        for (char& c : t)
+            c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        mine.push_back(t);
+        key += t + ",";
+    }
+    // per identity kind, once: each CfgGlasses class with its weight for these kinds ("None", no
+    // goggles, among them)
+    static std::map<std::string, std::vector<std::pair<RString, int>>> byKind;
+    auto it = byKind.find(key);
+    if (it == byKind.end())
+    {
+        std::vector<std::pair<RString, int>> choices;
+        const ParamEntry* root = Arma1Compat::ConfigRoot();
+        const ParamEntry* glasses = root ? root->FindEntry("CfgGlasses") : nullptr;
+        for (int i = 0; glasses && glasses->IsClass() && i < glasses->GetEntryCount(); i++)
+        {
+            const ParamEntry& g = glasses->GetEntry(i);
+            const ParamEntry* ids = g.IsClass() ? g.FindEntry("identityTypes") : nullptr;
+            int weight = 0;
+            for (int k = 0; ids && ids->IsArray() && k + 1 < ids->GetSize(); k += 2)
+            {
+                std::string t = (const char*)(RStringB)(*ids)[k];
+                for (char& c : t)
+                    c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+                if (std::find(mine.begin(), mine.end(), t) != mine.end())
+                    weight += static_cast<int>(static_cast<float>((*ids)[k + 1]));
+            }
+            if (weight > 0)
+                choices.emplace_back(RString(g.GetName()), weight);
+        }
+        it = byKind.emplace(key, std::move(choices)).first;
+    }
+    int total = 0;
+    for (const auto& c : it->second)
+        total += c.second;
+    if (total <= 0)
+        return;
+    // the same pair for the same soldier in the same place: a test run shows what the last one did
+    uint32_t h = static_cast<uint32_t>(ID()) * 2654435761u;
+    h ^= static_cast<uint32_t>(static_cast<int>(Position().X() * 13.0f + Position().Z() * 7.0f));
+    h = (h ^ (h >> 15)) * 2246822519u;
+    int pick = static_cast<int>((h ^ (h >> 13)) % static_cast<uint32_t>(total));
+    for (const auto& [name, weight] : it->second)
+    {
+        if ((pick -= weight) >= 0)
+            continue;
+        if (stricmp(name, "None") != 0)
+            SetA3Gear(ManType::A3GearGoggles, name);
+        return;
+    }
+}
+
+RString Man::A3UniformClass() const
+{
+    if (_a3UniformSet)
+        return _a3UniformClass;
+    return PlainText(A3ClassOf(Type()), "uniformClass");
+}
+
+void Man::SetA3Uniform(const RString& itemClass)
+{
+    _a3UniformSet = true;
+    _a3UniformClass = itemClass;
+    _a3Uniform = nullptr;
+    _a3UniformWeights = nullptr;
+    _a3UniformColour.clear();
+    const ManType* type = Type();
+    // taken off: the body his class undresses to (nakedUniform, the underwear)
+    const RString item = itemClass.GetLength() > 0 ? itemClass : PlainText(A3ClassOf(type), "nakedUniform");
+    if (item.GetLength() == 0)
+        return;
+    // the uniform item names the soldier class whose model and colours are the body
+    const ParamEntry* cls = Arma1Compat::FindConfigClass("CfgWeapons", item);
+    const ParamEntry* info = cls && cls->IsClass() ? cls->FindEntry("ItemInfo") : nullptr;
+    const RString bodyClass = PlainText(info && info->IsClass() ? info : nullptr, "uniformClass");
+    const ParamEntry* body = bodyClass.GetLength() > 0 ? Arma1Compat::FindConfigClass("CfgVehicles", bodyClass) : nullptr;
+    const RString model = body && body->IsClass() ? PlainText(body, "model") : RString();
+    const RString name = model.GetLength() > 0 ? ::GetShapeName(model) : RString();
+    static int reported = 0;
+    // the body he wears already (an Eden unit's inventory names his own uniform): his own model
+    if (SameBody(body, A3ClassOf(type)))
+        return;
+    if (name.GetLength() == 0 || !QIFStreamB::FileExist(name) || !type->_moveType || !type->_moveType->GetSkeleton())
+    {
+        if (reported++ < 40)
+            LOG_INFO(Mission, "Arma 3 uniform {}: no body for {} ({} '{}')", (const char*)GetDebugName(),
+                     (const char*)item, (const char*)bodyClass, (const char*)model);
+        return;
+    }
+    _a3Uniform = Shapes.New(name, type->_shapeReversed, true);
+    if (!_a3Uniform)
+        return;
+    WeightInfoName wname;
+    wname.shape = _a3Uniform.GetRef();
+    wname.skeleton = type->_moveType->GetSkeleton();
+    _a3UniformWeights = WeigthBank.New(wname);
+    // once per body: every man wearing it shares the bank's weights
+    bool prepared = false;
+    for (int l = 0; l < _a3Uniform->NLevels() && !prepared; l++)
+        prepared = _a3Uniform->Level(l) && (*_a3UniformWeights)[l].Size() > 0;
+    if (!prepared)
+        type->_moveType->GetSkeleton()->Prepare(_a3Uniform, *_a3UniformWeights);
+    // its first-person LOD as the man's own (ManType::InitShape)
+    if (const int pilot = _a3Uniform->FindSpecLevel(VIEW_PILOT); pilot >= 0)
+        _a3Uniform->LevelOpaque(pilot)->MakeCockpit();
+    const ParamEntry* sels = body->FindEntry("hiddenSelections");
+    const ParamEntry* texs = body->FindEntry("hiddenSelectionsTextures");
+    // the insignia and squad logo without a texture are hidden, as in Arma 3 (a black square on the sleeve)
+    for (int i = 0; sels && sels->IsArray() && i < sels->GetSize(); i++)
+    {
+        RString sel = (RStringB)(*sels)[i];
+        sel.Lower();
+        const bool noTexture = !texs || !texs->IsArray() || i >= texs->GetSize() || ((RStringB)(*texs)[i]).GetLength() == 0;
+        if (noTexture && (sel == RString("insignia") || sel == RString("clan") || sel == RString("clan_sign")))
+        {
+            ManType::A3GearColour& hidden = _a3UniformColour.emplace_back();
+            hidden.selection.Init(_a3Uniform, (RStringB)(*sels)[i], nullptr);
+        }
+    }
+    for (int i = 0; sels && texs && sels->IsArray() && texs->IsArray() && i < sels->GetSize() && i < texs->GetSize(); i++)
+    {
+        RString path = (RStringB)(*texs)[i];
+        const char* p = path.Data();
+        if (*p == '\\')
+            p++;
+        if (*p == 0 || *p == '#')
+            continue;
+        RString lower = p;
+        lower.Lower();
+        Ref<Texture> texture = GlobLoadTexture(lower);
+        if (!texture)
+            continue;
+        ManType::A3GearColour& colour = _a3UniformColour.emplace_back();
+        colour.selection.Init(_a3Uniform, (RStringB)(*sels)[i], nullptr);
+        colour.texture = texture;
+    }
+    if (reported++ < 40)
+        LOG_INFO(Mission, "Arma 3 uniform {}: wears {} ({}, {} colours)", (const char*)GetDebugName(),
+                 (const char*)item, (const char*)name, _a3UniformColour.size());
+}
+
+// His uniform's body, posed with his own bone matrices as the Arrowhead backpack is: moved
+// from his body's stored coordinates into the uniform's, at the uniform's own LOD. His
+// proxies (head, gear, weapons) stay his model's: Arma 3 bodies share one skeleton.
+bool Man::DrawReplacedBody(int level, ClipFlags clipFlags, int special, const Matrix4& transform, float dist2,
+                           float z2, const LightList& lights)
+{
+    if (!_a3UniformSet || !_a3Uniform || !_a3UniformWeights)
+        return false;
+    const ManType* type = Type();
+    const bool inside = level == type->_insideView && level > 0;
+    if (!inside && _shape->Resolution(level) >= 900.0f)
+        return false;
+    MATRIX_4_ARRAY(matrix, 128);
+    PrepareCorrectedPose(level, matrix);
+    if (matrix.Size() <= 0)
+        return false;
+    const Vector3 d = _shape->AnimationOrigin() - _a3Uniform->AnimationOrigin();
+    const Matrix4 toBody(MTranslation, d);
+    const Matrix4 fromBody(MTranslation, -d);
+    const Matrix4 pTransform = transform * toBody;
+    const int pLevel = inside ? _a3Uniform->FindSpecLevel(VIEW_PILOT)
+                              : GScene->LevelFromDistance2(_a3Uniform, dist2, pTransform.Scale(), pTransform.Direction(),
+                                                           GScene->GetCamera()->Direction());
+    if (pLevel < 0 || pLevel == LOD_INVISIBLE)
+        return false;
+    Shape* shape = _a3Uniform->LevelOpaque(pLevel);
+    if (!shape || shape->NFaces() <= 0)
+        return false;
+    // a LOD the skeleton weights were not prepared for (loaded after them) is not posed: his
+    // own body is drawn rather than skinning with weights that do not cover its vertices
+    if ((*_a3UniformWeights)[pLevel].Size() < shape->NPos())
+        return false;
+    MATRIX_4_ARRAY(bodyMatrix, 128);
+    bodyMatrix.Resize(matrix.Size());
+    for (int i = 0; i < matrix.Size(); i++)
+        bodyMatrix[i] = fromBody * matrix[i] * toBody;
+    AnimationRT::ApplyMatrices(*_a3UniformWeights, _a3Uniform, pLevel, bodyMatrix);
+    for (const ManType::A3GearColour& colour : _a3UniformColour)
+    {
+        if (!colour.texture)
+        {
+            colour.selection.Hide(_a3Uniform, pLevel); // an empty insignia
+            continue;
+        }
+        colour.selection.Unhide(_a3Uniform, pLevel);
+        colour.selection.SetTexture(_a3Uniform, pLevel, colour.texture);
+    }
+    const int spec = shape->Special() | GetObjSpecial() | (special & FogDisabled);
+    shape->PrepareTextures(z2, spec);
+    shape->Draw(this, lights, clipFlags, spec, pTransform, pTransform.InverseScaled());
+    return true;
+}
+
+// A vest or backpack posed with his bone matrices as his uniform is (DrawReplacedBody). Arma 3 gear is modelled
+// around the same body at the same origin and weighted to the same skeleton (pelvis, spine..spine3, shoulders), so
+// held rigidly on spine3 its belt pouches did not follow the hips and its straps not the shoulders.
+// OP_A3_RIGID_GEAR=1 keeps the rigid proxy.
+bool Man::DrawSkinnedA3Gear(int gearSlot, LODShapeWithShadow* gear, int level, const Matrix4& transform, float dist2,
+                            float z2, const LightList& lights)
+{
+    static const bool rigid = [] {
+        const char* e = std::getenv("OP_A3_RIGID_GEAR");
+        return e && *e == '1';
+    }();
+    const ManType* type = Type();
+    if (rigid || !gear || !type->_moveType || !type->_moveType->GetSkeleton())
+        return false;
+    // in first person too: a rigid copy would be drawn with the vertices another man's pose left in the shared LOD
+    const bool inside = level == type->_insideView && level > 0;
+    if (!inside && _shape->Resolution(level) >= 900.0f)
+        return false;
+    // one weight set per gear model and skeleton, shared by every man wearing it
+    static std::map<std::pair<const LODShape*, const void*>, Ref<WeightInfo>> weightsOf;
+    Skeleton* skeleton = type->_moveType->GetSkeleton();
+    Ref<WeightInfo>& weights = weightsOf[{gear, skeleton}];
+    if (!weights)
+    {
+        WeightInfoName wname;
+        wname.shape = gear;
+        wname.skeleton = skeleton;
+        weights = WeigthBank.New(wname);
+        bool prepared = false;
+        for (int l = 0; l < gear->NLevels() && !prepared; l++)
+            prepared = gear->Level(l) && (*weights)[l].Size() > 0;
+        if (!prepared)
+            skeleton->Prepare(gear, *weights);
+    }
+    MATRIX_4_ARRAY(matrix, 128);
+    PrepareCorrectedPose(level, matrix);
+    if (matrix.Size() <= 0)
+        return false;
+    const Vector3 d = _shape->AnimationOrigin() - gear->AnimationOrigin();
+    const Matrix4 toBody(MTranslation, d);
+    const Matrix4 fromBody(MTranslation, -d);
+    const Matrix4 pTransform = transform * toBody;
+    int pLevel = inside ? gear->FindSpecLevel(VIEW_PILOT) : -1;
+    if (pLevel < 0)
+        pLevel = GScene->LevelFromDistance2(gear, dist2, pTransform.Scale(), pTransform.Direction(),
+                                            GScene->GetCamera()->Direction());
+    if (pLevel < 0 || pLevel == LOD_INVISIBLE)
+        return pLevel == LOD_INVISIBLE; // nothing to draw at this distance, and no rigid copy either
+    // OP_A3_GEARLOG=1: why a worn model was not skinned (it is then drawn rigid at its proxy), once per model
+    static const bool whyLog = [] {
+        const char* e = std::getenv("OP_A3_GEARLOG");
+        return e && *e == '1';
+    }();
+    const auto notSkinned = [&](const char* why) {
+        static std::set<std::pair<const LODShape*, std::string>> told;
+        if (whyLog && told.size() < 200 && told.insert({gear, why}).second)
+            LOG_INFO(Graphics, "A3 gear not skinned: {} slot {} lod {}: {}", (const char*)gear->GetName(), gearSlot,
+                     pLevel, why);
+        return false;
+    };
+    // The weights are made once, for the LODs loaded at that moment. A LOD streamed in later had none, so the model
+    // was drawn rigid there (press vest: chest pieces at the hip) or, for night vision goggles, not at all (ENVG-II and
+    // CSAT goggles invisible, tests_seat5_423bdb4: "no skin weights at this LOD" at lod 0). Weigh such a LOD now.
+    const auto weighLevel = [&](int l) {
+        Shape* s = gear->Level(l);
+        if (!s || (*weights)[l].Size() >= s->NPos())
+            return;
+        AnimationRTWeights fresh;
+        fresh.Init(s);
+        for (int b = 0; b < skeleton->NBones(); b++)
+            if (const int sel = s->FindNamedSel(skeleton->GetBone(b)); sel >= 0)
+                fresh.AddSelection(s, sel, b);
+        fresh.Normalize();
+        (*weights)[l] = fresh;
+    };
+    weighLevel(pLevel);
+    Shape* shape = gear->LevelOpaque(pLevel);
+    // night vision goggles whose LOD for this distance has no skin weights take the nearest finer one that has:
+    // they cannot be drawn rigid (modelled in the man's frame)
+    if (gearSlot == ManType::A3GearNVG && (!shape || (*weights)[pLevel].Size() < shape->NPos()))
+        for (int l = pLevel - 1; l >= 0; l--)
+        {
+            weighLevel(l);
+            if (Shape* s = gear->LevelOpaque(l); s && s->NFaces() > 0 && (*weights)[l].Size() >= s->NPos())
+            {
+                pLevel = l;
+                shape = s;
+                break;
+            }
+        }
+    if (!shape || shape->NFaces() <= 0)
+        return notSkinned("no faces at this LOD");
+    // a model without skin weights for this LOD (not weighted to the skeleton) stays a rigid proxy
+    if ((*weights)[pLevel].Size() < shape->NPos())
+        return notSkinned("no skin weights at this LOD");
+    // a helmet, goggles or NVG partly weighted (to the head bone only where a strap is) stays rigid on the head
+    const bool onHead = gearSlot == ManType::A3GearHeadgear || gearSlot == ManType::A3GearGoggles ||
+                        gearSlot == ManType::A3GearNVG;
+    if (onHead && !AllVerticesWeighted(gear, pLevel, (*weights)[pLevel], shape->NPos()))
+        return notSkinned("not every vertex weighted");
+    // The man is loaded reversed (OFP's convention: x and z turned), his gear is not; its bones' matrices work in
+    // the turned frame, so the gear's vertices are turned into it first. Without that every pack and bag sat on his
+    // chest and the belt pouches stood off the wrong hip (owner's arsenal shots, 2026-12-03; OP_A3_GEARLOG: body
+    // reversed true, gear reversed false). OP_A3_GEAR_UNTURNED=1 keeps the old placement.
+    static const bool unturned = [] {
+        const char* e = std::getenv("OP_A3_GEAR_UNTURNED");
+        return e && *e == '1';
+    }();
+    // Night vision goggles are turned like every other piece. 644aae3 left them unturned (read as "facing the other
+    // way"); that put them 8 cm behind the head bone, on the crown with the mount facing back (tests_seat5_423bdb4).
+    // In the turned frame front is +z: the CSAT helmet's face_jawbone lies at z +0.10. OP_A3_NVG_UNTURNED=1: old way.
+    static const bool nvgUnturned = [] {
+        const char* e = std::getenv("OP_A3_NVG_UNTURNED");
+        return e && *e == '1';
+    }();
+    const bool facesBack = nvgUnturned && gearSlot == ManType::A3GearNVG;
+    const bool turn =
+        !unturned && ((_shape->Remarks() & REM_REVERSED) && !(gear->Remarks() & REM_REVERSED)) != facesBack;
+    // gear stored -> body stored: unturned a shift by the two origins (toBody), turned the gear about its own origin
+    const Matrix4 gearToBody =
+        turn ? Matrix4(MTranslation, _shape->AnimationOrigin()) * Matrix4(MScale, -1, +1, -1) *
+                   Matrix4(MTranslation, -gear->AnimationOrigin())
+             : toBody;
+    MATRIX_4_ARRAY(gearMatrix, 128);
+    gearMatrix.Resize(matrix.Size());
+    // Face bones (face_jawbone, lips, cheeks ...) are not posed for these men: the head draws them as the head bone
+    // (DrawArma2Head). Gear weighted to them followed their stale matrices: a balaclava or bandana skinned at lod 0
+    // hung as a flat sheet down to the chest (tests_seat6_c30db5e). They move with the head bone here too.
+    static std::map<const void*, std::vector<char>> faceBonesOf;
+    std::vector<char>& faceBone = faceBonesOf[skeleton];
+    if (faceBone.size() != static_cast<size_t>(skeleton->NBones()))
+    {
+        faceBone.assign(skeleton->NBones(), 0);
+        static const char* const prefixes[] = {"face_", "l_eye", "r_eye", "eye", "eyebrow", "lip", "jaw",
+                                               "tongue", "forehead", "cheek", "nose", "chin", "ear"};
+        for (int b = 0; b < skeleton->NBones(); b++)
+            if (const char* n = skeleton->GetBone(b))
+                for (const char* p : prefixes)
+                    if (_strnicmp(n, p, strlen(p)) == 0)
+                    {
+                        faceBone[b] = 1;
+                        break;
+                    }
+    }
+    const int headBone = skeleton->FindBone("head");
+    for (int i = 0; i < matrix.Size(); i++)
+    {
+        const bool face = headBone >= 0 && headBone < matrix.Size() && i < static_cast<int>(faceBone.size()) &&
+                          faceBone[i] != 0;
+        gearMatrix[i] = fromBody * matrix[face ? headBone : i] * gearToBody;
+    }
+    AnimationRT::ApplyMatrices(*weights, gear, pLevel, gearMatrix);
+    // OP_A3_GEARLOG=1: once per worn model and LOD, which bones its vertices hang on and where they lie at rest
+    // (in the man's frame), next to his uniform's vertices on the same bone: a strap on the wrong bone or a pouch
+    // off the leg shows as a bone whose two means are far apart (owner's arsenal shots, 2026-12-03)
+    static const bool gearBoneLog = [] {
+        const char* e = std::getenv("OP_A3_GEARLOG");
+        return e && *e == '1';
+    }();
+    if (gearBoneLog)
+    {
+        static std::set<std::pair<const LODShape*, int>> told;
+        if (told.size() < 400 && told.insert({gear, pLevel}).second)
+        {
+            struct Sum
+            {
+                int n = 0;
+                Vector3 at = VZero;
+            };
+            const auto dominant = [](const AnimationRTWeight& w) {
+                int best = -1;
+                float most = -1.0f;
+                for (int k = 0; k < w.Size(); k++)
+                    if (w[k].GetWeight() > most)
+                    {
+                        most = w[k].GetWeight();
+                        best = w[k].GetSel();
+                    }
+                return best;
+            };
+            std::map<int, Sum> gearBones, bodyBones;
+            const AnimationRTWeights& gw = (*weights)[pLevel];
+            for (int i = 0; i < shape->NPos() && i < gw.Size(); i++)
+            {
+                Sum& s = gearBones[dominant(gw[i])];
+                s.n++;
+                s.at += gearToBody.FastTransform(shape->OrigPos(i));
+            }
+            int uLevel = -1;
+            Shape* ushape = nullptr;
+            if (_a3UniformSet && _a3Uniform && _a3UniformWeights)
+            {
+                uLevel = std::min(pLevel, _a3Uniform->NLevels() - 1);
+                ushape = _a3Uniform->LevelOpaque(uLevel);
+                const Matrix4 uToBody(MTranslation, _shape->AnimationOrigin() - _a3Uniform->AnimationOrigin());
+                const AnimationRTWeights& uw = (*_a3UniformWeights)[uLevel];
+                for (int i = 0; ushape && i < ushape->NPos() && i < uw.Size(); i++)
+                {
+                    Sum& s = bodyBones[dominant(uw[i])];
+                    s.n++;
+                    s.at += uToBody.FastTransform(ushape->OrigPos(i));
+                }
+            }
+            std::string line;
+            for (const auto& [bone, s] : gearBones)
+            {
+                const Vector3 g = s.at / static_cast<float>(std::max(s.n, 1));
+                line += fmt::format(" | {} n{} at {:.2f},{:.2f},{:.2f}",
+                                    bone >= 0 && bone < skeleton->NBones() ? (const char*)skeleton->GetBone(bone) : "-",
+                                    s.n, g.X(), g.Y(), g.Z());
+                if (const auto b = bodyBones.find(bone); b != bodyBones.end())
+                {
+                    const Vector3 u = b->second.at / static_cast<float>(std::max(b->second.n, 1));
+                    line += fmt::format(" body {:.2f},{:.2f},{:.2f}", u.X(), u.Y(), u.Z());
+                }
+            }
+            LOG_INFO(Graphics, "A3 gear bones {} lod {} (turned {}, uniform lod {}):{}", (const char*)gear->GetName(),
+                     pLevel, turn, uLevel, line);
+        }
+    }
+    for (const ManType::A3GearColour& colour :
+         _a3GearSet[gearSlot] ? _a3GearColour[gearSlot] : type->_a3GearColours[gearSlot])
+    {
+        colour.selection.Unhide(gear, pLevel);
+        colour.selection.SetTexture(gear, pLevel, colour.texture);
+    }
+    const int spec = shape->Special() | GetObjSpecial();
+    shape->PrepareTextures(z2, spec);
+    shape->Draw(this, lights, ClipAll, spec, pTransform, pTransform.InverseScaled());
+    return true;
+}
+
+// the uniform's body casts his shadow too (SceneShadowPass), posed as DrawReplacedBody poses it
+bool Man::CastReplacedBodyShadow(int level, const Matrix4& transform, float dist2)
+{
+    if (!_a3UniformSet || !_a3Uniform || !_a3UniformWeights || !GEngine || !GScene || !GScene->GetCamera())
+        return false;
+    if (level < 0 || _shape->Resolution(level) >= 900.0f)
+        return false;
+    MATRIX_4_ARRAY(matrix, 128);
+    PrepareCorrectedPose(level, matrix);
+    if (matrix.Size() <= 0)
+        return false;
+    const Vector3 d = _shape->AnimationOrigin() - _a3Uniform->AnimationOrigin();
+    const Matrix4 toBody(MTranslation, d);
+    const Matrix4 fromBody(MTranslation, -d);
+    const Matrix4 pTransform = transform * toBody;
+    const int pLevel = GScene->LevelFromDistance2(_a3Uniform, dist2, pTransform.Scale(), pTransform.Direction(),
+                                                  GScene->GetCamera()->Direction());
+    if (pLevel < 0 || pLevel == LOD_INVISIBLE)
+        return false;
+    Shape* shape = _a3Uniform->LevelOpaque(pLevel);
+    if (!shape || shape->NPos() <= 0 || (*_a3UniformWeights)[pLevel].Size() < shape->NPos())
+        return false;
+    if (!shape->GetVertexBuffer())
+    {
+        shape->ConvertToVBuffer(shape->NVertex() > 1024 ? VBBigDiscardable : VBSmallDiscardable);
+        if (!shape->GetVertexBuffer())
+            return false;
+    }
+    MATRIX_4_ARRAY(bodyMatrix, 128);
+    bodyMatrix.Resize(matrix.Size());
+    for (int i = 0; i < matrix.Size(); i++)
+        bodyMatrix[i] = fromBody * matrix[i] * toBody;
+    AnimationRT::ApplyMatrices(*_a3UniformWeights, _a3Uniform, pLevel, bodyMatrix);
+    GEngine->AddShadowCaster(*shape, pTransform);
+    return true;
 }
 
 } // namespace Poseidon

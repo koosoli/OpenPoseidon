@@ -142,3 +142,48 @@ fn earth_ground_detail_near_chart_gradient_is_finite_monotone_and_edge_exact() {
     assert!(SOURCE.contains("sample_dy *= chart.zw;"));
     assert!(SOURCE.contains("if (material.specular.w > 0.5)"));
 }
+
+// FABLEFLIGHT WP2: the object shader with the ground materials composes and validates in the whole-world
+// variant, and the island variant (no WHOLE_WORLD) still composes, validates and carries none of it.
+#[test]
+fn earth_ground_materials_shader3d_validates_inside_and_outside_whole_world() {
+    // EARTH-GROUND-POM: both arms of the parallax (the march, and WGR_EARTH_GROUND_POM=0's old search)
+    for (whole_world, pom) in [(true, true), (true, false), (false, false)] {
+        let mut composer = crate::shaders::build_composer();
+        let mut defs = crate::shaders::shader_defs();
+        if !whole_world {
+            defs.remove("WHOLE_WORLD");
+        }
+        if !pom {
+            defs.remove("EARTH_GROUND_POM");
+        }
+        let module = composer
+            .make_naga_module(NagaModuleDescriptor {
+                source: SOURCE,
+                file_path: "gfx3d/shader3d.wgsl",
+                shader_defs: defs,
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("compose shader3d (whole world {whole_world}): {}", e.emit_to_string(&composer)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("shader3d (whole world {whole_world}) fails validation: {e:?}"));
+        let text = format!("{module:?}");
+        assert_eq!(text.contains("earth_ground_materials"), whole_world, "WP2 code outside WHOLE_WORLD");
+        assert_eq!(text.contains("egm_pom"), pom, "the Earth ground march follows EARTH_GROUND_POM");
+    }
+}
+
+// The material atlas's mean-preserving rule: every layer's colour detail and cavity average 1, so the
+// photo seen from 300 m is unchanged (scripts/Prepare-EarthGroundMaterials.py writes these means).
+#[test]
+fn earth_ground_materials_atlas_is_mean_preserving() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../assets/earth/ground/earth_ground_layers.json");
+    let Ok(text) = std::fs::read_to_string(&manifest) else { return };
+    // every number in the manifest but the layout's (tile, columns) and the source names is a mean
+    for line in text.lines().filter(|l| !l.contains("tile") && !l.contains("columns") && !l.contains("source")) {
+        for v in line.split(|c: char| !(c.is_ascii_digit() || c == '.')).filter_map(|t| t.parse::<f64>().ok()) {
+            assert!((v - 1.0).abs() < 0.01, "{line}");
+        }
+    }
+}

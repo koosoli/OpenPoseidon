@@ -2089,6 +2089,16 @@ void NetworkManager::OnIncomingMissile(EntityAI* target, RString ammo, EntityAI*
     }
 }
 
+// armour
+void NetworkManager::ArmorHit(Object* target, Object* shot, Object* shooter, RString ammo, int info, Vector3Par pos,
+                              Vector3Par vel, Vector3Par out, float eff, float pen)
+{
+    if (_client)
+    {
+        _client->ArmorHit(target, shot, shooter, ammo, info, pos, vel, out, eff, pen);
+    }
+}
+
 void NetworkManager::MarkerCreate(int channel, AIUnit* sender, RefArray<NetworkObject>& units, ArcadeMarkerInfo& info)
 {
     if (_client)

@@ -79,6 +79,7 @@
 #include <Poseidon/Foundation/Types/LLinks.hpp>
 #include <Poseidon/Foundation/Types/Memtype.h>
 #include <Poseidon/Foundation/platform.hpp>
+#include <Poseidon/UI/Editor/EditorScreen.hpp>
 
 // static const int daysInMonth[]={31,28,31,30,31,30,31,31,30,31,30,31};
 
@@ -263,6 +264,7 @@ CStaticMap::CStaticMap(ControlsContainer* parent, int idc, const ParamEntry& cls
                        float scaleDefault)
     : CStatic(parent, idc, cls)
 {
+    _wScreen = _hScreen = 0; // no 2D space measured yet (Precalculate's aspect check)
     _defaultCenter.Init();
     _defaultCenter[0] = (Pars >> "CfgWorlds" >> Glob.header.worldname >> "centerPosition")[0];
     _defaultCenter[1] = 0;
@@ -1290,7 +1292,8 @@ void CStaticMap::DrawBackground()
                 int i = iMin;
                 while (i < TerrainRange && x <= _x + _w)
                 {
-                    DrawCountlines(x, y, xStep, yStep, i, j, iStep, -jStep, step, maxLevel);
+                    if (EditorScreen::LayerOn(this, EditorScreen::LRelief)) // editor screen: the relief layer
+                        DrawCountlines(x, y, xStep, yStep, i, j, iStep, -jStep, step, maxLevel);
                     i += iStep;
                     x += xStep;
                 }
@@ -1308,7 +1311,8 @@ void CStaticMap::DrawBackground()
             int jMin = LandRange - toIntFloor(-_mapY / yStep);
             float yMin = _y - fmod(-_mapY, yStep);
 
-            if (ptsLand >= ptsPerSquareFor)
+            const bool forestLayer = EditorScreen::LayerOn(this, EditorScreen::LForest); // editor screen
+            if (forestLayer && ptsLand >= ptsPerSquareFor)
             {
                 // forests
                 float y = yMin;
@@ -1327,7 +1331,7 @@ void CStaticMap::DrawBackground()
                     y += yStep;
                 }
             }
-            if (ptsLand >= ptsPerSquareForBor)
+            if (forestLayer && ptsLand >= ptsPerSquareForBor)
             {
                 // forest borders
                 float y = yMin;
@@ -1365,6 +1369,9 @@ void CStaticMap::DrawBackground()
                     y += yStep;
                 }
             }
+            // Vector roads stay visible even at map scales where scanning
+            // hundreds of thousands of legacy P3D objects is disabled.
+            DrawGeneratedRoads();
             if (ptsLand >= ptsPerSquareObj)
             {
                 // other objects — stride coarsens at zoom-out, where the icons are
@@ -2207,6 +2214,51 @@ void CStaticMap::DrawForestBorders(int i, int j, float x, float y, float w, floa
     }
 }
 
+void CStaticMap::DrawGeneratedRoads()
+{
+    if (!GRoadNet || !GRoadNet->HasWays())
+        return;
+
+    // Cull by the visible world-space map rectangle before transforming:
+    // this is important on worlds with tens of thousands of way segments.
+    const Point3 topLeft = ScreenToWorld(DrawCoord(_x, _y));
+    const Point3 bottomRight = ScreenToWorld(DrawCoord(_x + _w, _y + _h));
+    const float minX = floatMin(topLeft.X(), bottomRight.X());
+    const float maxX = floatMax(topLeft.X(), bottomRight.X());
+    const float minZ = floatMin(topLeft.Z(), bottomRight.Z());
+    const float maxZ = floatMax(topLeft.Z(), bottomRight.Z());
+
+    for (const RoadWayMapSegment& road : GRoadNet->WayMapSegments())
+    {
+        const float halfWidth = road.width * 0.5f;
+        if (floatMax(road.from.X(), road.to.X()) + halfWidth < minX ||
+            floatMin(road.from.X(), road.to.X()) - halfWidth > maxX ||
+            floatMax(road.from.Z(), road.to.Z()) + halfWidth < minZ ||
+            floatMin(road.from.Z(), road.to.Z()) - halfWidth > maxZ)
+            continue;
+        const float dx = road.to.X() - road.from.X();
+        const float dz = road.to.Z() - road.from.Z();
+        const float length = sqrt(dx * dx + dz * dz);
+        if (length < 0.001f)
+            continue;
+        const Vector3 offset(-dz * halfWidth / length, 0, dx * halfWidth / length);
+        const DrawCoord leftFrom = WorldToScreen(road.from + offset);
+        const DrawCoord leftTo = WorldToScreen(road.to + offset);
+        const DrawCoord rightFrom = WorldToScreen(road.from - offset);
+        const DrawCoord rightTo = WorldToScreen(road.to - offset);
+
+        // Match the two boundary lines used for P3D roads and their map color.
+        GLOB_ENGINE->DrawLine(
+            Line2DPixel(leftFrom.x * _wScreen, leftFrom.y * _hScreen,
+                        leftTo.x * _wScreen, leftTo.y * _hScreen),
+            _colorRoads, _colorRoads, _clipRect);
+        GLOB_ENGINE->DrawLine(
+            Line2DPixel(rightFrom.x * _wScreen, rightFrom.y * _hScreen,
+                        rightTo.x * _wScreen, rightTo.y * _hScreen),
+            _colorRoads, _colorRoads, _clipRect);
+    }
+}
+
 void CStaticMap::DrawRoads(int i, int j)
 {
     if (!InRange(i, j - 1))
@@ -2569,7 +2621,8 @@ void CStaticMap::OnDraw(float alpha)
 #if _ENABLE_CHEATS
     if (_show)
 #endif
-        DrawGrid();
+        if (EditorScreen::LayerOn(this, EditorScreen::LGrid)) // editor screen: the grid layer
+            DrawGrid();
 
     DrawExt(alpha);
 
@@ -2739,12 +2792,16 @@ void CStaticMap::ProcessCheats()
 
 void CStaticMap::OnRButtonDown(float x, float y)
 {
+    if (s_scriptMouseHook && s_scriptMouseHook(this, 1, true, x, y))
+        return;
     _mouseWorld = ScreenToWorld(DrawCoord(x, y));
     _moving = true;
 }
 
 void CStaticMap::OnRButtonUp(float x, float y)
 {
+    if (s_scriptMouseHook)
+        s_scriptMouseHook(this, 1, false, x, y); // the drag still ends below
     _moving = false;
 }
 
@@ -2775,6 +2832,8 @@ void CStaticMap::OnMouseMove(float x, float y, bool active)
 
 void CStaticMap::OnMouseZChanged(float dz)
 {
+    if (EditorScreen::WheelTaken(this)) // editor screen: Alt+wheel turns the selection
+        return;
     if (dz == 0)
     {
         return;
@@ -2851,8 +2910,20 @@ Vector3 CStaticMap::GetCenter()
 void CStaticMap::Precalculate()
 {
     // precalculates for increasing drawing speed
-    _wScreen = GLOB_ENGINE->Width2D();
-    _hScreen = GLOB_ENGINE->Height2D();
+
+    // MAP-ASPECT (ported from VBS1 Remastered (GPLv3) 0322c55): the Y scale follows the 2D space's
+    // aspect. A map laid out in one 2D space and then drawn in another (the editor opened while a
+    // full-window screen held the whole-window space, or a window resize) kept its X offset, but its
+    // Y offset belonged to the other aspect, so the point it was centred on drifted off screen. When
+    // the aspect changes, keep the world point that was in the middle in the middle.
+    const float w2D = GLOB_ENGINE->Width2D();
+    const float h2D = GLOB_ENGINE->Height2D();
+    const bool aspectChanged = _wScreen > 0 && _hScreen > 0 && w2D > 0 &&
+                               std::fabs(h2D / w2D - _hScreen / _wScreen) > 1e-4f * (_hScreen / _wScreen);
+    const Vector3 keep = aspectChanged ? GetCenter() : Vector3(VZero);
+
+    _wScreen = w2D;
+    _hScreen = h2D;
 
     float coef = _hScreen / _wScreen;
     _scaleY = coef * _scaleX;
@@ -2863,6 +2934,11 @@ void CStaticMap::Precalculate()
     _clipRect.y = _y * _hScreen;
     _clipRect.w = _w * _wScreen;
     _clipRect.h = _h * _hScreen;
+
+    if (aspectChanged)
+    {
+        Center(keep);
+    }
 }
 
 // The pannable extent in world metres: the landscape, or in Whole World the planet around it (the world

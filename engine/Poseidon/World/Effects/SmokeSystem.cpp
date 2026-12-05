@@ -8,6 +8,8 @@
 #include <Poseidon/Core/Global.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 
 namespace Poseidon
@@ -311,11 +313,39 @@ void SmokeSystem::CollectShadowBlobs(std::vector<ShadowBlob>& out, std::size_t m
     {
         CloudletShadowSample sample;
         const int n = GWorld->NCloudlets();
+        // POSEIDON_PUFF_TRACE=1: one puff's DRAWN height every frame (stderr), the witness for
+        // REN-INTERP-001 on cloudlets -- at tick positions its step jumps between one and two
+        // ticks' rise, drawn between ticks it follows the frame time
+        static const bool puffTrace = []
+        {
+            const char* v = std::getenv("POSEIDON_PUFF_TRACE");
+            return v && v[0] == '1';
+        }();
+        static const Entity* traced = nullptr;
+        bool tracedSeen = false;
         for (int i = 0; i < n; i++)
         {
             if (!SampleCloudletShadow(GWorld->GetCloudlet(i), sample))
             {
                 continue;
+            }
+            if (puffTrace && force)
+            {
+                // a puff that is moving: one hanging still shows nothing either way
+                const Entity* e = GWorld->GetCloudlet(i);
+                if (traced == nullptr && e->ObjectSpeed().SquareSize() > 0.25f)
+                    traced = e;
+                if (e == traced)
+                {
+                    tracedSeen = true;
+                    // drawn height, and the height the last tick left it at
+                    const Vector3 tick = e->Position();
+                    std::fprintf(stderr, "PUFF_TRACE wall=%.3f drawn=%.4f,%.4f,%.4f tick=%.4f,%.4f,%.4f alpha=%.3f\n",
+                                 std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now().time_since_epoch()).count(),
+                                 sample.pos.X(), sample.pos.Y(), sample.pos.Z(), tick.X(), tick.Y(), tick.Z(),
+                                 Object::RenderInterpAlpha());
+                }
             }
             ShadowBlob b{};
             b.x = sample.pos.X();
@@ -335,6 +365,8 @@ void SmokeSystem::CollectShadowBlobs(std::vector<ShadowBlob>& out, std::size_t m
             out.push_back(b);
             ++shading.blobs;
         }
+        if (puffTrace && force && !tracedSeen)
+            traced = nullptr; // it faded or died: trace the next one
     }
     {
         // SMK-036 diagnostic. It must be able to say "the pass ran and found nothing"

@@ -31,11 +31,86 @@
 #import frame::{frame, reverse_z, fog_factor, apply_fog, terrain_sun_shadow, cloud_sun_shadow, sky_irradiance}
 #import shadow::shadow_strength
 #import color::srgb_to_linear
+#ifdef SEA_RAIN
+#import rain_water_optics::rain_water_impact_layer
+#endif
 
 const FFT_SIZE: f32 = 256.0;
 const CASCADES: i32 = 4;
+// SEA-GLINTS: sparkles ADDED to the whole smooth highlight (owner, 2026-10-26: "i can no really see
+// much glitter"). The energy-conserving version took GLINT_SHARE of the lobe from every pixel and gave
+// it back to the few a facet lit, which at any share read as the path dimmed and etched with dark
+// rims, not as glitter. Now: the finest facet cell (m), a facet's glint tolerance in units of the
+// capillary slope spread, its radius in cells, a glint's peak over the smooth path's own peak (above 1
+// the tone curve clips it white, as the eye sees the sun in a facet), and the capillary slope spread
+// floor: facets are tilted by ripples finer than the resolved waves, so the sparkles spread past the
+// smooth path into a halo round it.
+const GLINT_CELL: f32 = 0.05;
+const GLINT_TOL: f32 = 0.4;
+const GLINT_RADIUS: f32 = 0.35;
+const GLINT_PEAK: f32 = 8.0;
+const GLINT_CAPILLARY: f32 = 0.09;
+// integer hashes (Jarzynski & Olano 2020, pcg3d / pcg4d): a handful of integer ops where the
+// sin-based hash cost a sin each, and a facet needs eleven random numbers
+fn glintPcg3(v0: vec3<u32>) -> vec3<f32> {
+    var v = v0 * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v ^= v >> vec3<u32>(16u);
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    return vec3<f32>(v >> vec3<u32>(8u)) * (1.0 / 16777216.0);
+}
+fn glintPcg4(v0: vec4<u32>) -> vec4<f32> {
+    var v = v0 * 1664525u + 1013904223u;
+    v.x += v.y * v.w; v.y += v.z * v.x; v.z += v.x * v.y; v.w += v.y * v.z;
+    v ^= v >> vec4<u32>(16u);
+    v.x += v.y * v.w; v.y += v.z * v.x; v.z += v.x * v.y; v.w += v.y * v.z;
+    return vec4<f32>(v >> vec4<u32>(8u)) * (1.0 / 16777216.0);
+}
+const GLINT_RATE: f32 = 3.0;
+// the glint of the facet in this pixel's cell of size `cell` (octave `lvl`), 0..1: `need` is the
+// tilt that mirrors the sun, `sig` the facets' slope spread, `fp` the footprint (m)
+fn glintFacet(xz: vec2<f32>, cell: f32, lvl: u32, need: vec2<f32>, sig: f32, fp: f32) -> f32 {
+    let cf = floor(xz / cell);
+    let cu = bitcast<vec2<u32>>(vec2<i32>(cf));
+    let h = glintPcg3(vec3<u32>(cu, lvl * 0x9E37u + 17u));
+    let centre = (cf + 0.4 + 0.2 * h.xy) * cell;
+    let r = GLINT_RADIUS * cell;
+    // the share of the pixel the facet disc covers: a soft disc whose edge widens with the footprint
+    let d = length(xz - centre);
+    let cover = clamp((r + 0.5 * fp - d) / max(fp, 1e-4), 0.0, 1.0) * min(r * r / max(0.25 * fp * fp, 1e-8), 1.0);
+    // the facet's tilt, re-drawn GLINT_RATE times a second and blended between draws so it drifts:
+    // each draw two sums of two uniforms (triangular, scaled to unit variance)
+    let tt = frame.ground_weather.w * GLINT_RATE + h.z;
+    let ti = u32(max(floor(tt), 0.0));
+    let tf = smoothstep(0.0, 1.0, fract(tt));
+    let q0 = glintPcg4(vec4<u32>(cu, ti, lvl));
+    let q1 = glintPcg4(vec4<u32>(cu, ti + 1u, lvl));
+    let d0 = vec2<f32>(q0.x + q0.y - 1.0, q0.z + q0.w - 1.0) * 2.449;
+    let d1 = vec2<f32>(q1.x + q1.y - 1.0, q1.z + q1.w - 1.0) * 2.449;
+    // two draws blended lose variance mid-way; restore it
+    let tilt = mix(d0, d1, tf) / sqrt((1.0 - tf) * (1.0 - tf) + tf * tf);
+    let tau = GLINT_TOL * sig;
+    let off = tilt * sig - need;
+    // how well the facet mirrors the sun into the eye, times the share of the pixel it covers
+    return exp(-dot(off, off) / (2.0 * tau * tau)) * cover;
+}
 
 override linear: f32 = 1.0;
+// PERF-WATER-COST (2026-11-08): measurement bits, as terrain.wgsl's cost_skip. 0 (the default) changes
+// nothing; WGR_TW_COST_SKIP=<mask> compiles the marked parts out to see what each costs:
+// 1 debug views, 2 Earth-water path, 4 shore simulation (foam, film), 8 SSR, 16 blood,
+// 32 edge anti-aliasing against the shore, 64 sun shadows on the water (CSM, terrain, clouds),
+// 128 shore swash block.
+override tw_cost_skip: u32 = 0u;
+// PERF-WATER-DEBUG (2026-11-08): the dev panel's debug views (material1.z) are compiled only into
+// the variant drawn while one is selected (water_tw tw_water_pipeline); the plain one does not keep
+// their values live to the end of the shader.
+override debug_views: bool = true;
+// PERF-WATER-SSR (2026-11-08): the screen-space march compiled in (the variant drawn while the sea's
+// SSR is on); the twin without it is drawn while it is off (reflections Off/Low) and does not
+// keep its registers.
+override ssr_compiled: bool = true;
+fn twSkips(bit: u32) -> bool { return (tw_cost_skip & bit) != 0u; }
 
 struct OceanParams {
     sizes: array<vec4<f32>, 4>,
@@ -73,10 +148,131 @@ struct OceanParams {
 // grid, placed by (origin x, origin z, cell, samples a side; 0 = none).
 @group(1) @binding(28) var farFloorTex: texture_2d<f32>;
 @group(1) @binding(29) var<uniform> farFloor: vec4<f32>;
+// ULTRA-WATER planar (water_tw::ultra_water): the renderer's planar reflection target, rendered from
+// the camera mirrored about the sea plane; vp maps ABSOLUTE world points into it, valid = (fade 0..1,
+// mirror plane height, roughness blur, reach) (Tidewater::set_planar_view); ultra = (planar on, f90 on,
+// 0, 0), the Water tab's switch (Tidewater::set_params) -- a uniform lane, not a define, so it flips live
+struct TwPlanar { vp: mat4x4<f32>, valid: vec4<f32>, ultra: vec4<f32> };
+@group(1) @binding(31) var twPlanarColor: texture_2d<f32>;
+@group(1) @binding(32) var<uniform> twPlanar: TwPlanar;
+@group(1) @binding(33) var twPlanarSamp: sampler;
+// its depth (reversed: 0 where the reflected camera saw only sky)
+@group(1) @binding(34) var twPlanarDepth: texture_depth_2d;
+
+// The reflection the wave-tilted surface under `pos` (normal N) shows, (rgb, weight). The reflected
+// camera saw every point of the mean sea plane along its FLAT mirror ray, so a lookup is always made at
+// a point OF THE PLANE: a facet's tilt moves that point across the plane, by its slope times a length
+// that grows with the distance (Ultra-Water offsets its planar lookup by the normal's screen tilt; a
+// world-space shift on the plane is the same idea in terms that do not depend on the camera's pitch, the
+// reason Current OP's planar lookup has no warp at all). A lookup along the tilted ray itself (a point in
+// the air beyond the facet) was tried first: rays tilted toward the horizon land on the reflected
+// camera's own horizon line, where the shallow sea floor and the undersides of the banks show as brown
+// bands in every trough. Blurred by the roughness down the mip chain, dissolved where the lookup leaves
+// the target, and only where the reflection holds geometry (below).
+// ULTRA-WATER heightfield reflection (owner, 2026-11-04: the planar pass cost a second scene render
+// and laid a dark curtain over the water at eye level). The reflected ray is marched over the terrain
+// heightfield the water already reads (the whole map's heights, tw_common terrainHeightAt; 24 geometric steps out to where it clears the highest ground,
+// then 5 bisections); the point it meets is projected into the frame's own image, which almost
+// always shows a far shore above the water, and taken from there -- houses and trees on that shore
+// included -- if the opaque scene at that pixel lies at about the same distance. Anything else (off
+// screen, sky there, or something nearer in the way) leaves the sky reflection unchanged.
+fn twHeightfieldReflection(pos: vec3<f32>, R: vec3<f32>) -> vec4<f32> {
+    if (earthWater() || R.y <= 0.0005 || cf.enabled <= 0.5) { return vec4<f32>(0.0); }
+    let max_ground = select(800.0, twPlanar.ultra.z, twPlanar.ultra.z > 0.0);
+    let t_max = min((max_ground - pos.y) / R.y, 6000.0);
+    if (t_max <= 2.0) { return vec4<f32>(0.0); }
+    var lo = 0.0;
+    var hi = -1.0;
+    // 20 % steps capped at 350 m (reaches ~6.5 km in 48): pure log steps were ~800 m at 2 km and
+    // flew over whole hills, leaving a hard end to the reflected shore (owner, 2026-11-04)
+    var t = 0.0;
+    for (var i = 0; i < 48; i = i + 1) {
+        t = min(t + clamp(t * 0.2, 1.5, 350.0), t_max);
+        let p = pos + R * t;
+        if (p.y < terrainHeightAt(p.xz)) { hi = t; break; }
+        lo = t;
+        if (t >= t_max) { break; }
+    }
+    if (hi < 0.0) { return vec4<f32>(0.0); }
+    for (var j = 0; j < 5; j = j + 1) {
+        let m = 0.5 * (lo + hi);
+        let p = pos + R * m;
+        if (p.y < terrainHeightAt(p.xz)) { hi = m; } else { lo = m; }
+    }
+    let rel = pos + R * hi - frame.cam_pos.xyz;
+    let clip = frame.proj * frame.view * vec4<f32>(rel, 1.0);
+    if (clip.w <= 1e-4) { return vec4<f32>(0.0); }
+    let uv = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
+    // A shore point off the side of the screen borrows the land at the screen edge (the same shore,
+    // further along) and fades out over a quarter screen, instead of ending at a hard line that pans
+    // with the camera (owner, 2026-11-04).
+    let over = length(max(vec2<f32>(0.0), max(-uv, uv - vec2<f32>(1.0))));
+    if (over >= 0.25) { return vec4<f32>(0.0); }
+    let uvc = clamp(uv, vec2<f32>(0.002), vec2<f32>(0.998));
+    let d = _waterSceneDepthAt(uvc);
+    if (d <= 1e-7) { return vec4<f32>(0.0); }
+    let seen = length(scene_rel_at(uvc, d));
+    let want = length(rel);
+    // off screen the borrowed point is a neighbour, not the hit: only reject what is far off in range
+    let tol = mix(0.12, 0.5, smoothstep(0.0, 0.05, over));
+    let agree = 1.0 - smoothstep(tol, tol + 0.25, abs(seen - want) / max(want, 1.0));
+    let w = agree * (1.0 - smoothstep(0.0, 0.25, over));
+    if (w <= 0.0) { return vec4<f32>(0.0); }
+    return vec4<f32>(textureSampleLevel(waterSceneColor, smpLinearClamp, uvc, 0.0).rgb, w);
+}
+
+fn twPlanarReflection(pos: vec3<f32>, N: vec3<f32>, dist: f32, alpha2: f32) -> vec4<f32> {
+    if (twPlanar.ultra.x < 0.5 || twPlanar.valid.x <= 0.0) { return vec4<f32>(0.0); }
+    let slope = N.xz / max(N.y, 0.2);
+    let shift = slope * (clamp(dist, 5.0, 600.0) * 0.5 * twPlanar.valid.w);
+    let p0 = vec3<f32>(pos.x + shift.x, twPlanar.valid.y, pos.z + shift.y);
+    let clip = twPlanar.vp * vec4<f32>(p0, 1.0);
+    if (clip.w <= 1e-5) { return vec4<f32>(0.0); }
+    let uv = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
+    let dims = vec2<f32>(textureDimensions(twPlanarColor));
+    let texel = 1.0 / dims;
+    let over = max(vec2<f32>(0.0), max(texel - uv, uv - (vec2<f32>(1.0) - texel)));
+    let valid = 1.0 - smoothstep(0.0, 0.08, length(over));
+    if (valid <= 0.0) { return vec4<f32>(0.0); }
+    let maxMip = f32(textureNumLevels(twPlanarColor) - 1u);
+    let lod = clamp(log2(max(sqrt(alpha2) * twPlanar.valid.z * dims.y, 1e-3)), 0.0, maxMip);
+    let uvc = clamp(uv, texel, vec2<f32>(1.0) - texel);
+    let c = textureSampleLevel(twPlanarColor, twPlanarSamp, uvc, lod).rgb;
+    // Only what stands in the reflection (land, objects) is taken from it: where the reflected camera saw
+    // sky, the panorama keeps drawing the sky, sampled along the tilted ray, which the planar lookup at a
+    // plane point cannot reproduce (a facet tilted toward the eye mirrors sky far above the flat ray, so a
+    // planar sky reads as a pale, flat haze over the whole sea). Coverage from a 2x2 of depth loads.
+    let tc = vec2<i32>(uvc * dims - 0.5);
+    let tmax = vec2<i32>(dims) - 1;
+    var geo = 0.0;
+    for (var j = 0; j < 4; j++) {
+        let t = clamp(tc + vec2<i32>(j & 1, j >> 1), vec2<i32>(0), tmax);
+        geo += select(0.0, 0.25, textureLoad(twPlanarDepth, t, 0) > 0.0);
+    }
+    return vec4<f32>(c, valid * geo * twPlanar.valid.x);
+}
+#ifdef TW_FOAM2
+// TW-FOAM2: the FFT foam buffer, N x N x cascades persistent foam then the same for active breaking
+@group(1) @binding(30) var<storage, read> oceanFoamBuf: array<f32>;
+// active breaking of cascade c at a world point, bilinear and periodic like the FFT textures
+fn activeFoamAt(xz: vec2<f32>, c: i32) -> f32 {
+    let n = i32(FFT_SIZE);
+    let st = xz / ocean.sizes[c].x * FFT_SIZE - 0.5;
+    let i0 = vec2<i32>(floor(st));
+    let f = st - floor(st);
+    let base = (n * n) * (CASCADES + c);
+    var v = array<f32, 4>();
+    for (var k = 0; k < 4; k++) {
+        let q = ((i0 + vec2<i32>(k & 1, k >> 1)) % n + n) % n;
+        v[k] = oceanFoamBuf[base + q.y * n + q.x];
+    }
+    return mix(mix(v[0], v[1], f.x), mix(v[2], v[3], f.x), f.y);
+}
+#endif
 
 // Earth presentation belongs to the material: the wake kernel also consumes
 // tw_common.wgsl, but deliberately has no TwSurface binding.
-fn earthWater() -> bool { return tw.detail.w > 0.5; }
+fn earthWater() -> bool { return tw.detail.w > 0.5 && !twSkips(2u); }
 // The Earth sea is drawn to EARTH_SEA_CEILING (camera metres; WaterWgpu::DrawEarthWater's EarthSeaCeiling), fading
 // into the imagery from EARTH_SEA_FADE_START.
 const EARTH_SEA_FADE_START: f32 = 30000.0;
@@ -182,6 +378,60 @@ fn waterSurfaceCascadeAttenuation(c: i32, depth: f32) -> f32 {
     return mix(floorAmt[c] * smoothstep(0.0, 0.6, depth), 1.0, a);
 }
 
+// (OP, SHORE-LEE) The open sea's spectrum has one direction for the whole world (the wind sea's
+// and the swell's), and was faded only by depth, so on every coast that lies UPWIND of its sea (a
+// lee shore) the full open-ocean sea ran right up to the beach and travelled out to sea: crests
+// moving away from the coast (owner, 2026-11-17; measured with optical flow on Everon's east and
+// north coasts). On a real lee shore the water by the beach is calm: the wind has had no fetch to
+// raise waves there and the land blocks the swell; both grow back over hundreds of metres.
+// lee: how directly the swell (x) and the wind sea (y) travel seaward here (0 = onshore or along
+// the shore, 1 = straight out to sea), from the gradient of the distance from land (z, m;
+// shore_field.rs LAND_DIST_RANGE in the direction texture's w); each cascade grows back over its
+// own distance. Depth was tried first: on a steep coast the water is deep a few metres out.
+const LEE_RANGE: f32 = 1000.0;
+fn shoreLandDistAt(xz: vec2<f32>) -> f32 {
+    let res = vec2<f32>(textureDimensions(shoreFieldDir));
+    let f = (xz - tw.shoreGrid.xy) / max(tw.shoreGrid.z, 1e-3) - 0.5;
+    let fc = clamp(f, vec2<f32>(0.0), max(res - 1.001, vec2<f32>(0.0)));
+    let i = vec2<i32>(floor(fc));
+    let t = fract(fc);
+    let mx = max(vec2<i32>(res) - 1, vec2<i32>(0));
+    let a = textureLoad(shoreFieldDir, i, 0).w;
+    let b = textureLoad(shoreFieldDir, min(i + vec2<i32>(1, 0), mx), 0).w;
+    let c = textureLoad(shoreFieldDir, min(i + vec2<i32>(0, 1), mx), 0).w;
+    let e = textureLoad(shoreFieldDir, min(i + vec2<i32>(1, 1), mx), 0).w;
+    // beyond the field (open ocean off the map): far from land
+    let over = max(max(-f - 0.5, f - (res - 0.5)), vec2<f32>(0.0));
+    return mix(mix(mix(a, b, t.x), mix(c, e, t.x), t.y) * LEE_RANGE, LEE_RANGE, sat(max(over.x, over.y)));
+}
+// x, y: the swell's and the wind sea's leeness; z: distance from land (m)
+fn twLee(xz: vec2<f32>, depth: f32) -> vec3<f32> {
+    if (tw.look.w < 0.5 || tw.shore1.w <= 0.0 || depth <= 0.0) { return vec3<f32>(0.0, 0.0, LEE_RANGE); }
+    let dist = shoreLandDistAt(xz);
+    if (dist >= LEE_RANGE * 0.98) { return vec3<f32>(0.0, 0.0, LEE_RANGE); }
+    let e = 16.0;
+    let g = vec2<f32>(shoreLandDistAt(xz + vec2<f32>(e, 0.0)) - shoreLandDistAt(xz - vec2<f32>(e, 0.0)),
+                      shoreLandDistAt(xz + vec2<f32>(0.0, e)) - shoreLandDistAt(xz - vec2<f32>(0.0, e)));
+    let gl = length(g);
+    if (gl < 1.0) { return vec3<f32>(0.0, 0.0, dist); }
+    let seaward = g / gl;
+    let swellDir = vec2<f32>(cos(tw.shore2.y), sin(tw.shore2.y));
+    // fully out by the range's edge, so the field has no seam there
+    let band = smoothstep(LEE_RANGE * 0.98, LEE_RANGE * 0.75, dist);
+    let l = vec2<f32>(smoothstep(0.15, 0.65, dot(seaward, swellDir)), smoothstep(0.15, 0.65, dot(seaward, tw.wind.xy))) * band;
+    return vec3<f32>(l, dist);
+}
+fn waterSurfaceCascadeAttenuationLee(c: i32, depth: f32, lee: vec3<f32>) -> f32 {
+    let base = waterSurfaceCascadeAttenuation(c, depth);
+    if (lee.x + lee.y <= 0.0) { return base; }
+    // the long cascade carries the swell, the shorter ones the wind sea; the distance over which
+    // each grows back (a fetch: long waves need far more of it)
+    var swellShare = array<f32, 4>(0.8, 0.3, 0.0, 0.0);
+    var growDist = array<f32, 4>(700.0, 350.0, 90.0, 25.0);
+    let l = mix(lee.y, lee.x, swellShare[c]);
+    return base * mix(1.0, smoothstep(0.0, growDist[c], lee.z), l);
+}
+
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) rel: vec3<f32>,     // camera-relative world position of the vertex
@@ -192,6 +442,7 @@ struct VsOut {
     @location(5) shoreN: vec3<f32>,
     @location(6) shoreFoam: f32,
     @location(7) surfMask: vec2<f32>, // clear plunging face, whitewater roller relief (m)
+    @location(8) lee: vec3<f32>,      // (SHORE-LEE) twLee at the vertex
 };
 
 // W9a: the surface at Lagrangian point worldXZ (mesh spacing `spacing`, m): what the vertex
@@ -206,6 +457,7 @@ struct TwDisp {
     shoreN: vec3<f32>,
     shoreFoam: f32,
     surfMask: vec2<f32>,
+    lee: vec3<f32>,
 };
 
 fn twDisplace(worldXZ: vec2<f32>, spacing: f32) -> TwDisp {
@@ -216,12 +468,13 @@ fn twDisplace(worldXZ: vec2<f32>, spacing: f32) -> TwDisp {
     var disp = vec3<f32>(0.0);
     var foam = 0.0;
     var foamWeights = array<f32, 4>(0.35, 0.45, 0.5, 0.25);
+    let lee = twLee(worldXZ, depth);
     for (var c = 0; c < CASCADES; c++) {
         let L = ocean.sizes[c].x;
         let texel = L / FFT_SIZE;
         // band-limit to the mesh spacing to avoid aliasing / swimming
         let level = max(log2(spacing / texel) + 0.7, 0.0);
-        let att = waterSurfaceCascadeAttenuation(c, depth);
+        let att = waterSurfaceCascadeAttenuationLee(c, depth, lee);
         let uv = worldXZ / L;
         let s = textureSampleLevel(oceanDisplacement, smpLinearRepeat, uv, c, level);
         disp += s.xyz * att;
@@ -255,6 +508,8 @@ fn twDisplace(worldXZ: vec2<f32>, spacing: f32) -> TwDisp {
     extra += wakeDisplacement(worldXZ);
     // W8b: explosions on the water (ring wave, cavity)
     extra += impactDisplacement(worldXZ);
+    // (OP, WATER-LAB) a rogue wave group passing (tw_lab.wgsl; 0 unless one is under way)
+    extra += labRogueDisplacement(worldXZ, depth);
 
     var total = disp + extra;
     var y = seaLevel + total.y;
@@ -288,6 +543,7 @@ fn twDisplace(worldXZ: vec2<f32>, spacing: f32) -> TwDisp {
     o.shoreN = shoreN;
     o.shoreFoam = shoreFoam;
     o.surfMask = surfMask;
+    o.lee = lee;
     return o;
 }
 
@@ -315,6 +571,7 @@ fn vs_tidewater(@location(0) grid: vec2<f32>, @location(1) node: vec4<f32>) -> V
     out.shoreN = shoreN;
     out.shoreFoam = shoreFoam;
     out.surfMask = surfMask;
+    out.lee = d.lee;
     return out;
 }
 
@@ -436,7 +693,7 @@ fn laceExpected(c: f32) -> f32 {
     return mix(g[i], g[i + 1u], x - f32(i));
 }
 
-fn waterSurfaceFragment(lagXZ: vec2<f32>, footprint: f32, depth: f32, vertexFoam: f32, shoreN: vec3<f32>, shoreFoam: f32, extraFoam: f32, surfMask: vec2<f32>, simIn: f32, sf: SurfFoamCtx) -> WaterSurfaceFrag {
+fn waterSurfaceFragment(lagXZ: vec2<f32>, footprint: f32, depth: f32, waveH: f32, vertexFoam: f32, shoreN: vec3<f32>, shoreFoam: f32, extraFoam: f32, surfMask: vec2<f32>, simIn: f32, sf: SurfFoamCtx, lee: vec3<f32>) -> WaterSurfaceFrag {
     var d = vec4<f32>(0.0);
     var foamSum = 0.0;
     // the clear concave face of a plunging wave overhangs the trough: the foam carried by the
@@ -448,15 +705,43 @@ fn waterSurfaceFragment(lagXZ: vec2<f32>, footprint: f32, depth: f32, vertexFoam
     // bubbles mixed into the water (milky, turquoise, hides the bottom): surf and wake
     var aeration = 0.0;
 
-    let det = seaDetailSample(lagXZ, footprint);
+    let det0 = seaDetailSample(lagXZ, footprint);
+    // (OP, WATER-LAB) the long-lived wake: a lane of churned water whose turbulence damps the ripples
+    // (glassier), full of bubbles, with a little foam (tw_lab.wgsl; 0 unless a boat has run)
+    let trail = labTrail(lagXZ);
+    var det = det0;
+    det.rough = det0.rough * (1.0 - 0.4 * trail);
+    foamSum += trail * 0.3;
+    aeration += trail * 0.25;
+#ifdef SEA_HYDRO
+    // (OP, SEA-HYDRO) hydrodynamic modulation (open-water's water.js, MIT): short waves steepen on the
+    // crests of the long waves and on their downwind faces, and the troughs stay glassy. The long
+    // cascades are fetched first; their slope against the wind finds the face, the vertex wave height
+    // against the wind sea's significant height (Pierson-Moskowitz, 0.0214 U^2) finds the crest, and the
+    // short cascades and the unresolved roughness are scaled 0.8-1.25 by both. The same taps as without.
+    let hsW = max(0.0214 * tw.sea.z * tw.sea.z * tw.surface.x, 0.1);
+    let crestM = smoothstep(-0.3 * hsW, 0.3 * hsW, waveH);
+    let dL0 = textureSample(oceanDerivatives, smpAniso4Repeat, lagXZ / ocean.sizes[0].x, 0) * waterSurfaceCascadeAttenuationLee(0, depth, lee);
+    let dL1 = textureSample(oceanDerivatives, smpAniso4Repeat, lagXZ / ocean.sizes[1].x, 1) * waterSurfaceCascadeAttenuationLee(1, depth, lee);
+    let sLong = (dL0.xy + dL1.xy) * tw.surface.x;
+    let faceM = smoothstep(0.0, 1.0, -dot(sLong, tw.wind.xy) / 0.08);
+    // (the Water tab's "TW crest bunching", tw.look.y, scales it in)
+    let hydro = mix(1.0, mix(0.8, 1.25, sat(0.6 * crestM + 0.4 * faceM)), tw.look.y);
+    let rough = det.rough * hydro;
+    d = dL0 + dL1 * mix(1.0, rough, 0.4);
+    for (var c = 2; c < CASCADES; c++) {
+        d += textureSample(oceanDerivatives, smpAniso4Repeat, lagXZ / ocean.sizes[c].x, c) * (waterSurfaceCascadeAttenuationLee(c, depth, lee) * rough);
+    }
+#else
     let rough = det.rough;
 
     for (var c = 0; c < CASCADES; c++) {
-        var att = waterSurfaceCascadeAttenuation(c, depth);
+        var att = waterSurfaceCascadeAttenuationLee(c, depth, lee);
         if (c >= CASCADES - 2) { att *= rough; }
         else if (c == CASCADES - 3) { att *= mix(1.0, rough, 0.4); }
         d += textureSample(oceanDerivatives, smpAniso4Repeat, lagXZ / ocean.sizes[c].x, c) * att;
     }
+#endif
     d *= tw.surface.x;
     var slopes = vec2<f32>(d.x / max(d.z + 1.0, 0.2), d.y / max(d.w + 1.0, 0.2));
 
@@ -466,12 +751,21 @@ fn waterSurfaceFragment(lagXZ: vec2<f32>, footprint: f32, depth: f32, vertexFoam
     let k1 = 7.3; let k2 = 3.1;
     let texel1 = Lf / k1 / FFT_SIZE;
     let texel2 = Lf / k2 / FFT_SIZE;
+#ifdef SEA_RAIN
+    // (OP, SEA-RAIN) heavy rain flattens the capillary wind ripples and the drop rings take their place
+    // (below): they fade out with the rain, and in full rain this branch and its two taps are skipped,
+    // which pays for the rings
+    let near = smoothstep(0.04, 0.01, footprint) * rough * (1.0 - sat(frame.ground_weather.y));
+#else
     let near = smoothstep(0.04, 0.01, footprint) * rough;
-    if (near > 0.002) {
+#endif
+    // (SHORE-LEE) the re-sampled finest cascade grows back with it
+    let nearLee = near * mix(1.0, smoothstep(0.0, 25.0, lee.z), lee.y);
+    if (nearLee > 0.002) {
         let c1 = textureSampleLevel(oceanDerivatives, smpLinearRepeat, rot2(lagXZ, 0.63) * (k1 / Lf), CASCADES - 1, max(log2(footprint / texel1), 0.0));
         let c2 = textureSampleLevel(oceanDerivatives, smpLinearRepeat, rot2(lagXZ, 2.14) * (k2 / Lf), CASCADES - 1, max(log2(footprint / texel2), 0.0));
         let g = rot2(c1.xy, -0.63) * 0.55 + rot2(c2.xy, -2.14) * 0.35;
-        slopes += g * near;
+        slopes += g * nearLee;
     }
     let jac = (d.z + 1.0) * (d.w + 1.0);
     // W6: the boats' wakes (slopes, the foam they carry, the bubbles in the water)
@@ -488,9 +782,26 @@ fn waterSurfaceFragment(lagXZ: vec2<f32>, footprint: f32, depth: f32, vertexFoam
         foamSum += im.foam;
         aeration += im.aeration;
     }
+    // (OP, WATER-LAB) a rogue wave group: its slopes, and foam where its crest breaks
+    {
+        let rg = labRogue(lagXZ, depth);
+        slopes += rg.grad;
+        foamSum += rg.foam;
+    }
 
     // Rotor-only normals: do not add legacy boat impulses over TW's own wakes.
     slopes += rotorWashSlopes(lagXZ, footprint);
+#ifdef SEA_RAIN
+    // (OP, SEA-RAIN) rain drop rings: the puddles' world-fixed impact events (rain_water_optics), one layer
+    // (the puddles add a second in heavy rain). Drawn only where the capillary ripples they replace were
+    // drawn (footprint < 0.04 m) so they cost what those two taps cost; beyond that a ring is already
+    // fading below a pixel and fs_tidewater carries it as roughness. Dry weather skips the call.
+    let seaRain = frame.ground_weather.y;
+    if (seaRain > 0.0 && footprint < 0.04) {
+        slopes += rain_water_impact_layer(lagXZ, frame.ground_weather.w, seaRain, footprint, 0u)
+            * smoothstep(0.04, 0.025, footprint);
+    }
+#endif
 
     // base normal: large shoreline waves (per-vertex, can overhang) perturbed by FFT detail
     var normal: vec3<f32>;
@@ -526,7 +837,43 @@ fn waterSurfaceFragment(lagXZ: vec2<f32>, footprint: f32, depth: f32, vertexFoam
     // (2026-10-13). OP keeps one departure the owner asked for: no windrow lines (Tidewater adds
     // det.streak * 0.5 here, drawn as thin white lines across the sea in fresh wind).
     let fresh = sat((ocean.p0.y - 0.15 - jac) * 2.0);
+#ifdef TW_FOAM2
+    // (OP, TW-FOAM2) the cap is where the crest breaks NOW: the active field (~0.4 s) of the two
+    // whitecap cascades (x3: it settles at about a third of the persistent foam's level); the
+    // persistent foam, seconds old, goes to the lace below instead of keeping the cap solid.
+    // Close to the eye only: beyond 0.8 m pixels (a cap is a few pixels there) the plain per-vertex
+    // foam carries the caps -- the 8 buffer reads are paid only where a cap's core and rim resolve.
+    let activeNear = 1.0 - smoothstep(0.3, 0.8, footprint);
+    var activeFoam = 0.0;
+    if (activeNear > 0.0) {
+        activeFoam = (activeFoamAt(lagXZ, 1) * 0.45 + activeFoamAt(lagXZ, 2) * 0.5) * 3.0;
+    }
+    var whitecaps = mix(vertexFoam, activeFoam, activeNear) + fresh;
+#else
     var whitecaps = vertexFoam + fresh;
+#endif
+#ifdef SEA_SMEAR
+    // (OP, SEA-SMEAR) downwind froth smear (open-water's water.js, MIT): a crest moves downwind, so a
+    // point carries the froth of the crests now 1.5, 3 and 5 m downwind of it, and a cap trails its froth
+    // instead of reading as painted on the crest. The foam field of the two whitecap cascades (the
+    // vertex foam's own source, twDisplace), near the eye only (beyond 1 m pixels the trail is under a
+    // pixel): six taps there.
+    // (the Water tab's "TW froth smear", tw.look.z)
+    let smearNear = (1.0 - smoothstep(0.5, 1.0, footprint)) * tw.look.z;
+    if (smearNear > 0.0) {
+        var trail = 0.0;
+        let offs = array<vec2<f32>, 3>(vec2<f32>(1.5, 0.8), vec2<f32>(3.0, 0.55), vec2<f32>(5.0, 0.3));
+        for (var k = 0; k < 3; k++) {
+            let q = lagXZ + tw.wind.xy * offs[k].x;
+            let f = textureSampleLevel(oceanDisplacement, smpLinearRepeat, q / ocean.sizes[1].x, 1, 1.5).w * 0.45
+                + textureSampleLevel(oceanDisplacement, smpLinearRepeat, q / ocean.sizes[2].x, 2, 1.5).w * 0.5;
+            trail += f * offs[k].y;
+        }
+        // the two cascades carry ~0.95 of the 1.55 the vertex foam sums (twDisplace foamWeights)
+        trail *= 1.55 / 0.95;
+        whitecaps = mix(whitecaps, max(whitecaps, (whitecaps + trail) / 1.8), smearNear);
+    }
+#endif
     whitecaps = whitecaps * mix(0.5, 1.5, det.gust);
     var capCover = whitecaps * tw.surface.z;
     // OP: whitecaps as patches on the crests (see water_tw::WHITECAP_PATCH): the low foam a rough
@@ -541,7 +888,12 @@ fn waterSurfaceFragment(lagXZ: vec2<f32>, footprint: f32, depth: f32, vertexFoam
     }
     let coverage = sat(foamSum * tw.surface.z + capCover);
     // the cover the lace pattern below draws: everything but the caps in patch mode
+#ifdef TW_FOAM2
+    // (TW-FOAM2) the old foam the caps no longer hold opens up into the lace
+    let laceCover = select(coverage, sat((foamSum + vertexFoam * activeNear) * tw.surface.z), capPatches);
+#else
     let laceCover = select(coverage, sat(foamSum * tw.surface.z), capPatches);
+#endif
 
     let fuv = lagXZ * tw.surface.w;
     let p1 = textureSample(waterFoamTex, smpAniso4Repeat, fuv);
@@ -781,11 +1133,30 @@ fn insideHull(p: vec3<f32>) -> bool {
     return false;
 }
 
+// (OP, WASSER-ZONEN) No sea inside a dry zone: a room below the waterline that keeps the sea out (a dock in
+// a sea platform; WaterZones.hpp). The zone is an upright box, tested directly like the hull above, so it
+// holds from any camera -- one standing in the room included (a drawn mask mesh would be culled there).
+// A box whose top is under the sea (a sunk corridor) cuts nothing: the surface over it is outside the box.
+// Lanes: mod.rs zone_lanes; an unused slot has half x = 0.
+fn insideZone(p: vec3<f32>) -> bool {
+    for (var i = 0; i < 8; i++) {
+        let z1 = tw.zones[i * 2 + 1];
+        if (z1.x <= 0.0) { continue; }
+        let z0 = tw.zones[i * 2];
+        let d = p - z0.xyz;
+        if (abs(d.y) > z0.w) { continue; }
+        let lx = z1.z * d.x + z1.w * d.z;
+        let lz = z1.z * d.z - z1.w * d.x;
+        if (abs(lx) <= z1.x && abs(lz) <= z1.y) { return true; }
+    }
+    return false;
+}
+
 @fragment
 fn fs_tidewater(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let rel = in.rel;
     let pos = rel + frame.cam_pos.xyz;
-    if (insideHull(pos)) { discard; }
+    if (insideHull(pos) || insideZone(pos)) { discard; }
     let screenUV = in.clip.xy / vec2<f32>(textureDimensions(waterSceneDepth));
     let posV = twView(vec4<f32>(rel, 1.0));
     let lagXZ = in.lagXZ;
@@ -827,7 +1198,7 @@ fn fs_tidewater(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) v
     var csm = 0.0;
     var ter = 0.0;
     var cloudShadow = 1.0;
-    if (!earthWater()) {
+    if (!earthWater() && !twSkips(64u)) {
         csm = shadow_strength(rel, vec3<f32>(0.0, 1.0, 0.0), fogK, dwx, dwy);
         ter = terrain_sun_shadow(pos.xz, pos.y) * fogK;
         cloudShadow = cloud_sun_shadow(pos.xz);
@@ -839,7 +1210,7 @@ fn fs_tidewater(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) v
     var frontD = 1e3;
     var swTau = 0.0;
     var swRt = 0.0;
-    if (vDepth < 1.0 && tw.shore1.w > 0.0) {
+    if (vDepth < 1.0 && tw.shore1.w > 0.0 && !twSkips(128u)) {
         let tRaw = thickness;
         let se = shoreSwashEdge(pos.xz, thickness);
         thickness = se.x; frontD = se.y; swTau = se.z; swRt = se.w;
@@ -871,13 +1242,39 @@ fn fs_tidewater(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) v
     let simPick = shoreSimPick(pos.xz);
     let simState = shoreSimStateFor(pos.xz, simPick);
     let simIn = simPick.y * select(0.0, 1.0, tw.simP1.w > 0.5);
-    let simOn = tw.simP1.w > 0.5;
+    let simOn = tw.simP1.w > 0.5 && !twSkips(4u);
     let sfCtx = SurfFoamCtx(simState, pos, dwx, dwy, L, simOn);
     // (W10f, OP) with the shore simulation on, most of the swash-front foam is drawn as carried
     // lace (holes, strands) rather than as fresh whitewater: as whitewater it was an even, opaque
     // white rope with detached blobs along the beach
     let edgeLace = 0.75 * simIn;
-    let surf = waterSurfaceFragment(lagXZ, footprint, vDepth, in.foam, in.shoreN, in.shoreFoam + edgeFoam * (1.0 - edgeLace), simState.x + edgeFoam * edgeLace, in.surfMask, simIn, sfCtx);
+    var contactFoam = 0.0;
+#ifdef COAST_ROCKS
+    // COAST-ROCKS (2026-11-07, OP_COAST_ROCKS=1): foam where the sea meets an object standing in it (the shore
+    // rocks, a pier's legs, a hull). The terrain-based shore foam above only knows the seabed; here the opaque
+    // scene behind this water pixel is read back: when it lies within a few decimetres of the surface point
+    // along the view ray, and clearly above the seabed (an object, not the beach), the water is churning
+    // against it -- a ring of foam that pulses with the swell and breaks up into lace further out.
+    if (dist < 450.0) {
+        let dS = _waterSceneDepthAt(screenUV);
+        if (dS > 1e-7) {
+            let sRel = scene_rel_at(screenUV, dS);
+            let sAbs = sRel + frame.cam_pos.xyz;
+            let gap = length(sRel - rel);
+            let aboveBed = sAbs.y - materialTerrainHeightAt(sAbs.xz);
+            if (gap < 1.2 && aboveBed > 0.2 && vDepth > -0.2) {
+                let t = frame.ground_weather.w;
+                let swell = 0.55 + 0.45 * sin(t * 1.1 + dot(pos.xz, vec2<f32>(0.21, 0.17)));
+                let lace = smoothstep(-0.25, 0.45, perlin2(pos.xz * 2.1 + vec2<f32>(t * 0.15, -t * 0.11)))
+                    * 0.7 + 0.3 * smoothstep(-0.2, 0.5, perlin2(pos.xz * 6.3 + vec2<f32>(-t * 0.3, t * 0.2)));
+                let reach = mix(0.35, 1.2, swell);
+                contactFoam = (1.0 - smoothstep(0.04, reach, gap)) * mix(0.35, 1.0, lace) * smoothstep(0.2, 0.5, aboveBed)
+                    * smoothstep(450.0, 250.0, dist);
+            }
+        }
+    }
+#endif
+    let surf = waterSurfaceFragment(lagXZ, footprint, vDepth, in.waveH, in.foam, in.shoreN, in.shoreFoam + edgeFoam * (1.0 - edgeLace) + contactFoam, simState.x + edgeFoam * edgeLace, in.surfMask, simIn, sfCtx, in.lee);
     let foam = surf.foam;
     // the gradients the SurfFoam lighting differentiates, in uniform control flow (see tw_surf_foam.wgsl)
     let foamGrad = surfFoamGrad(surf.foamInfo, dwx, dwy);
@@ -902,9 +1299,22 @@ fn fs_tidewater(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) v
     // passing over a swimmer's eye turned the whole distant sea, seen through that crest from above,
     // into the view from below: total internal reflection, the water's own teal in-scatter, a teal band
     // along the horizon at the waterline (owner's "turquoise in high waves").
-    let farFromBelow = camH < 0.0 && pos.y > frame.cam_pos.y;
+    // (OP, 2026-10-26) ...but "above the eye" is not the test: the water writes no depth, so every layer
+    // of surface along a ray is drawn, and with a big wave over the camera the line between the two
+    // shadings ran dead straight across the frame at eye level (owner: "big waves ... still not where it
+    // needs to go"). A point is seen from below when the view ray goes up through it, along the surface's
+    // own (smooth) normal: the crest's underside over the eye, and not the sea the ray reaches past it.
+    let farFromBelow = camH < 0.0 && dot(rel, surf.normal) > 0.0;
     let viewFromBelow = select(farFromBelow, !seenFromAbove, nearSurface && !folded);
     let Nup = surf.normal;
+#ifdef SEA_SPECAA
+    // (OP, SEA-SPECAA) the cost-free part of LEAN (open-water's water.js, after Kaplanyan & Hoffman
+    // 2016): the spread of normals inside the pixel footprint is slope variance the sun lobe must
+    // carry, or sub-pixel ripples alias into crawling hairlines; taken here in uniform control flow
+    let aaNx = dpdx(Nup);
+    let aaNy = dpdy(Nup);
+    let specAA = min(0.5 * (dot(aaNx, aaNx) + dot(aaNy, aaNy)), 0.08);
+#endif
     let Nside = select(Nup, -Nup, viewFromBelow);
     let Nview = normalize(Nside + V * max(-dot(Nside, V) + 0.03, 0.0));
 
@@ -913,8 +1323,20 @@ fn fs_tidewater(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) v
     let kpx = PI / footprint;
     let unresolved = sat(log2(110.0 / kpx) / 9.0);
     let roughVar = surf.rough * surf.rough;
+#ifdef SEA_RAIN
+    // (OP, SEA-RAIN) rain on the sea, far field (after open-water's ripples.js, MIT): rain damps the
+    // capillary wind ripples (unresolved Cox-Munk term x (1 - 0.4 rain)), and the drop rings too small
+    // for the pixel become roughness (slope variance 0.006 rain per axis) where waterSurfaceFragment
+    // no longer draws them
+    let seaRain = sat(frame.ground_weather.y);
+    let rainCalm = 1.0 - 0.4 * seaRain;
+    let rainVar = 0.006 * seaRain * smoothstep(0.025, 0.04, footprint);
+    let alpha2 = tw.material1.x * tw.material1.x + mss * 2.0 * unresolved * roughVar * rainCalm + rainVar * 2.0 + foam * 0.2 + surf.aeration * 0.03;
+    let sigmaUnres = sqrt(mss * unresolved * roughVar * rainCalm + rainVar);
+#else
     let alpha2 = tw.material1.x * tw.material1.x + mss * 2.0 * unresolved * roughVar + foam * 0.2 + surf.aeration * 0.03;
     let sigmaUnres = sqrt(mss * unresolved * roughVar);
+#endif
 
     var outCol = vec3<f32>(0.0);
     var ssrW = 0.0;
@@ -939,7 +1361,14 @@ fn fs_tidewater(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) v
         let uphill = normalize(gradH + vec2<f32>(1e-5, 0.0));
         let N = normalize(Nview + vec3<f32>(uphill.x, 0.0, uphill.y) * (edgeW * edgeW * 0.7));
         let NdV = max(dot(N, V), 1e-4);
-        let F = fresnelDielectric(NdV, IOR);
+        var F = fresnelDielectric(NdV, IOR);
+        if (twPlanar.ultra.y > 0.5) {
+            // (ULTRA-WATER f90) the reflection's grazing Fresnel capped by the roughness (Lagarde's
+            // roughness-aware F90, as Ultra-Water uses it): a rough facet field mirrors only part of the
+            // sky even at grazing, so the far sea stops washing out to sky-white at the horizon
+            let F90 = max(1.0 - 0.7 * sqrt(sqrt(max(alpha2, 1e-6))), 0.0201);
+            F = 0.0201 + (F90 - 0.0201) * sat((F - 0.0201) / 0.9799);
+        }
 
         // ---- reflection
         let Rraw = reflect(-V, N);
@@ -947,14 +1376,27 @@ fn fs_tidewater(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) v
         let R = normalize(vec3<f32>(Rraw.x, Rup, Rraw.z));
         let horizonOcc = max(smoothstep(-0.12, 0.08, Rraw.y), smoothstep(0.25, 0.06, thickness));
         var skyRefl = vec3<f32>(0.0);
-        if (horizonOcc > 0.0 || frontD < 0.1) { skyRefl = sky_env_sample(R); }
+        if (horizonOcc > 0.0 || frontD < 0.1) {
+            skyRefl = sky_env_sample(R);
+            // (ULTRA-WATER) under the screen-space reflection below: the far shores and islands the
+            // reflected ray meets on the terrain heightfield (twHeightfieldReflection)
+            if (twPlanar.ultra.x > 0.5) {
+                // the true mirror ray: R is lifted by the unresolved roughness for the sky lookup,
+                // which flew it metres over every shore
+                // flat-sea mirror ray, waves only bend it sideways (as the planar pass did): the
+                // per-facet ray swings its height by more than a low shore subtends
+                let Rm = normalize(vec3<f32>(-V.x + N.x * 0.35, max(V.y, 0.0006), -V.z + N.z * 0.35));
+                let hf = twHeightfieldReflection(pos, Rm);
+                skyRefl = mix(skyRefl, hf.rgb, hf.a);
+            }
+        }
         var reflCol = mix(horizon * 0.35, skyRefl, horizonOcc);
 
         // (W9g, OP) no screen-space reflections from high up (fading out 400-1200 m over the sea):
         // there they only reflect the sea into itself, and far off they drew faint white dashes
         // along the horizon from 8 km up
         let ssrAlt = 1.0 - smoothstep(400.0, 1200.0, frame.cam_pos.y - tw.sea.x);
-        if (Rraw.y < 0.45 && F > 0.05 && tw.material1.y > 0.5 && ssrAlt > 0.0) {
+        if (Rraw.y < 0.45 && F > 0.05 && tw.material1.y > 0.5 && ssrAlt > 0.0 && !twSkips(8u) && ssr_compiled) {
             let Rv = normalize(twView(vec4<f32>(Rraw, 0.0)));
             if (Rv.z < 0.5) {
                 let r = _waterSSR(posV, Rv, pos.y, Rraw.y);
@@ -970,8 +1412,51 @@ fn fs_tidewater(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) v
         let NdH = max(dot(N, H), 0.0);
         let VdH = max(dot(V, H), 0.0);
         let Fs = fresnelDielectric(VdH, IOR);
+#ifdef SEA_SPECAA
+        // ... capped at the sea's whole slope variance (alpha^2 ~ 2 mss), so the glitter path keeps
+        // narrowing toward the horizon instead of widening with the footprint
+        let alphaSun = min(alpha2 + 2.0 * specAA, max(alpha2, 2.0 * mss));
+        let spec = _waterDGGX(NdH, alphaSun) * _waterVSmithGGX(NdL, NdV, alphaSun) * Fs * NdL;
+#else
         let spec = _waterDGGX(NdH, alpha2) * _waterVSmithGGX(NdL, NdV, alpha2) * Fs * NdL;
+#endif
+#ifdef SEA_GLINTS
+        // (OP, SEA-GLINTS) the sun's glitter carried by capillary facets fixed on the moving water
+        // (open-water's facet statistics, napali's footprint-filtered points; both MIT): one facet a
+        // cell, its tilt about the resolved surface drifting smoothly with time, glints where that
+        // tilt mirrors the sun into the eye, lighting the pixel by the share of it the facet covers.
+        // Normalised by the expected glint so the glitter path keeps its mean. Anchored to the water
+        // (lagXZ), not to the screen: sparkles ride the waves and twinkle instead of re-rolling per
+        // pixel, which DLSS averaged into nothing.
+        var sunSpec = sunLight * min(spec, 400.0);
+        // facet slopes: the resolved roughness and the capillaries under it
+        let sig = sqrt(max(alpha2, 1e-5) * 0.5 + GLINT_CAPILLARY * GLINT_CAPILLARY);
+        // the facet tilt that mirrors the sun, in a world-stable frame about the shading normal
+        let t1 = normalize(vec3<f32>(1.0, 0.0, 0.0) - N * N.x);
+        let t2 = cross(N, t1);
+        let hN = max(dot(H, N), 1e-3);
+        let need = vec2<f32>(dot(H, t1), dot(H, t2)) / hN;
+        // past 2.5 spreads hardly a facet mirrors the sun (one in ~80)
+        if (dot(need, need) < 6.25 * sig * sig && NdL > 0.0 && tw.look.x > 0.5) {
+            let lod = max(log2(footprint * 1.5 / GLINT_CELL), 0.0);
+            let l0 = floor(lod);
+            // one facet octave, two only across the middle of the step between them
+            let k = smoothstep(0.3, 0.7, lod - l0);
+            var g = 0.0;
+            if (k < 1.0) {
+                g = glintFacet(lagXZ, GLINT_CELL * exp2(l0), u32(l0), need, sig, footprint) * (1.0 - k);
+            }
+            if (k > 0.0) {
+                g += glintFacet(lagXZ, GLINT_CELL * exp2(l0 + 1.0), u32(l0) + 1u, need, sig, footprint) * k;
+            }
+            // a glint: GLINT_PEAK times the smooth path's peak (the GGX lobe at NdH = 1), Fresnel at
+            // the mirror angle; faded in over the first light of day like the lobe
+            let peak = _waterDGGX(1.0, alpha2) * _waterVSmithGGX(NdL, NdV, alpha2) * Fs * NdL;
+            sunSpec = min(sunSpec + sunLight * (g * GLINT_PEAK * min(peak, 400.0)), vec3<f32>(30000.0));
+        }
+#else
         let sunSpec = sunLight * min(spec, 400.0);
+#endif
 
         // ---- refraction / water volume (Snell ray to the sea floor)
         let Tr = refract(-V, N, 1.0 / IOR);
@@ -1119,7 +1604,7 @@ fn fs_tidewater(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) v
         var water = mix(transmitted, reflCol, F) + sunSpec + skyRefl * (0.22 * rim);
         // (OP) blood at the surface: a dark red film over the water that dulls its reflection (the medium terms
         // above only colour what is seen through the water, which at a grazing view is almost nothing)
-        if (surf.blood > 0.001) {
+        if (surf.blood > 0.001 && !twSkips(16u)) {
             let bloodLit = (sunLight * (max(dot(N, L), 0.0) * 0.6 + 0.2) * INV_PI + skyIrr * 0.9) * vec3<f32>(0.055, 0.004, 0.0035);
             water = mix(water, bloodLit + sunSpec * 0.5, surf.blood * 0.85);
         }
@@ -1127,10 +1612,14 @@ fn fs_tidewater(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) v
         dbgTrans = sceneCol * Tview * (1.0 - F);
         dbgIn = (inSun + inAmb + sss) * glowK * (1.0 - F);
         dbgLight = vec3<f32>(dot(sunLight, vec3<f32>(0.2126, 0.7152, 0.0722)), dot(skyIrr, vec3<f32>(0.2126, 0.7152, 0.0722)), F);
-        let shaded = mix(water, foamCol + sunSpec * 0.05, sat(foam));
+        var shaded = mix(water, foamCol + sunSpec * 0.05, sat(foam));
+        // (OP, WATER-LAB) bioluminescence: the churned water glows at night, an emitter in scene
+        // radiance like a lamp's glass (tw_lab.wgsl; 0 by day / off). Relative to the lit foam it
+        // vanished with the light: at night there is almost none.
+        shaded += labBioGlow(lagXZ, sat(foam), surf.aeration);
         let edgeAA = smoothstep(0.0, thicknessAA, thickness);
         outCol = shaded;
-        if (edgeAA < 1.0) {
+        if (edgeAA < 1.0 && !twSkips(32u)) {
             // contact shadow: the sand just ahead of the advancing edge is darkened
             let contact = smoothstep(-0.16, -0.005, frontD) * (1.0 - edgeAA) * uprush;
             let sandC = textureSampleLevel(waterSceneColor, smpLinearClamp, screenUV, 0.0).rgb * (1.0 - 0.3 * contact);
@@ -1186,7 +1675,7 @@ fn fs_tidewater(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) v
     // 22 in-scattered light, and 23 the light inputs (r: sun irradiance luminance / 10,
     // g: sky irradiance luminance, b: Fresnel), all before fog; W3m: 24 foam sources (r shore
     // waves, g simulation, b region coverage), 25 (r depth / 26 m, g whitecaps, b foam coverage)
-    let dbg = i32(tw.material1.z + 0.5);
+    let dbg = select(i32(tw.material1.z + 0.5), 0, twSkips(1u) || !debug_views);
     var res = min(outCol, vec3<f32>(16000.0));
     if (dbg == 1) {
         res = select(vec3<f32>(50.0, 0.0, 0.0), res, front);
@@ -1242,4 +1731,12 @@ fn fs_tidewater(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) v
         res = mix(base, res, fade);
     }
     return vec4<f32>(res, 1.0);
+}
+
+// PERF-WATER-HIDE: the visibility probe drawn INSTEAD of the surface while the occlusion query has
+// seen (almost) no water sample for a while (lib.rs WaterHide). Same vertex stage, so the query
+// counts exactly the samples the real surface would cover; the colour target is write-masked off.
+@fragment
+fn fs_tw_hide_probe() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
 }

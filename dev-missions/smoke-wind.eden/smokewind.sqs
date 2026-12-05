@@ -1,0 +1,68 @@
+; SMOKE-WIND harness: smoke already in the air must follow a change of the wind. Everon's field at
+; 5092,3995 (the fire-barrage patch), the camera 60 m north looking south, so east is screen-left.
+; The wind starts 5 m/s toward the EAST (bearing 90), and 6 s after the "pre" frame it turns to
+; 5 m/s toward the WEST (bearing 270): every plume already up should bend from left to right over a
+; couple of seconds, with no jump. The scenario (grenade / shell / wreck) is the first line below;
+; scripts/Capture-SmokeWind.ps1 rewrites it per run.
+_scenario = "grenade"
+player setPos [5300, 4300, 0]
+triSetWindOverride [5, 90, 0]
+~6
+? _scenario == "grenade" : goto "grenade"
+? _scenario == "shell" : goto "shell"
+? _scenario == "wreck" : goto "wreck"
+goto "done"
+
+#grenade
+; three smoke grenades 12 m apart, lying still on the ground (a SmokeShell only plumes at rest)
+_g1 = "SmokeShell" camCreate [5080, 3995, 0.2]
+_g2 = "SmokeShell" camCreate [5092, 3995, 0.2]
+_g3 = "SmokeShell" camCreate [5104, 3995, 0.2]
+~16
+goto "turn"
+
+#shell
+; two 120 mm shells: the burst, the earth and the dark cloud they leave
+_s = "Shell120" camCreate [5086, 3995, 60]
+_s setVelocity [0, 0, -300]
+~0.3
+_s = "Shell120" camCreate [5100, 3998, 60]
+_s setVelocity [0, 0, -300]
+~4
+goto "turn"
+
+#wreck
+; a destroyed jeep: fireball, black column, the wreck's flames
+_w = "Jeep" createVehicle [5092, 3995, 0]
+_w setPos [5092, 3995, 0]
+~1
+_w setDammage 1
+~14
+goto "turn"
+
+#turn
+triScreenshot "t-2"
+~1
+triScreenshot "t-1"
+~1
+triScreenshot "t0"
+triSetWindOverride [5, 270, 0]
+~0.5
+triScreenshot "t+0.5"
+~0.5
+triScreenshot "t+1"
+~1
+triScreenshot "t+2"
+~1
+triScreenshot "t+3"
+~1
+triScreenshot "t+4"
+~2
+triScreenshot "t+6"
+~4
+triScreenshot "t+10"
+~6
+triScreenshot "t+16"
+#done
+~2
+triEndTest

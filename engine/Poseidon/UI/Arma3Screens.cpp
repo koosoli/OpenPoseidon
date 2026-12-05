@@ -528,6 +528,9 @@ class ScriptDisplay : public Display
 
 Display* CreateScriptDisplay(ControlsContainer* parent, const char* className)
 {
+    // the Virtual Arsenal: with Arma 3 mounted, whichever menu is up
+    if (className && _stricmp(className, "RscDisplayArsenal") == 0)
+        return CreateArsenalDisplay(parent);
     if (!Active() || !className || _stricmp(className, "RscDisplayOMSavingSetting") != 0)
         return nullptr;
     // the script asks every tenth of a second until the choice is made: the one open answers

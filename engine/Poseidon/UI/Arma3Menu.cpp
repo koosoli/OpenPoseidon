@@ -1315,6 +1315,14 @@ int Screen::Selected(int idc) const
     return -1;
 }
 
+::Control* CreateStructuredText(ControlsContainer* parent, int idc, const ParamEntry& cls)
+{
+    const float x = Number(cls, "x", 0), y = Number(cls, "y", 0), w = Number(cls, "w", 0), h = Number(cls, "h", 0);
+    // Arma 2 places controls in the safe zone, partly off the 0..1 screen: clip to a wide margin
+    const Rect2DFloat clip(-1.0f, -1.0f, 3.0f, 3.0f);
+    return new A3Static(parent, kStructuredText, idc, cls, x, y, w, h, clip);
+}
+
 bool SetControlText(IControl* control, const RString& text)
 {
     if (auto* html = dynamic_cast<A3Html*>(control))
@@ -1479,9 +1487,10 @@ Action Screen::MainMenuClick(int idc, const char*& message)
         case 206: // Apex co-op campaign
             message = "Arma 3 multiplayer is not available in OpenPoseidon.";
             return Action::Unavailable;
-        case 203: // Virtual Arsenal
-            message = "The Virtual Arsenal is not available in OpenPoseidon: Arma 3 builds it from scripts and "
-                      "controls this engine does not have.";
+        case 203: // Virtual Arsenal: its scenario, which opens the Arsenal (Arma3Arsenal.cpp)
+            if (!ArsenalMission().empty())
+                return Action::Arsenal;
+            message = "Arma 3's Virtual Arsenal scenario (missions_f_bootcamp) is not mounted.";
             return Action::Unavailable;
         case 140: // Expansions
         case 143: // Field Manual
@@ -1783,12 +1792,30 @@ bool IsControl(float handle)
     return Get(toInt(handle)) != nullptr;
 }
 
+int CreateFrom(int display, const ParamEntry& cls, const RString& className, int idc, int group);
+
 int Create(int display, const RString& className, int idc, int group)
 {
     const ParamEntry* root = Arma1Compat::ConfigRoot();
     const ParamEntry* cls = root ? root->FindEntry(className) : nullptr;
     if (!cls || !cls->IsClass())
         return -1;
+    return CreateFrom(display, *cls, className, idc, group);
+}
+
+bool CanCreate(int type)
+{
+    return type == kStatic || type == kStructuredText || type == kControlsGroup || type == kControlsGroupNoScroll;
+}
+
+int CreateFromConfig(int display, const ParamEntry& cls, int group)
+{
+    return CreateFrom(display, cls, cls.GetName(), Integer(cls, "idc", -1), group);
+}
+
+int CreateFrom(int display, const ParamEntry& clsRef, const RString& className, int idc, int group)
+{
+    const ParamEntry* cls = &clsRef;
     ScriptControl c;
     c.display = display;
     c.group = Get(group) ? group : -1;

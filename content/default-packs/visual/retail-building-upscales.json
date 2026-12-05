@@ -1,0 +1,50 @@
+{
+  "api": 1,
+  "sets": [
+    {
+      "source": "data\\stodola_s.pac",
+      "name": "ofp_barn_wall",
+      "detail": "plaster"
+    },
+    {
+      "source": "data\\2_sloup_cihl_n.pac",
+      "name": "ofp_brick_pier",
+      "detail": "whitewash"
+    },
+    {
+      "source": "data\\2_sloup_cihl.pac",
+      "name": "ofp_brick_pier_cool",
+      "detail": "whitewash"
+    },
+    {
+      "source": "data\\prkna_dark.pac",
+      "name": "ofp_dark_boards",
+      "detail": "wood",
+      "tile": true
+    },
+    {
+      "source": "data\\tasky_p.pac",
+      "name": "ofp_roof_clay",
+      "detail": "roof",
+      "tile": true
+    },
+    {
+      "source": "data\\tasky_p90.pac",
+      "name": "ofp_roof_clay_90",
+      "detail": "roof",
+      "tile": true
+    },
+    {
+      "source": "data\\tasky_tmavsi.pac",
+      "name": "ofp_roof_clay_dark",
+      "detail": "roof",
+      "tile": true
+    },
+    {
+      "source": "data\\kostel_strecha.pac",
+      "name": "ofp_roof_church",
+      "detail": "roof",
+      "tile": true
+    }
+  ]
+}

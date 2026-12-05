@@ -15,6 +15,8 @@
 //   4. Body rule -- vehicle paint: military matt, civil gloss (owner decision 2).
 //   5. Default   -- the legacy Blinn exponent converted to a roughness, else matt.
 
+#include "../Poseidon/Graphics/Textures/WindowGlassRule.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -44,6 +46,7 @@ enum class SurfaceClass : uint8_t
     Rubber,        // tyres, seals
     Plastic,       // trim, interior, dashboard
     BareMetal,     // unpainted metal: rifle steel, tracks, exhausts
+    BuildingGlass, // a building's window panes (WGR_WINDOW_GLASS): see IsBuildingGlass
     Count
 };
 
@@ -87,6 +90,15 @@ struct Inputs
     bool fresnelGlass = false;    // RVMAT Fresnel stage is `fresnelGlass`
     bool isVehicle = false;       // the owner is a Transport (car, truck, tank, boat, aircraft)
     bool military = false;        // the vehicle type's typical side is not civilian
+    // Window glass on buildings (WGR_WINDOW_GLASS). `windowGlass` is the switch; the rest is
+    // what the renderer knows about the owner and the section texture's alpha histogram.
+    bool windowGlass = false;     // the switch is on: building panes become BuildingGlass
+    bool reflectAll = true;       // WGR_REFLECT / WGR_REFLECT_DEBUG: every other class as well
+    bool isBuilding = false;      // the owner is a building or a static map object, not a vehicle
+    bool alphaBlend = false;      // the texture classifies Blend (partial alpha is drawn blended)
+    int alphaMin = 255;           // lowest alpha in the texture
+    float alphaPctClear = 0.0f;   // % texels a == 0
+    float alphaPctOpaque = 100.0f; // % texels a == 255
     // Declared (CfgOpMaterials) -- only used when `declared` is not None.
     SurfaceClass declared = SurfaceClass::None;
     float declaredRoughness = -1.0f; // < 0: keep the class preset
@@ -125,6 +137,9 @@ inline Params Preset(SurfaceClass cls)
     case SurfaceClass::Rubber: p.roughness = 0.9f; p.f0 = 0.03f; break;
     case SurfaceClass::Plastic: p.roughness = 0.6f; p.f0 = 0.04f; break;
     case SurfaceClass::BareMetal: p.roughness = 0.45f; p.f0 = 0.04f; p.metal = 1.0f; break;
+    // Float glass: flat, F0 0.04 (n = 1.5). Which texels are glass is the texture's own alpha,
+    // read per texel in shader3d.wgsl (building_glass_weight).
+    case SurfaceClass::BuildingGlass: p.roughness = 0.04f; p.f0 = 0.04f; break;
     case SurfaceClass::Count: break;
     }
     return p;
@@ -317,13 +332,71 @@ inline bool KeepsReflectionWhenMilitary(SurfaceClass cls)
            cls == SurfaceClass::LampPlastic || cls == SurfaceClass::Matt || cls == SurfaceClass::PaintMatt;
 }
 
+// Owner, 2026-10-25: on OFP / Cold War Assault vehicles only the window glass reflects -- for now;
+// Arma 1/2/3 content stays as it is. A section is Arma content when it carries what only Arma
+// data has: a pixel shader or an RVMAT, or a texture under the Arma roots (ca\ for Arma 1/2 and
+// Arrowhead, a3\ for Arma 3; the logged class runs of 2026-10-22 had no exceptions). Everything
+// else drawn under a vehicle is OFP data -- its body, its interior and the crew it carries: the
+// scene loop makes the vehicle the draw owner of its proxies, so the passengers came through the
+// civil body rule as glossy paint (owner, manual test 2026-10-25, Peugeot 406). An addon's own
+// CfgOpMaterials entries still win, which is how the owner's Peugeot keeps its paint, chrome and
+// rims.
+inline bool IsArmaContent(const Inputs& in)
+{
+    if (!in.pixelShader.empty())
+        return true;
+    const std::string mat = Normalise(in.material);
+    if (mat.size() > 6 && mat.compare(mat.size() - 6, 6, ".rvmat") == 0)
+        return true;
+    std::string tex = Normalise(in.texture);
+    const auto start = tex.find_first_not_of('/');
+    tex.erase(0, start == std::string::npos ? tex.size() : start);
+    return tex.rfind("ca/", 0) == 0 || tex.rfind("a2/", 0) == 0 || tex.rfind("a3/", 0) == 0;
+}
+
+inline bool KeepsReflectionWhenOfp(SurfaceClass cls)
+{
+    return cls == SurfaceClass::Glass || cls == SurfaceClass::Mirror;
+}
+
+using WindowGlassRule::HasGlassToken;
+
+// WGR_WINDOW_GLASS (2026-10-31): the panes of a building (WindowGlassRule.hpp says how OFP
+// authors them). The section qualifies on its texture's alpha histogram and the shader marks the
+// glass texel by texel (shader3d.wgsl, building_glass_weight); no opaque texel can turn into glass.
+inline bool IsBuildingGlass(const Inputs& in)
+{
+    if (!in.isBuilding || in.isVehicle)
+        return false;
+    const std::string tex = Normalise(in.texture);
+    return WindowGlassRule::PaneTexture(Stem(tex), in.alphaBlend, in.alphaMin, in.alphaPctClear, in.alphaPctOpaque);
+}
+
 inline Params Classify(const Inputs& in)
 {
+    if (in.windowGlass && in.declared == SurfaceClass::BuildingGlass)
+        return ClassifyRules(in); // an addon's own `surface = "window_glass"`, with its overrides
+    if (in.windowGlass && in.declared == SurfaceClass::None && IsBuildingGlass(in))
+    {
+        Params p = Preset(SurfaceClass::BuildingGlass);
+        p.source = Source::PartRule;
+        return p;
+    }
+    // WGR_WINDOW_GLASS on its own classifies building panes and nothing else: every other
+    // section keeps zero lanes and draws exactly as with reflections off.
+    if (!in.reflectAll)
+        return Params{};
     Params p = ClassifyRules(in);
     if (in.isVehicle && in.military && p.source != Source::Declared && !KeepsReflectionWhenMilitary(p.cls))
     {
         const Source source = p.source;
         p = Preset(SurfaceClass::PaintMatt);
+        p.source = source;
+    }
+    if (in.isVehicle && p.source != Source::Declared && !IsArmaContent(in) && !KeepsReflectionWhenOfp(p.cls))
+    {
+        const Source source = p.source;
+        p = Preset(in.military ? SurfaceClass::PaintMatt : SurfaceClass::Matt);
         p.source = source;
     }
     return p;
@@ -333,7 +406,7 @@ inline Params Classify(const Inputs& in)
 inline SurfaceClass ClassFromName(std::string_view name)
 {
     const std::string n = Normalise(name);
-    static constexpr std::array<std::pair<std::string_view, SurfaceClass>, 13> table{{
+    static constexpr std::array<std::pair<std::string_view, SurfaceClass>, 14> table{{
         {"matt", SurfaceClass::Matt},
         {"paint_matt", SurfaceClass::PaintMatt},
         {"paint_gloss", SurfaceClass::PaintGloss},
@@ -347,6 +420,7 @@ inline SurfaceClass ClassFromName(std::string_view name)
         {"plastic", SurfaceClass::Plastic},
         {"bare_metal", SurfaceClass::BareMetal},
         {"paint_pearl", SurfaceClass::PaintMetallic},
+        {"window_glass", SurfaceClass::BuildingGlass},
     }};
     for (const auto& [key, cls] : table)
         if (n == key)

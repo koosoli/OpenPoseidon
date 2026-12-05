@@ -194,6 +194,7 @@ void ArcadeTemplate::Clear()
     showCompass = true;
     showNotepad = true;
     showGPS = false;
+    scriptDialect = RString();
 
     nextSyncId = 0;
     nextVehId = 0;

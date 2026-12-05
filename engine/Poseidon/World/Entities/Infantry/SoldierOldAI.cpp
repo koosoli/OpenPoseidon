@@ -1,5 +1,10 @@
 #include <Poseidon/World/SimVehicleCost.hpp>
 #include <Poseidon/World/Entities/Infantry/SoldierOldCommon.hpp>
+#include <Poseidon/World/Entities/Infantry/SoldierPathCost.hpp>
+#include <Poseidon/AI/Path/CostLog.hpp>
+#include <Poseidon/AI/Path/ArmaPathOptions.hpp>
+#include <unordered_map>
+#include <Poseidon/Game/Compat/Arma1Compat.hpp>
 #include <Poseidon/World/Entities/Infantry/InfantryObservation.hpp>
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/World/Scene/CargoSurface.hpp>
@@ -824,7 +829,11 @@ Matrix4 Man::GetWeaponRelTransform(int weapon) const
         Matrix4 held;
         const bool found = HeldWeaponTransform(Type()->_insideView, slot._weapon, held);
         // the muzzle's own camera point (an Arma 1 M203's "GL eye"), else the weapon's "eye"
-        const Vector3 eyePos = slot._muzzle->_hasArmaEye ? slot._muzzle->_armaEyePos : slot._weapon->_eyePos;
+        Vector3 eyePos = slot._muzzle->_hasArmaEye ? slot._muzzle->_armaEyePos : slot._weapon->_eyePos;
+        // Arma 3: an optic on the top slot (ACO, Holo, RCO) is looked through, not the iron
+        // sight it stands over
+        if (!slot._muzzle->_hasArmaEye && Arma1Compat::Generation() >= 3)
+            A3OpticEye(slot._weapon, eyePos);
         Vector3 dir = found ? held.Rotate(slot._muzzle->_muzzleDir) : VZero;
         const float len = dir.Size();
         // The first few per process: where the sights put the camera (T06's view through
@@ -850,9 +859,35 @@ Matrix4 Man::GetWeaponRelTransform(int weapon) const
             dir = dir * (1.0f / len);
         if (found && dir.SquareSize() > 0.5f)
         {
+            Vector3 eye = held.FastTransform(eyePos);
+            Vector3 up = held.DirectionUp();
+            // On the move the camera follows the bobbing weapon with a short lag (0.15 s);
+            // standing still it is the weapon's own line, unsmoothed, so the sights stay exact.
+            const float now = Glob.time.toFloat();
+            const float dt = _sightSmoothTime < 0 ? 1.0f : now - _sightSmoothTime;
+            _sightSmoothTime = now;
+            const float speed = Speed().Size();
+            if (dt <= 0 && speed > 0.3f)
+            {
+                // asked again within the frame: the same smoothed camera
+                eye = _sightEyeSmooth;
+                dir = _sightDirSmooth;
+                up = _sightUpSmooth;
+            }
+            else if (dt < 0.5f && speed > 0.3f)
+            {
+                const float tau = 0.15f * std::min(1.0f, (speed - 0.3f) / 1.0f);
+                const float a = tau > 1e-3f ? 1.0f - std::exp(-dt / tau) : 1.0f;
+                eye = _sightEyeSmooth + (eye - _sightEyeSmooth) * a;
+                dir = (_sightDirSmooth + (dir - _sightDirSmooth) * a).Normalized();
+                up = (_sightUpSmooth + (up - _sightUpSmooth) * a).Normalized();
+            }
+            _sightEyeSmooth = eye;
+            _sightDirSmooth = dir;
+            _sightUpSmooth = up;
             Matrix4 trans;
-            trans.SetDirectionAndUp(dir, held.DirectionUp());
-            trans.SetPosition(held.FastTransform(eyePos));
+            trans.SetDirectionAndUp(dir, up);
+            trans.SetPosition(eye);
             return trans;
         }
     }
@@ -1622,7 +1657,7 @@ bool Soldier::FireWeapon(int weapon, TargetType* target)
 
             Vector3 dir = GetWeaponRelDirection(weapon);
 
-            fired = FireMissile(weapon, GetWeaponPoint(weapon), dir, dir * aInfo->_initSpeed, target);
+            fired = FireMissile(weapon, GetWeaponPoint(weapon), dir, dir * SlotInitSpeed(aInfo, GetMagazineSlot(weapon)._muzzle), target);
         }
         break;
         case AmmoShotStroke:
@@ -1888,17 +1923,7 @@ Soldier::Soldier(VehicleType* name, bool fullCreate) : base(name, fullCreate)
 
 Soldier::~Soldier() = default;
 
-static const float ObjPenalty[4][4] = {
-    {1.0f, 1.05f, 1.2f, 1.5f}, // safe
-    {1.0f, 0.7f, 0.8f, 1.2f},  // aware
-    {1.2f, 0.8f, 0.5f, 1.2f},  // combat
-    {1.2f, 0.8f, 0.5f, 1.2f}   // stealth
-};
-
-static const float RoadPenalty[4] = {1.0f / 1.5f, 1.0f / 1.2f, 1.5f, 1.5f};
-
-static const float ForestPenalty[4] = {1.5f, 1.2f, 0.7f, 0.5f};
-
+// The factors live in SoldierPathCost.hpp (pure, unit-tested, read by the OP_A2_COSTLOG diagnostics).
 float Soldier::GetFieldCost(const GeographyInfo& info) const
 {
     AIUnit* unit = Brain();
@@ -1908,31 +1933,17 @@ float Soldier::GetFieldCost(const GeographyInfo& info) const
         modeIndex = unit->GetCombatMode() - CMSafe;
         saturate(modeIndex, 0, 3);
     }
-
-    float cost = 1;
-    // road fields are expected to be slightly faster
-    if (info.u.road || info.u.track)
-    {
-        cost *= RoadPenalty[modeIndex];
-    }
-
-    if (info.u.forestOuter)
-    {
-        cost *= ForestPenalty[modeIndex];
-    }
-    else
-    {
-        // fields with objects will be passed through slower
-        int nObj = info.u.howManyObjects;
-        PoseidonAssert(nObj <= 3);
-        cost *= ObjPenalty[modeIndex][nObj];
-    }
-    return cost;
+    PoseidonAssert(info.u.howManyObjects <= 3);
+    return SoldierFieldCostBreakdown(info, modeIndex).Total();
 }
 
 // seconds per metre for a swimmer, see GetCost; OperMap::GetFieldCost also
-// takes it as the absolute cost of a water item (GetTypeCost(OITWater))
-static const float SoldierSwimCost = 1.0f;
+// takes it as the absolute cost of a water item (GetTypeCost(OITWater)).
+// 3: a land route wins while it is under about twenty times as long as the
+// swim. At 1 (seven times) soldiers took to the water whenever a bay or lake
+// cut a corner, in Conquest's long marches (owner, 2026-10-27: "soldiers
+// should try to avoid going for a swim"); with no land route they still swim.
+static const float SoldierSwimCost = 3.0f;
 
 float Soldier::GetCost(const GeographyInfo& geogr) const
 {
@@ -1950,7 +1961,7 @@ float Soldier::GetCost(const GeographyInfo& geogr) const
             }
             // swimming: the swim cycle makes about 1.35 m/s, so ~0.75 s a metre,
             // weighted up so that a land route is preferred while it is under
-            // about seven times as long as the swim (a sprint is 0.14 s/m)
+            // about twenty times as long as the swim (a sprint is 0.14 s/m)
             return geogr.u.waterDepth >= 3 ? SoldierSwimCost * 1.2f : SoldierSwimCost;
         }
     }
@@ -1984,7 +1995,8 @@ float Soldier::GetTypeCost(OperItemType type) const
         default:
             return 1;
         case OITSpaceBush:
-            return 2;
+            // 2; OP_A2_BUSH_COST=<1..2> sets it on OPRW (Arma 2/3) worlds only (ArmaPathOptions.hpp)
+            return ArmaPath::SoldierBushTypeCost(ArmaPath::BushCostSetting(), ArmaPath::CurrentWorldIsOprw());
         case OITWater:
             // water deeper than 0.5 m: a man who can swim goes through it. This is not
             // a multiplier like the others: OperMap::GetFieldCost uses it as the cost
@@ -2782,13 +2794,36 @@ void Soldier::AIPilot(float deltaT, SimulationImportance prec)
         }
     }
 
+    const float pilotSpeedWanted = speedWanted, pilotHeadChange = headChange;
     AvoidCollision(deltaT, speedWanted, headChange);
+    // OP_A3_PILOTLOG=1: a soldier whose wanted speed changes sign (back and forth on the spot) -- what asked for it
+    static const bool pilotLog = [] {
+        const char* e = std::getenv("OP_A3_PILOTLOG");
+        return e && *e == '1';
+    }();
+    if (pilotLog && !isLeader && speedWanted * _walkSpeedWanted < -0.01f)
+    {
+        static int logged = 0;
+        if (logged < 150)
+        {
+            ++logged;
+            const Vector3 form = unit->GetFormationAbsolute();
+            LOG_INFO(AI,
+                     "A3 soldier pilot {}: speed {:.2f} -> {:.2f} (pilot {:.2f}, head {:.2f} -> {:.2f}) inForm {} "
+                     "formXZ {:.2f} formY {:.2f} wanted {} path n={} building {}",
+                     (const char*)GetDebugName(), _walkSpeedWanted, speedWanted, pilotSpeedWanted, pilotHeadChange,
+                     headChange, _inFormation, sqrtf((form - Position()).SquareSizeXZ()), form.Y() - Position().Y(),
+                     static_cast<int>(unit->GetPlanningMode()), unit->GetPath().Size(), _inBuilding);
+        }
+    }
 
+    const float avoidSpeedWanted = speedWanted;
     {
         float maxSpeed = Type()->GetMaxSpeedMs();
         float limitSpeed = Interpolativ(fabs(headChange), 0, H_PI / 4, maxSpeed, 0);
         saturate(speedWanted, -limitSpeed, +limitSpeed);
     }
+    const float turnSpeedWanted = speedWanted;
 
     float turnWanted = headChange * 3;
     float delta = turnWanted - _turnWanted;
@@ -3000,6 +3035,22 @@ void Soldier::AIPilot(float deltaT, SimulationImportance prec)
     ManAction selAction = ManActN;
 
     int upDegree = map ? map->GetUpDegree() : ManPosStand;
+    // (OP) an AWARE soldier standing still plays the combat map's relaxed stop/turn (rifle lowered). With the Arma
+    // move sets that move belongs to the lowered-rifle map, whose upDegree is ManPosStand, so the posture check below
+    // raised the rifle again (ManActCombat), the stop picked the relaxed move again, and the soldier raised and
+    // lowered his weapon over and over. Standing in the combat map's own relaxed move counts as the combat posture.
+    if (_posWanted == ManPosCombat && unit->GetCombatMode() == CMAware && upDegree != ManPosCombat)
+    {
+        for (ManAction relaxed : {ManActStopRelaxed, ManActTurnLRelaxed, ManActTurnRRelaxed})
+        {
+            const MoveId m = Type()->GetMove(ManPosCombat, relaxed);
+            if (m != MoveIdNone && _primaryMove.id == m)
+            {
+                upDegree = ManPosCombat;
+                break;
+            }
+        }
+    }
     if (_posWanted < minPos || _posWantedTime > Glob.time + 30)
     {
         _posWanted = minPos;
@@ -3289,6 +3340,49 @@ void Soldier::AIPilot(float deltaT, SimulationImportance prec)
     else
     {
         SetMoveQueue(MotionPathItem(moveWanted), prec <= SimulateVisibleFar);
+    }
+
+    // OP_A2_COSTLOG=1 (diagnostics only, off by default): every change of the move a soldier picks (stop, walk,
+    // run, sprint) and the first stage that took the wanted speed under the run threshold. The stages, in order:
+    // the path's own speed at this point (Path::SpeedAtCost -- the planned cost per metre), the pilot (leader or
+    // formation pilot: _limitSpeed, speed mode, DirectGo, convoy wait), AvoidCollision, the turn limit
+    // (headChange), then the slope gates of the move choice (CanRun / CanSprint, _canMoveFast).
+    if (CostLogEnabled() && unit->GetPath().Size() >= 2)
+    {
+        static std::unordered_map<const Soldier*, int> lastAction; // diagnostics only, main thread
+        const int act = static_cast<int>(selAction);
+        auto [it, fresh] = lastAction.try_emplace(this, act);
+        static int logged = 0;
+        if ((fresh || it->second != act) && logged < 4000)
+        {
+            it->second = act;
+            ++logged;
+            const float limitFast = map ? map->GetLimitFast() : 5;
+            const float limitSlow = map ? map->GetLimitFast() * 0.6f : 1;
+            const float pathSpeed = PilotSpeed();
+            const char* cause = "-";
+            if (pathSpeed <= limitSlow)
+                cause = "SpeedAtCost (path cost)";
+            else if (pilotSpeedWanted <= limitSlow)
+                cause = "pilot limit";
+            else if (avoidSpeedWanted <= limitSlow)
+                cause = "AvoidCollision";
+            else if (turnSpeedWanted <= limitSlow)
+                cause = "turn limit";
+            else if (!CanRun(slope) && !IsDown())
+                cause = "slope (CanRun)";
+            else if (speedWanted > limitSlow && (!_canMoveFast || (!CanSprint(slope) && !IsDown())))
+                cause = "no sprint (slope or _canMoveFast)";
+            const AISubgroup* subgrp = unit->GetSubgroup();
+            LOG_INFO(AI,
+                     "A2 cost speed {}: action {} pos {:.0f} {:.0f} | path {:.2f} pilot {:.2f} avoid {:.2f} turn {:.2f} "
+                     "final {:.2f} m/s | limitSlow {:.2f} limitFast {:.2f} slope {:.2f} canRun {} canSprint {} "
+                     "moveFast {} limitSpeed {:.2f} | combat {} speedMode {} leader {} | cause: {}",
+                     (const char*)GetDebugName(), act, Position().X(), Position().Z(), pathSpeed, pilotSpeedWanted,
+                     avoidSpeedWanted, turnSpeedWanted, speedWanted, limitSlow, limitFast, slope, CanRun(slope) ? 1 : 0,
+                     CanSprint(slope) ? 1 : 0, _canMoveFast ? 1 : 0, _limitSpeed, static_cast<int>(unit->GetCombatMode()),
+                     subgrp ? static_cast<int>(subgrp->GetSpeedMode()) : -1, isLeader ? 1 : 0, cause);
+        }
     }
 
     _walkSpeedWanted = speedWanted;

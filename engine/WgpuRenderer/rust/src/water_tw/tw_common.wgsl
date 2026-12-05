@@ -35,6 +35,9 @@ struct TwSurface {
     rotorSources: array<vec4<f32>, 8>, // actual rotor-only world XZ, radius, strength
     hulls: array<vec4<f32>, 8>,   // hulls that keep the sea out, 4 lanes each (mod.rs hull_mask_lanes)
     blood: array<vec4<f32>, 16>,   // (OP) blood in the water: x, z, age, amount per stain (tw_impact.wgsl)
+    look: vec4<f32>,               // (OP) the Water tab's switches: x sun glitter, y crest bunching (SEA-HYDRO), z froth smear (SEA-SMEAR); w SHORE-LEE on
+    lab: array<vec4<f32>, 4>,      // (OP, WATER-LAB) rogue group (2 lanes), bioluminescence, long-lived wake (lab.rs, lab_trail.rs, tw_lab.wgsl)
+    zones: array<vec4<f32>, 16>,   // (OP, WASSER-ZONEN) dry zones, 2 lanes each: centre xyz + half height; half x, half z, cos, sin of the yaw (mod.rs zone_lanes)
 };
 
 struct ConformParams {

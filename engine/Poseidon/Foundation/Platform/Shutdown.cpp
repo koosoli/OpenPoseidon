@@ -49,6 +49,7 @@ using namespace Poseidon::Dev;
 
 #include <Poseidon/Audio/IAudioSystem.hpp>
 #include <Poseidon/Audio/SoundScene.hpp>
+#include <Poseidon/Dev/NpcChat/NpcChat.hpp>
 #include <Poseidon/Graphics/Rendering/Draw/FontSystem.hpp>
 #include <Poseidon/World/Scene/ScenePreloader.hpp>
 
@@ -161,6 +162,9 @@ void UnloadGameData(bool keepEngine)
     {
         GSoundScene->Reset();
     }
+    // The NPC voices' waves too (HQ's radio, the squads' replies): left playing, NpcChat::Shutdown destroyed them
+    // after the sound system was gone (Conquest soak, 2026-10-27: AV in ~WaveSteam's lock on exit).
+    Poseidon::NpcChat::StopSpeech();
     if (GSoundsys)
     {
         delete GSoundsys, GSoundsys = nullptr;

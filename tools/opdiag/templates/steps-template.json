@@ -1,0 +1,11 @@
+[
+ {"t": 0.5, "cmd": {"cmd": "diag_config_check"}},
+ {"t": 0.6, "cmd": {"cmd": "diag_watch", "unit": "s0", "on": true}},
+ {"t": 0.7, "cmd": {"cmd": "diag_inspect", "unit": "s0"}},
+ {"t": 0.8, "cmd": {"cmd": "diag_mark", "text": "run A: what this run checks"}},
+ {"t": 1.0, "cmd": {"cmd": "diag_camera", "unit": "s0", "view": "corner"}},
+ {"t": 1.6, "shot": "a01-start"},
+ {"t": 2.0, "exec": "s0 doMove [9705, 1590, 0]"},
+ {"t": 6.0, "shot": "a02-later"},
+ {"t": 6.2, "cmd": {"cmd": "diag_camera", "off": true}}
+]

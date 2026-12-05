@@ -1,4 +1,5 @@
 #include "EngineWgpu.hpp"
+#include "RendererOwnerCheck.hpp" // thread-role check on direct wgr_* calls
 #include <cstring>
 
 namespace Poseidon
@@ -62,7 +63,7 @@ WorldPair::InstanceEvidence EngineWgpu::GetRetailWorldInstanceEvidence(uint32_t 
         }
     }
     if(!_renderer||!handle)return result; // fresh unmapped reservation has no historical CPU row
-    const auto status=wgr_instance_cpu_fact(_renderer,handle,&result.cpu,sizeof(result.cpu),1);
+    const auto status=wgr_instance_cpu_fact(WGR_OWNED(_renderer),handle,&result.cpu,sizeof(result.cpu),1);
     result.getterSucceeded=(status==WGR_INSTANCE_CPU_FACT_PRESENT||status==WGR_INSTANCE_CPU_FACT_ABSENT)&&
         result.cpu.status==status&&result.cpu.version==1&&result.cpu.bytes==sizeof(result.cpu)&&
         result.cpu.queried_handle==handle&&!result.cpu.reserved;
@@ -103,7 +104,7 @@ void EngineWgpu::RollbackRetailWorldPair(const WorldPair::Request& request)
         else if(ExactWorldRow(source,hidden,b.originalProducerInstance,b.originalInstanceBirth,request.originalRendererHandle))
         {
             auto row=baseline.row;row.model=baseline.model.rendererModel;
-            wgr_instance_update(_renderer,request.originalRendererHandle,&row);
+            wgr_instance_update(WGR_OWNED(_renderer),request.originalRendererHandle,&row);
             source=GetRetailWorldInstanceEvidence(b.originalProducerInstance,baseline.model,request.originalRendererHandle);
             originalSafe=ExactWorldRow(source,baseline,b.originalProducerInstance,b.originalInstanceBirth,request.originalRendererHandle);
         }
@@ -151,7 +152,7 @@ void EngineWgpu::RollbackRetailWorldPair(const WorldPair::Request& request)
         }
     }
     if(!exact)return;
-    wgr_instance_remove(_renderer,handle);
+    wgr_instance_remove(WGR_OWNED(_renderer),handle);
     const auto model=request.pageAfter.model.producerModel!=UINT32_MAX?request.pageAfter.model:request.pageBefore.model;
     const auto removed=GetRetailWorldInstanceEvidence(pageProducer,model,handle);
     const WgrInstance zero{};
@@ -238,7 +239,7 @@ void EngineWgpu::ExecuteRetailWorldPair(const std::shared_ptr<WorldPair>& receip
         }
         auto page=r.pageAfter.row;page.model=r.pageAfter.model.rendererModel;
         _retailWorldActivePair=receipt;
-        const auto handle=wgr_instance_add(_renderer,&page);
+        const auto handle=wgr_instance_add(WGR_OWNED(_renderer),&page);
         if(!handle){RollbackRetailWorldPair(r);receipt->ConsumeRejected(WorldPair::Refusal::Instance);return;}
         _instSlotOf[b.pageProducerInstance]=handle;
         SetRetailWorldConsumerBirth(b.pageProducerInstance,b.pageInstanceBirth);
@@ -247,17 +248,17 @@ void EngineWgpu::ExecuteRetailWorldPair(const std::shared_ptr<WorldPair>& receip
         {RollbackRetailWorldPair(r);receipt->ConsumeRejected(WorldPair::Refusal::Instance);return;}
         // The original stays fully visible until actual page Add+row succeeds.
         auto original=r.originalAfter.row;original.model=r.originalAfter.model.rendererModel;
-        wgr_instance_update(_renderer,r.originalRendererHandle,&original);
+        wgr_instance_update(WGR_OWNED(_renderer),r.originalRendererHandle,&original);
     }
     else if(r.action==WorldPair::Action::Restore)
     {
         _retailWorldActivePair=receipt;
         auto original=r.originalAfter.row;original.model=r.originalAfter.model.rendererModel;
-        wgr_instance_update(_renderer,r.originalRendererHandle,&original);
+        wgr_instance_update(WGR_OWNED(_renderer),r.originalRendererHandle,&original);
         const auto restored=GetRetailWorldInstanceEvidence(b.originalProducerInstance,r.originalAfter.model,r.originalRendererHandle);
         if(!ExactWorldRow(restored,r.originalAfter,b.originalProducerInstance,b.originalInstanceBirth,r.originalRendererHandle))
         {RollbackRetailWorldPair(r);receipt->ConsumeRejected(WorldPair::Refusal::Instance);return;}
-        wgr_instance_remove(_renderer,r.pageRendererHandle);
+        wgr_instance_remove(WGR_OWNED(_renderer),r.pageRendererHandle);
         const auto removed=GetRetailWorldInstanceEvidence(b.pageProducerInstance,r.pageBefore.model,r.pageRendererHandle);
         const WgrInstance zero{};
         if(!removed.getterSucceeded||removed.cpu.status!=WGR_INSTANCE_CPU_FACT_ABSENT||
@@ -270,7 +271,7 @@ void EngineWgpu::ExecuteRetailWorldPair(const std::shared_ptr<WorldPair>& receip
     {
         _retailWorldActivePair=receipt;
         auto page=r.pageAfter.row;page.model=r.pageAfter.model.rendererModel;
-        wgr_instance_update(_renderer,r.pageRendererHandle,&page);
+        wgr_instance_update(WGR_OWNED(_renderer),r.pageRendererHandle,&page);
     }
     _retailWorldPairReturn=receipt;
 }
@@ -290,7 +291,7 @@ void EngineWgpu::ObserveRetailWorldPairDrain()
         _retailWorldPairReturn.reset();return;
     }
     WgrMainCameraTuple before{};
-    _retailWorldCameraBefore=wgr_main_camera_tuple(_renderer,&before,sizeof(before),1)==1?before.generation:0;
+    _retailWorldCameraBefore=wgr_main_camera_tuple(WGR_OWNED(_renderer),&before,sizeof(before),1)==1?before.generation:0;
 }
 
 void EngineWgpu::ObserveRetailWorldPairReturned(const WgrFrame& frame,uint32_t renderStatus)
@@ -303,7 +304,7 @@ void EngineWgpu::ObserveRetailWorldPairReturned(const WgrFrame& frame,uint32_t r
     e.page=GetRetailWorldInstanceEvidence(r.binding.pageProducerInstance,model,snapshot.pageRendererHandle);
     e.instanceEpoch=e.original.getterSucceeded?e.original.cpu.instance_epoch:0;
     e.cameraGenerationBeforeRender=_retailWorldCameraBefore;
-    e.cameraGetterSucceeded=wgr_main_camera_tuple(_renderer,&e.camera,sizeof(e.camera),1)==1;
+    e.cameraGetterSucceeded=wgr_main_camera_tuple(WGR_OWNED(_renderer),&e.camera,sizeof(e.camera),1)==1;
     if(frame.cameras.data&&e.camera.camera_index<frame.cameras.length)
     {e.packetCameraIndex=e.camera.camera_index;e.packetCamera=frame.cameras.data[e.packetCameraIndex];}
     if(r.binding.ownerEpoch!=_geometryOwnerEpoch)
@@ -336,7 +337,7 @@ void EngineWgpu::ArmRetailWorldStableFrame()
     e.page=GetRetailWorldInstanceEvidence(r.binding.pageProducerInstance,r.page.model,r.pageRendererHandle);
     e.instanceEpoch=e.original.getterSucceeded?e.original.cpu.instance_epoch:0;
     WgrMainCameraTuple before{};
-    e.cameraGetterSucceeded=wgr_main_camera_tuple(_renderer,&before,sizeof(before),1)==1&&
+    e.cameraGetterSucceeded=wgr_main_camera_tuple(WGR_OWNED(_renderer),&before,sizeof(before),1)==1&&
         before.version==1&&before.struct_bytes==sizeof(before)&&before.status==1&&!before.reserved;
     e.cameraGenerationBeforeRender=e.cameraGetterSucceeded?before.generation:0;
     if(tracker->Arm(e))_retailWorldStableArmed=tracker;
@@ -359,7 +360,7 @@ void EngineWgpu::ObserveRetailWorldStableReturned(const WgrFrame& frame,uint32_t
     // Arm retained the actual pre-call generation. The tracker compares it to
     // this returned value as part of its immutable attempt, never a later getter.
     e.cameraGenerationBeforeRender=armed.cameraGenerationBeforeRender;
-    e.cameraGetterSucceeded=wgr_main_camera_tuple(_renderer,&e.camera,sizeof(e.camera),1)==1;
+    e.cameraGetterSucceeded=wgr_main_camera_tuple(WGR_OWNED(_renderer),&e.camera,sizeof(e.camera),1)==1;
     if(frame.cameras.data&&e.camera.camera_index<frame.cameras.length)
     {e.packetCameraIndex=e.camera.camera_index;e.packetCamera=frame.cameras.data[e.packetCameraIndex];}
     tracker->PublishReturned(e);

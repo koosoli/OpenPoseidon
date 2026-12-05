@@ -69,6 +69,14 @@ public:
 	virtual void ShowHint(RString hint) = 0;
 	virtual bool IsCommandMenuOpen() const { return false; }
 
+	// Arma 2's conversation menu: the player's replies (the texts his topic's event handler
+	// returned), on the left like the command menu; 1..n choose, Backspace closes. `choose`
+	// gets the reply's index, or -1 when the menu was closed without one.
+	virtual void ShowConversationMenu(const AutoArray<RString>& replies, void (*choose)(int index)) {}
+	virtual bool IsConversationMenuOpen() const { return false; }
+	// the object under the player's cursor that the HUD names (Arma 2's cursorTarget), or none
+	virtual Object* GetCursorTargetObject() const { return nullptr; }
+
 	// in-game action menu entry labels, one per line (empty when no menu). For tri tests.
 	virtual RString GetActionMenuTexts() const { return RString(); }
 

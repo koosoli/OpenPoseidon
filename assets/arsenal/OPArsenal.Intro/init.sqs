@@ -1,0 +1,6 @@
+; Open Poseidon's own arsenal scene (engine/Poseidon/UI/OPArsenal): the arsenal opens on the player
+; at once; closed, it opens again from the action menu.
+player addAction ["Arsenal", "arsenal.sqs"]
+~0.5
+opArsenal player
+exit

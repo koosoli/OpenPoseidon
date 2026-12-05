@@ -60,6 +60,16 @@ class AnimationSection: public Animation
 	void SetMaterial( LODShape *shape, int level, TexMaterial *material, AutoArray<SavedSectionMaterial> &saved ) const;
 	//! Put back every material `saved` holds for `level`, and forget those entries.
 	static void RestoreMaterials( LODShape *shape, int level, AutoArray<SavedSectionMaterial> &saved );
+	//! VEH-LAMP-GLOW: mark this selection's sections of `level` as a lamp that is (not) switched on.
+	//! The wgpu renderer draws marked sections as night emitters in their own texture colour.
+	void SetLampLit( LODShape *shape, int level, bool lit ) const;
+	static bool IsLampLitSection( const struct ShapeSection *section );
+	//! MAT-LEGACY-RVMAT-SKINNED: after SetTexture, let this selection's sections follow `texture`'s
+	//! CfgTextureToMaterial .rvmat (setObjectTexture on an addon eye: the lit texture brings its emissive
+	//! material). A section whose current material came from that lookup for another texture loses it when
+	//! the new texture has none. Authored RVMATs and '#' classes are never touched. Originals go to `saved`.
+	void SyncTextureRvMaterial( LODShape *shape, int level, Texture *texture,
+		AutoArray<SavedSectionMaterial> &saved ) const;
 	void Hide( LODShape *shape, int level ) const;
 	void Unhide( LODShape *shape, int level ) const;
 };
@@ -111,6 +121,9 @@ class AnimationWithCenter: public Animation
 		const char *center, const char *altCenter=nullptr
 	);
 	void Deinit();
+	// WHEEL-AXLE (POSEIDON_WHEEL_BOX_CENTER=1, default off): a rolling wheel's centre = the middle of
+	// its selection's box (the axle), not the vertex mean Init takes. Call after Init(..., nullptr).
+	void UseBoxCenter( LODShape *shape, const char *who );
 
 	void Apply( LODShape *shape, const Matrix4 &trans, int level ) const;
 	void ApplyWithWeight( LODShape *shape, const Matrix4 &trans, int level ) const;

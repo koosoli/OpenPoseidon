@@ -1,0 +1,130 @@
+; Showcase: the new assets close up at golden hour (generate_showcase.py showroom; owner, 2026-11-01: "give me also nice
+; close up shots of the new tanks and assets"). The T-72 (h1), the M60 (h2) and the A-10 (h3) parked on the runway's
+; asphalt (in the grass the running gear was hidden), heading 340: 45 degrees off the low sun (295), so their front and
+; left side -- where the camera goes -- are lit, not silhouettes against it; an M16 rifleman (hr1) and an AK-47 rifleman (hr2) beside them. Everything stands still, so each
+; move is one long glide: along the T-72's side, round its front and lights, down its barrel, its running gear; round
+; the M60, over its turret; the A-10's nose and gun up to the canopy, round the canopy, under its wing and engines; round
+; each rifle, down the iron sights into the sunset; then up over them all.
+; _at: a point in an object's frame [right, ahead] at a height above the ground (the model's centre is 1.5-3 m up)
+_at = {_atp = (_this select 0) modelToWorld [_this select 1, _this select 2, 0]; [_atp select 0, _atp select 1, _this select 3]}
+showCinemaBorder false
+[] exec "noborder.sqs"
+enableRadio false
+camUseNVG false
+setViewDistance 2000
+h1 = "T72" createVehicle [4760, 10990, 0]
+h1 setDir 340
+h1 setPos [4760, 10990, 0]
+h2 = "M60" createVehicle [4760, 11050, 0]
+h2 setDir 340
+h2 setPos [4760, 11050, 0]
+h3 = "A10" createVehicle [4755, 11120, 0]
+h3 setDir 340
+h3 setPos [4755, 11120, 0]
+; the riflemen with their rifles up, looking down the runway (their sights then show the sights, not the ground)
+{_x setBehaviour "COMBAT"; _x setUnitPos "UP"; _x doWatch ([_x, 0, 60, 1.6] call _at)} forEach [hr1, hr2]
+~2
+_cam = "camera" camCreate ([h1, -9, -6, 1.2] call _at)
+_cam cameraEffect ["internal", "back"]
+_cam camSetFov 0.7
+_cam camCommit 0
+titleCut ["", "BLACK IN", 3]
+#shots
+; along the T-72's side, rear to front, low
+_cam camSetFov 0.6
+_cam camSetPos ([h1, -6.5, -6, 1.0] call _at)
+_cam camSetTarget ([h1, 0, -1, 1.2] call _at)
+_cam camCommit 0
+~0.1
+_cam camSetPos ([h1, -6.5, 6, 1.4] call _at)
+_cam camSetTarget ([h1, 0, 2, 1.3] call _at)
+_cam camCommit 10
+~10
+; round its front: the lights, the glacis
+[_cam, h1, [8, 7], [1.0, 1.6], -40, 80, 9, 1.1] exec "orbit.sqs"
+~9
+; down its barrel, muzzle to turret
+_cam camSetFov 0.7
+_cam camSetPos ([h1, 1.2, 8.5, 2.3] call _at)
+_cam camSetTarget ([h1, 0, 6.5, 1.9] call _at)
+_cam camCommit 0
+~0.1
+_cam camSetPos ([h1, 1.6, 2.2, 2.9] call _at)
+_cam camSetTarget ([h1, 0, 0, 2.0] call _at)
+_cam camCommit 8
+~8
+; the running gear: road wheels, track, sprocket
+_cam camSetPos ([h1, -3.2, -3.2, 0.5] call _at)
+_cam camSetTarget ([h1, -1.6, -2.2, 0.5] call _at)
+_cam camCommit 0
+~0.1
+_cam camSetPos ([h1, -3.2, 2.8, 0.6] call _at)
+_cam camSetTarget ([h1, -1.6, 3.4, 0.6] call _at)
+_cam camCommit 8
+~8
+
+; round the M60, half way
+[_cam, h2, [11, 9.5], [2.0, 2.8], 230, 150, 12, 1.4] exec "orbit.sqs"
+~12
+; over its turret, the commander's cupola, down to the gun
+_cam camSetPos ([h2, -2.5, -3.5, 5.2] call _at)
+_cam camSetTarget ([h2, 0, 0, 2.6] call _at)
+_cam camCommit 0
+~0.1
+_cam camSetPos ([h2, -2.2, 4.5, 3.4] call _at)
+_cam camSetTarget ([h2, 0, 7, 2.0] call _at)
+_cam camCommit 8
+~8
+
+; the A-10's nose and gun, up to the canopy
+_cam camSetFov 0.6
+_cam camSetPos ([h3, -2.2, 9.5, 1.0] call _at)
+_cam camSetTarget ([h3, 0, 8.5, 1.2] call _at)
+_cam camCommit 0
+~0.1
+_cam camSetPos ([h3, -3.2, 6.5, 3.3] call _at)
+_cam camSetTarget ([h3, 0, 4.3, 2.6] call _at)
+_cam camCommit 8
+~8
+; round the canopy, its glass catching the sunset
+[_cam, h3, [5.5, 5], [3.4, 4.2], -70, 110, 9, 2.7] exec "orbit.sqs"
+~9
+; under the wing, past the engines to the tail
+_cam camSetFov 0.75
+_cam camSetPos ([h3, -6, 1, 0.5] call _at)
+_cam camSetTarget ([h3, 0, -1, 1.5] call _at)
+_cam camCommit 0
+~0.1
+_cam camSetPos ([h3, -5, -8, 1.2] call _at)
+_cam camSetTarget ([h3, 0, -6, 2.0] call _at)
+_cam camCommit 9
+~9
+
+; round the M16 in the rifleman's hands, then down its sights into the sunset
+[_cam, hr1, [2.0, 1.4], [1.5, 1.3], 40, -120, 8, 1.2] exec "orbit.sqs"
+~8
+_cam cameraEffect ["terminate", "back"]
+hr1 switchCamera "GUNNER"
+~5
+_cam cameraEffect ["internal", "back"]
+camUseNVG false
+; the same for the AK-47
+[_cam, hr2, [2.0, 1.4], [1.5, 1.3], -40, 120, 8, 1.2] exec "orbit.sqs"
+~8
+_cam cameraEffect ["terminate", "back"]
+hr2 switchCamera "GUNNER"
+~5
+_cam cameraEffect ["internal", "back"]
+camUseNVG false
+
+; up over them all
+_cam camSetFov 0.7
+_cam camSetPos ([h2, -14, -14, 2] call _at)
+_cam camSetTarget ([h2, 0, 0, 1] call _at)
+_cam camCommit 0
+~0.1
+_cam camSetPos ([h2, -30, -30, 30] call _at)
+_cam camSetTarget ([h2, 0, 10, 0] call _at)
+_cam camCommit 10
+~10
+goto "shots"

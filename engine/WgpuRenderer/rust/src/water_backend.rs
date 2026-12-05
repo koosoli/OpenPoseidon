@@ -368,6 +368,14 @@ impl WaterBackend {
         }
     }
 
+    /// PERF-TERRAIN-DEEP-SEA: Tidewater's hidden sea-floor depth and sea level (None with Current OP).
+    pub fn deep_sea_cut(&self) -> Option<(f32, f32)> {
+        match &self.active {
+            Active::Tidewater(tw) => tw.deep_sea_cut(),
+            _ => None,
+        }
+    }
+
     /// Tidewater's wet sand for the terrain (None with Current OP or the shore simulation off).
     pub fn shore_wetness(&self) -> Option<crate::water_tw::ShoreWetness<'_>> {
         match &self.active {
@@ -482,6 +490,8 @@ impl WaterBackend {
                 // No Eulerian shore state before W3: terrain keeps its static band.
                 owns_terrain_wetness: false,
                 writes_reactive_mask: true,
+                // ULTRA-WATER reflects the far shore off the terrain heightfield (tw_water.wgsl
+                // twHeightfieldReflection) since 2026-11-04: no planar re-render for Tidewater.
                 uses_planar_reflection: false,
                 // W5a: Tidewater's own underwater composite (water_tw/underwater.rs)
                 has_underwater: true,
@@ -496,6 +506,11 @@ impl WaterBackend {
                 has_underwater: false,
             },
         }
+    }
+
+    /// PERF-WATER-HIDE: surface level of water body `i` (WRL-003 table, [3i+1].x).
+    pub fn body_level(&self, i: usize) -> Option<f32> {
+        self.last_params.and_then(|p| p.bodies.get(3 * i + 1).map(|v| v[0]))
     }
 
     #[allow(dead_code)]
@@ -623,19 +638,23 @@ impl WaterBackend {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         planar: &wgpu::TextureView,
+        planar_depth: &wgpu::TextureView,
         view_gen: u64,
         full_vp: [f32; 16],
         fade: f32,
     ) {
-        if let Some(op) = self.op_mut() {
-            op.water
-                .set_planar_view(device, queue, planar, view_gen, full_vp, fade);
+        match &mut self.active {
+            Active::CurrentOp(op) => op.water.set_planar_view(device, queue, planar, view_gen, full_vp, fade),
+            Active::Tidewater(tw) => tw.set_planar_view(device, queue, planar, planar_depth, view_gen, full_vp, fade),
+            Active::Empty => {}
         }
     }
 
     pub fn set_planar_fade(&self, queue: &wgpu::Queue, fade: f32) {
-        if let Some(op) = self.op() {
-            op.water.set_planar_fade(queue, fade);
+        match &self.active {
+            Active::CurrentOp(op) => op.water.set_planar_fade(queue, fade),
+            Active::Tidewater(tw) => tw.set_planar_fade(queue, fade),
+            Active::Empty => {}
         }
     }
 
@@ -734,6 +753,40 @@ impl WaterBackend {
             Active::Empty => {}
         }
     }
+
+    /// PERF-WATER-HIDE: true when the active backend can draw the cheap visibility probe instead of
+    /// its surface (Tidewater only; the Current-OP water keeps drawing as before).
+    pub fn has_probe(&self) -> bool {
+        matches!(self.active, Active::Tidewater(_))
+    }
+
+    /// PERF-WATER-HIDE: the surface's footprint only (see `TidewaterWater::draw_probe`). Falls back
+    /// to the full `draw` on a backend without a probe.
+    pub fn draw_probe(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera_bind: &wgpu::BindGroup,
+        camera_offset: u32,
+        first_node: u32,
+        node_count: u32,
+    ) {
+        match &self.active {
+            Active::Tidewater(tw) => {
+                if first_node == 0 {
+                    tw.draw_probe(pass, camera_bind, camera_offset);
+                }
+            }
+            _ => self.draw(pass, camera_bind, camera_offset, first_node, node_count),
+        }
+    }
+
+    /// PERF-OCEAN-HIDDEN: tell the Tidewater ocean the surface is replaced by its probe, so it can
+    /// skip the FFT and caustics nothing on screen shows. Current OP ignores it.
+    pub fn set_surface_hidden(&mut self, hidden: bool) {
+        if let Active::Tidewater(tw) = &mut self.active {
+            tw.set_surface_hidden(hidden);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -781,6 +834,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(WgrWaterParams, tidewater_sea), 288 + 16 * 48 + 16 + 64 + 48);
         assert_eq!(std::mem::offset_of!(WgrWaterParams, tidewater_fx), 288 + 16 * 48 + 16 + 64 + 48 + 16);
         assert_eq!(std::mem::offset_of!(WgrWaterParams, tidewater_wake), 288 + 16 * 48 + 16 + 64 + 48 + 16 + 16);
-        assert_eq!(std::mem::size_of::<WgrWaterParams>(), 1472);
+        assert_eq!(std::mem::offset_of!(WgrWaterParams, water_zones), 1472);
+        assert_eq!(std::mem::size_of::<WgrWaterParams>(), 1728);
     }
 }

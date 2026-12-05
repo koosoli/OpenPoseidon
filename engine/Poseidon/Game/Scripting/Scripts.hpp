@@ -57,6 +57,10 @@ protected:
 	int _maxLinesAtOnce;
 	RString _name;
 	int _handle = 0;
+	// The script dialect in force when it was made (ScriptDialect.hpp; a script loaded from a save
+	// takes the one in force at loading: it is not saved).
+	// Every step runs under it again when OP_SCRIPT_DIALECT=1.
+	int _dialect = -1;
 
 public:
 	Script();
@@ -72,6 +76,7 @@ public:
 	// Arma 2: the same as a coroutine that may suspend anywhere (see ScriptFiber).
 	static Script *CreateFiberScript(RString name, RString code, GameValuePar argument);
 	int GetHandle() const {return _handle;}
+	int GetDialect() const {return _dialect;}
 	static Script *FindByHandle(int handle);
 
 	RString GetDebugName() const {return _name;}
@@ -102,3 +107,9 @@ protected:
 	void ProcessLine(const char *line);
 };
 }  // namespace Poseidon
+
+// (from Open Malprave, debug idea 17) the name of the SQS script running now, "" outside any (triDropStats)
+namespace Poseidon
+{
+RString CurrentScriptName();
+}

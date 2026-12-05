@@ -4,6 +4,20 @@
 # feature (see vcpkg.json).
 project(PoseidonStudioTests)
 
+# The "test-engine" feature left vcpkg.json on 2026-10-08 (7b1044715, publishing). Without it there is
+# no imgui_te_engine.h and this target cannot compile -- which stopped every full build before ctest.
+# Build the suite only where the Test Engine is installed; otherwise say so and skip it.
+find_package(imgui CONFIG REQUIRED)
+get_target_property(_poseidon_imgui_includes imgui::imgui INTERFACE_INCLUDE_DIRECTORIES)
+find_path(POSEIDON_IMGUI_TEST_ENGINE_INCLUDE imgui_te_engine.h
+    HINTS ${_poseidon_imgui_includes}
+    PATH_SUFFIXES imgui
+    NO_CACHE)
+if(NOT POSEIDON_IMGUI_TEST_ENGINE_INCLUDE)
+    message(STATUS "PoseidonStudioTests skipped: imgui is built without the test-engine feature")
+    return()
+endif()
+
 set(STUDIO_TEST_SOURCES
     studio_ui_tests.cpp
     ${CMAKE_SOURCE_DIR}/apps/tools/Studio/StudioApp.cpp

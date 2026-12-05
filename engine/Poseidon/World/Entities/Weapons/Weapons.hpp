@@ -4,6 +4,8 @@
 #include <Poseidon/IO/ParamFile/LocalizedString.hpp>
 #include <Poseidon/World/Entities/Vehicles/Vehicle.hpp>
 #include <Poseidon/World/Simulation/Animation/Animation.hpp>
+#include <memory>
+#include <vector>
 
 
 namespace Poseidon
@@ -36,6 +38,7 @@ class RandomSound
 	public:
 	void Load( const ParamEntry &base, const char *name );
 	const SoundPars &SelectSound( float probab ) const;
+	int Size() const {return _pars.Size();}
 };
 
 class AmmoType: public VehicleNonAIType
@@ -79,6 +82,10 @@ class AmmoType: public VehicleNonAIType
 	/// hand-grenade test), set by MagazineType::Init. Such a round gets GrenadeFuse's hand-grenade fuse when
 	/// it declares no explosionTime of its own.
 	bool thrown = false;
+	/// Arma 3 (config a3TypicalSpeed, written by the Arma 3 ammunition importer): the speed at
+	/// which `hit` applies in full; a slower round hits by speed / a3TypicalSpeed (Arma 3's
+	/// typicalSpeed). 0: always in full, as every CWA round.
+	float a3TypicalSpeed = 0;
 
 	Ref<Texture> _texture;
 	AmmoSimulation _simulation;
@@ -87,6 +94,7 @@ class AmmoType: public VehicleNonAIType
 
 	PackedColor _tracerColor;
 	PackedColor _tracerColorR; // tracer color in realistic mode
+	int _tracerEvery = 0; // CfgAmmo tracerEvery: one round in N is a tracer (0 = not set; see Shots.cpp)
 
 	float audibleFire;
 	float visibleFire;
@@ -99,6 +107,13 @@ class AmmoType: public VehicleNonAIType
 
 	SoundPars _soundFly;
 	SoundPars _soundEngine;
+	// Arma 3: a round passing the listener -- the fly-by whoosh (a3FlyBy[]) and the supersonic
+	// crack near and far (a3CrackNear[], a3CrackFar[]); empty for anything else (ShotBullet::Sound)
+	RandomSound _a3FlyBy;
+	RandomSound _a3HitGroundHard; // Arma 3: stone and gravel (a3HitGroundHard[])
+	RandomSound _a3HitWood;       // Arma 3: a tree (a3HitWood[])
+	SoundPars _a3CrackNear;
+	SoundPars _a3CrackFar;
 	
 	RString _defaultMagazine;
 	
@@ -140,6 +155,9 @@ public:
 public:
 	WeaponModeType();
 	void Init(const ParamEntry &cls);
+	// Arma 3: a copy of `base` (its ammunition, sound, AI values) that fires with the rate,
+	// spread and burst of the Arma 3 mode `own` (MuzzleType::_a3Modes)
+	void InitA3(const WeaponModeType &base, const WeaponModeType &own);
 	const RStringB &GetName() const {return _parClass->GetName();}
 	RStringB GetDisplayName() const {return _displayName;}
 };
@@ -159,10 +177,17 @@ public:
 	float _maxLeadSpeed;
 	float _initSpeed;
 	float _invInitSpeed;
+	// (OP) config opRecoil: the momentum (N s) each shot pushes the firing vehicle back by, along the shot (0: none).
+	// The A-10's GAU-8 (owner, 2026-11-02: "does the board gun of the a10 work? if yes should it not slow down the
+	// vehicle because of physics?"); EntityAI::FireMGun
+	float _opRecoil = 0;
 	float _value; // used in MP to decide which body to hide
 	RefArray<WeaponModeType> _modes;
 
 	ManAction _reloadAction;
+	// VBS1R (M203): this magazine's own reload move, by name (vbs1rReloadMove) - the barrel slides open, a round in,
+	// shut - played like the rifle magazine's on the upper body; empty = _reloadAction
+	RString _vbs1rReloadMove;
 	mutable Ref<LODShapeWithShadow> _model;
 	mutable AnimationAnimatedTexture _animFire;
 	mutable int _modelRefCount;
@@ -200,6 +225,7 @@ public:
 };
 
 class WeaponType;
+struct A3ShotLayers; // A3ShotLayers.hpp
 
 class MuzzleType : public RefCount
 {
@@ -211,6 +237,20 @@ public:
 	// The shot of this weapon whatever magazine it fires (a3SoundShot[]): an Arma 3 weapon on a
 	// CWA carrier fires the carrier's magazines, whose modes hold the CWA shot sound.
 	SoundPars _shotSound;
+	// Arma 3: its shot through a silencer (a3SoundShotSilenced), empty when it has none
+	SoundPars _shotSoundSilenced;
+	// Arma 3: every layer of that shot, plain and through a silencer (a3ShotLayers[] /
+	// a3ShotLayersSilenced[], A3ShotLayers.hpp); null when the weapon has none
+	std::shared_ptr<const A3ShotLayers> _a3Layers;
+	std::shared_ptr<const A3ShotLayers> _a3LayersSilenced;
+	// Arma's shot sounds are one round each and play for every round of a burst or a
+	// belt, each its own voice (Arma 1's soundBurst=0, soundContinuous=0). CWA's burst and
+	// MG samples hold the whole burst or loop, so CWA plays them once or loops one voice.
+	bool _shotPerRound = false;
+	// An Arma 2 weapon's own recoil curves (a2Recoil[]={single, auto}, CfgRecoils names): CWA
+	// keeps recoil on the magazine's modes, which belong to the CWA carrier.
+	RStringB _a2Recoil;
+	RStringB _a2RecoilAuto;
 	SoundPars _reloadSound;
 	SoundPars _reloadMagazineSound;
 	float _reloadSoundDuration;
@@ -256,6 +296,16 @@ public:
 	int _cartridgeOutPosIndex, _cartridgeOutEndIndex;
 
 	int _nModes;
+	// Arma 3 (OP_A3_FIREMODES=0 off): the weapon's own fire modes and muzzle velocity from its
+	// generated class (OpA3Muzzle<index>). CWA keeps fire modes on the magazine, whose modes
+	// belong to the CWA carrier; an Arma 3 magazine fits several weapons with different modes
+	// (the MX and the MX SW share 6.5 mm magazines), so the muzzle carries them and Mode() lays
+	// them over whatever magazine it fires. Empty for every other muzzle.
+	RefArray<WeaponModeType> _a3Modes;
+	// its muzzle velocity: > 0 metres a second whatever the magazine says, < 0 a factor on the
+	// magazine's initSpeed, 0 the magazine's (Arma 3's CfgWeapons initSpeed)
+	float _a3InitSpeed = 0;
+	mutable std::vector<std::pair<const MagazineType *, RefArray<WeaponModeType>>> _a3ModeCache;
 	RefArray<MagazineType> _magazines;
 	Ref<MagazineType> _typicalMagazine;
 
@@ -268,6 +318,12 @@ public:
 	void DeinitShape();
 
 	bool CanUse(const MagazineType *type) const;
+	// fire mode `mode` of this muzzle with a magazine of `type` (nullptr when out of range)
+	const WeaponModeType *Mode(const MagazineType *type, int mode) const;
+	// does `type` have a mode for every mode slot of this muzzle?
+	bool ModesFit(const MagazineType *type) const;
+	// muzzle velocity of a round of `type` fired from this muzzle
+	float InitSpeed(const MagazineType *type) const;
 
 	const RStringB &GetName() const {return _parClass->GetName();}
 	RStringB GetDisplayName() const {return _displayName;}
@@ -319,6 +375,41 @@ public:
 
 	mutable AnimationRotation _revolving;
 
+	// VBS1R weapon animations (ManAnimSets.hpp; ported from VBS1 Remastered): the soldier plays the
+	// animation set named here (CfgVBS1RAnimSets) while this is his primary weapon, and a reload that
+	// moves the magazine (bone "vbs1r_mag") draws _vbs1rMag on the bone while the model's own
+	// "magazine" section is hidden. _reloadMove: the name of the move this weapon's reload plays
+	// (vbs1rReloadMove, or an Arma 2/3 weapon's reloadAction / reloadGesture given as a move name)
+	// instead of the magazine's reloadAction number; empty = the magazine's.
+	RStringB _vbs1rAnimSet;
+	RString _reloadMove;
+	mutable Ref<LODShapeWithShadow> _vbs1rMag;
+	mutable AnimationSection _magSection;
+	// any weapon class loaded so far names an animation set: until one does, a soldier's moves
+	// skip the set lookup altogether
+	static bool s_anyAnimSet;
+
+	// Arma 3: what the weapon wears on its slots (a3Attachments[] = {"slot proxy", "model", "item", ...},
+	// its LinkedItems' optic, pointer, muzzle device and bipod), drawn at the model's slot proxies
+	// (Man::DrawProxies). `proxy` is the tail of the proxy's name, lower case ("weapon_slots\top").
+	struct A3Attachment
+	{
+		RString proxy;
+		Ref<LODShapeWithShadow> shape;
+		RString item; // its Arma 3 class (weaponAccessories)
+	};
+	mutable std::vector<A3Attachment> _a3Attachments;
+	// Arma 3: the colours of this class on a model several classes share (MX and MX Black): every
+	// hidden selection any class gives that model, with this class's hiddenSelectionsTextures[] entry
+	// or else the model's own texture. Set before each draw (Man::DrawProxies), so one class's colour
+	// does not stay on the next man's. Empty for a model no Arma 3 class colours.
+	struct A3Colour
+	{
+		AnimationSection selection;
+		Ref<Texture> texture;
+	};
+	mutable std::vector<A3Colour> _a3Colours;
+
 public:
 	WeaponType();
 	void Init(const char *name);
@@ -349,6 +440,11 @@ extern WeaponTypeBank WeaponTypes;
 // Every muzzle already built that takes `baseMagazine` also takes `magazine` from now on
 // (--arma1: a generated A1x_ magazine of another round count on a CWA magazine).
 void AddMagazineToMuzzlesTaking(const char* baseMagazine, const char* magazine);
+
+// The fire mode a magazine slot fires with: the muzzle's (Arma 3) or the magazine's.
+const WeaponModeType *SlotMode(const MagazineType *type, const MuzzleType *muzzle, int mode);
+// The muzzle velocity a magazine slot fires with.
+float SlotInitSpeed(const MagazineType *type, const MuzzleType *muzzle);
 
 } // namespace Poseidon
 namespace Poseidon::Foundation {

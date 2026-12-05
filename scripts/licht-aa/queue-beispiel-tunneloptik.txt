@@ -1,0 +1,14 @@
+# Beispiel-Auftrag: nach <CWA>\_OpenPoseidon-LichtAA\queue\ kopieren (der Testwaechter nimmt ihn der Reihe nach).
+MODE=tunneloptik
+# vorher das neueste Gesamt-ZIP nach bin\ entpacken (sonst DEPLOY=0 und den vorhandenen bin\ nehmen)
+DEPLOY=1
+ZIP=OpenPoseidon-Windows-MrDudeX-gesamt-*.zip
+TAG=tunneloptik-1107
+# Dateien neben go.ps1 (relativ) oder mit vollem Pfad
+ARMS_FILE=tunneloptik-arme.txt
+POSES_FILE=tunneloptik-posen.txt
+# Standort der Schachtmitte auf Everon, Wartezeiten in Sekunden (nach Arm-Wechsel / nach Kamerabewegung)
+SITE=6400,5600
+ARM_SETTLE=1.5
+SETTLE=1.5
+# optional: BIN=<Ordner> (sonst EXE=bin), TUNNELDIR=<Ordner> (sonst <CWA>\_OpenPoseidon-Tunnel), AMB0=0.02, LAMPCOL=auto|pack|grey, KENNZAHLEN=0

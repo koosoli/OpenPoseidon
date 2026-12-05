@@ -34,6 +34,7 @@
 // card here, which is the same merge the `enfa|` composite performs for models.
 
 #include "TerrainWgpu.hpp"
+#include "RendererOwnerCheck.hpp" // thread-role check on direct wgr_* calls
 
 #include "EngineWgpu.hpp"
 
@@ -976,7 +977,7 @@ bool TerrainWgpu::UploadGrassRoadCells(const Landscape& land)
         if (!want)
         {
             if (hadAny)
-                wgr_grass_set_road_cells(_renderer, nullptr, 0);
+                wgr_grass_set_road_cells(WGR_OWNED(_renderer), nullptr, 0);
             return false;
         }
     }
@@ -1157,7 +1158,7 @@ bool TerrainWgpu::UploadGrassRoadCells(const Landscape& land)
     }
     const std::vector<uint32_t>& words = _grassWords;
     if (full || !ranges.empty())
-        wgr_grass_update_road_cells(_renderer, words.data(), static_cast<uint32_t>(words.size()), ranges.data(),
+        wgr_grass_update_road_cells(WGR_OWNED(_renderer), words.data(), static_cast<uint32_t>(words.size()), ranges.data(),
                                     static_cast<uint32_t>(ranges.size() / 2));
     _grassRoadUploaded = true;
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
@@ -2062,7 +2063,7 @@ void TerrainWgpu::SendEnfusionBladeSets()
         }
     }
     const bool ready = _enfusionBladeSetParamsReady;
-    wgr_grass_set_blade_sets(_renderer, ready ? words : nullptr, _clutterCardSkip, _clutterCardFull,
+    wgr_grass_set_blade_sets(WGR_OWNED(_renderer), ready ? words : nullptr, _clutterCardSkip, _clutterCardFull,
                              ready ? _enfusionBladeSetParams : nullptr, ready ? _enfusionBladeSetAspect : nullptr,
                              ready ? _enfusionBladeSetScale : nullptr);
 }
@@ -2441,7 +2442,7 @@ bool TerrainWgpu::UploadEnfusionBladeAtlas(const Landscape& land)
     const ConfNode& mat = set0Mat;
 
     EngineWgpu::AcquireProducerWindow("grass blade atlas");
-    wgr_grass_set_blade_atlas(_renderer, LayerW, LayerH, static_cast<uint32_t>(2u * Layers * setCount),
+    wgr_grass_set_blade_atlas(WGR_OWNED(_renderer), LayerW, LayerH, static_cast<uint32_t>(2u * Layers * setCount),
                               layers.data());
     // RFG-117: the near ring draws these as Reforger plants -- BladesCount crossed cards of a whole
     // tuft, leaning Zenith +- ZenithRandomOffset, Plants per square metre, from the PlantMat (set 0
@@ -2458,7 +2459,7 @@ bool TerrainWgpu::UploadEnfusionBladeAtlas(const Landscape& land)
                               _enfusionBladeSetParams[4],
                               _enfusionBladeSetParams[5],
                               anyMask ? 1.0f : 0.0f};
-        wgr_grass_set_native_tufts(_renderer, cfg, _enfusionBladeSetAspect, _enfusionBladeSetScale);
+        wgr_grass_set_native_tufts(WGR_OWNED(_renderer), cfg, _enfusionBladeSetAspect, _enfusionBladeSetScale);
         LOG_INFO(Graphics,
                  "Wgpu grass: native near ring {} (WGR_NATIVE_TUFT_CARDS): {} cards/plant, {:.0f} plants/m2, "
                  "zenith {:.0f}+-{:.0f} deg, height {:.2f} m +-{:.0f}% (WGR_NATIVE_TUFT_HEIGHT)",

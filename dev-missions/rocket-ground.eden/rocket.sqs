@@ -1,0 +1,70 @@
+; DUST-ROPES-2 harness (VFX project, 2026-11-26): as rocket-wall-op.eden (the @OP_VFXWeapons rocket OP_VFX_Rocket,
+; one rocket a picture at its own delay), but into OPEN GROUND instead of a house wall -- the dust ropes of a ground
+; burst (Grid3D_Gas_DustExplosion) have no wall behind them to hide in. Then 2 hand grenades and a 120 mm shell on
+; the ground, as in breakable-pillar.eden. Needs the pack in assets\Mods\@OP_VFXWeapons.
+; Ground: the open ground west of the Morton cafe on Everon where breakable-pillar.eden stands its pillar (none here);
+; the cafe's west facade is about x 5091, 7 m and more beyond the farthest hit.
+; CAMERA (run with POSEIDON_FREEFLY_AGL=1, so the camera height is above the ground):
+;   5075.1 3976.7 2.0 53 -2      -- breakable-pillar's camera spot, facing north-east (53 deg) over the hits
+;   (if the plumes are cut at the top: 5073.5 3975.5 2.5 53 -3, 2 m further back)
+; Every hit has a fresh spot of its own, f metres in front of the camera (along 0.7986/0.6018) and s metres to the
+; right of the view (0.6018/-0.7986): two rows at 6.5 and 9.5 m, four columns 2 m apart, fired in an order that keeps
+; each next hit away from the last. Each rocket starts 20 m short of its spot (behind the camera) at 30 m above the
+; ground, nose and velocity along the line to the spot (setVectorDirAndUp, 56 deg down), so it comes in steeply from
+; above. Heights in camCreate are above the ground.
+player setPos [5240, 4260, 0]
+_cx = 5075.1
+_cy = 3976.7
+_dx = 0.7986
+_dy = 0.6018
+~8
+triScreenshot "pre"
+_spots = [[6.5, -3], [9.5, 1], [6.5, 3], [9.5, -3], [6.5, -1], [9.5, 3], [6.5, 1], [9.5, -1]]
+_n = 0
+_delays = [0.03, 0.08, 0.15, 0.25, 0.4, 1.0, 1.6, 2.5]
+#fire
+_d = _delays select _n
+_sp = _spots select _n
+_tx = _cx + _dx * (_sp select 0) + _dy * (_sp select 1)
+_ty = _cy + _dy * (_sp select 0) - _dx * (_sp select 1)
+_r = "OP_VFX_Rocket" camCreate [_tx - _dx * 20, _ty - _dy * 20, 30]
+; the line to the spot: (20 along the view, 30 down) / 36.06; up is perpendicular to it in the same vertical plane
+_r setVectorDirAndUp [[_dx * 0.5547, _dy * 0.5547, -0.8321], [_dx * 0.8321, _dy * 0.8321, 0.5547]]
+_r setVelocity [_dx * 19.41, _dy * 19.41, -29.12]
+; until it has burst (the shot is gone), then the delay
+_t = _time
+@ (isNull _r) || (_time > _t + 5)
+~_d
+triScreenshot format ["law%1", _n]
+~6
+_n = _n + 1
+? _n < count _delays : goto "fire"
+; two hand grenades, each laid still on a fresh spot between the rows (8 m on, 2 m left and right): the times as
+; breakable-pillar.eden's (the fuse, not the throw, sets the burst)
+_n = 1
+#gren
+_s = -2
+? _n == 2 : _s = 2
+_g = "GrenadeHand" camCreate [_cx + _dx * 8 + _dy * _s, _cy + _dy * 8 - _dx * _s, 0.5]
+_g setVelocity [0, 0, 0]
+~5.0
+triScreenshot format ["gren%1_02", _n]
+~0.6
+triScreenshot format ["gren%1_08", _n]
+~1.2
+triScreenshot format ["gren%1_2s", _n]
+~5
+_n = _n + 1
+? _n < 3 : goto "gren"
+; a 120 mm shell into the ground 11 m on, in the middle: started 3 m short of it and 2.5 m up, 300 m/s down the
+; same slope (40 deg)
+_s = "Shell120" camCreate [_cx + _dx * 8, _cy + _dy * 8, 2.5]
+_s setVelocity [_dx * 230.4, _dy * 230.4, -192.0]
+~0.5
+triScreenshot "blast05"
+~1.5
+triScreenshot "blast2s"
+~4
+triScreenshot "blast6s"
+~1
+triEndTest

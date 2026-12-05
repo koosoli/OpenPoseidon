@@ -21,6 +21,7 @@
 // duration and fade-out have passed, when another resource or a text takes its layer, or
 // with cutFadeOut; onUnload runs, and from then on isNull reads the number as null.
 #include <Poseidon/Game/Commands/GameStateExt.hpp>
+#include <Poseidon/Game/Scripting/ScriptGame.hpp>
 #include <Poseidon/Game/Commands/GameStateExtA3Rsc.hpp>
 #include <Poseidon/Game/Commands/GameStateExtCommon.hpp>
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
@@ -28,10 +29,12 @@
 #include <Poseidon/IO/ParamFileExt.hpp>
 #include <Poseidon/World/World.hpp>
 #include <Poseidon/Graphics/Core/Engine.hpp>
+#include <Poseidon/UI/Arma3Menu.hpp>
 
 #include <cstdio>
 #include <cctype>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -159,10 +162,53 @@ GameValue A3RscClose(const GameState*, GameValuePar oper1)
         Close(gs, toInt(static_cast<float>(oper1)));
     return NOTHING;
 }
+
+// Arma 2: whether every control of a title resource can be a script control (Arma3Menu::Script).
+bool AllScriptable(const ParamEntry& cls)
+{
+    bool any = false;
+    std::function<bool(const ParamEntry&)> check = [&](const ParamEntry& list) {
+        for (int i = 0; i < list.GetEntryCount(); i++)
+        {
+            const ParamEntry& c = list.GetEntry(i);
+            if (!c.IsClass())
+                continue;
+            const int type = toInt(Number(c, "type", 0));
+            if (!Poseidon::Arma3Menu::Script::CanCreate(type))
+                return false;
+            any = true;
+            if (const ParamEntry* inner = c.FindEntry("controls"); inner && inner->IsClass() && !check(*inner))
+                return false;
+        }
+        return true;
+    };
+    for (const char* list : {"controlsBackground", "controls"})
+        if (const ParamEntry* e = cls.FindEntry(list); e && e->IsClass() && !check(*e))
+            return false;
+    return any;
+}
+
+void MakeControls(int display, const ParamEntry& list, int group)
+{
+    for (int i = 0; i < list.GetEntryCount(); i++)
+    {
+        const ParamEntry& c = list.GetEntry(i);
+        if (!c.IsClass())
+            continue;
+        const int handle = Poseidon::Arma3Menu::Script::CreateFromConfig(display, c, group);
+        if (const ParamEntry* inner = c.FindEntry("controls"); inner && inner->IsClass() && handle >= 0)
+            MakeControls(display, *inner, handle);
+    }
+}
 } // namespace
 
 namespace Poseidon::Arma3Rsc
 {
+GameValue RscClose(const GameState* state, GameValuePar oper1)
+{
+    return A3RscClose(state, oper1);
+}
+
 std::string LayerKey(GameValuePar layer)
 {
     if (layer.GetType() == GameString)
@@ -179,7 +225,7 @@ std::string LayerKey(GameValuePar layer)
 // A text, a cut effect or cutFadeOut on the layer ends the display shown there.
 void CloseLayer(const std::string& layer)
 {
-    if (Arma1Compat::Generation() != 3)
+    if (ScriptDialectGame() < 2)
         return;
     GameState* gs = State();
     if (!gs)
@@ -192,27 +238,47 @@ void CloseLayer(const std::string& layer)
         }
 }
 
-void Open(const std::string& layer, GameValuePar resource)
+bool Open(const std::string& layer, GameValuePar resource)
 {
-    if (Arma1Compat::Generation() != 3)
-        return;
+    const int generation = ScriptDialectGame();
+    if (generation < 2)
+        return false;
     CloseLayer(layer);
     if (resource.GetType() != GameArray)
-        return;
+        return false;
     const GameArrayType& args = resource;
     if (args.Size() < 1 || args[0].GetType() != GameString)
-        return;
+        return false;
     const RString name = args[0];
     const ParamEntry* cls = FindTitle(name);
     GameState* gs = State();
     if (!cls || !gs)
-        return;
+        return false;
     const std::string onLoad = Text(*cls, "onLoad");
     const std::string onUnload = Text(*cls, "onUnload");
     if (onLoad.empty() && onUnload.empty())
-        return;
+        return false;
+    // Arma 2: the script reaches the resource's controls through the display onLoad hands it
+    // (fn_credits.sqf: "uiNamespace getVariable 'str_credits' displayCtrl 9999
+    // ctrlSetStructuredText ..."). CWA's title effect draws the controls but no script reaches
+    // them, so the end credits stayed blank. Here they are made the script controls of the
+    // stand-in display instead -- when every one of them is a kind those can be.
+    if (generation == 2 && !AllScriptable(*cls))
+        return false;
+    // Arma 3 too (05.12.): its notifications (RscNotification, BIS_fnc_showNotification) were opened and filled but
+    // never drawn, since CWA has no such class to draw. A resource whose controls can all be script controls now gets
+    // them, as Arma 2's did; any other keeps the old way (onLoad only). OP_A3_TITLE_CONTROLS=0 turns it off.
+    static const bool a3Controls = [] {
+        const char* e = std::getenv("OP_A3_TITLE_CONTROLS");
+        return !(e && *e == '0');
+    }();
+    const bool makeControls = generation == 2 || (generation >= 3 && a3Controls && AllScriptable(*cls));
     const int display = NextDisplay()++;
     Displays()[display] = OpenDisplay{(const char*)name, layer, onUnload};
+    if (makeControls)
+        for (const char* list : {"controlsBackground", "controls"})
+            if (const ParamEntry* e = cls->FindEntry(list); e && e->IsClass())
+                MakeControls(display, *e, -1);
     // Arma 3 compiles each display's script before the game starts (BIS_fnc_initDisplay with
     // no arguments, at preStart) and BIS_fnc_initDisplay later calls uiNamespace's
     // "<class>_script"; there is no preStart here, so the script is compiled on first use.
@@ -247,7 +313,11 @@ void Open(const std::string& layer, GameValuePar resource)
         code += " (_this select 0) spawn {sleep " + std::string(buf) + "; opA3RscClose _this};";
     }
     Run(gs, code, display);
+    if (generation >= 3 && makeControls)
+        LOG_INFO(Script, "Arma 3: title resource {} drawn with script controls as display {} on layer {}", clsName,
+                 display, layer);
     LOG_DEBUG(Script, "Arma 3: title resource {} opened as display {} on layer {}", clsName, display, layer);
+    return makeControls;
 }
 
 // A stand-in display that has been closed reads as null.

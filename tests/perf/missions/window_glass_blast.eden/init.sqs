@@ -1,0 +1,9 @@
+; WGR_WINDOW_GLASS proof (2026-10-31): a hand grenade (indirectHitRange 7) goes off 3 m from the Morton
+; cafe; every pane within 14 m breaks (Landscape::ExplosionDammageEffects -> WindowGlass::BreakInRadius).
+~12
+; the player stands under the freefly camera: out of the blast first, or it ends the mission
+player setPos [5060, 3950, 0]
+~2
+_g = "GrenadeHand" createVehicle [5084.0, 3999.0, 1.0]
+~6
+hint format ["%1", triWindowGlassCensus]

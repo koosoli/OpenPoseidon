@@ -3,6 +3,7 @@
 #include <Poseidon/Foundation/Common/Global.hpp>
 #include <Poseidon/Audio/IAudioSystem.hpp>
 #include <Poseidon/Audio/Shared/PcmCache.hpp>
+#include <Poseidon/Audio/Shared/AudioTaskTracker.hpp>
 #include <Poseidon/Foundation/Math/Math3D.hpp>
 #include <Poseidon/Foundation/Memory/MemFreeReq.hpp>
 #include <Poseidon/Foundation/Types/Pointers.hpp>
@@ -70,6 +71,8 @@ class SoundSystemSteam : public IAudioSystem
     float _listenerGain = 0.0f;
 
     Audio::PcmCache _pcmCache;
+    // Async decode tasks: counted for teardown, last references freed on the main thread.
+    Audio::AudioTaskTracker _tasks;
     Foundation::MemoryDomainProbe _pcmProbe;
 
     Vector3 _listenerPos;
@@ -147,6 +150,8 @@ class SoundSystemSteam : public IAudioSystem
 
     void SetListener(Vector3Par pos, Vector3Par vel, Vector3Par dir, Vector3Par up) override;
     Vector3 GetListenerPosition() const override { return _listenerPos; }
+    void DiagSounds(std::vector<DiagSound>& out, Vector3& listener) override; // the sound overlay
+    float DiagMasterGain() const override;
     void Commit() override;
     void Activate(bool active) override;
     void SetSimulationRunning(bool running) override;

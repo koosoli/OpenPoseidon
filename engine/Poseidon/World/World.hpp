@@ -275,6 +275,8 @@ class World
 	Ref<AICenter> _eastCenter,_westCenter,_guerrilaCenter,_civilianCenter,_logicCenter;
 
 	OLink<Object> _cameraOn;
+	Vector3 _lookFocus = VZero; // SetLookFocus
+	bool _lookFocusOn = false;
 	// The object queued at its inside (cockpit / first-person) LOD this frame, or null.
 	// Scene's DrawSortObject routes ONLY this object as a cockpit draw. A plain pointer on purpose:
 	// it is only ever COMPARED (never dereferenced) within the frame that set it. Held as an OLink it
@@ -293,6 +295,11 @@ class World
 	// FOG-HOLD: a fog the player set by hand (Weather tab "Fog amount", POSEIDON_TEST_FOG) stays
 	// put -- the weather's random drift and the mission's forecast no longer move it. < 0 = not held.
 	float _heldFog = -1.0f;
+	// Every SetWeather call counts here; Whole World live weather (EarthLiveWeather) stands down once the
+	// count moves past its own last call, so a mission or script that sets the weather wins.
+	uint32_t _weatherSerial = 0;
+	uint32_t _liveWeatherSerial = 0;
+	bool _liveWeatherYielded = false;
 	float _speedFog; // speed of change
 
 	// geography latitude - positive is south
@@ -630,6 +637,7 @@ class World
 
 	void SimulateFastVehicles( float deltaT, VehicleSimulation simul );
 	void SimulateCloudlets( float deltaT );
+	void UpdatePrecipitationPhase(); // WINTER-SNOW (PrecipitationPhase.hpp)
 
 	void PrimaryAllowSwitch( int ms );
 	void SecondaryAllowSwitch();
@@ -643,6 +651,10 @@ class World
 	void BrowseCamera( Object *vehicle );
 
 	Object* CameraOn() const {return _cameraOn;}
+	// A second place someone is looking at (Conquest's commander camera: what it follows or points at): the
+	// simulation treats it as a viewer, so what is there runs at the near rate, not the 15 Hz far step.
+	void SetLookFocus(const Vector3& at) {_lookFocus = at; _lookFocusOn = true;}
+	void ClearLookFocus() {_lookFocusOn = false;}
 	const Object* DrawInsideVehicle() const {return _drawInsideVehicle;}
 	Person* PlayerOn() const;
 	Person* GetRealPlayer() const;
@@ -707,6 +719,7 @@ class World
 	bool IsUIEnabled() const;
 	bool HasOptions() const;
 	bool HasMap() const {return (_showMap || _forceMap) && _map != nullptr;}
+	bool IsCameraExternal() const {return _cameraExternal;}
 	bool HasCompass() const;
 	bool HasWatch() const;
 	void ForceMap(bool force = true) {_forceMap = force;}
@@ -788,9 +801,13 @@ class World
 	void ScanPlayers(StaticArrayAuto< OLink<Person> > &players); // used in multiplayers
 
 	void SetWeather(float overcast, float fog, float time);
+	// Arma 3 forceWeatherChange: overcast, fog and scripted rain are at their wanted values now.
+	void ForceWeatherChange();
 	// FOG-HOLD: set the fog now and keep it there until the next HoldFog (< 0 releases it).
 	void HoldFog(float fog);
 	bool FogHeld() const { return _heldFog >= 0.0f; }
+	// Whole World live weather, once a frame from SimulateLandscape (EarthLiveWeather.hpp)
+	void TickLiveWeather();
 	void SetDate(int year, int month, int day, int hour, int minute);
 	float GetLatitude() const {return _latitude;}
 	float GetLongitude() const {return _longitude;}

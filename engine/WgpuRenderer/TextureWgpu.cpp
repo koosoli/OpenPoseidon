@@ -1659,6 +1659,19 @@ AlphaStats::Kind TextureWgpu::GetAlphaClass()
         RetireHotSourceProof(); // Delegated view does not forward retirement; inner manages its own proof.
         return kind;
     }
+    // GROVE-TWIG-FIX: Grove Studio's baked twig atlas (`<tree>_twigs_ca.paa` under a grove prefix) is an
+    // alpha-TEST card texture (cutout 0.5) whose masked mip chain keeps soft, anti-aliased edges -- 2 %+
+    // partial alpha, which the histogram calls Blend. Blended, its sections are not GPU-owned: the forest
+    // blocks and every tree dropped to the CPU per-draw path as sorted, shadowless, depth-less pale
+    // sheets (2026-11-14, WGR_ADMIT_TRACE: `les ctverec pruchozi` LOD 8.75 owned=0 -> no-owned-section).
+    // The generator's own statement wins, as for Enfusion's OpacityMap (RFG-055) below.
+    if (_alphaClass != static_cast<signed char>(AlphaStats::Cutout) && GroveTwigLookEnabled() &&
+        IsGroveTwigAtlasName(Name()))
+    {
+        _alphaClass = static_cast<signed char>(AlphaStats::Cutout);
+        RetireHotSourceProof();
+        return AlphaStats::Cutout;
+    }
     if (_alphaClass >= 0)
     {
         RetireHotSourceProof();
@@ -2018,6 +2031,34 @@ Color TextureWgpu::GetPixel(int level, float u, float v) const
         return HWhite;
     }
     return mip.GetPixel(mem.data(), u, v);
+}
+
+bool TextureWgpu::DecodeSmallMipArgb(int maxEdge, std::vector<uint32_t>& out, int& w, int& h) const
+{
+    if (!_src || _nMipmaps <= 0)
+        return false;
+    int level = _nMipmaps - 1;
+    for (int i = 0; i < _nMipmaps; ++i)
+    {
+        if (_mipmaps[i]._w <= maxEdge && _mipmaps[i]._h <= maxEdge && _mipmaps[i]._w > 0 && _mipmaps[i]._h > 0)
+        {
+            level = i;
+            break;
+        }
+    }
+    const PacLevelMem& mip = _mipmaps[level];
+    if (mip._w <= 0 || mip._h <= 0 || mip._pitch <= 0)
+        return false;
+    std::vector<char> mem(static_cast<size_t>(mip._pitch) * mip._h);
+    if (mem.empty() || !_src->GetMipmapData(mem.data(), mip, level))
+        return false;
+    w = mip._w;
+    h = mip._h;
+    out.resize(static_cast<size_t>(w) * h);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            out[static_cast<size_t>(y) * w + x] = static_cast<uint32_t>(mip.GetPixelInt(mem.data(), x, y));
+    return true;
 }
 
 // WGR_TEXTURE_MIP_BIAS=N drops the N most detailed mip levels of every block-compressed

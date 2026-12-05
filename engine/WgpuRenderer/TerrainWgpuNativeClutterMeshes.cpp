@@ -27,6 +27,7 @@
 // WGR_CLUTTER_MESH_DENSITY=<0..4> fraction of it that grows (default 0.15, measured).
 
 #include "TerrainWgpu.hpp"
+#include "RendererOwnerCheck.hpp" // thread-role check on direct wgr_* calls
 
 #include "EngineWgpu.hpp"
 
@@ -120,7 +121,7 @@ void TerrainWgpu::UpdateNativeClutterMeshes(const Landscape& land, const Vector3
     {
         _clutterMeshRadiusSent = sendRadius;
         EngineWgpu::AcquireProducerWindow("clutter mesh radius");
-        wgr_grass_set_clutter_mesh_radius(_renderer, sendRadius);
+        wgr_grass_set_clutter_mesh_radius(WGR_OWNED(_renderer), sendRadius);
         LOG_INFO(Graphics, "Wgpu clutter meshes (RFG-153): {} (radius {:.0f} m, handover {:.0f} m, spacing {:.2f} m, "
                  "density {:.2f})", active ? "on" : "off", radius, kHandover, spacing, density);
     }

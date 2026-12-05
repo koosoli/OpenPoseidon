@@ -17,11 +17,15 @@
 // and a floor under every hole: the lowest point of the object's roadway, so nothing falls through a gap in a floor.
 
 #include <Poseidon/World/Terrain/Landscape.hpp>
+#include <Poseidon/World/Terrain/WaterZones.hpp>
 #include <Poseidon/Graphics/Rendering/Shape/Shape.hpp>
 #include <Poseidon/Foundation/Framework/Log.hpp>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -29,6 +33,8 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include <Poseidon/World/Weather/SnowField.hpp>
 
 namespace Poseidon
 {
@@ -363,6 +369,14 @@ int Landscape::TerrainHoleIndex(const TerrainHoleArea* holes, int n, float x, fl
         {
             continue;
         }
+        // A hidden hole (terrain_hole_hidden*) keeps the terrain drawn: it is a cave under a closed roof. Its ceiling
+        // is one flat height per hole, so where the ground sinks below that height the drawn grass had no ground --
+        // men fell through it and bullets passed (OP Fab tunnel on a slope, 2026-11-15). On or above the drawn
+        // terrain (25 cm margin for feet in the ground) a hidden hole is no hole; under the roof nothing changes.
+        if (!a.draw && y > -1e19f && Poseidon::GLandscape && y > Poseidon::GLandscape->SurfaceY(x, z) - 0.25f)
+        {
+            continue;
+        }
         bool inside = true;
         for (int v = 0; v < a.n && inside; v++)
         {
@@ -494,12 +508,36 @@ int Landscape::TerrainHoleDrawEdges(Vector3Par camPos, float radius, float* edge
 // terrainHole4: the camera may go under the terrain inside a hole (a cellar, a stairwell)
 float Landscape::CameraFloorY(Vector3& pos, const Vector3* focus, bool aboveWater) const
 {
-    auto groundAt = [&](float x, float z)
-    { return aboveWater ? SurfaceYAboveWater(x, z) : SurfaceY(x, z, nullptr, nullptr, nullptr); };
-    const float groundY = groundAt(pos.X(), pos.Z());
-    if (pos.Y() >= groundY + 0.5f || GHoleShapeCount.load(std::memory_order_relaxed) == 0)
+    // WASSER-ZONEN (MrDudeX, 2026-12-02): a camera inside a sealed dry zone (a room below the waterline) is
+    // held above the zone's water, not above the sea over the room -- else it could not be in the room at all.
+    auto groundAtY = [&](float x, float y, float z)
     {
-        return groundY; // above the ground, or no hole anywhere
+        if (!aboveWater)
+        {
+            return SurfaceY(x, z, nullptr, nullptr, nullptr);
+        }
+        float zoneLevel;
+        if (ZoneWaterAt(x, y, z, zoneLevel))
+        {
+            return std::max(SurfaceY(x, z, nullptr, nullptr, nullptr), zoneLevel);
+        }
+        return SurfaceYAboveWater(x, z);
+    };
+    auto groundAt = [&](float x, float z) { return groundAtY(x, pos.Y(), z); };
+    const float groundY = groundAt(pos.X(), pos.Z());
+    // WINTER-SNOW: a camera is held above the snow lying on the ground, not above the bare terrain under it.
+    // The cover is drawn as a raised surface (0.15-0.2 m from the winter rule, more as snow builds up); a
+    // camera held only 5-10 cm over the terrain sat INSIDE it and saw its walls from below -- a flat slab
+    // across the view at grass height. Tracks and bodies press snow out, and the floor follows (a prone
+    // soldier's carved head corridor keeps his view). OP_SNOW_CAMERA_FLOOR=0 restores the bare floor (A/B).
+    static const bool snowFloor = [] {
+        const char* v = std::getenv("OP_SNOW_CAMERA_FLOOR");
+        return v == nullptr || v[0] != '0';
+    }();
+    const float snowY = snowFloor ? GSnow().SurfaceDepthAt(pos.X(), pos.Z()) : 0.0f;
+    if (pos.Y() >= groundY + 0.5f + snowY || GHoleShapeCount.load(std::memory_order_relaxed) == 0)
+    {
+        return groundY + snowY; // above the ground, or no hole anywhere
     }
     float floorY;
     if (InTerrainHole(pos.X(), pos.Z(), &floorY, pos.Y()))
@@ -507,10 +545,10 @@ float Landscape::CameraFloorY(Vector3& pos, const Vector3* focus, bool aboveWate
         return std::min(groundY, floorY);
     }
     // outside every hole: a camera following something in a hole is pulled back into the hole, toward its focus
-    if (!focus || pos.Y() >= groundY || focus->Y() >= groundAt(focus->X(), focus->Z()) ||
+    if (!focus || pos.Y() >= groundY || focus->Y() >= groundAtY(focus->X(), focus->Y(), focus->Z()) ||
         !InTerrainHole(focus->X(), focus->Z(), &floorY, focus->Y()))
     {
-        return groundY;
+        return groundY + snowY;
     }
     const Vector3 f = *focus;
     const Vector3 dir = pos - f;
@@ -633,10 +671,121 @@ bool Landscape::CutsTerrainHole(const Object* obj)
     return !ShapeHolesOf(shape).empty();
 }
 
+// TERRAIN-SMOOTH (docs/handover/TERRAIN-SMOOTH.md): the wgpu terrain DRAWS SurfaceY plus a bounded fillet of the
+// land-grid creases (engine/WgpuRenderer/rust/src/shaders/terrain_smooth.wgsl ts_shape). Ground decals -- roads
+// (SurfaceSplit -> FitToLandscape), tracks, footprints, blob shadows -- must lie on the DRAWN ground or a concave
+// fillet buries them (the hillside road that went missing in r1). This is a line-for-line port of the shader's shape
+// term; physics never calls it (DecalSurfaceY is visual only). The geometric micro-relief
+// (WGR_TERRAIN_SMOOTH_MICRO, default 0) is not ported: with it on, decals miss by at most that amount.
+namespace
+{
+struct TerrainSmoothCfg
+{
+    bool on = false;
+    float region[4] = {-1e9f, -1e9f, 1e9f, 1e9f};
+    float shapeMax = 0.3f;
+};
+
+const TerrainSmoothCfg& SmoothCfg()
+{
+    static const TerrainSmoothCfg cfg = []
+    {
+        TerrainSmoothCfg c;
+        const char* v = std::getenv("WGR_TERRAIN_SMOOTH");
+        c.on = v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0; // default OFF since TERRAIN-HIRES, as smooth.rs
+        if (const char* r = std::getenv("WGR_TERRAIN_SMOOTH_REGION"))
+        {
+            float a, b, cc, d;
+            if (std::sscanf(r, "%f,%f,%f,%f", &a, &b, &cc, &d) == 4)
+            {
+                c.region[0] = std::min(a, cc); c.region[1] = std::min(b, d);
+                c.region[2] = std::max(a, cc); c.region[3] = std::max(b, d);
+            }
+        }
+        if (const char* m = std::getenv("WGR_TERRAIN_SMOOTH_MAX"))
+            c.shapeMax = std::clamp(float(std::atof(m)), 0.0f, 20.0f);
+        return c;
+    }();
+    return cfg;
+}
+
+// WGR_TERRAIN_SMOOTH_HIDDEN is polled (one-launch before/after), at most every 100 ms like smooth.rs runtime_weight.
+bool SmoothHidden()
+{
+    using Clock = std::chrono::steady_clock;
+    static std::atomic<int64_t> lastNs{INT64_MIN / 2};
+    static std::atomic<bool> hidden{false};
+    const int64_t now = Clock::now().time_since_epoch().count();
+    if (now - lastNs.load(std::memory_order_relaxed) > 100'000'000)
+    {
+        const char* v = std::getenv("WGR_TERRAIN_SMOOTH_HIDDEN");
+        hidden.store(v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0, std::memory_order_relaxed);
+        lastNs.store(now, std::memory_order_relaxed);
+    }
+    return hidden.load(std::memory_order_relaxed);
+}
+
+float SmoothLin(const float* p, float u, float v)
+{
+    const float cx = std::clamp(std::floor(u), -1.0f, 1.0f), cz = std::clamp(std::floor(v), -1.0f, 1.0f);
+    const float fx = u - cx, fz = v - cz;
+    const int i = (int(cz) + 1) * 4 + int(cx) + 1;
+    const float a = p[i], b = p[i + 1], c = p[i + 4], d = p[i + 5];
+    if (fx <= 1.0f - fz)
+        return a + (c - a) * fz + (b - a) * fx;
+    return c + (b - d) - (c - d) * fx - (b - d) * fz;
+}
+
+float SmoothBox(const float* p, float fx, float fz, float r)
+{
+    float s = 0.0f;
+    for (int j = 0; j < 4; ++j)
+        for (int i = 0; i < 4; ++i)
+            s += SmoothLin(p, fx + (i * 0.5f - 0.75f) * r, fz + (j * 0.5f - 0.75f) * r);
+    return s * (1.0f / 16.0f);
+}
+} // namespace
+
+float Landscape::DrawnGroundOffset(float x, float z) const
+{
+    const TerrainSmoothCfg& cfg = SmoothCfg();
+    if (!cfg.on || !GGpuTerrainConform || cfg.shapeMax <= 0.0f || SmoothHidden())
+        return 0.0f;
+    const float edge = std::min(std::min(x - cfg.region[0], cfg.region[2] - x), std::min(z - cfg.region[1], cfg.region[3] - z));
+    const float t01 = std::clamp(edge / 120.0f, 0.0f, 1.0f);
+    const float w = t01 * t01 * (3.0f - 2.0f * t01);
+    if (w <= 0.0f || _terrainGrid <= 0.0f)
+        return 0.0f;
+    if (_landGrid / _terrainGrid < 1.5f)
+        return 0.0f; // a native heightmap has no land-grid facets (terrain/smooth.rs world_weight)
+    const int step = std::max(int(std::lround(_landGrid / std::max(_terrainGrid, 1e-3f))), 1);
+    const float cg = _terrainGrid * float(step);
+    const float tx = x / cg, tz = z / cg;
+    const float bx = std::floor(tx), bz = std::floor(tz);
+    const int range = GetTerrainRange();
+    float p[16];
+    for (int j = 0; j < 4; ++j)
+        for (int i = 0; i < 4; ++i)
+        {
+            const int ix = std::clamp((int(bx) + i - 1) * step, 0, range - 1);
+            const int iz = std::clamp((int(bz) + j - 1) * step, 0, range - 1);
+            p[j * 4 + i] = GetHeight(iz, ix);
+        }
+    const float fx = tx - bx, fz = tz - bz;
+    const float base = SmoothLin(p, fx, fz);
+    const float rmax = std::min(24.0f, 0.48f * cg) / cg;
+    float d = SmoothBox(p, fx, fz, rmax) - base;
+    const float s = std::abs(d) / (0.8f * cfg.shapeMax);
+    if (s > 1.0f)
+        d = SmoothBox(p, fx, fz, std::max(rmax / s, 0.02f)) - base;
+    const float t = d / cfg.shapeMax, t2 = t * t;
+    return w * cfg.shapeMax * t / std::sqrt(std::sqrt(1.0f + t2 * t2));
+}
+
 // terrainHole6: ground decals in holes (footprints, tracks, craters, shadows used to be fitted to the terrain above)
 float Landscape::DecalSurfaceY(float x, float z, float refY) const
 {
-    const float terrainY = SurfaceY(x, z);
+    const float terrainY = SurfaceY(x, z) + DrawnGroundOffset(x, z);
     // 5 cm, not more: on the top steps of a stairwell (just under the terrain) a decal must sit on the step, not float
     // at the terrain height over it; a vertex on a roof at the terrain height finds that roof as its roadway anyway
     if (refY >= terrainY - 0.05f || GHoleShapeCount.load(std::memory_order_relaxed) == 0 || !InTerrainHole(x, z, nullptr, refY))

@@ -701,6 +701,15 @@ void InGameUI::ProcessMenu(const Camera& camera, EntityAI* vehicle)
     bool commandsToGunner = (vehicleCommander && transport->GunnerUnit() && transport->GunnerUnit() != unit);
     bool commandsToPilot = (vehicleCommander && transport->PilotUnit() && transport->PilotUnit() != unit);
 
+    // Arma 2's conversation menu stays until a reply is chosen or Backspace closes it
+    if (_menuConversation && _menuCurrent != _menuConversation && _conversationChoose)
+        CloseConversationMenu(-1); // another menu took its place
+    if (IsConversationMenuOpen())
+    {
+        _lastMenuTime = Glob.uiTime;
+        if (input.GetKeyToDo(SDL_SCANCODE_BACKSPACE))
+            CloseConversationMenu(-1);
+    }
     // show / hide menu
     if (_menuType == MTMain && Glob.uiTime >= _lastMenuTime + menuHideTime)
     {
@@ -873,6 +882,11 @@ void InGameUI::ProcessMenu(const Camera& camera, EntityAI* vehicle)
                 continue;
             }
 
+            if (item->_cmd >= CMD_CONVERSATION && item->_cmd < CMD_CONVERSATION + 0x100)
+            {
+                CloseConversationMenu(item->_cmd - CMD_CONVERSATION);
+                goto MenuOK;
+            }
             if (item->_cmd == CMD_ACTION_TARGET)
             {
                 // action
@@ -1562,4 +1576,51 @@ void InGameUI::ProcessMenu(const Camera& camera, EntityAI* vehicle)
     } // if( _menuCurrent )
 }
 
+} // namespace Poseidon
+
+namespace Poseidon
+{
+void InGameUI::ShowConversationMenu(const AutoArray<RString>& replies, void (*choose)(int index))
+{
+    if (_menuConversation && _conversationChoose && _menuCurrent == _menuConversation)
+        CloseConversationMenu(-1);
+    if (replies.Size() == 0)
+        return;
+    static const int keys[] = {SDL_SCANCODE_1, SDL_SCANCODE_2, SDL_SCANCODE_3, SDL_SCANCODE_4, SDL_SCANCODE_5,
+                               SDL_SCANCODE_6, SDL_SCANCODE_7, SDL_SCANCODE_8, SDL_SCANCODE_9, SDL_SCANCODE_0};
+    Menu* menu = new Menu();
+    menu->_text = "";
+    for (int i = 0; i < replies.Size() && i < 10; i++)
+    {
+        char ch[4];
+        std::snprintf(ch, sizeof(ch), "%d", (i + 1) % 10);
+        menu->AddItem(new MenuItem(replies[i], keys[i], ch, CMD_CONVERSATION + i));
+    }
+    menu->RescanMinMax();
+    _menuConversation = menu;
+    _conversationChoose = choose;
+    _menuCurrent = menu;
+    _menuType = MTMain;
+    ShowMenu();
+}
+
+Object* InGameUI::GetCursorTargetObject() const
+{
+    return _target.IdExact();
+}
+
+void InGameUI::CloseConversationMenu(int chosen)
+{
+    void (*choose)(int) = _conversationChoose;
+    const bool current = _menuCurrent == _menuConversation;
+    _conversationChoose = nullptr;
+    _menuConversation = nullptr;
+    if (current)
+    {
+        _menuCurrent = _menuMain;
+        _menuType = MTNone;
+    }
+    if (choose)
+        choose(chosen);
+}
 } // namespace Poseidon

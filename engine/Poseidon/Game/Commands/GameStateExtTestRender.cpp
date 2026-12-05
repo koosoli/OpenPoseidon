@@ -11,6 +11,7 @@ using namespace Poseidon;
 #include <Poseidon/Graphics/Rendering/Frame/WorldFrameObserver.hpp>
 #include <Poseidon/Graphics/Shadow/ShadowMath.hpp>
 #include <Poseidon/Graphics/Shared/PNGWriter.hpp>
+#include <Poseidon/Graphics/Shared/ScreenshotWriter.hpp>
 #include <Poseidon/World/Scene/Scene.hpp>
 #include <Poseidon/Network/Network.hpp>
 #include <Poseidon/Input/KeyInput.hpp>
@@ -297,6 +298,170 @@ GameValue TriScreenshotNext(const GameState* /*state*/, GameValuePar arg)
         return GameValue("FAIL:capture_path");
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// VFX-VIDEO: frame-by-frame capture in GAME time, for turning one explosion into a video.
+//
+// triScreenshot is not enough for that: its read-back and PNG+BMP encode stall the frame it
+// lands on, the next frame's deltaT then measures that stall (capped only at 0.3 s in
+// GameLoop), so game time jumps between pictures; and the wgpu renderer's own effect
+// simulations (fire solver, debris, mud, leaf fall, fire-ghost smoke) step in REAL time and
+// ignore accTime entirely. triCaptureFrames therefore, for each of its `count` frames:
+//   - requests a screenshot of exactly that frame (<dir>/<prefix>_0000.<ext>, ...),
+//   - pins the simulation's deltaT to `dt` game seconds (divided by accTime, so the step in
+//     game time is `dt` whatever accTime is), and
+//   - pins the renderer's effect clocks to the same `dt` (Engine::SetEffectClockOverride),
+// and releases all three on the first frame after the last one. Nothing changes unless the
+// command is called. The capture starts on the frame after the call.
+namespace
+{
+struct TriCaptureState
+{
+    bool active = false;
+    bool pinned = false;
+    std::string pattern; // printf pattern with one %04d
+    int count = 0;
+    int next = 0;
+    float dt = 1.0f / 30.0f;
+};
+
+TriCaptureState& TriCapture()
+{
+    static TriCaptureState state;
+    return state;
+}
+
+float TriEnvFloat(const char* name, float fallback)
+{
+    const char* v = getenv(name);
+    return (v && v[0]) ? static_cast<float>(atof(v)) : fallback;
+}
+
+std::string TriEnvString(const char* name, const char* fallback)
+{
+    const char* v = getenv(name);
+    return (v && v[0]) ? std::string(v) : std::string(fallback);
+}
+} // namespace
+
+/// triCaptureFrames [prefix, count, dt, format, downscale, jpgQuality] — save every one of the
+/// next `count` frames as <TRI_OUTPUT_DIR>/<prefix>_0000.<format> ... with the game and the
+/// renderer's effects stepped exactly `dt` game seconds per frame. Only prefix and count are
+/// required; the rest fall back to TRI_CAPTURE_DT (1/30), TRI_CAPTURE_FORMAT (png|jpg|bmp,
+/// default png), TRI_CAPTURE_DOWNSCALE (1..8, default 1 = full size) and TRI_CAPTURE_QUALITY
+/// (JPEG 1..100, default 90). Returns "OK:<pattern>" or "FAIL:<reason>". Do not call
+/// triScreenshot while a capture runs: one picture per frame.
+GameValue TriCaptureFrames(const GameState* /*state*/, GameValuePar arg)
+{
+    const GameArrayType& arr = arg;
+    if (arr.Size() < 2 || arr[0].GetType() != GameString || arr[1].GetType() != GameScalar)
+        return GameValue("FAIL:usage_[prefix,count,dt,format,downscale,quality]");
+    TriCaptureState& cap = TriCapture();
+    if (cap.active)
+        return GameValue("FAIL:capture_busy");
+    if (!GEngine)
+        return GameValue("FAIL:no_engine");
+    const std::string prefix(static_cast<const char*>(static_cast<GameStringType>(arr[0])));
+    if (prefix.empty() || prefix.size() > 80 ||
+        !std::all_of(prefix.begin(), prefix.end(), [](unsigned char c) { return std::isalnum(c) || c == '_'; }))
+        return GameValue("FAIL:prefix_must_be_1_to_80_alnum_or_underscore");
+    const int count = static_cast<int>(static_cast<GameScalarType>(arr[1]));
+    if (count < 1 || count > 100000)
+        return GameValue("FAIL:count_out_of_range");
+    auto scalarAt = [&](int i, float fallback)
+    {
+        return (arr.Size() > i && arr[i].GetType() == GameScalar)
+                   ? static_cast<float>(static_cast<GameScalarType>(arr[i]))
+                   : fallback;
+    };
+    auto stringAt = [&](int i, const std::string& fallback)
+    {
+        return (arr.Size() > i && arr[i].GetType() == GameString)
+                   ? std::string(static_cast<const char*>(static_cast<GameStringType>(arr[i])))
+                   : fallback;
+    };
+    const float dt = scalarAt(2, TriEnvFloat("TRI_CAPTURE_DT", 1.0f / 30.0f));
+    std::string format = stringAt(3, TriEnvString("TRI_CAPTURE_FORMAT", "png"));
+    std::transform(format.begin(), format.end(), format.begin(), [](unsigned char c) { return std::tolower(c); });
+    const int downscale = static_cast<int>(scalarAt(4, TriEnvFloat("TRI_CAPTURE_DOWNSCALE", 1.0f)));
+    const int quality = static_cast<int>(scalarAt(5, TriEnvFloat("TRI_CAPTURE_QUALITY", 90.0f)));
+    if (!(dt >= 0.001f && dt <= 1.0f))
+        return GameValue("FAIL:dt_out_of_range_0.001_to_1");
+    if (format == "jpeg")
+        format = "jpg";
+    if (format != "png" && format != "jpg" && format != "bmp")
+        return GameValue("FAIL:format_must_be_png_jpg_bmp");
+    if (downscale < 1 || downscale > 8 || quality < 1 || quality > 100)
+        return GameValue("FAIL:downscale_1_to_8_quality_1_to_100");
+    try
+    {
+        const auto dir = std::filesystem::absolute(GetTriOutputDir()).lexically_normal();
+        std::filesystem::create_directories(dir);
+        cap.pattern = (dir / (prefix + "_%04d." + format)).generic_string();
+    }
+    catch (const std::filesystem::filesystem_error&)
+    {
+        return GameValue("FAIL:capture_path");
+    }
+    cap.count = count;
+    cap.next = 0;
+    cap.dt = dt;
+    cap.active = true;
+    ScreenshotWriter::Options().downscale = downscale;
+    ScreenshotWriter::Options().jpgQuality = quality;
+    LOG_INFO(Core, "[tri] triCaptureFrames {} frames -> {} dt={:.5f} downscale={} uiTime={:.6f}", count, cap.pattern,
+             dt, downscale, static_cast<double>(Glob.uiTime.toFloat()));
+    return GameValue(("OK:" + cap.pattern).c_str());
+}
+
+/// triCaptureBusy — true while a triCaptureFrames capture still has frames to take.
+GameValue TriCaptureBusy(const GameState* /*state*/)
+{
+    return GameValue(TriCapture().active);
+}
+
+namespace Poseidon
+{
+/// VFX-VIDEO: called by the game loop once per frame, before the frame simulates and draws.
+/// While a capture runs, queues this frame's picture and pins deltaT and the renderer's
+/// effect clocks; on the first frame after it, releases them. Returns true on a capture frame.
+bool TriCaptureFrameBegin(float& deltaT)
+{
+    TriCaptureState& cap = TriCapture();
+    if (cap.active && cap.next >= cap.count)
+    {
+        cap.active = false;
+        LOG_INFO(Core, "[tri] triCaptureFrames done: {} frames", cap.count);
+    }
+    if (!cap.active)
+    {
+        if (cap.pinned)
+        {
+            cap.pinned = false;
+            if (GEngine)
+                GEngine->SetEffectClockOverride(0.0f);
+            ScreenshotWriter::Options() = ScreenshotWriter::CaptureOptions{};
+        }
+        return false;
+    }
+    if (!GEngine)
+    {
+        cap.active = false;
+        return false;
+    }
+    char path[1024];
+    snprintf(path, sizeof(path), cap.pattern.c_str(), cap.next);
+    // Screenshot() first: it waits for the render worker to go idle, so the previous frame
+    // has finished stepping its effects before the pinned step is set for this one.
+    GEngine->Screenshot(path);
+    GEngine->SetEffectClockOverride(cap.dt);
+    cap.pinned = true;
+    const float acc = GWorld ? GWorld->GetAcceleratedTime() : 1.0f;
+    deltaT = cap.dt / std::max(acc, 0.01f);
+    ++cap.next;
+    return true;
+}
+} // namespace Poseidon
 
 /// triShadowDepthProbe <res> — render a known cube caster from the sun into a GL
 /// depth FBO and cross-check it against the CPU shadow-map reference (ShadowMath).

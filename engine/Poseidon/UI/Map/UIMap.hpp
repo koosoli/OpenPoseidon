@@ -1,6 +1,10 @@
 #pragma once
 
 #include <Poseidon/UI/Map/UIMapBase.hpp>
+#include <Poseidon/UI/Map/EditorOps.hpp>
+#include <Poseidon/UI/Editor/EditorScreen.hpp>
+#include <Poseidon/UI/Map/EditorWindows.hpp>
+#include <Poseidon/UI/Map/UnitWindow.hpp>
 
 #include <memory>
 
@@ -649,6 +653,7 @@ protected:
 	RString _lastGroupSide;
 	RString _lastGroupType;
 	RString _lastGroupName;
+	EditorScreen::MapPressGate _editorPress; // a press that began on the editor screen stays the screen's
 
 public:
 
@@ -666,6 +671,7 @@ public:
 	}
 
 	bool OnKeyDown(unsigned nChar, unsigned nRepCnt, unsigned nFlags) override;
+	bool OnChar(unsigned nChar, unsigned nRepCnt, unsigned nFlags) override;
 	void OnLButtonDown(float x, float y) override;
 	void OnLButtonUp(float x, float y) override;
 	void OnLButtonClick(float x, float y) override;
@@ -675,6 +681,11 @@ public:
 	void DrawExt(float alpha) override;
 
 	void ProcessCheats() override;
+
+	// the editor screen (UI/Editor/EditorScreen) acts through the stock clipboard
+	void EditorCopy() {ClipboardCopy();}
+	void EditorPaste() {ClipboardPaste();}
+	void EditorDelete() {ClipboardDelete();}
 
 protected:
 	void ClipboardDelete();
@@ -740,9 +751,27 @@ public:
 	bool _running;
 	bool _advanced;
 
+	// editor operations (EditorOps): undo / redo of the current template, and what to do once
+	// the mission check shown before Save / Preview is accepted
+	EditorOps::UndoHistory _undo;
+	int _undoFrame = 0;
+	int _afterCheck = 0; // 0 nothing, 1 the save dialog, 2 preview
+	unsigned _editorSerial = 0; // a number of its own per editor display (the editor screen starts clean)
+
 public:
 
 	DisplayArcadeMap(ControlsContainer *parent, bool multiplayer = false);
+
+	//! records an undo step if the template changed (cheap when it did not)
+	void EditorCommit();
+	//! Ctrl+Z / Ctrl+Y; false when there is nothing to undo / redo
+	bool EditorUndo(bool redo);
+	//! Ctrl+T: the composition templates dialog; a template is placed at `pos`
+	void OpenEditorTemplates(Vector3Par pos);
+	//! Ctrl+K, and before Save (after = 1) / Preview (after = 2); true if nothing was shown
+	bool OpenMissionCheck(int after);
+	void OpenEditorHelp();
+	void ClearMapClicks();
 
 	WeatherState GetWeather() override;
 	Clock GetTime() override;
@@ -750,6 +779,12 @@ public:
 	CStaticMap *GetMap() override {return _map;}
 
 	void OnChildDestroyed(int idd, int exit) override;
+	//! the editor screen (UI/Editor/EditorScreen) over the stock map
+	void OnDraw(EntityAI *vehicle, float alpha) override;
+	unsigned EditorSerial() const {return _editorSerial;}
+	//! the stock buttons, combos and texts out of sight under the editor screen (they stay what its
+	//! actions click); every control but the map
+	void ParkStockControls();
 
 	Control *OnCreateCtrl(int type, int idc, const ParamEntry &cls) override;
 	void OnButtonClicked(int idc) override;
@@ -780,6 +815,7 @@ protected:
 	void UpdateIdsButton();
 	void UpdateTexturesButton();
 	void RefreshLanguage();
+	void StartPreview();
 };
 
 // Mission, intro, outro, campaign intro displays
@@ -808,10 +844,10 @@ public:
 
 	void ShowHint(RString hint);
 	void OpenInterrupt(); // the pause menu (Esc); public for the capture click hook
+	void OpenInventory(); // public for the Arma 2/3 `action ["Gear", ...]` (GameStateExtGrp.cpp)
 
 protected:
 	void InitUI();
-	void OpenInventory();
 	bool RetryMission();
 //	bool RestartMission();
 };
@@ -903,11 +939,26 @@ public:
 		{
 			_unit.player = APNonplayable;
 		}
-		if (advanced)
+		const bool window = UnitWindow::Enabled(); // the editor screen's unit window: every field
+		if (advanced || window)
+		{
 			Load("RscDisplayArcadeUnit");
+			AddDescriptionField();
+		}
 		else
 			Load("RscDisplayArcadeUnitSimple");
+		// the unit window over the stock dialog (UnitWindow.cpp); last in the list: drawn on top
+		if (window)
+		{
+			_window = UnitWindow::Create(this);
+			if (_window)
+				_controlsForeground.Add(_window);
+		}
 	}
+
+	bool OnKeyDown(unsigned nChar, unsigned nRepCnt, unsigned nFlags) override;
+	bool OnKeyUp(unsigned nChar, unsigned nRepCnt, unsigned nFlags) override;
+	bool OnChar(unsigned nChar, unsigned nRepCnt, unsigned nFlags) override;
 
 	Control *OnCreateCtrl(int type, int idc, const ParamEntry &cls) override;
 	void OnComboSelChanged(int idc, int curSel) override;
@@ -920,6 +971,13 @@ public:
 	void UpdateVehicles(CCombo *combo, const char *vehicle);
 
 	void UpdatePlayer(CCombo *combo, ArcadeUnitPlayer player);
+
+protected:
+	// the MP description (ArcadeUnitInfo::description): a row under the stock dialog, built in
+	// code on the stock Rsc classes (the dialog's resource does not have it)
+	ParamFile _descResources;
+	void AddDescriptionField();
+	Ref<Control> _window; // the unit window (UnitWindow), null with the stock dialog
 };
 
 class DisplayArcadeGroup : public Display
@@ -975,10 +1033,14 @@ public:
 
 		_oldType = marker.markerType;
 
-		if (advanced)
+		if (advanced || EditorWindows::Enabled(EditorWindows::KMarker)) // the editor's window: every field
 			Load("RscDisplayArcadeMarker");
 		else
 			Load("RscDisplayArcadeMarkerSimple");
+		// the editor's window over the stock dialog (EditorWindows.cpp)
+		if (EditorWindows::Enabled(EditorWindows::KMarker))
+			if (Control* w = EditorWindows::Create(this, EditorWindows::KMarker))
+				_controlsForeground.Add(w);
 
 		ChangeType(marker.markerType);
 	}
@@ -1022,10 +1084,13 @@ public:
 		_t = t;
 		_advanced = advanced;
 
-		if (advanced)
+		if (advanced || EditorWindows::Enabled(EditorWindows::KTrigger)) // the editor's window: every field
 			Load("RscDisplayArcadeSensor");
 		else
 			Load("RscDisplayArcadeSensorSimple");
+		if (EditorWindows::Enabled(EditorWindows::KTrigger))
+			if (Control* w = EditorWindows::Create(this, EditorWindows::KTrigger))
+				_controlsForeground.Add(w);
 	}
 
 	Control *OnCreateCtrl(int type, int idc, const ParamEntry &cls) override;
@@ -1100,25 +1165,40 @@ protected:
 
 class DisplayIntel : public Display
 {
+	//! the "Snow in winter" (formerly "Snow in December") button, added in code (the dialog itself comes from RESOURCE.BIN)
+	ParamFile _extraControls;
+	void AddWinterSnowButton();
+	void UpdateWinterSnowButton();
+	void UpdateScriptDialectButton();
+
 public:
 	ArcadeIntel _intel;
+	//! Menu switch P1-5: the mission's script language (0 CWA .. 3 Arma 3), shown and cycled by a
+	//! button next to the snow switch; -1: no button (OP_SCRIPT_DIALECT off).
+	int _scriptGame = -1;
 
 public:
 
-	DisplayIntel(ControlsContainer *parent, ArcadeIntel &intel, bool advanced)
+	DisplayIntel(ControlsContainer *parent, ArcadeIntel &intel, bool advanced, int scriptGame = -1)
 		: Display(parent)
 	{
 		_enableSimulation = false;
 		_enableDisplay = false;
 
 		_intel = intel;
-		if (advanced)
+		_scriptGame = scriptGame;
+		if (advanced || EditorWindows::Enabled(EditorWindows::KIntel)) // the editor's window: every field
 			Load("RscDisplayIntel");
 		else
 			Load("RscDisplayIntelSimple");
+		AddWinterSnowButton();
+		if (EditorWindows::Enabled(EditorWindows::KIntel))
+			if (Control* w = EditorWindows::Create(this, EditorWindows::KIntel))
+				_controlsForeground.Add(w);
 	}
 
 	Control *OnCreateCtrl(int type, int idc, const ParamEntry &cls) override;
+	void OnButtonClicked(int idc) override;
 	void Destroy() override;
 
 	void OnComboSelChanged(int idc, int curSel) override;

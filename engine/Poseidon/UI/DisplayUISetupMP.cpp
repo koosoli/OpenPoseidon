@@ -124,6 +124,8 @@ static RString GetRoleDescription(const PlayerRole* role)
     // vehicle
     const ParamEntry& clsVehicle = Pars >> "CfgVehicles" >> role->vehicle;
     RString vehicle = clsVehicle >> "displayName";
+    if (role->description.GetLength() > 0)
+        vehicle = role->description; // the editor's MP description
     RString position;
     switch (role->position)
     {

@@ -1,4 +1,6 @@
 #include <Poseidon/UI/Map/UIMap.hpp>
+#include <Poseidon/Game/Scripting/MissionDialect.hpp>
+#include <Evaluator/ScriptDialect.hpp>
 #include <Poseidon/Foundation/Common/Win.h>
 #include <SDL3/SDL_scancode.h>
 #include <SDL3/SDL_keycode.h>
@@ -42,8 +44,164 @@
 #include <Poseidon/World/Terrain/EarthFrame.hpp>
 #include <cstdlib>
 
+#include <Poseidon/UI/Map/TacticalSymbols.hpp>
+#include <Poseidon/UI/Editor/EditorScreen.hpp>
+#include <Poseidon/UI/Editor/EditorStyle.hpp>
+
 // Defined at global scope in AI/ArcadeTemplate.cpp.
 void SelectLeader(ArcadeGroupInfo& gInfo);
+
+namespace Poseidon
+{
+// ------------------------------------------------------------------ tactical symbols (editor)
+// NATO symbols in place of the unit icons and triggers drawn as zones, in the mission editor only
+// (full rights); Ctrl+M goes back to the stock look. From the VBS1 Remastered fork's editor
+// (Game/Vbs1/EditorUi.cpp DrawUnitSymbol, UI/Map/UIMapExt.cpp Vbs1TriggerZone), drawn with
+// TacticalSymbols' primitives.
+namespace
+{
+PackedColor TriggerColor(const ArcadeSensorInfo& s)
+{
+    switch (s.activationBy)
+    {
+        case ASAWest:
+            return TacticalSymbols::SideColor(TWest);
+        case ASAEast:
+            return TacticalSymbols::SideColor(TEast);
+        case ASAGuerrila:
+            return TacticalSymbols::SideColor(TGuerrila);
+        case ASACivilian:
+            return TacticalSymbols::SideColor(TCivilian);
+        case ASAAnybody:
+            return PackedColor(242, 214, 84, 255);
+        default: // none (a condition), radio, a vehicle / group / static
+            return PackedColor(232, 137, 47, 255);
+    }
+}
+const char* TriggerWho(const ArcadeSensorInfo& s)
+{
+    static const char* names[] = {"",        "EAST",  "WEST", "GUER",    "CIV",  "LOGIC", "ANY",   "ALPHA", "BRAVO",
+                                  "CHARLIE", "DELTA", "ECHO", "FOXTROT", "GOLF", "HOTEL", "INDIA", "JULIET"};
+    if (s.activationBy >= 0 && s.activationBy <= ASAJuliet)
+        return names[s.activationBy];
+    if (s.activationBy == ASAStatic)
+        return "STATIC";
+    return "VEHICLE";
+}
+
+// the zone on its own axes and angle, a light fill in the colour of who sets it off, a dashed
+// edge, the centre, and one label: its text, who, once (1) / repeatedly (R), END / LOSE
+void DrawTriggerZone(CStaticMap* map, const ArcadeSensorInfo& s, float alpha)
+{
+    const DrawCoord p = map->WorldToScreen(s.position);
+    const float cx = p.x * map->_wScreen, cy = p.y * map->_hScreen;
+    const float aPx = s.a * InvLandSize * map->_invScaleX * map->_wScreen;
+    const float bPx = s.b * InvLandSize * map->_invScaleY * map->_hScreen;
+    const float ang = HDegree(s.angle);
+    const float sn = sinf(ang), cs = cosf(ang);
+    const Rect2DPixel& clip = map->_clipRect;
+    const float rMax = std::max(aPx, bPx) + 40;
+    if (cx + rMax < clip.x || cy + rMax < clip.y || cx - rMax > clip.x + clip.w || cy - rMax > clip.y + clip.h)
+        return;
+    const PackedColor tc = TriggerColor(s);
+    const bool sel = s.selected;
+    const int n = s.rectangular ? 4 : 40;
+    float xs[40], ys[40];
+    for (int i = 0; i < n; i++)
+    {
+        float u, v;
+        if (s.rectangular)
+        {
+            u = (i == 0 || i == 3) ? -aPx : aPx;
+            v = (i < 2) ? bPx : -bPx;
+        }
+        else
+        {
+            const float t = 2.0f * H_PI * i / n;
+            u = sinf(t) * aPx;
+            v = cosf(t) * bPx;
+        }
+        xs[i] = cx + cs * u + sn * v;
+        ys[i] = cy + sn * u - cs * v;
+    }
+    const PackedColor fill(tc.R8(), tc.G8(), tc.B8(), int((sel ? 70 : 42) * alpha));
+    for (int i = 0; i < n; i++)
+    {
+        const int j = (i + 1) % n;
+        const float qx[3] = {cx, xs[i], xs[j]}, qy[3] = {cy, ys[i], ys[j]};
+        TacticalSymbols::FillConvex(qx, qy, 3, fill, clip);
+    }
+    const PackedColor edge(tc.R8() * 4 / 5, tc.G8() * 4 / 5, tc.B8() * 4 / 5, int((sel ? 255 : 210) * alpha));
+    for (int i = 0; i < n; i++)
+    {
+        const int j = (i + 1) % n;
+        if (s.rectangular)
+            TacticalSymbols::DashedLine(xs[i], ys[i], xs[j], ys[j], sel ? 3.0f : 2.2f, 12, 7, edge, clip);
+        else if ((i & 1) == 0)
+            TacticalSymbols::Line(xs[i], ys[i], xs[j], ys[j], sel ? 3.0f : 2.2f, edge, clip);
+    }
+    TacticalSymbols::Disc(cx, cy, 2.5f, edge, clip);
+
+    std::string label = s.text.GetLength() ? (const char*)s.text : s.name.GetLength() ? (const char*)s.name : "";
+    std::string who = TriggerWho(s);
+    if (s.activationBy == ASANone)
+        who = s.expCond.GetLength() && stricmp(s.expCond, "this") != 0 ? "COND" : "-";
+    std::string tail = who + (s.repeating ? "  R" : "  1");
+    if (s.type >= ASTEnd1 && s.type <= ASTLoose)
+        tail += s.type == ASTLoose ? "  LOSE" : "  END";
+    label = label.empty() ? tail : label + "  " + tail;
+    if (!map->_fontLabel)
+        return;
+    const float W2 = map->_wScreen, H2 = map->_hScreen;
+    const float ts = map->_sizeLabel;
+    const float tw = GEngine->GetTextWidth(ts, map->_fontLabel, label.c_str());
+    const float chip = ts * 0.6f;
+    const float boxW = tw + chip * H2 / W2 + 0.012f, boxH = ts + 0.004f;
+    const float ty = (cy - std::min(std::max(aPx, bPx), 60.0f)) / H2 - boxH * 0.5f;
+    const float tx = cx / W2 - boxW * 0.5f;
+    Texture* white = GLOB_SCENE->Preloaded(TextureWhite);
+    MipInfo mip = GEngine->TextBank()->UseMipmap(white, 0, 0);
+    GEngine->Draw2D(mip, PackedColor(11, 13, 10, int((sel ? 235 : 200) * alpha)),
+                    Rect2DPixel(tx * W2, ty * H2, boxW * W2, boxH * H2), clip);
+    GEngine->Draw2D(mip, tc, Rect2DPixel((tx + 0.004f) * W2, (ty + (boxH - chip) * 0.5f) * H2, chip * H2, chip * H2),
+                    clip);
+    GEngine->DrawText(Point2DFloat(tx + 0.008f + chip * H2 / W2, ty + 0.002f), ts,
+                      Rect2DFloat(map->X(), map->Y(), map->W(), map->H()), map->_fontLabel,
+                      PackedColor(242, 236, 220, int(255 * alpha)), label.c_str());
+}
+
+// a unit's symbol: affiliation from the side (an empty vehicle is a grey friend), role from its
+// class, the echelon over a group leader, the heading tick
+void DrawUnitSymbol(CStaticMap* map, const ArcadeUnitInfo& u, DrawCoord pt, bool friendly, bool active,
+                    int groupUnits)
+{
+    const float px = pt.x * map->_wScreen, py = pt.y * map->_hScreen;
+    const Rect2DPixel& c = map->_clipRect;
+    if (px < c.x - 40 || py < c.y - 40 || px > c.x + c.w + 40 || py > c.y + c.h + 40)
+        return;
+    using namespace TacticalSymbols;
+    const int side = (int)u.side;
+    const Role r = Classify(u.vehicle);
+    Affil a;
+    if (side == TEmpty)
+        a = (r == Role::Object || r == Role::Logic) ? Affil::None : Affil::Friend;
+    else if (side == TLogic)
+        a = Affil::None;
+    else if (side == TCivilian)
+        a = Affil::Neutral;
+    else
+        a = friendly ? Affil::Friend : Affil::Hostile;
+    Style st;
+    st.fill = SideColor(side);
+    st.alpha = active ? 1.0f : 0.78f;
+    st.selected = u.selected;
+    st.echelon = u.leader ? EchelonFor(groupUnits) : Echelon::None;
+    st.azimuth = u.azimut * (H_PI / 180.0f);
+    const float h = (u.leader && groupUnits > 1 ? 15.0f : 12.5f) * map->_hScreen / 480.0f;
+    Draw(px, py, h, a, r, st, c);
+}
+} // namespace
+} // namespace Poseidon
 
 namespace Poseidon
 {
@@ -586,8 +744,8 @@ void CStaticMapArcadeViewer::DrawExt(float alpha)
             }
         }
 
-        // Draw waypoints
-        if (leaderVisible)
+        // Draw waypoints (the editor screen's routes layer can hide them)
+        if (leaderVisible && EditorScreen::LayerOn(this, EditorScreen::LRoutes))
         {
             DrawCoord pt1 = ptLeader;
             m = gInfo.waypoints.Size();
@@ -665,6 +823,13 @@ void CStaticMapArcadeViewer::DrawExt(float alpha)
         for (j = 0; j < m; j++)
         {
             ArcadeSensorInfo& sInfo = gInfo.sensors[j];
+
+            if (HasFullRights() && TacticalSymbols::Enabled())
+            {
+                if (EditorScreen::LayerOn(this, EditorScreen::LTriggers)) // editor screen: the triggers layer
+                    DrawTriggerZone(this, sInfo, 1.0f);
+                continue;
+            }
 
             PackedColor color = _colorSensor;
             if (!sInfo.selected)
@@ -760,7 +925,13 @@ void CStaticMapArcadeViewer::DrawExt(float alpha)
             float size = uInfo.size * invSizeLand * _invScaleX * 640;
             saturateMax(size, 16);
 
-            if (uInfo.icon)
+            if (HasFullRights() && TacticalSymbols::Enabled())
+            {
+                const bool friendly = uInfo.side == TEmpty || uInfo.side == TCivilian || uInfo.side == TLogic ||
+                                      _template->intel.friends[Glob.header.playerSide][uInfo.side] >= 0.5;
+                DrawUnitSymbol(this, uInfo, pt, friendly, activeGroup || activeUnit, m);
+            }
+            else if (uInfo.icon)
             {
                 DrawSign(uInfo.icon, color, pt, size, size, HDegree(uInfo.azimut));
             }
@@ -830,7 +1001,11 @@ void CStaticMapArcadeViewer::DrawExt(float alpha)
         float size = uInfo.size * invSizeLand * _invScaleX * 640;
         saturateMax(size, 16);
 
-        if (uInfo.icon)
+        if (HasFullRights() && TacticalSymbols::Enabled())
+        {
+            DrawUnitSymbol(this, uInfo, pt, true, activeUnit, 1);
+        }
+        else if (uInfo.icon)
         {
             DrawSign(uInfo.icon, color, pt, size, size, HDegree(uInfo.azimut));
         }
@@ -877,6 +1052,13 @@ void CStaticMapArcadeViewer::DrawExt(float alpha)
                 pt2.y *= _hScreen;
                 GLOB_ENGINE->DrawLine(Line2DPixel(pt1.x, pt1.y, pt2.x, pt2.y), color, color, _clipRect);
             }
+        }
+
+        if (HasFullRights() && TacticalSymbols::Enabled())
+        {
+            if (EditorScreen::LayerOn(this, EditorScreen::LTriggers)) // editor screen: the triggers layer
+                    DrawTriggerZone(this, sInfo, 1.0f);
+            continue;
         }
 
         PackedColor color = _colorSensor;
@@ -943,6 +1125,7 @@ void CStaticMapArcadeViewer::DrawExt(float alpha)
 void CStaticMapArcade::DrawExt(float alpha)
 {
     CStaticMapArcadeViewer::DrawExt(alpha);
+    EditorScreen::DrawMapOverlay(this); // editor screen: the placement ghost, the ruler
 
 #if _ENABLE_CHEATS
     if (!_show)
@@ -1248,10 +1431,24 @@ void CStaticMapArcade::ClipboardCopy()
     GetGClipboard().nextSyncId = _template->nextSyncId;
     GetGClipboard().CheckSynchro();
     GetGClipboard().Compact();
+    EditorOps::SaveClipboard(); // kept in the profile: it survives into the next mission
+}
+
+// a clipboard read from the profile is pasted relative to its own centre
+static void LoadProfileClipboard()
+{
+    if (!EditorOps::LoadClipboardIfEmpty())
+        return;
+    Vector3 sum = VZero;
+    int count = 0;
+    GetGClipboard().CalculateCenter(sum, count, false);
+    if (count > 0)
+        GClipboardPos = sum / (float)count;
 }
 
 void CStaticMapArcade::ClipboardPaste()
 {
+    LoadProfileClipboard();
     _template->ClearSelection();
 
     float mouseX = 0.5 + InputSubsystem::Instance().GetCursorX() * 0.5;
@@ -1267,6 +1464,7 @@ void CStaticMapArcade::ClipboardPaste()
 
 void CStaticMapArcade::ClipboardPasteAbsolute()
 {
+    LoadProfileClipboard();
     _template->ClearSelection();
     _template->Merge(GetGClipboard());
 }
@@ -1401,8 +1599,18 @@ bool CStaticMapArcadeViewer::OnKeyDown(unsigned nChar, unsigned nRepCnt, unsigne
     return CStaticMap::OnKeyDown(nChar, nRepCnt, nFlags);
 }
 
+// the editor screen's text fields
+bool CStaticMapArcade::OnChar(unsigned nChar, unsigned nRepCnt, unsigned nFlags)
+{
+    if (EditorScreen::OnChar(_parent, nChar))
+        return true;
+    return CStaticMapArcadeViewer::OnChar(nChar, nRepCnt, nFlags);
+}
+
 bool CStaticMapArcade::OnKeyDown(unsigned nChar, unsigned nRepCnt, unsigned nFlags)
 {
+    if (EditorScreen::OnKeyDown(_parent, nChar)) // editor screen: tools F1-F9, undo, R, its fields...
+        return true;
     auto& input = InputSubsystem::Instance();
     switch (nChar)
     {
@@ -1613,6 +1821,49 @@ bool CStaticMapArcade::OnKeyDown(unsigned nChar, unsigned nRepCnt, unsigned nFla
                 if (HasFullRights())
                 {
                     ClipboardCut();
+                    return true;
+                }
+            }
+            break;
+        // editor operations (EditorOps): undo / redo, templates, the mission check, symbols, help
+        case 'z':
+        case 'y':
+        case 't':
+        case 'k':
+        case 'm':
+        {
+            const bool ctrl = input.IsKeyDown(SDL_SCANCODE_LCTRL) || input.IsKeyDown(SDL_SCANCODE_RCTRL);
+            const bool shift = input.IsKeyDown(SDL_SCANCODE_LSHIFT) || input.IsKeyDown(SDL_SCANCODE_RSHIFT);
+            auto* disp = _parent->IDD() == IDD_ARCADE_MAP ? dynamic_cast<DisplayArcadeMap*>(_parent) : nullptr;
+            if (!ctrl || !disp)
+                break;
+            if (nChar == 'm')
+            {
+                TacticalSymbols::SetEnabled(!TacticalSymbols::Enabled());
+                return true;
+            }
+            if (!HasFullRights())
+                break;
+            if (nChar == 'z')
+                disp->EditorUndo(shift);
+            else if (nChar == 'y')
+                disp->EditorUndo(true);
+            else if (nChar == 't')
+            {
+                float mouseX = 0.5 + input.GetCursorX() * 0.5;
+                float mouseY = 0.5 + input.GetCursorY() * 0.5;
+                disp->OpenEditorTemplates(ScreenToWorld(DrawCoord(mouseX, mouseY)));
+            }
+            else
+                disp->OpenMissionCheck(0);
+            return true;
+        }
+        case SDLK_F10:
+            if (_parent->IDD() == IDD_ARCADE_MAP)
+            {
+                if (auto* disp = dynamic_cast<DisplayArcadeMap*>(_parent))
+                {
+                    disp->OpenEditorHelp();
                     return true;
                 }
             }
@@ -2226,6 +2477,14 @@ void CStaticMapArcadeViewer::OnLButtonDown(float x, float y)
 
 void CStaticMapArcade::OnLButtonDown(float x, float y)
 {
+    // editor screen: one of its widgets lies on the map here, or the panels beside it; the decision
+    // holds for the whole press (MapPressGate)
+    _editorPress.Press(EditorScreen::MapInputBlocked(_parent));
+    if (_editorPress.Blocked())
+    {
+        _infoClickCandidate._type = signNone;
+        return;
+    }
     SignInfo info = FindSign(x, y);
     _infoClickCandidate = info;
     _lastPos = ScreenToWorld(DrawCoord(x, y));
@@ -2233,6 +2492,12 @@ void CStaticMapArcade::OnLButtonDown(float x, float y)
 
 void CStaticMapArcade::OnLButtonUp(float x, float y)
 {
+    if (_editorPress.Blocked() || EditorScreen::MapInputBlocked(_parent)) // editor screen: its press, or it ends there
+    {
+        _dragging = false;
+        _selecting = false;
+        return;
+    }
     if (_dragging)
     {
         _dragging = false;
@@ -2492,6 +2757,10 @@ void CStaticMapArcade::OnLButtonUp(float x, float y)
 
 void CStaticMapArcade::OnLButtonClick(float x, float y)
 {
+    // editor screen: widgets on the map, and the screen picking a point (ruler, join, preview)
+    if (_editorPress.TakeClick() || EditorScreen::MapInputBlocked(_parent) ||
+        EditorScreen::OnMapClick(_parent, this, x, y))
+        return;
     auto& input = InputSubsystem::Instance();
     bool canSelectGroup = false;
     switch (_infoClickCandidate._type)
@@ -2564,9 +2833,21 @@ void CStaticMapArcade::OnLButtonClick(float x, float y)
 
 void CStaticMapArcade::OnLButtonDblClick(float x, float y)
 {
+    _editorPress.Press(EditorScreen::MapInputBlocked(_parent)); // editor screen: the second press
+    if (_editorPress.Blocked())
+        return;
     ClearAnimation();
     _moveKey = 0;
     _mouseKey = 0;
+    // editor screen: the browser's armed unit / object / group / template goes where clicked
+    if (EditorScreen::OnMapDblClick(_parent, this, x, y, FindSign(x, y)._type == signNone))
+    {
+        // the first press of the double click started a box selection on the empty map: it must
+        // not end (and clear what was just placed) at the next release
+        _selecting = false;
+        _dragging = false;
+        return;
+    }
 
     // Whole World world map: a double-click outside the mission square moves the mission area there. The
     // mission is saved (units keep their place relative to the area) and the editor restarts at that spot.
@@ -2919,18 +3200,24 @@ DisplayArcadeMap::DisplayArcadeMap(ControlsContainer* parent, bool multiplayer) 
 
     _multiplayer = multiplayer;
     _running = false;
+    // the editor style (Classic / Extended, Options > Game > Classic / Vanilla) for this editor session
+    EditorStyle::BeginEditorSession();
+    static unsigned s_editorSerial = 0;
+    _editorSerial = ++s_editorSerial;
 
     _alwaysShow = true;
     _mode = IMUnits;
 
     Load("RscDisplayArcadeMap");
 
+    bool loadedMission = false;
     if (*Glob.header.filename)
     {
         char buffer[256];
 
         snprintf(buffer, sizeof(buffer), "%smission.sqm", (const char*)GetMissionDirectory());
 
+        loadedMission = QIFStreamB::FileExist(buffer);
         LoadTemplates(buffer);
 
         ArcadeUnitInfo* uInfo = _templateMission.FindPlayer();
@@ -2945,6 +3232,17 @@ DisplayArcadeMap::DisplayArcadeMap(ControlsContainer* parent, bool multiplayer) 
         _map->SetScale(-1); // default
         _map->Center();
         _map->Reset();
+    }
+
+    // Menu switch P1-5 (OP_SCRIPT_DIALECT=1): a mission made new here takes the script language of the
+    // main menu the editor was opened from (owner, 2026-11-29: Arma 3 menu -> Arma 3, CWA / Open
+    // Poseidon menu -> Cold War Assault); a loaded one keeps what it was saved with, else its folder's.
+    if (ScriptDialect::PerScript())
+    {
+        if (!loadedMission && _templateMission.scriptDialect.GetLength() == 0)
+            _templateMission.scriptDialect = ::Poseidon::MissionDialect::Name(::Poseidon::MissionDialect::MenuGame());
+        ::Poseidon::MissionDialect::Apply(::Poseidon::MissionDialect::EditorGame(_templateMission.scriptDialect),
+                                          "editor");
     }
 
     LoadParams();

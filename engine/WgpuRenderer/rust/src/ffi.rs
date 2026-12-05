@@ -235,7 +235,9 @@ pub struct WgrDraw3D {
     // classified reflection, 0 = none / WGR_REFLECT off. Arma 1-3 paint a whole car on one
     // atlas; this map is what tells its tyres and trim from its paint.
     pub reflect_specular_texture_id: u64,
-    pub _reflect_pad: u64,
+    /// FABLEFLIGHT WP2 (ABI 27, was the reserved pad): the Whole World ground-material atlas for the Earth
+    /// ground draws, 0 = none. The renderer packs its slot into the material's local_specular.w.
+    pub earth_material_texture_id: u64,
 }
 
 // One frame-global point or spot light, shared by every 3D draw + terrain (bound
@@ -260,6 +262,25 @@ pub struct WgrLight {
 // despawns as removes). The GPU cull compute walks the retained instances each frame and
 // emits indirect draws; the CPU stops walking these objects per frame. Mirrored in
 // wgpu_renderer.hpp (size-asserted there and below).
+
+// CLUSTER-LOD: one cluster of a model's DAG, for wgr_model_set_clusters (mirrored in
+// wgpu_renderer.hpp, 80 bytes). `section` indexes the sections[] the model was registered with;
+// a model's clusters are one contiguous run of them, in this order. Spheres are model space
+// (xyz, radius); errors are object-space metres, parent_error >= 1e30 = never replaced.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct WgrModelCluster {
+    pub section: u32,
+    pub flags: u32,
+    pub _pad: [u32; 2],
+    pub sphere: [f32; 4],
+    pub self_bounds: [f32; 4],
+    pub parent_bounds: [f32; 4],
+    pub self_error: f32,
+    pub parent_error: f32,
+    pub _pad1: [f32; 2],
+}
+const _: () = assert!(std::mem::size_of::<WgrModelCluster>() == 80);
 
 // One drawable section of a model LOD, for wgr_model_register. `mesh` + the index range
 // address the shared geometry pool (resolved to base_vertex/first_index at registration);
@@ -301,6 +322,11 @@ pub const WGR_MODEL_SECTION_NATIVE_CAVITY: u32 = 16;
 pub const WGR_MODEL_SECTION_GLOBALNMO_UV1: u32 = 32;
 // Bounded Church fixed-roof proof excludes every clock-intersecting section.
 pub const WGR_MODEL_SECTION_NO_OBJECT_SNOW: u32 = 128;
+// TUNNEL-GLOW: legacy shining face (wgpu_renderer.hpp, gpu_driven.wgsl SECTION_SHINING_GLOW).
+pub const WGR_MODEL_SECTION_SHINING_GLOW: u32 = 65536;
+// TUNNEL-LAMPGLASS: RVMAT light fixture lifted under the ground (gpu_driven.wgsl).
+#[allow(dead_code)]
+pub const WGR_MODEL_SECTION_LIGHT_GLOW_UNDERGROUND: u32 = 536870912; // bit 29 (26-28 = GROVE-SEASONS)
 pub const WGR_DRAW3D_NIGHT_EMITTER: u32 = 4;
 // WgrDraw3D::flags bit 3 (MAT-051): classic GLASS -- alpha-blended pane whose texture is
 // continuous partial alpha. The shader floors output alpha so the pane reads head-on.
@@ -318,6 +344,14 @@ pub const WGR_DRAW3D_SNOW_RECEIVER: u32 = 2048;
 pub const WGR_DRAW3D_GROUND_RECEIVER: u32 = 4096;
 pub const WGR_DRAW3D_BOOT_RELIEF: u32 = 16384;
 pub const WGR_DRAW3D_EARTH_SURFACE: u32 = 32768;
+pub const WGR_DRAW3D_GROVE_LEAF: u32 = 65536;
+// TUNNEL-GLOW / TUNNEL-LAMPGLASS on the per-draw path (wgpu_renderer.hpp, shader3d.wgsl).
+pub const WGR_DRAW3D_SHINING_GLOW: u32 = 131072;
+pub const WGR_DRAW3D_LIGHT_GLOW_UNDERGROUND: u32 = 262144;
+// ROAD-ASPHALT2: a stock asphalt road section, drawn with the procedural wear (wgpu_renderer.hpp, shader3d.wgsl).
+pub const WGR_DRAW3D_ROAD_ASPHALT: u32 = 524288;
+/// MAT-LEGACY-RVMAT-SKINNED: reflect_specular_texture_id is the section's SMDI map for the highlight.
+pub const WGR_DRAW3D_SPECULAR_MAP: u32 = 1048576;
 // MAT-053: a translucent object section from the back-to-front blend pass (wgpu_renderer.hpp).
 pub const WGR_DRAW3D_BLEND_SECTION: u32 = 8192;
 
@@ -378,6 +412,8 @@ pub struct WgrModelMaterial {
     // RFG-181 (was a pad word): Enfusion NormalsToCamera, packed as EngineWgpu::
     // ResolveMaterialFarNormals writes it. 0 = authored normals.
     pub far_normals: u32,
+    // OFP-MATERIALS: the packed OFP surface material (OfpMaterial.hpp Pack), 0 = none.
+    pub ofp_pbr: [u32; 2],
 }
 
 // One drawable LOD level of a model: its FindSqrtLevel resolution threshold (`_resolutions[i]`)
@@ -920,6 +956,21 @@ pub struct WgrDepthOfField {
     pub bokeh_boost: f32,      // how strongly highlights outweigh their neighbours
     pub bokeh_threshold: f32,  // linear HDR luminance that counts as a highlight
     pub aperture_blades: f32,  // 0 = round, 5..9 = polygonal iris
+    // DOF-GAMEPLAY -- see the C++ struct for the units. mode 1 = the gameplay chain (dof_v2.wgsl).
+    pub mode: u32,
+    pub autofocus: u32,
+    pub focus_u: f32,
+    pub focus_v: f32,
+    pub min_focus: f32,
+    pub near_k: f32,
+    pub far_k: f32,
+    pub near_max: f32,
+    pub far_max: f32,
+    pub sharp_diopters: f32,
+    pub rate_in: f32,
+    pub rate_out: f32,
+    pub snap: u32,
+    pub pad0: u32,
 }
 
 impl Default for WgrDepthOfField {
@@ -938,6 +989,20 @@ impl Default for WgrDepthOfField {
             bokeh_boost: 3.0,
             bokeh_threshold: 0.7,
             aperture_blades: 0.0,
+            mode: 0,
+            autofocus: 0,
+            focus_u: 0.5,
+            focus_v: 0.5,
+            min_focus: 1.5,
+            near_k: 10.0,
+            far_k: 6.0,
+            near_max: 6.0,
+            far_max: 2.0,
+            sharp_diopters: 0.05,
+            rate_in: 8.0,
+            rate_out: 4.0,
+            snap: 0,
+            pad0: 0,
         }
     }
 }
@@ -1076,7 +1141,7 @@ pub struct WgrCameraShadow {
     pub omni_radius: WgrVec4, // omni tiers: camera-distance radius (0 = frustum tier)
     pub ctl: WgrVec4,         // {count, omni_count, fade_range, bias_const}
     pub ctlb: WgrVec4,        // {texel_size (1/res), darkness, normal_offset_scale, pcf}
-    pub cam_fwd: WgrVec4,     // xyz = camera forward; w = contact mode (0 fixed, 1 full, 2 budget)
+    pub cam_fwd: WgrVec4,     // xyz = camera forward; w = contact mode (0 fixed, 1 full, 2 budget, 3 SUN-PCSS)
     pub sun_dir: WgrVec4,     // xyz = sun travel direction; w = tan(sun angular radius)
     // LGT-010: one perspective view-projection per shadowing spot light, kept separate from
     // the sun's cascades because they are selected differently (by light index, not by
@@ -1158,6 +1223,9 @@ pub struct WgrShadowPass {
     /// PERF 2026-10-14. Bit c set = sun cascade c keeps the depth it holds from an earlier frame
     /// (no pass, no clear); the engine samples it with the matrix it was rendered with. A former
     /// pad word, so the ABI is unchanged.
+    /// SHADOW-CACHE (2026-11-07, WGR_SHADOW_CACHE=1): bits 8..11 = cascade c is SPLIT (its static
+    /// layer copied in, dynamic casters drawn over it), bits 16..19 = re-draw that static layer
+    /// first. Bits 0..3 keep their meaning; the two schemes are never both set for one cascade.
     pub cascade_keep_mask: u32,
     pub local_vp: [WgrMat4; 24],
 }
@@ -1220,6 +1288,11 @@ pub struct WgrTerrainParams {
     pub _pad2: f32, // Effective liquid rain [0,1], offset 76; WGSL rain_strength.
     pub _pad3: f32, // Opt-in wet-soil diagnostic enum0..4 at offset80; default0, no layout change.
     pub _pad4: f32,
+    // VBS1R-THAW (SnowMelt.hpp): melt metres off level open ground, slush 0..1, meltwater 0..1.
+    pub snow_melt: f32,
+    pub snow_slush: f32,
+    pub snow_meltwater: f32,
+    pub _pad5: f32,
 }
 
 #[repr(C)]
@@ -1605,9 +1678,14 @@ pub struct WgrWaterParams {
     // TW-WATER W6 — the boats for the wake simulation and (W6i) bow spray, 8 lanes per boat (see
     // wgpu_renderer.hpp). (sizeof 1216 -> 1472, matching C++.)
     pub tidewater_wake: [WgrVec4; 16],
+    // WASSER-ZONEN — the dry zones near the camera, two lanes per zone (see wgpu_renderer.hpp):
+    // centre xyz + half height; half x, half z, cos, sin of the yaw (x <= 0 = unused).
+    // (sizeof 1472 -> 1728, matching C++.)
+    pub water_zones: [WgrVec4; WGR_WATER_MAX_ZONES * 2],
 }
 
 pub const WGR_WATER_MAX_BODIES: usize = 16;
+pub const WGR_WATER_MAX_ZONES: usize = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -1724,7 +1802,7 @@ pub struct WgrFarInstance {
     pub radius: f32,
     pub colour: u32,
     pub flags: u32, // bit0: 0 = card (vegetation), 1 = prism (structure)
-    pub pad: u32,
+    pub pad: u32,   // FAR-SHAPE footprint (yaw, width/length); far.wgsl `shape`, 0 = legacy proxy
 }
 
 /// `WgrFarInstance::flags` bit 0 — draw an extruded prism instead of a camera-facing card.
@@ -1773,7 +1851,7 @@ const _: () = assert!(std::mem::size_of::<WgrMeshVertex>() == 68);
 const _: () = assert!(std::mem::size_of::<WgrDraw3D>() == 336);
 const _: () = assert!(std::mem::size_of::<WgrLight>() == 64);
 const _: () = assert!(std::mem::size_of::<WgrModelSection>() == 24);
-const _: () = assert!(std::mem::size_of::<WgrModelMaterial>() == 464);
+const _: () = assert!(std::mem::size_of::<WgrModelMaterial>() == 472);
 const _: () = assert!(std::mem::offset_of!(WgrModelMaterial, global_overlay_mode) == 456);
 const _: () = assert!(std::mem::offset_of!(WgrModelMaterial, global_normal_uv) == 408);
 const _: () = assert!(std::mem::offset_of!(WgrModelMaterial, detail_normal_strength) == 424);
@@ -1799,10 +1877,10 @@ const _: () = assert!(std::mem::size_of::<WgrSkyVisibility>() == 32);
 const _: () = assert!(std::mem::size_of::<WgrFoliage>() == 80);
 const _: () = assert!(std::mem::size_of::<WgrGtao>() == 52);
 const _: () = assert!(std::mem::size_of::<WgrSkyVis>() == 48); // + probe counter
-const _: () = assert!(std::mem::size_of::<WgrDepthOfField>() == 52);
+const _: () = assert!(std::mem::size_of::<WgrDepthOfField>() == 108);
 const _: () = assert!(std::mem::size_of::<WgrLayeredFog>() == 80);
-const _: () = assert!(std::mem::offset_of!(WgrRenderParams, layered_fog) == 636);
-const _: () = assert!(std::mem::size_of::<WgrRenderParams>() == 716);
+const _: () = assert!(std::mem::offset_of!(WgrRenderParams, layered_fog) == 692);
+const _: () = assert!(std::mem::size_of::<WgrRenderParams>() == 772);
 const _: () = assert!(std::mem::size_of::<WgrFrameParams>() == 16);
 // LGT-010 grew this by four mat4 (local_vp) and one vec4 (local_ctl): 352 + 256 + 16.
 // LGT-015 took local_vp from four to sixteen (+768): a point light needs six of them.
@@ -1816,7 +1894,7 @@ const _: () = assert!(std::mem::size_of::<WgrCmd>() == 8);
 const _: () = assert!(std::mem::size_of::<WgrOverlayVertex>() == 20);
 const _: () = assert!(std::mem::size_of::<WgrOverlayDraw>() == 40);
 // Alpine snowline grew this by height + range + depth + 3 pad words: 64 + 24.
-const _: () = assert!(std::mem::size_of::<WgrTerrainParams>() == 88);
+const _: () = assert!(std::mem::size_of::<WgrTerrainParams>() == 104);
 const _: () = assert!(std::mem::size_of::<WgrTerrainNode>() == 24);
 const _: () = assert!(std::mem::size_of::<WgrTerrainBatch>() == 16);
 const _: () = assert!(std::mem::size_of::<WgrGrassBatch>() == 16);
@@ -1827,7 +1905,7 @@ const _: () = assert!(std::mem::size_of::<WgrGrassDownwash>() == 16);
 // (GrassParams.photo / .place / .photo_mix / .layer_weights[2]). 4736 + 32 for
 // the card-coverage / procedural-look pair (GrassParams.card_look / .blade_look).
 const _: () = assert!(std::mem::size_of::<WgrGrassParams>() == 4864);
-const _: () = assert!(std::mem::size_of::<WgrWaterParams>() == 1472);
+const _: () = assert!(std::mem::size_of::<WgrWaterParams>() == 1728);
 const _: () = assert!(std::mem::size_of::<WgrRainWaterParams>() == 48);
 const _: () = assert!(std::mem::size_of::<WgrRainWaterSourceKey>()==32 && std::mem::offset_of!(WgrRainWaterSourceKey,terrain_range)==24);
 const _: () = assert!(std::mem::size_of::<WgrRainWaterFineCell>()==64 && std::mem::offset_of!(WgrRainWaterFineCell,parent)==48);
@@ -1955,9 +2033,25 @@ pub extern "C" fn wgr_abi_version() -> u32 {
     if cfg!(debug_assertions) {
         option_env!("WGR_TEST_ABI_VERSION")
             .and_then(|value| value.parse::<u32>().ok())
-            .unwrap_or(26)
+            .unwrap_or(27)
     } else {
-        26
+        27
+    }
+}
+
+/// PIPE-WARM-WAIT: object pipelines still queued or compiling (0 = every requested one is built).
+#[unsafe(no_mangle)]
+pub extern "C" fn wgr_pipelines_pending() -> u32 {
+    crate::gfx3d::PIPE_PENDING.load(std::sync::atomic::Ordering::Acquire).min(u32::MAX as usize) as u32
+}
+
+/// PIPE-WARM-WAIT: 1 = the boost workers help compile (loading screen), 0 = the two everyday ones only.
+#[unsafe(no_mangle)]
+pub extern "C" fn wgr_pipelines_boost(on: u32) {
+    crate::gfx3d::PIPE_BOOST.store(on != 0, std::sync::atomic::Ordering::Relaxed);
+    // PIPE-WARM-SAVE: the wait is over and everything is built -- keep it on disk now.
+    if on == 0 && wgr_pipelines_pending() == 0 {
+        crate::pipeline_cache::save_after_warm();
     }
 }
 
@@ -2035,7 +2129,7 @@ pub struct WgrTemporalInfo {
     /// menu/panel setting applies on the next launch (WGR_MSAA is the channel).
     pub msaa_samples: u32,
     /// Which upscaler produced the last frame: 0 none/native, 1 DLSS, 2 FSR1,
-    /// 3 bilinear.
+    /// 3 bilinear, 4 TAAU (the engine's own temporal AA + upscaler).
     pub active_upscaler: u32,
 }
 
@@ -2096,6 +2190,70 @@ pub unsafe extern "C" fn wgr_set_soft_particles(
     let _ = catch_unwind(AssertUnwindSafe(|| {
         unsafe { &mut *renderer }.set_soft_particles(enabled != 0, fade_metres);
     }));
+}
+
+/// REFLECT-001 R.5: the object reflection quality level from the Graphics options row
+/// "Reflections" (0 = Off, 1 = Low, 2 = Medium, 3 = High, 4 = Very high; larger values clamp to
+/// 4). Applies from the next frame; switching on starts the objects' env bake afresh. Its own
+/// entry point, like wgr_set_soft_particles, so no ABI struct changes size.
+///
+/// # Safety
+/// `renderer` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_set_reflection_quality(renderer: *mut WgrRenderer, level: u32) {
+    if renderer.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        crate::sky::env_prefilter::set_level(level);
+    }));
+}
+
+/// TUNNEL-OPTIK A1: set a runtime tunable (tunables.rs) by name. A NaN value resets the knob to
+/// its environment variable / built-in default. Global, so it needs no renderer; takes effect
+/// from the next frame. Returns 1 when the stored value changed, 0 otherwise.
+///
+/// # Safety
+/// `name` must be null or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_set_tunable(name: *const c_char, value: f32) -> u32 {
+    if name.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let n = unsafe { std::ffi::CStr::from_ptr(name) }.to_str().unwrap_or("");
+        // WGR_GROUND_DENTS_TRACE=1: every set is a marker on the GPU_TRACE clock (capture windows)
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TRACE.get_or_init(|| std::env::var("WGR_GROUND_DENTS_TRACE").is_ok_and(|v| v == "1")) {
+            eprintln!("TUNE_MARK t={:.0} name={n} value={value}", crate::upload_stats::clock_ms());
+        }
+        u32::from(crate::tunables::set(n, value))
+    }))
+    .unwrap_or(0)
+}
+
+/// TUNNEL-GRADE: hand over Unreal's colour-LUT strip (RGBA8, `width` x `height`, rows top to
+/// bottom; 256 x 16 = 16 slices along blue, x = red, y = green) for the underground grade
+/// (tunnel_grade.rs). A null `rgba` clears it. Global like `wgr_set_tunable`, so it needs no
+/// renderer and may be called from any thread; the tonemap uploads it on its next frame.
+/// Returns 1 when accepted, 0 for a strip of another size (the previous LUT stays).
+///
+/// # Safety
+/// `rgba` must be null or point to `width * height * 4` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_set_tunnel_grade_lut(rgba: *const u8, width: u32, height: u32) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if rgba.is_null() {
+            return u32::from(crate::tunnel_grade::set_lut_strip(None));
+        }
+        let len = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+        if len == 0 {
+            return 0;
+        }
+        let data = unsafe { std::slice::from_raw_parts(rgba, len) };
+        u32::from(crate::tunnel_grade::set_lut_strip(Some((data, width, height))))
+    }))
+    .unwrap_or(0)
 }
 
 /// SMK-038: live tuning for the volumetric smoke field. Mirrors `WgrSmokeVolumeParams`
@@ -2192,6 +2350,22 @@ pub unsafe extern "C" fn wgr_set_fire_sources(
     }));
 }
 
+/// SMOKE-WIND: the weather's wind this frame (m/s, world x y z), for the fire boxes and ghost puffs
+/// whose source is no longer reported: they used to drift on with the wind of their last report.
+///
+/// # Safety
+/// `wind` must address 3 floats (or be null: ignored); renderer must be live and exclusively owned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_set_fire_wind(renderer: *mut WgrRenderer, wind: *const f32) {
+    if renderer.is_null() || wind.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let w = unsafe { std::slice::from_raw_parts(wind, 3) };
+        unsafe { &mut *renderer }.set_fire_wind([w[0], w[1], w[2]]);
+    }));
+}
+
 /// MUD-001: this frame's mud sprays (wheels and boots in wet soft ground); see mud/mod.rs.
 ///
 /// # Safety
@@ -2209,6 +2383,33 @@ pub unsafe extern "C" fn wgr_set_mud_emitters(
         let slice = unsafe { std::slice::from_raw_parts(emitters, count as usize) };
         unsafe { &mut *renderer }.set_mud_emitters(slice);
     }));
+}
+
+/// IMPACT-001: this frame's impacts (rounds and blasts striking a surface); see debris/mod.rs.
+///
+/// # Safety
+/// `renderer` must be live; `bursts` must hold `count` elements (or be null with 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_add_debris_bursts(renderer: *mut WgrRenderer, bursts: *const crate::debris::DebrisBurst, count: u32) {
+    if renderer.is_null() || bursts.is_null() || count == 0 {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let slice = unsafe { std::slice::from_raw_parts(bursts, count as usize) };
+        unsafe { &mut *renderer }.add_debris_bursts(slice);
+    }));
+}
+
+/// IMPACT-001: debris pieces emitted since start (0 on a null renderer).
+///
+/// # Safety
+/// `renderer` must be live or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_get_debris_emitted(renderer: *mut WgrRenderer) -> u64 {
+    if renderer.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| unsafe { &*renderer }.debris_emitted())).unwrap_or(0)
 }
 
 /// MUD-001: blobs emitted since start (0 on a null renderer).
@@ -2292,6 +2493,15 @@ pub unsafe extern "C" fn wgr_screenshot_take(
     .unwrap_or(0)
 }
 
+/// VFX-VIDEO: pin the renderer's own effect clocks (fire solver, debris, mud, leaf fall,
+/// fire-ghost smoke) to `dt` seconds per frame, or `dt <= 0` to measure real time again (the
+/// default). Set by the engine while `triCaptureFrames` records, see frame_clock.rs. Needs no
+/// renderer: the clock is process-wide.
+#[unsafe(no_mangle)]
+pub extern "C" fn wgr_set_effect_clock_override(dt: f32) {
+    crate::frame_clock::set_override(dt);
+}
+
 #[cfg(test)]
 mod abi_tests {
     #[test]
@@ -2334,12 +2544,12 @@ mod abi_tests {
 
     #[test]
     fn exported_abi_version_matches_the_public_contract() {
-        assert_eq!(super::wgr_abi_version(), 26); // Append-only GlobalMCR production mode
+        assert_eq!(super::wgr_abi_version(), 27); // WgrDraw3D pad -> earth_material_texture_id (FABLEFLIGHT WP2)
     }
 
     #[test]
     fn pre_global_overlay_material_pair_is_refused() {
-        assert_eq!(std::mem::size_of::<super::WgrModelMaterial>(),464);
+        assert_eq!(std::mem::size_of::<super::WgrModelMaterial>(),472);
         let mut check=good_check();check.abi_version=24;
         assert_eq!(unsafe {super::wgr_abi_validate(&check)},0);
     }
@@ -2364,10 +2574,12 @@ mod abi_tests {
         let mut check = good_check();
         check.abi_version = 17;
         assert_eq!(unsafe { super::wgr_abi_validate(&check) }, 0);
-        assert_eq!(std::mem::size_of::<super::WgrWaterParams>(), 1472);
+        assert_eq!(std::mem::size_of::<super::WgrWaterParams>(), 1728);
         assert_eq!(std::mem::offset_of!(super::WgrWaterParams, tidewater_sea), 1184);
         assert_eq!(std::mem::offset_of!(super::WgrWaterParams, tidewater_fx), 1200);
         assert_eq!(std::mem::offset_of!(super::WgrWaterParams, tidewater_wake), 1216);
+        // WASSER-ZONEN: the dry zones are appended; nothing before them moves
+        assert_eq!(std::mem::offset_of!(super::WgrWaterParams, water_zones), 1472);
     }
 
     #[test]
@@ -2767,6 +2979,55 @@ pub unsafe extern "C" fn wgr_texture_update_region(
     }));
 }
 
+/// EARTH-CITIES (WGR_EARTH_CITIES=1): the WorldCover mask round the camera (earth_city/mod.rs: `w` x `h` RGBA8, row 0
+/// north, from the zoom-19 corner `origin19_*`, `texel19` zoom-19 tiles a texel; `w` 0 = none). Copied. Returns 1 when
+/// the towns are compiled in and the mask was taken, 0 otherwise.
+/// # Safety
+/// `renderer` must be a live pointer from `wgr_create`, or null; `rgba` must point at `byte_len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_earth_city_mask(renderer: *mut WgrRenderer, origin19_x: f64, origin19_y: f64, texel19: f64,
+                                             w: u32, h: u32, rgba: *const u8, byte_len: u32) -> u32 {
+    if renderer.is_null() || (byte_len > 0 && rgba.is_null()) {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let renderer = unsafe { &mut *renderer };
+        let bytes = if byte_len > 0 { unsafe { std::slice::from_raw_parts(rgba, byte_len as usize) }.to_vec() } else { Vec::new() };
+        let (w, h) = if (w as u64) * (h as u64) * 4 <= bytes.len() as u64 { (w, h) } else { (0, 0) };
+        let mask = crate::earth_city::CityMask { origin19: [origin19_x, origin19_y], texel19, w, h, rgba: bytes };
+        u32::from(renderer.gfx3d.set_earth_city_mask(&renderer.device, &renderer.queue, mask))
+    }))
+    .unwrap_or(0)
+}
+
+/// EARTH-CITIES: the plan's counters (earth_city::stats: plans, blocks, lots, last blocks, last lots, last zones packed
+/// 16 bits each, plan ms, blocks ms, lots ms, upload ms; times summed) into `out`, at most `n`. Returns how many.
+/// # Safety
+/// `out` must point at `n` writable doubles, or be null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_earth_city_stats(out: *mut f64, n: u32) -> u32 {
+    if out.is_null() {
+        return 0;
+    }
+    let s = crate::earth_city::stats();
+    let k = s.len().min(n as usize);
+    unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), out, k) };
+    k as u32
+}
+
+/// EARTH-COAST: the ETOPO ocean grid's texture (0 = none: the coast is off).
+/// # Safety
+/// `renderer` must be a live pointer from `wgr_create`, or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_earth_ocean(renderer: *mut WgrRenderer, texture: u64) {
+    if renderer.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        unsafe { &mut *renderer }.gfx3d.set_earth_ocean(texture);
+    }));
+}
+
 /// # Safety
 /// `renderer` must be a live pointer from `wgr_create`, or null.
 #[unsafe(no_mangle)]
@@ -2776,6 +3037,18 @@ pub unsafe extern "C" fn wgr_earth_heights(renderer: *mut WgrRenderer, atlas: u6
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
         unsafe { &mut *renderer }.gfx3d.set_earth_heights(atlas, lookup);
+    }));
+}
+
+/// # Safety
+/// `renderer` must be a live pointer from `wgr_create`, or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_earth_cover(renderer: *mut WgrRenderer, atlas: u64) {
+    if renderer.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        unsafe { &mut *renderer }.gfx3d.set_earth_cover(atlas);
     }));
 }
 
@@ -2884,6 +3157,7 @@ pub unsafe extern "C" fn wgr_mesh_update(
         let renderer = unsafe { &mut *renderer };
         let verts = unsafe { verts.as_slice() };
         renderer.mesh_update(id, verts);
+        crate::rt::note_mesh_update(id);
     }));
 }
 
@@ -2983,7 +3257,11 @@ pub unsafe extern "C" fn wgr_uploader_mesh_update(
     catch_unwind(AssertUnwindSafe(|| {
         let uploader = unsafe { uploader_from_ptr(uploader) };
         let verts = unsafe { verts.as_slice() };
-        u32::from(uploader.mesh_update(id, verts))
+        let ok = uploader.mesh_update(id, verts);
+        if ok {
+            crate::rt::note_mesh_update(id);
+        }
+        u32::from(ok)
     }))
     .unwrap_or(0)
 }
@@ -3134,6 +3412,64 @@ pub unsafe extern "C" fn wgr_model_register(
         renderer.model_register(bounding_sphere, lods, sections, materials, name)
     }))
     .unwrap_or(WGR_INVALID_MODEL)
+}
+
+/// CLUSTER-LOD — hand a registered model's cluster DAG to the renderer (default on; WGR_CLUSTER_LOD=0 off). The
+/// clusters' sections were registered with the model (after its LOD sections, referenced by no
+/// LOD). Returns the number of clusters accepted: 0 = refused (feature off, malformed, table
+/// full), and the model then keeps drawing its ordinary LOD 0.
+///
+/// # Safety
+/// `renderer` must be live or null; `clusters` a valid slice.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_model_set_clusters(
+    renderer: *mut WgrRenderer,
+    model: u32,
+    clusters: WgrSlice<WgrModelCluster>,
+) -> u32 {
+    if renderer.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let renderer = unsafe { &mut *renderer };
+        let clusters = unsafe { clusters.as_slice() };
+        renderer.gfx3d.set_model_clusters(model, clusters)
+    }))
+    .unwrap_or(0)
+}
+
+/// FOREST-VOX — hand a forest model's voxel brick to the renderer (WGR_FOREST_VOX=1). `bounds` =
+/// model-space min xyz, max xyz (6 floats); `texels` = 64x32x64 RGBA8 (x fastest, then y, then
+/// z; sRGB albedo, linear per-voxel opacity in alpha). The model's drawable levels from
+/// `far_level` up are then drawn by the voxel volume in the main view. Returns 1 when accepted,
+/// 0 when refused (feature off, malformed input, atlas full): the model then keeps its mesh.
+///
+/// # Safety
+/// `renderer` must be live; slices valid for their lengths; `name` null or NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_forest_vox_set(
+    renderer: *mut WgrRenderer,
+    model: u32,
+    far_level: u32,
+    bounds: WgrSlice<f32>,
+    texels: WgrSlice<u32>,
+    name: *const std::os::raw::c_char,
+) -> u32 {
+    if renderer.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let renderer = unsafe { &mut *renderer };
+        let bounds = unsafe { bounds.as_slice() };
+        let texels = unsafe { texels.as_slice() };
+        let name = if name.is_null() {
+            ""
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(name) }.to_str().unwrap_or("")
+        };
+        renderer.forest_vox_set(model, far_level, bounds, texels, name)
+    }))
+    .unwrap_or(0)
 }
 
 /// Register a batch of per-tree crown centres (model space) and return the base index of this
@@ -3811,6 +4147,134 @@ pub unsafe extern "C" fn wgr_fire_set_muzzle_flashes(renderer: *mut WgrRenderer,
     }));
 }
 
+/// LIGHTNING-002: this frame's lightning packet (lightning.rs: a 12-float header, then 8 floats per
+/// channel segment), drawn once, then forgotten.
+/// # Safety
+/// `data` must address `count` floats; renderer must be live and exclusively owned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_set_lightning(renderer: *mut WgrRenderer, data: *const f32, count: u32) {
+    let max = crate::lightning::HEADER_FLOATS + crate::lightning::SEGMENT_FLOATS * crate::lightning::MAX_SEGMENTS;
+    if renderer.is_null() || data.is_null() || (count as usize) < crate::lightning::HEADER_FLOATS || count as usize > max {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let r = unsafe { &mut *renderer };
+        let values = unsafe { std::slice::from_raw_parts(data, count as usize) };
+        r.lightning.set(values);
+    }));
+}
+
+/// SHOCKWAVE (WGR_SHOCKWAVE): this frame's blast shells (see shock.rs `ShockInput::parse`); kept
+/// until the next call. Malformed input is dropped.
+/// # Safety
+/// `data` must address `count` floats (or be null); renderer must be live and exclusively owned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_set_shock_waves(renderer: *mut WgrRenderer, data: *const f32, count: u32) {
+    let max = crate::shock::HEADER_FLOATS + crate::shock::WAVE_FLOATS * crate::shock::MAX_WAVES;
+    if renderer.is_null() || data.is_null() || (count as usize) < crate::shock::HEADER_FLOATS || count as usize > max {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let r = unsafe { &mut *renderer };
+        let values = unsafe { std::slice::from_raw_parts(data, count as usize) };
+        r.shock_input = crate::shock::ShockInput::parse(values);
+    }));
+}
+
+/// JET-FX (WGR_JET_FX): this frame's jets (see jet_fx.rs `JetInput::parse`); kept until the next
+/// call. Malformed input is dropped.
+/// # Safety
+/// `data` must address `count` floats (or be null); renderer must be live and exclusively owned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_set_jet_fx(renderer: *mut WgrRenderer, data: *const f32, count: u32) {
+    let max = crate::jet_fx::HEADER_FLOATS + crate::jet_fx::RECORD_FLOATS * crate::jet_fx::MAX_JETS;
+    if renderer.is_null() || data.is_null() || (count as usize) < crate::jet_fx::HEADER_FLOATS || count as usize > max {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let r = unsafe { &mut *renderer };
+        let values = unsafe { std::slice::from_raw_parts(data, count as usize) };
+        r.jet_input = crate::jet_fx::JetInput::parse(values);
+    }));
+}
+
+/// VBS1R-THERMAL: the thermal imager's scene for this frame (layout in wgpu_renderer.hpp); `count`
+/// floats, 0 = the view is off.
+/// # Safety
+/// `data` must address `count` floats (or be null); renderer must be live and exclusively owned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_set_thermal(renderer: *mut WgrRenderer, data: *const f32, count: u32) {
+    if renderer.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let r = unsafe { &mut *renderer };
+        let slice: &[f32] = if data.is_null() || count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(data, (count as usize).min(crate::thermal::MAX_FLOATS)) }
+        };
+        r.thermal_scene.set(slice);
+    }));
+}
+
+/// WGR_MOSS: this frame's moving things near the camera, `count` quadruples (world x, y, z, radius).
+/// # Safety
+/// `xyzr` must address `count * 4` floats (or be null); renderer must be live and exclusively owned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_moss_set_exclusions(renderer: *mut WgrRenderer, xyzr: *const f32, count: u32) {
+    if renderer.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let r = unsafe { &mut *renderer };
+        r.moss_exclusions.clear();
+        if !xyzr.is_null() && count > 0 {
+            let n = (count as usize).min(crate::moss::MAX_EXCLUSIONS);
+            r.moss_exclusions.extend_from_slice(unsafe { std::slice::from_raw_parts(xyzr, n * 4) });
+        }
+    }));
+}
+
+/// WGR_MOSS: the habitat grid around the camera: `origin_cell` = (x0, z0, cell m, 0), `size`^2 bytes.
+/// # Safety
+/// `origin_cell` must address 4 floats and `cells` `size * size` bytes; renderer live and exclusive.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_moss_set_grid(renderer: *mut WgrRenderer, origin_cell: *const f32, cells: *const u8, size: u32) {
+    if renderer.is_null() || origin_cell.is_null() || cells.is_null() || size == 0 || size > 1024 {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let r = unsafe { &mut *renderer };
+        let o = unsafe { std::slice::from_raw_parts(origin_cell, 4) };
+        let c = unsafe { std::slice::from_raw_parts(cells, (size * size) as usize) };
+        if o.iter().all(|v| v.is_finite()) && o[2] > 0.0 {
+            r.moss_grid = Some(([o[0], o[1], o[2], size as f32], c.to_vec()));
+            r.moss_grid_dirty = true;
+        }
+    }));
+}
+
+/// WGR_WINDOW_GLASS: this frame's broken building panes, `count` quadruples (world x, y, z, radius),
+/// at most `gfx3d::reflect_ssr::GLASS_BREAKS_MAX`; the rest are ignored. Null or 0 = none.
+/// # Safety
+/// `xyzr` must address `count * 4` floats (or be null); renderer must be live and exclusively owned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_set_window_glass_breaks(renderer: *mut WgrRenderer, xyzr: *const f32, count: u32) {
+    if renderer.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let r = unsafe { &mut *renderer };
+        let values: &[f32] = if xyzr.is_null() || count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(xyzr, count as usize * 4) }
+        };
+        r.gfx3d.reflect_ssr.set_glass_breaks(values);
+    }));
+}
+
 /// BOOM-004: upload the sharp snow bullet holes ([count, originX, originZ, 0] + count * 8 floats).
 /// # Safety
 /// `data` must address `count` floats; renderer must be live and exclusively owned.
@@ -3822,6 +4286,25 @@ pub unsafe extern "C" fn wgr_terrain_set_snow_marks(renderer: *mut WgrRenderer, 
         let values = unsafe { std::slice::from_raw_parts(data, count as usize) };
         r.terrain.set_snow_marks(&r.queue, values);
     }));
+}
+
+/// FOOTPRINT-POM: upload the ground dents section (exactly GROUND_DENTS_FLOATS floats; count 0 clears).
+/// # Safety
+/// `data` must address `count` floats; renderer must be live and exclusively owned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_terrain_set_ground_dents(renderer: *mut WgrRenderer, data: *const f32, count: u32) {
+    if renderer.is_null() || data.is_null() || count as usize != crate::terrain::GROUND_DENTS_FLOATS { return; }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let r = unsafe { &mut *renderer };
+        let values = unsafe { std::slice::from_raw_parts(data, count as usize) };
+        r.terrain.set_ground_dents(&r.queue, values);
+    }));
+}
+
+/// FOOTPRINT-POM: 1 when the terrain shader carries the print march (WGR_FOOTPRINT_POM=1).
+#[unsafe(no_mangle)]
+pub extern "C" fn wgr_footprint_pom_compiled() -> u32 {
+    u32::from(crate::shaders::footprint_pom_on())
 }
 
 /// How full of standing water the mud ruts are, [0,1]; non-finite = 0.
@@ -5303,6 +5786,34 @@ pub unsafe extern "C" fn wgr_get_dlss_status(
     .unwrap_or(0)
 }
 
+/// HW-RT phase 1: the ray-tracing status text for the dev panel's "Ray Tracing" tab (rt/mod.rs).
+/// Same contract as `wgr_get_dlss_status`: NUL-terminated copy truncated to `cap`, returns the full
+/// length, 0 when nothing was written. Optional export (fetched through GetProcAddress).
+///
+/// # Safety
+/// `renderer` must be live or null; `buf` must be writable for `cap` bytes or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_get_raytracing_status(
+    renderer: *mut WgrRenderer,
+    buf: *mut c_char,
+    cap: usize,
+) -> u32 {
+    if renderer.is_null() || buf.is_null() || cap == 0 {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let text = crate::rt::status();
+        let bytes = text.as_bytes();
+        let n = bytes.len().min(cap - 1);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, n);
+            *buf.add(n) = 0;
+        }
+        bytes.len() as u32
+    }))
+    .unwrap_or(0)
+}
+
 /// GRS-A — grass instance accounting for the Grass tab, mirroring `WgrGrassStats`
 /// in wgpu_renderer.hpp. Counts come from a non-blocking readback of the three
 /// atomic placement counters, so they lag the displayed frame by the ring depth
@@ -6029,6 +6540,23 @@ pub unsafe extern "C" fn wgr_set_star_intensity(renderer: *mut WgrRenderer, inte
     renderer.set_star_intensity(intensity);
 }
 
+/// SEASON-LEAVES: `loss` = the share of the generated trees' leaves the season has taken, `turn` =
+/// how far the rest have coloured (yellow, orange, russet, brown), both 0..1 and 0 in summer.
+/// EngineWgpu sends them every frame from the mission date (OP_TREE_SEASON overrides). Its own entry
+/// point rather than WgrFoliage fields: that struct's size is part of the ABI handshake (and of
+/// WgrRenderParams' offsets), and these are two floats.
+///
+/// # Safety
+/// `renderer` must be a live renderer from `wgr_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_set_leaf_season(renderer: *mut WgrRenderer, loss: f32, turn: f32) {
+    if renderer.is_null() {
+        return;
+    }
+    let renderer = unsafe { &mut *renderer };
+    renderer.set_leaf_season(loss, turn);
+}
+
 /// CLD-020: strength of the cloud shadow cast on the ground. 0 = off, 1 = the deck's full
 /// computed transmittance. A separate entry point rather than a new field in WgrSkyLook,
 /// because growing that struct changes a size the ABI handshake checks, and this is one float.
@@ -6234,6 +6762,32 @@ pub unsafe extern "C" fn wgr_set_cirrus_softness(renderer: *mut WgrRenderer, sof
     }
     let renderer = unsafe { &mut *renderer };
     renderer.set_cirrus_softness(softness);
+}
+
+/// CLOUD-SHADE: how dark broken cloud's bases go below their sunlit tops, 0..1 (Sky tab "Dark bases").
+///
+/// # Safety
+/// `renderer` must be a live renderer from `wgr_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_set_cloud_base_shade(renderer: *mut WgrRenderer, strength: f32) {
+    if renderer.is_null() {
+        return;
+    }
+    let renderer = unsafe { &mut *renderer };
+    renderer.set_cloud_base_shade(strength);
+}
+
+/// OVERCAST-GLOOM: how much a closing deck darkens, 0..1 (Sky tab "Overcast gloom").
+///
+/// # Safety
+/// `renderer` must be a live renderer from `wgr_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wgr_set_overcast_gloom(renderer: *mut WgrRenderer, gloom: f32) {
+    if renderer.is_null() {
+        return;
+    }
+    let renderer = unsafe { &mut *renderer };
+    renderer.set_overcast_gloom(gloom);
 }
 
 /// Fraction of the draw distance at which distance fog reaches FULL. 1.0 is the behaviour from
@@ -6474,4 +7028,11 @@ mod main_camera_tuple_getter_tests {
         assert_eq!(unsafe{wgr_main_camera_tuple(sentinel,std::ptr::null_mut(),192,1)},2);
         assert_eq!(output,before);
     }
+}
+
+/// GROUND-GLOSS live test (dev panel): gain on the derived ground gloss (5 = 500 %), and a roughness override
+/// for that ground (0..1); either 0 = the build default. Global, no renderer needed.
+#[unsafe(no_mangle)]
+pub extern "C" fn wgr_set_ground_gloss(gain: f32, roughness: f32, debug_view: f32, wet_roughness: f32) {
+    crate::terrain::set_ground_gloss(gain, roughness, debug_view, wet_roughness);
 }

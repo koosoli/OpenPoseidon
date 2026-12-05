@@ -127,6 +127,10 @@ class Preproc
 	  MacroParams params;
 	  int blocked;
 	  public:
+		// "#define NAME(...)": only such a macro reads an argument list where it is used; an
+		// object-like one ("#define NAME value") leaves a following "(" alone, as in C
+		bool functionLike = false;
+		int paramCount = 0;
 		DefineSymb() {blocked=1;}
 		DefineSymb(const char *x,const char *expand):MacroParam(x)
 		  {
@@ -135,7 +139,7 @@ class Preproc
 		  }
 		DefineSymb(const DefineSymb &other) = default;		
 		DefineSymb& operator=(const DefineSymb &other) 
-		  {params=other.params;MacroParam::operator=(other);return *this;}
+		  {params=other.params;functionLike=other.functionLike;paramCount=other.paramCount;MacroParam::operator=(other);return *this;}
 
 	  public: 
 		const char *GetParam(const char *name);

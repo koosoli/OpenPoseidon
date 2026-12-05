@@ -70,6 +70,11 @@ class WaveOAL : public IWave
     bool _playing = false;
     bool _paused = false;
     bool _wantPlaying = false;
+    // StopFaded: seconds left of the fade-out and its length (0 = not fading); terminate = the
+    // wave ends when the fade does
+    float _fadeLeft = 0.0f;
+    float _fadeTime = 0.0f;
+    bool _fadeTerminate = false;
     bool _everPlayed = false;  // FSM: Created vs StoppedReplayable distinction (A-01)
     bool _loaded = false;
     bool _loadError = false;
@@ -258,6 +263,12 @@ class WaveOAL : public IWave
     void Repeat(int repeat) override;
     void Play() override;
     void Stop() override;
+    // Voice management (see IWave; VBS1 Remastered 7aa1038)
+    bool IsLooping() const override { return _state.looping; }
+    void StopFaded(float seconds, bool terminate) override;
+    bool IsFading() const { return _fadeLeft > 0.0f; }
+    // advanced by SoundSystemOAL::Commit; true when the fade has finished
+    bool AdvanceFade(float dt);
     void Pause() override;
     void Resume() override;
     void LastLoop() override;
@@ -301,6 +312,9 @@ class WaveOAL : public IWave
         ApplyVolume(); // DX8: 3D toggle changes volume path (100x boost for 3DOff)
     }
     bool Get3D() const override { return _is3D; }
+    bool DiagIsPlaying() const { return _playing; } // (the sound overlay)
+    //! (the sound overlay) the source's gain times its distance attenuation at the listener position
+    float DiagLevel(Vector3Par listener) const;
     float Distance2D() const override { return 1.0f; }
 };
 

@@ -154,7 +154,25 @@ bool Model::compile()
             mesh.boundingSphere = ModelComputation::computeBoundingSphere(mesh.boundingBox);
 
         if (mesh.sections.empty() && (!mesh.triangles.empty() || !mesh.quads.empty()))
+        {
             mesh.sections = ModelComputation::generateSections(mesh.triangles, mesh.quads);
+            // An ODOL's own section bounds are byte offsets into its face stream, and ShapeAdapter walks
+            // an ODOL's sections in that unit unless they carry an exact face range. These are made here,
+            // in FACE units, for an ODOL that stored no section table -- walked as bytes they ended at a
+            // sixteenth of their faces, and with two materials or more every face after the first boundary
+            // took the wrong section's texture. Say what they are, so the adapter takes them face by face.
+            // (MLOD keeps the old shape: the adapter walks its sections in faces already, and the P3DM
+            // fast path in ShapeAdapter recognises exactly that generated form.)
+            if (isODOL)
+            {
+                for (auto& section : mesh.sections)
+                {
+                    section.firstFace = section.startTriangle;
+                    section.faceCount = section.triangleCount;
+                    section.faceRangeKnown = true;
+                }
+            }
+        }
 
         if (mesh.proxies.empty() && !mesh.selections.empty())
             mesh.proxies = ModelComputation::generateProxiesFromSelections(mesh.vertices, mesh.selections);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Poseidon/World/Entities/Weapons/Countermeasures.hpp>
 #include <Poseidon/World/Entities/Vehicles/Vehicle.hpp>
 #include <Poseidon/World/Entities/Weapons/Ballistics.hpp>
 #include <Poseidon/Graphics/Rendering/Lighting/Lights.hpp>
@@ -44,7 +45,11 @@ class Shot: public Vehicle
 	float Rigid() const override {return 0;}
 
 	EntityAI *GetOwner() const;
-	
+
+	/// Lives at least `seconds` more. A scripted artillery round flies longer than the shell's
+	/// timeToLive, and an expired shell is removed without exploding (Arma 3 commandArtilleryFire).
+	void KeepAliveFor(float seconds) {if (_timeToLive < seconds) _timeToLive = seconds;}
+
 	LSError Serialize(ParamArchive &ar) override;
 
 	NetworkMessageType GetNMType(NetworkMessageClass cls) const override;
@@ -181,7 +186,10 @@ public:
 	void Detonate(Vector3Par pos, Object *hitObject, Vector3Par hitNormal);
 	bool Invisible() const override;
 	void Sound( bool inside, float deltaT ) override;
-	float DamageScale() const override {return _underwater ? _hitScaleNow : 1.0f;}
+	// under water the energy left where it meets the target; an Arma 3 round also by its speed
+	// against its typical speed (AmmoType::a3TypicalSpeed)
+	float DamageScale() const override {return _hitScaleNow;}
+	float SpeedHitScale() const;
 
 	USE_CASTING(base)
 	USE_FAST_ALLOCATOR
@@ -192,6 +200,12 @@ class ShotBullet: public ShotShell
 	typedef ShotShell base;
 
 	Vector3 _beg,_end; // world space line
+	// Arma 3 fly-by: where the round stood along its path relative to the camera last frame
+	// (positive: the camera still ahead), and whether it has passed it (ShotBullet::Sound)
+	float _a3CamAlong = 1e10f;
+	bool _a3Passed = false;
+	bool _a3HasOrigin = false;
+	Vector3 _a3Origin; // where the round left the muzzle (first Simulate)
 
 	public:
 	ShotBullet( EntityAI *parent, const AmmoType *type );
@@ -245,12 +259,16 @@ private:
 	float _initTime,_thrustTime;
 
 	Color _lightColor;
+	bool _ownLight = false; // ROCKET-003: opLightColor given, shown by day too
 	Ref<LightPointOnVehicle> _light;
 
 	float _thrust;
 	EngineState _engine;
 	LockState _lock;
 	OLink<Object> _target;
+	// WP4: what an IR seeker has made of the flares near its target (Decoys.cpp), and how long it has flown
+	Countermeasures::SeekerMemory _seeker;
+	float _flightTime = 0;
 
 	Vector3 _controlDirection;
 	bool _controlDirectionSet;
@@ -270,6 +288,7 @@ private:
 	void Deanimate( int level ) override;
 	void Simulate( float deltaT, SimulationImportance prec ) override;
 	void SetControlDirection( Vector3 dir );
+	bool Invisible() const override;
 
 	LSError Serialize(ParamArchive &ar) override;
 

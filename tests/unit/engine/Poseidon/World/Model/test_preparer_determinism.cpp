@@ -856,19 +856,31 @@ TEST_CASE("SIM-807 converted-shape hash has teeth", "[determinism][preparer][Sha
 //     SIM807_CONCURRENT_ADAPT=1 PoseidonTests.exe "[race]"
 //
 // Decision record: design notes
+//
+// UPDATE 2026-11-18 (LOAD-CANARY): THE GATE IS NOW OPT-OUT. The heap corruption above was
+// found and fixed in 8baf5d98 (CompactBuffer's non-atomic refcount), and worker conversion has
+// shipped on by default since 8a6e96246 -- but these arms stayed opt-in, so for seven weeks the
+// only tests of the shipping multi-threaded path did not run. On 2026-11-12 MAT-LEGACY-RVMAT
+// (c8d119a2f) added an unlocked GTexMaterialBank insert to FindShapeSections::Perform, which
+// these workers call; it wedged the native Reforger world load for five days (fixed 96c70612a)
+// and no test ran it on two threads. Code reached from pool workers is tested on pool workers.
+// `SIM807_CONCURRENT_ADAPT=0` skips them (for bisecting an unrelated failure only).
 
 namespace
 {
-// Opt-in switch for every arm that runs the adapter on more than one thread.
+// Every arm that runs the adapter on more than one thread; on unless SIM807_CONCURRENT_ADAPT=0.
 bool ConcurrentAdaptEnabled()
 {
-    static const bool on = std::getenv("SIM807_CONCURRENT_ADAPT") != nullptr;
+    static const bool on = []
+    {
+        const char* v = std::getenv("SIM807_CONCURRENT_ADAPT");
+        return !(v && v[0] == '0');
+    }();
     return on;
 }
 
 const char* const kGatedOff =
-    "concurrent-adapt arms skipped: convertToLODShape corrupts the heap on 2+ threads "
-    "(see this file's header). Set SIM807_CONCURRENT_ADAPT=1 to run them.";
+    "concurrent-adapt arms skipped by SIM807_CONCURRENT_ADAPT=0 -- the shipping worker path is untested in this run";
 } // namespace
 
 // ===========================================================================
@@ -1598,6 +1610,95 @@ TEST_CASE("SIM-807 concurrent conversion of one model agrees", "[determinism][pr
         WARN("SIM-807 divergent component: " << name);
     INFO("reference hash " << reference << ", " << threads << " threads, " << nsel << " selections per LOD");
     REQUIRE(divergent.empty());
+}
+
+// ===========================================================================
+// 8. Distinct models on many workers: no unsynchronised global on the path
+// ===========================================================================
+//
+// LOAD-CANARY (2026-11-18). The arms above convert ONE model many times, so every global
+// lookup on the path is a first lookup only once and a memo hit after that -- the window for
+// an unlocked insert is a few microseconds. The native Reforger load is the opposite shape:
+// ConvertModelsOnPool hands the pool hundreds of DIFFERENT models at once, each with textures
+// nobody has looked up yet, and that is how MAT-LEGACY-RVMAT's unlocked
+// GTexMaterialBank::_rvByTexture insert (c8d119a2f) corrupted the map and hung world.load
+// (fixed 96c70612a). Here every model gets its own texture names, the tables are built on this
+// thread (the MAIN THREAD ONLY contract), and eight workers convert them all together. A
+// global written without a lock shows up as a crash, a hang (ctest timeout) or a hash that
+// differs from the serial conversion. No REQUIRE inside the workers: Catch2 is not
+// thread-safe; they record, this thread checks.
+TEST_CASE("Worker conversion of many distinct models leaves no global unsynchronised",
+          "[determinism][preparer][ShapeAdapter][threads]")
+{
+    if (!ConcurrentAdaptEnabled())
+    {
+        SUCCEED(kGatedOff);
+        return;
+    }
+    Poseidon::Foundation::CaptureMainFpEnvironment();
+    constexpr int kModels = 240;
+    constexpr int kThreads = 8;
+    std::shared_ptr<ModelIR::Model> model = BuildFixtureModel();
+    // As MLOD with no authored section table -- the native Enfusion / loose-model case, and the
+    // one that runs Shape::FindSections (and with it the per-section material lookups) on the
+    // worker. The ODOL path takes its sections from the table and never reaches them: an ODOL
+    // version of this case passed with the bank's lock removed.
+    model->sourceFormat = "MLOD";
+    for (auto& level : model->lodLevels)
+        level.mesh.sections.clear();
+    // One table set per model, each naming textures no other model uses (so every lookup the
+    // conversion makes is a first lookup, all at once). Slot m keeps its material's texture
+    // or its absence, so every model converts to the same structure.
+    const auto tablesFor = [&](int index)
+    {
+        Adapter::AdapterBankTables tables;
+        Adapter::BuildAdapterBankTables(*model, tables);
+        for (size_t li = 0; li < tables.textures.size(); ++li)
+            for (size_t m = 0; m < tables.textures[li].size(); ++m)
+            {
+                if (model->lodLevels[li].mesh.materials[m].texturePath.empty())
+                    continue;
+                Poseidon::Ref<Poseidon::Texture> tex = new Poseidon::TextureDummy;
+                const std::string name = "data\\load_canary_" + std::to_string(index) + "_" + std::to_string(li) +
+                                         "_" + std::to_string(m) + ".paa";
+                tex->SetName(name.c_str());
+                tables.textures[li][m] = tex;
+            }
+        return tables;
+    };
+    const Adapter::AdapterBankTables referenceTables = tablesFor(kModels);
+    const uint64_t reference = ConvertOnce(*model, referenceTables);
+    REQUIRE(reference != 0);
+
+    std::vector<Adapter::AdapterBankTables> tables;
+    tables.reserve(kModels);
+    for (int i = 0; i < kModels; ++i)
+        tables.push_back(tablesFor(i));
+    std::vector<uint64_t> got(kModels, 0);
+    std::atomic<int> next{0};
+    std::atomic<bool> go{false};
+    std::vector<std::thread> workers;
+    for (int w = 0; w < kThreads; ++w)
+        workers.emplace_back(
+            [&]
+            {
+                Poseidon::Foundation::ApplyMainFpEnvironment();
+                while (!go.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                for (int job; (job = next.fetch_add(1, std::memory_order_relaxed)) < kModels;)
+                {
+                    LODShapeWithShadow* shape =
+                        Adapter::convertToLODShape(*model, false, &tables[static_cast<size_t>(job)], false);
+                    if (!shape)
+                        continue;
+                    got[static_cast<size_t>(job)] = HashConverted(*shape);
+                    delete shape;
+                }
+            });
+    go.store(true, std::memory_order_release);
+    for (std::thread& t : workers)
+        t.join();
+    RequireAllEqual(got, reference, "240 distinct models, 8 workers");
 }
 
 TEST_CASE("Preparer payload budget parks speculation but lets an oversized asset progress", "[preparer][streaming-budget]")

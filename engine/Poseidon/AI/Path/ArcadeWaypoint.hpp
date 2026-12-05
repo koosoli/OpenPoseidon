@@ -222,6 +222,10 @@ enum ArcadeSensorActivation
 	ASAHotel,
 	ASAIndia,
 	ASAJuliet,
+	// Arma "seized by" activations (Arma 2/3 missions): the side holds the area, not just one unit in it
+	ASAEastSeized = 40,
+	ASAWestSeized,
+	ASAGuerrilaSeized,
 	ASAStatic = 253,
 	ASAVehicle,
 	ASAGroup,

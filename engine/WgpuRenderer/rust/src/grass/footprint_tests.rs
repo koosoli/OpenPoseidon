@@ -318,7 +318,7 @@ fn unresolved_ramps_keep_the_native_and_resolved_paths_and_actual_taper() {
     // (the OFP blade's geometry lives in ofp_blade since the grass motion vectors)
     assert!(SHADER.contains("o.taper_exp = max(shape.z * taper_jitter, 0.05);"));
     assert!(SHADER.contains("out.blade_taper = b.taper_exp;"));
-    assert!(SHADER.contains("out.blade_taper = shape.z;"));
+    assert!(SHADER.contains("out.blade_taper = b.shape.z;"));
     assert!(SHADER.contains("albedo = textured;"));
 }
 
@@ -388,7 +388,7 @@ fn medium_sun_response_preserves_native_atlas_filter_and_all_coverage_consumers(
     assert!(SHADER.contains("let n = normalize(mix(upright, resolved_normal, shading_detail));"));
     assert!(SHADER.contains("in.blade_taper, ramp_detail"));
     assert!(SHADER.contains("grass_medium_view_weight(view_vertical)"));
-    assert!(SHADER.contains("(1.0 - max(terrain_shadow, self_shadow.x)) * cloud_lit"));
+    assert!(SHADER.contains("(1.0 - max(max(terrain_shadow, self_shadow.x), sss_bend_occ(in.clip.xy))) * cloud_lit"));
     assert!(SHADER.contains("(1.0 - max(terrain_shadow, clump_shadow)) * cloud_lit"));
     assert!(SHADER.contains("let cov = tuft_coverage(tex.a);"));
     assert!(SHADER.contains("let cov = tuft_coverage(tuft_sample(in).a);"));
@@ -403,4 +403,44 @@ fn medium_sun_response_preserves_native_atlas_filter_and_all_coverage_consumers(
     assert!(!code.contains("seed"));
     assert!(!code.contains("textureSample"));
     assert!(!code.contains("wind"));
+}
+
+// GRASS-TRACKS: the production eval_flatten presses the grass at a stamped track, recovers away from
+// it, and stops at the first empty slot (grass/mod.rs packed_tracks puts the stamped slots first).
+#[test]
+fn production_flatten_presses_at_a_stamped_track_and_stops_at_the_first_empty_slot() {
+    let Some((device, queue)) = headless() else {
+        eprintln!("No headless grass adapter; flatten GPU probe unavailable");
+        return;
+    };
+    let start = SHADER.find("fn eval_flatten(").unwrap();
+    let end = SHADER.find("// End GRASS-TRACKS helpers.").unwrap();
+    let mut source = String::from(
+        "struct GrassTrack { x: f32, z: f32, radius: f32, age: f32, };\n\
+         struct GrassDownwash { x: f32, z: f32, radius: f32, strength: f32, };\n\
+         struct Probe { interactor_x: f32, interactor_z: f32, interactor_radius: f32, interactor_strength: f32,\n\
+             photo_mix: vec4<f32>, track_bounds: vec4<f32>, tracks: array<GrassTrack, 256>, downwash: array<GrassDownwash, 4>, };\n\
+         var<private> grass: Probe;\n",
+    );
+    source.push_str(&SHADER[start..end]);
+    source.push_str(
+        "\n@group(0) @binding(0) var<storage, read_write> results: array<vec4<f32>>;\n\
+         @compute @workgroup_size(1) fn probe() {\n\
+             grass.photo_mix = vec4<f32>(0.0, 0.0, 600.0, 0.55);\n\
+             grass.track_bounds = vec4<f32>(5800.0, 5800.0, 6000.0, 6000.0);\n\
+             grass.tracks[0] = GrassTrack(5896.0, 5855.0, 0.99, 10.0);\n\
+             grass.tracks[1] = GrassTrack(5900.0, 5900.0, -1.0, 1.0);\n\
+             grass.tracks[3] = GrassTrack(5950.0, 5950.0, 2.0, 1.0);\n\
+             results[0] = eval_flatten(vec2<f32>(5896.1, 5855.1));\n\
+             results[1] = eval_flatten(vec2<f32>(5898.0, 5855.0));\n\
+             results[2] = eval_flatten(vec2<f32>(5950.0, 5950.0));\n\
+             results[3] = eval_flatten(vec2<f32>(5900.3, 5900.0));\n\
+         }\n",
+    );
+    let r = gpu_probe(&device, &queue, source, 4);
+    assert!(r[0][2] > 0.95, "pressed flat at the stamp: {:?}", r[0]);
+    assert!(r[1][2] < 0.01, "untouched 2 m away: {:?}", r[1]);
+    assert!(r[2][2] < 0.01, "a slot after an empty one is never read: {:?}", r[2]);
+    // a vehicle line (negative radius): flat across its belt, pressed past a footprint (0.95 / 0.55)
+    assert!((r[3][2] - 0.95 / 0.55).abs() < 0.01, "a vehicle line presses hard across its belt: {:?}", r[3]);
 }

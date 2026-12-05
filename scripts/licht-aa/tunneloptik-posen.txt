@@ -1,0 +1,14 @@
+# Posen fuer MODE=tunneloptik (TunnelOptik.ps1). Eine Zeile je Pose:
+#   name  cx cz ch   tx tz th   [fab]
+# cx/cz = Kamera x (Ost) / z (Nord) in m RELATIV zur Schachtmitte (Spiel-Koordinaten), ch = Hoehe in m relativ zum
+# Gelaende an der Schachtmitte (wird als ASL gesetzt: ASL = Gelaende(Schacht) + ch); t* = Blickziel genauso.
+# Aus Unreal-Koordinaten: cx = UE_x + 31, cz = -UE_y, ch = UE_z - 36.02.
+# fab = Nummer(n) des Fab-Vergleichsbildes 0-23 (mehrere mit Komma, z. B. 3,7), - = keins (dann Median der 24).
+# Startwerte = die sechs Kameras aus tests/content/tunnel/fabdemo.ps1 (Hoehen dort: relativ zum Gelaende am Schacht).
+# Die Zuordnung zu Fab-Bildern ist offen: bitte nach Sicht der Fab-Seite eintragen.
+halle                -6  -7  -36.9    5   5  -32     -
+bahntunnel           33  0.6 -36.9   11   0  -37.2    -
+ziegelgang           24  17  -36.3   11  17  -36.6    -
+treppenturm          22 -10    4      6   4    2      -
+halle-nach-oben      -8   2  -37      0   0   -5      -
+schacht              14 -14   14      0   0  -25      -

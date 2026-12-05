@@ -201,7 +201,7 @@ fn native_pbr_basic_scaled_preview_and_legacy_shaders_compose() {
                             .map(|m| (m.offset, *span))
                     } else { None }
                 });
-                assert_eq!(layout, Some((368, 432)), "{path} material stride");
+                assert_eq!(layout, Some((368, 448)), "{path} material stride");
                 let normal_layout: Vec<_> = module.types.iter().filter_map(|(_, ty)| {
                     if let naga::TypeInner::Struct { members, .. } = &ty.inner {
                         let fields: Vec<_> = members.iter().filter_map(|m| {

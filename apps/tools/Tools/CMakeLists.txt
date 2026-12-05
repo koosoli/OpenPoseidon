@@ -33,6 +33,8 @@ add_executable(PoseidonTools
     commands/FontCommand.hpp
     commands/SoundCommand.cpp
     commands/SoundCommand.hpp
+    commands/ThunderCommand.cpp
+    commands/ThunderCommand.hpp
     commands/ConfigCommand.cpp
     commands/ConfigCommand.hpp
     commands/StringtableCommand.cpp
@@ -54,6 +56,10 @@ add_executable(PoseidonTools
     commands/TextureProfileCommand.hpp
     commands/GeometryPageCommand.cpp
     commands/GeometryPageCommand.hpp
+    commands/GroveCommand.cpp
+    commands/GroveCommand.hpp
+    commands/TreeCommand.cpp
+    commands/TreeCommand.hpp
 )
 
 find_package(SDL3 CONFIG REQUIRED)
@@ -85,6 +91,12 @@ else()
             CLI11::CLI11
             SDL3::SDL3
     )
+endif()
+
+# THUNDER-SOUND: `thunder render` mixes through the game's Steam Audio mixer when it is built.
+if(POSEIDON_ENABLE_STEAMAUDIO)
+    target_link_libraries(PoseidonTools PRIVATE PoseidonSteamAudio)
+    target_compile_definitions(PoseidonTools PRIVATE POSEIDON_TOOLS_STEAMAUDIO=1)
 endif()
 
 include("${CMAKE_SOURCE_DIR}/cmake/MeshoptimizerClod.cmake")

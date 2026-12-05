@@ -6,12 +6,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <Poseidon/Dev/Diag/OpDiag.hpp> // OpDiag hooks (from Open Malprave), empty unless POSEIDON_DIAG
 #include <cstdlib>
 
 #include <Poseidon/Core/Config/EngineConfig.hpp>
 #include <Poseidon/Graphics/Rendering/Lighting/Lights.hpp>
 #include <Poseidon/World/Scene/Camera/AerialRange.hpp>
 #include <Poseidon/World/Terrain/EarthStreamingMode.hpp>
+#include <Poseidon/World/Terrain/Roads.hpp>
 #include <Poseidon/World/Scene/Camera/Camera.hpp>
 #include <Poseidon/Graphics/Core/TLVertex.hpp>
 #include <Poseidon/World/World.hpp>
@@ -1661,12 +1663,13 @@ enum LandGndSlot : size_t
     GndWater,
     GndHorizon,
     GndFlushLand,
+    GndRoads, // generated road-way ribbons (DrawRoadWays), timed since ALTIS-PERF
     GndSlotCount
 };
 Dev::PhaseSplit<GndSlotCount>& LandGndSplit()
 {
     static Dev::PhaseSplit<GndSlotCount> split(
-        "land:gnd", {"sky", "clouds", "flushSky", "holes", "ground", "water", "horizon", "flushLand"},
+        "land:gnd", {"sky", "clouds", "flushSky", "holes", "ground", "water", "horizon", "flushLand", "roads"},
         "POSEIDON_LAND_GND_SLOW_MS", 25.0);
     return split;
 }
@@ -1721,6 +1724,162 @@ void ReportLandStats()
 
 } // namespace
 
+// Generated road ways (.ways sidecar; ported from svamp3717's CWR-CE road-ways branch).
+// The ribbons are plain Shapes built by RoadNet::LoadWays, drawn here through the same
+// Shape::Draw / material preparation as donor road P3Ds (Landscape::DrawMesh would bypass
+// the model materials). Under wgpu they follow the stock road route exactly (RoadType,
+// WLD-026): IsOnSurface routing, a dynamic vertex buffer whose first upload carries the
+// per-vertex ClipLandOn conform selector, and a published mode-2 conform plane, so the
+// vertex shader pins every ribbon vertex to the terrain the GPU rasterises and fs_surface
+// re-seats its depth per pixel. GL33 keeps the CPU-draped heights.
+void Landscape::DrawRoadWays(const LandBegEnd& bigRect, Scene& scene)
+{
+    if (!GRoadNet || !GRoadNet->HasWays())
+        return;
+
+    const float minX = bigRect.xBeg * _landGrid;
+    const float maxX = bigRect.xEnd * _landGrid;
+    const float minZ = bigRect.zBeg * _landGrid;
+    const float maxZ = bigRect.zEnd * _landGrid;
+    const Matrix4 identity(MIdentity); // ribbons are already world-space
+
+    // Opaque terrain must have reached the framebuffer before donor road surfaces are
+    // alpha-composited over it (GL33 batching); a no-op ordering hint for wgpu.
+    GEngine->FlushQueues();
+    GEngine->EnableReorderQueues(false);
+    // ALTIS-PERF diagnostic (WGR_ROAD_WAYS_STATS=1): meshes tested / drawn and where the time goes, every 256 frames
+    static const bool roadStats = std::getenv("WGR_ROAD_WAYS_STATS") != nullptr;
+    static uint64_t rsFrames = 0, rsDrawn = 0, rsSections = 0, rsPrepUs = 0, rsDrawUs = 0, rsTotalUs = 0;
+    const uint64_t rsBegan = roadStats ? LandNowUs() : 0;
+    const auto culled = [&](const Shape& mesh)
+    {
+        const Vector3 min = mesh.Min();
+        const Vector3 max = mesh.Max();
+        if (max.X() < minX || min.X() > maxX || max.Z() < minZ || min.Z() > maxZ)
+            return true;
+        return scene.GetCamera()->IsClipped(mesh.BSphereCenter(), mesh.BSphereRadius(), 1) != 0;
+    };
+    // the per-mesh texture hint, exactly as before (also for every member of a merged draw)
+    const auto prepare = [&](const Shape& mesh)
+    {
+        const float distance = scene.GetCamera()->Position().Distance(mesh.BSphereCenter()) - mesh.BSphereRadius();
+        mesh.PrepareTextures(Square(floatMax(distance, 0.f)), 0);
+    };
+    const auto submit = [&](Shape& mesh, const LightList& lights)
+    {
+        if (!mesh.GetVertexBuffer() && GEngine->GetTL())
+        {
+            // Dynamic, as RoadType makes stock roads: a static buffer would keep the
+            // conform_sel = 0 bytes written at creation, before any conform plane exists.
+            mesh.ConvertToVBuffer(VBDynamic);
+        }
+        const uint64_t rsDraw0 = roadStats ? LandNowUs() : 0;
+        if (roadStats)
+        {
+            ++rsDrawn;
+            rsSections += static_cast<uint64_t>(mesh.NSections());
+        }
+        const ConformPlane savedConform = GCurrentConformPlane;
+        if (GGpuTerrainConform)
+        {
+            ConformPlane cp;
+            cp.active = true;
+            cp.mode = 2; // ClipLandOn vertices pinned to the GPU surface; bcSurfaceY unused for them
+            cp.bcSurfaceY = SurfaceY(mesh.BSphereCenter().X(), mesh.BSphereCenter().Z());
+            GCurrentConformPlane = cp;
+        }
+        // Terrain draws outside the object-pass scheduler: pick the blend pass explicitly
+        // for translucent donor skins, as Shape::Draw's own fallback would.
+        const SectionClassFilter priorFilter = GSectionFilter;
+        GSectionFilter = mesh.HasBlendSections() ? SectionClassFilter::BlendOnly : SectionClassFilter::OpaqueAndCutout;
+        mesh.Draw(&GAnimatorDefault, lights, ClipAll, RoadNet::WayDrawSpec(mesh.Special(), GGpuTerrainConform),
+                  identity, identity);
+        GSectionFilter = priorFilter;
+        GCurrentConformPlane = savedConform;
+        if (roadStats)
+            rsDrawUs += LandNowUs() - rsDraw0;
+    };
+    const auto drawOne = [&](Shape& mesh)
+    {
+        if (culled(mesh))
+            return;
+        const uint64_t rsPrep0 = roadStats ? LandNowUs() : 0;
+        LightList lightsStorage(true);
+        const LightList& lights = scene.SelectLights(mesh.BSphereCenter(), mesh.BSphereRadius(), lightsStorage);
+        prepare(mesh);
+        if (roadStats)
+            rsPrepUs += LandNowUs() - rsPrep0;
+        submit(mesh, lights);
+    };
+    const auto& meshes = GRoadNet->WayMeshes();
+    const auto& batches = GRoadNet->WayBatches();
+    // PERF-ROAD-BATCH: WGR_ROAD_BATCH_DRAW=0 (read per frame, for one-launch A/Bs) = every member on its own
+    const char* batchDraw = std::getenv("WGR_ROAD_BATCH_DRAW");
+    const bool useBatches = !(batchDraw && batchDraw[0] == '0') && !batches.empty();
+    if (!useBatches)
+    {
+        for (const auto& mesh : meshes)
+            drawOne(*mesh);
+    }
+    else
+    {
+        for (const RoadWayBatch& batch : batches)
+        {
+            if (!batch.merged)
+            {
+                drawOne(*meshes[batch.first]);
+                continue;
+            }
+            // The merged mesh stands in only when it changes nothing: every member passes the cull (so the
+            // same triangles are drawn) and every member selects the same lights (so they are shaded alike).
+            bool whole = true;
+            for (uint32_t k = 0; k < batch.count && whole; ++k)
+                whole = !culled(*meshes[batch.first + k]);
+            const uint64_t rsPrep0 = roadStats ? LandNowUs() : 0;
+            LightList firstStorage(true);
+            const LightList* firstLights = nullptr;
+            if (whole)
+            {
+                const Shape& head = *meshes[batch.first];
+                firstLights = &scene.SelectLights(head.BSphereCenter(), head.BSphereRadius(), firstStorage);
+                for (uint32_t k = 1; k < batch.count && whole; ++k)
+                {
+                    const Shape& member = *meshes[batch.first + k];
+                    LightList storage(true);
+                    const LightList& lights = scene.SelectLights(member.BSphereCenter(), member.BSphereRadius(), storage);
+                    whole = lights.Size() == firstLights->Size();
+                    for (int l = 0; whole && l < lights.Size(); ++l)
+                        whole = lights[l] == (*firstLights)[l];
+                }
+            }
+            if (!whole)
+            {
+                for (uint32_t k = 0; k < batch.count; ++k)
+                    drawOne(*meshes[batch.first + k]);
+                continue;
+            }
+            for (uint32_t k = 0; k < batch.count; ++k)
+                prepare(*meshes[batch.first + k]);
+            if (roadStats)
+                rsPrepUs += LandNowUs() - rsPrep0;
+            submit(*batch.merged, *firstLights);
+        }
+    }
+    GEngine->FlushQueues();
+    GEngine->EnableReorderQueues(true);
+    if (roadStats)
+    {
+        rsTotalUs += LandNowUs() - rsBegan;
+        if ((++rsFrames & 255) == 0)
+        {
+            LOG_INFO(Graphics, "Road ways stats: meshes={} drawn/frame={:.1f} sections/frame={:.1f} | ms/frame total={:.3f} "
+                     "prep={:.3f} draw={:.3f}", GRoadNet->WayMeshes().size(), rsDrawn / 256.0, rsSections / 256.0,
+                     rsTotalUs / 256000.0, rsPrepUs / 256000.0, rsDrawUs / 256000.0);
+            rsDrawn = rsSections = rsPrepUs = rsDrawUs = rsTotalUs = 0;
+        }
+    }
+}
+
 void Landscape::DrawRect(Scene& scene, const LandBegEnd& bigRect)
 {
     Camera& camera = *scene.GetCamera();
@@ -1766,6 +1925,13 @@ void Landscape::DrawRect(Scene& scene, const LandBegEnd& bigRect)
         GroundLayerInfo opaqueLayer;
         auto timed = LandGndSplit().Time(GndGround);
         DrawGround(bigRect, scene, opaqueLayer);
+    }
+    // Generated road ways (.ways sidecar, RoadWays.cpp): terrain-draped ribbons drawn after the
+    // opaque ground, through the same Shape/material path and on-surface routing as stock
+    // road models. Nothing happens on a world without a sidecar.
+    {
+        auto timed = LandGndSplit().Time(GndRoads);
+        DrawRoadWays(bigRect, scene);
     }
 #endif
 
@@ -2170,6 +2336,8 @@ void Landscape::DrawClouds(Scene& scene)
 
 void Landscape::Draw(Scene& scene)
 {
+    if (_roadWayGeometryDirty)
+        RefreshWayTerrain(); // generated road ways follow terrain edits (no-op without ways)
     {
         Camera& camera = *scene.GetCamera();
 
@@ -2265,6 +2433,12 @@ void Landscape::Draw(Scene& scene)
                   scene.GetFogMaxRange());
         return;
     }
+#if POSEIDON_DIAG
+    if (Dev::OpDiag::XrayHidesGround())
+    {
+        return; // diag_xray {ground:false}: what is under the ground seen from above
+    }
+#endif
     // GPU CDLOD renderers bound their own node selection. The legacy segment
     // allocation limit must not reject a valid 50 km frustum on a fine native grid.
     if (GEngine->GetTerrainRenderer() && GEngine->GetWaterRenderer())

@@ -1,0 +1,14 @@
+# GROVE-FROM-MEGAPLANTS S1: unchanged copy of ../forest/forest-pine.species (pine: treated separately; willow: keep the droop).
+# GROVE-LOOK2 round 8: level-1 length x0.87 and leaf clump +0.1 over round 7 (gaps between crowns: offline
+# lit floor of the Everon stand 0.195 -> 0.344, docs/handover/GROVE-LOOK2.md round 8).
+# Forest-grown Scots pine (Pinus sylvestris) for the Poseidon forest: the CWA pine
+# (tree_str_borovice) at the engine pack's 22 m. Tall bare stem, a small flat-topped crown in the
+# top third. Base species: solstice-cwa-borovice.
+height 22
+trunk radius=0.28 flare=0.35 gnarl=0.06
+crown profile 0.2 0.6 1 0.8 0.3
+bark pine_bark
+level per_metre=1.8 span=0.62..0.97 angle=63..36 length=0.222 taper=0.3 radius=0.5 upturn=0.3 droop=0 gnarl=0.3 whorl=0
+level per_metre=3.5 span=0.2..1 angle=50..50 length=0.35 taper=0.3 radius=0.6 upturn=0 droop=0.1 gnarl=0.4 whorl=0
+terminal on
+leaves fir_needles per_metre=70 length=0.1..0.16 width=0.2 variants=0.4,0.3,0.2,0.1 normals=0.4 clump=0.45 clump_size=1.5 clump_vertical=5

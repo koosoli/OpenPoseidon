@@ -126,6 +126,13 @@ public:
 	int NPoints() const {return GetBType()->_connections.Size();}
 	int GetExit(int index) const {return GetBType()->_exits[index];}
 	int GetPos(int index) const {return GetBType()->_positions[index];}
+	// MrDudeX-Ai-Path (HouseLink): the path points connected to point index
+	int NConnections(int index) const
+	{
+		const AutoArray< FindArray<int> > &c = GetBType()->_connections;
+		return index >= 0 && index < c.Size() ? c[index].Size() : 0;
+	}
+	int GetConnection(int index, int i) const {return GetBType()->_connections[index][i];}
 
 	bool IsLocked(int index) const
 	{

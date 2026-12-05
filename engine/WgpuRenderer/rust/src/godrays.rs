@@ -159,7 +159,7 @@ fn fog_fraction(sky: &WgrSky) -> f32 {
 /// actually has. Overcast is weighted below fog because an overcast sky means humid air, while fog
 /// means the droplets have already condensed — the same distinction that separates a hazy day from
 /// a morning you can see beams in.
-fn aerosol_load(sky: &WgrSky) -> f32 {
+pub(crate) fn aerosol_load(sky: &WgrSky) -> f32 {
     let overcast = sky.cloud0[0].clamp(0.0, 1.0);
     (0.7 * overcast + fog_fraction(sky)).clamp(0.0, 1.0)
 }
@@ -181,7 +181,7 @@ fn aerosol_load(sky: &WgrSky) -> f32 {
 /// physical (the engine's own aerosol coefficient, the engine's own aerosol scale height, the right
 /// response shape and direction); the absolute ceiling is capped where the effect stops reading as
 /// shafts at all.
-fn aerosol_sigma(sky: &WgrSky, multiplier: f32) -> (f32, f32) {
+pub(crate) fn aerosol_sigma(sky: &WgrSky, multiplier: f32) -> (f32, f32) {
     // The atmosphere's own aerosol coefficient. Floored rather than trusted blindly: a zeroed or
     // never-pushed sky block would otherwise switch the effect off silently.
     let authored = sky.mie[0].clamp(1.0e-7, 1.0e-3);
@@ -195,7 +195,7 @@ fn aerosol_sigma(sky: &WgrSky, multiplier: f32) -> (f32, f32) {
 
 impl GodRaySettings {
     /// The dev panel's "Air density" value re-read as a multiplier on the physical density.
-    fn density_multiplier(self) -> f32 {
+    pub(crate) fn density_multiplier(self) -> f32 {
         self.density / DENSITY_REF
     }
 
@@ -295,7 +295,7 @@ pub struct GodRayFrame {
 /// Requirement, not polish. The occlusion maps all early-out to "fully lit" below the horizon (see
 /// `cs_cloud_shadow`), so without this the shafts would not merely persist after sunset — they
 /// would brighten as the last occluder dropped out.
-fn sun_elevation_fade(sun_y: f32) -> f32 {
+pub(crate) fn sun_elevation_fade(sun_y: f32) -> f32 {
     let t = ((sun_y + 0.03) / 0.13).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
@@ -306,7 +306,7 @@ fn sun_elevation_fade(sun_y: f32) -> f32 {
 /// flat-earth air mass (`scale_height / sin(elevation)`) through the same Rayleigh coefficients is
 /// within a few percent of it above ~3 degrees and costs nothing on the CPU. It matters because a
 /// white shaft at sunset is the single most obviously wrong thing this effect can do.
-fn sun_radiance(sky: &WgrSky) -> [f32; 3] {
+pub(crate) fn sun_radiance(sky: &WgrSky) -> [f32; 3] {
     let scale = sky.sun_dir[3] * sky.params[1];
     let sun_y = sky.sun_dir[1].max(0.05);
     let air_mass = sky.rayleigh[3].max(1.0) / sun_y;
@@ -334,6 +334,9 @@ pub struct GodRays {
     // wgr_set_camera_underground. Sun shafts are an outdoor-air effect; underground they scale
     // away with this, in the screen-space march and in the per-surface scattering alike.
     pub underground: f32,
+    /// FROXEL-FOG: where the march starts (m). 0 normally; the froxel volume's length while it is
+    /// on, so the near field is not counted twice (see froxel_fog.wgsl).
+    pub near_start: f32,
     settings: GodRaySettings,
 }
 
@@ -579,8 +582,13 @@ impl GodRays {
             lo: None,
             lo_size: (0, 0),
             underground: 0.0,
+            near_start: 0.0,
             settings: settings_from_env(),
         }
+    }
+
+    pub fn settings(&self) -> GodRaySettings {
+        self.settings
     }
 
     pub fn set_settings(&mut self, s: GodRaySettings) {
@@ -713,7 +721,7 @@ impl GodRays {
             // between a shaft and a wash. The Sky tab exposes cloud influence instead, because
             // that is the one an author actually wants to A/B.
             tune1: [s.g, s.cloud_influence, 1.0, 1.0],
-            tune2: [1.0, 0.0, 0.0, 0.0],
+            tune2: [1.0, self.near_start.max(0.0), 0.0, 0.0],
             cloud_map,
             lo_res: [
                 lw as f32,

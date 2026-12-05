@@ -1,5 +1,7 @@
 #define_import_path conform
 
+#import terrain_smooth::{ts_weight, ts_coarse_step, ts_offset}
+
 // The terrain heightmap + its sampling params, bound at group(4) by both the lit
 // mesh pipeline (shader3d) and the shadow depth pass (shadow_depth), so each conforms
 // ClipLand vegetation to the ground (SurfaceY) per vertex without the CPU rewriting the
@@ -19,6 +21,9 @@ struct HmParams {
     cdlod_ratio: f32,    // per-level range multiplier (WGR_TERRAIN_LOD_RATIO)
     cdlod_morph: f32,    // fraction of each band spent morphing (WGR_TERRAIN_MORPH)
     cdlod_mode: f32,     // 0 = evaluate the fine surface (default), 1 = the rasterised one
+    // TERRAIN-SMOOTH (former padding): runtime weight + land cell size (m). See ts_conform_offset.
+    smooth_w: f32,
+    land_grid: f32,
 };
 @group(4) @binding(0) var hm: texture_2d<f32>;
 @group(4) @binding(1) var<uniform> hm_params: HmParams;
@@ -36,8 +41,34 @@ struct SnowData {
 struct CaveOpenings {
     info: vec4<f32>, // x = edge count
     edges: array<vec4<f32>, 64>,
+    // WASSER-ZONEN: the sealed dry zones (terrain/mod.rs set_cave_zones), two lanes each as tw_water.wgsl
+    // `insideZone`: {centre xyz, half y}, {half x, half z, cos yaw, sin yaw}; half x = 0 = unused slot.
+    zones: array<vec4<f32>, 16>,
 };
 @group(4) @binding(3) var<uniform> cave_openings: CaveOpenings;
+
+// WASSER-ZONEN (MrDudeX, 2026-12-03): a point inside a sealed dry zone is in a closed room (a dock under the
+// sea, a bunker): no sun, no sky light, no sky in its reflections -- the way a cave far from its openings is.
+// Applied where the cave estimates are used (cave_daylight here, the `cave` term in shading.wgsl), so the
+// cave helpers themselves stay as they are.
+// 0 outside every zone, rising to 1 within 0.5 m inside a zone's walls so a wall's outer face does not
+// flip. A flooded zone is not sent, so the sea's ordinary light comes back with the water. Before every
+// heightmap test: the zones stand in the sea, where there is no terrain above them.
+fn cave_zone_dark(world: vec3<f32>) -> f32 {
+    var dark = 0.0;
+    for (var i = 0u; i < 8u; i = i + 1u) {
+        let z1 = cave_openings.zones[i * 2u + 1u];
+        if (z1.x <= 0.0) { continue; }
+        let z0 = cave_openings.zones[i * 2u];
+        let d = world - z0.xyz;
+        let lx = z1.z * d.x + z1.w * d.z;
+        let lz = z1.z * d.z - z1.w * d.x;
+        // depth inside the box: the smallest distance to one of its six faces (negative = outside)
+        let inside = min(min(z1.x - abs(lx), z1.y - abs(lz)), z0.w - abs(d.y));
+        dark = max(dark, smoothstep(0.0, 0.5, inside));
+    }
+    return dark;
+}
 
 // How much daylight reaches a point under the terrain, as (direct sun, sky/bounce ambient):
 // (1, 1) in the open, (0, 0) deep in a cave.
@@ -50,15 +81,45 @@ struct CaveOpenings {
 // triggers, derived from the hole geometry instead of authored per cave. Above the terrain, and in the thin
 // 0.05-0.25 m contact band under it, nothing changes.
 fn cave_daylight2(world: vec3<f32>) -> vec2<f32> {
+    return cave_light(world).xy;
+}
+
+// BLACK-UG A (2026-11-11): the DRAWN ground dips into an explosion crater (CraterField, crater_height_offset),
+// but the cave test measured depth under the UNDEFORMED SurfaceY, so a soldier lying in an open crater at noon
+// counted as 1-2 m underground, far from any opening, and went black. The caller hands the crater offset at the
+// fragment (computed where the crater views are readable: per fragment in shader3d, per vertex -> varying in
+// gpu_driven, whose fragment stage cannot bind the storage buffer); 0 = the undeformed ground = before the fix.
+// Only a DIP counts: a crater's raised rim never makes a point more underground than it was.
+var<private> cave_ground_dip: f32 = 0.0;
+fn cave_set_ground_dip(offset: f32) {
+    cave_ground_dip = clamp(offset, -64.0, 0.0);
+}
+
+// BLACK-UG B: the rim of an opening. A hole outline is a polygon (at most 16 corners on the circle), so a round
+// shaft wall stands up to R * (1 - cos(pi / n)) OUTSIDE the chords -- 0.24 m on the Fab tunnel's 12.75 m shaft --
+// and a wall, a pipe or a ring a little further out is still in the opening as far as the sky is concerned. Sun:
+// the footprint's soft edge starts past the chord error. Sky/bounce: the reach is measured from CAVE_RIM_SKY
+// outside the outline. Points further from every opening are lit exactly as before (no reach changes there).
+const CAVE_RIM_SUN0: f32 = 0.25;
+const CAVE_RIM_SUN1: f32 = 0.55;
+const CAVE_RIM_SKY: f32 = 1.5;
+
+// (direct sun, sky/bounce ambient, under, rim): `under` = how far below the drawn ground the point is
+// (0 above / in the contact band, 1 from 0.25 m down), `rim` = 1 inside an opening or within CAVE_RIM_SKY of its
+// outline, fading to 0 one metre further out. shading.wgsl uses the last two to replace the column-keyed sky
+// visibility and the heightfield-traced probe GI (both see the terrain as a closed lid over the hole) by this
+// estimate in and around an opening.
+fn cave_light(world: vec3<f32>) -> vec4<f32> {
     if (hm_params.enabled < 0.5) {
-        return vec2<f32>(1.0, 1.0);
+        return vec4<f32>(1.0, 1.0, 0.0, 0.0);
     }
     // A cave roof is the authored terrain, not the camera-local soft-ground
     // footprint grid. This also keeps the retained fragment path within its
     // eight storage bindings; signed snow/mud/sand remains vertex-only there.
-    let depth = bare_surface_y(world.xz) - world.y;
+    // Crater dips arrive through cave_set_ground_dip (BLACK-UG A).
+    let depth = bare_surface_y(world.xz) + cave_ground_dip - world.y;
     if (depth <= 0.05) {
-        return vec2<f32>(1.0, 1.0);
+        return vec4<f32>(1.0, 1.0, 0.0, 0.0);
     }
     // Distance in xz to the nearest opening: for a convex outline, the largest outward edge distance
     // (0 inside it). A collapsed outline (zero-length normals) is skipped, never "inside everywhere".
@@ -85,16 +146,195 @@ fn cave_daylight2(world: vec3<f32>) -> vec2<f32> {
         }
     }
     let under = smoothstep(0.05, 0.25, depth);
-    // direct: inside an opening's footprint (with a 0.3 m soft edge), fading over the first 12 m of depth
-    let direct = (1.0 - smoothstep(0.0, 0.3, nearest)) * (1.0 - smoothstep(4.0, 12.0, depth));
-    // ambient: the reach from the nearest opening
-    let ambient = 1.0 - smoothstep(1.0, 9.0, nearest + 0.35 * depth);
-    return vec2<f32>(mix(1.0, direct, under), mix(1.0, ambient, under));
+    // direct: inside an opening's footprint (past the chord error, with a 0.3 m soft edge), fading over the
+    // first 12 m of depth
+    let direct = (1.0 - smoothstep(CAVE_RIM_SUN0, CAVE_RIM_SUN1, nearest)) * (1.0 - smoothstep(4.0, 12.0, depth));
+    // ambient: the reach from the nearest opening's rim
+    let ambient = 1.0 - smoothstep(1.0, 9.0, max(nearest - CAVE_RIM_SKY, 0.0) + 0.35 * depth);
+    let rim = 1.0 - smoothstep(CAVE_RIM_SKY, CAVE_RIM_SKY + 1.0, nearest);
+    return vec4<f32>(mix(1.0, direct, under), mix(1.0, ambient, under), under, rim);
+}
+
+// BLACK-UG C: the screen-space AO weight below the drawn ground, 1 = full GTAO (the default and the look before
+// the knob). Carried in the opening buffer's spare header lane as 1 - weight (terrain/mod.rs set_holes, tunable
+// WGR_CAVE_GTAO), so a zero-filled buffer reads 1 and no binding or layout changes.
+fn cave_gtao_weight() -> f32 {
+    return clamp(1.0 - cave_openings.info.y, 0.0, 1.0);
 }
 
 // The ambient part alone (reflections, GI): see cave_daylight2.
+// WASSER-ZONEN: and none of it in a closed room under the sea (cave_zone_dark) -- no sky in its glass,
+// its water or its lacquer. shading.wgsl applies the same room to the lit surface (its `cave` term).
 fn cave_daylight(world: vec3<f32>) -> f32 {
-    return cave_daylight2(world).y;
+    return cave_daylight2(world).y * (1.0 - cave_zone_dark(world));
+}
+
+// Corner where the hole edge LINES a and b meet ({nx, nz, d}, n.p + d = 0): (x, z, 1), or z = 0
+// when the two are (near) parallel -- a collapsed outline, which then takes no aperture part.
+fn cave_edge_corner(a: vec4<f32>, b: vec4<f32>) -> vec3<f32> {
+    let det = a.x * b.y - a.y * b.x;
+    if (abs(det) < 1e-3) {
+        return vec3<f32>(0.0);
+    }
+    return vec3<f32>((a.y * b.z - a.z * b.y) / det, (a.z * b.x - a.x * b.z) / det, 1.0);
+}
+
+// One edge a -> b of Lambert's polygon form factor (x 2 pi) about the axis `axis`: summed over a
+// closed polygon lying wholly in front of p, |sum| / 2 pi is the cosine-weighted share of the
+// hemisphere around `axis` that the polygon covers.
+fn cave_lambert_edge(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, axis: vec3<f32>) -> f32 {
+    let ra = normalize(a - p);
+    let rb = normalize(b - p);
+    let g = cross(ra, rb);
+    let gl = length(g);
+    if (gl < 1e-6) {
+        return 0.0;
+    }
+    return acos(clamp(dot(ra, rb), -1.0, 1.0)) * (dot(g, axis) / gl);
+}
+
+// Owner report 2026-11-11 ("schwarzer Schleier", Fab tunnel shaft and craters): cave_daylight2
+// for a LIT SURFACE, as (direct sun, sky ambient). Same openings, same (1, 1) above the ground;
+// what changes is how an opening lets light in, now from its actual geometry rather than from a
+// distance ramp:
+//  * DIRECT sun: the sun ray from the point is followed up to the terrain's level; the sun
+//    reaches the point when that crossing lies inside an opening (0.3 m soft edge). That is the
+//    shadow of the opening's rim on the shaft wall and on the floor of a deep shaft -- the
+//    distance ramp gave no sun to a shaft wall standing more than 0.3 m outside the opening's
+//    polygon (a 16-gon cuts up to 0.3 m inside a round wall, the source of the saw-tooth light
+//    band) and none below 12 m. Only points within 2.5 m of an opening's footprint qualify, so a
+//    tunnel beside a shaft never takes sun through rock.
+//  * SKY ambient: the exact form factor of each opening (Lambert's polygon formula). About the
+//    surface normal when the whole opening lies in front of the surface (a shaft wall), divided
+//    by the open-air sky share of that normal, (1 + n.y) / 2 -- the sky ambient already carries
+//    the normal's own cosine, so the wall must not lose its back half twice. Otherwise about the
+//    vertical from 0.75 m in front of the surface. Never darker than the old reach ramp, which
+//    stays as the floor for what lies beside an opening (the bounce into a cave).
+//  * `dip` (<= 0): how far the DRAWN ground lies below the authored terrain here (an explosion
+//    crater, CraterField). A crater is an open bowl, not a cave: depth is measured from the
+//    ground that is actually drawn. Callers without the soft-ground buffer pass 0.
+fn cave_light_surface(world: vec3<f32>, to_sun: vec3<f32>, n: vec3<f32>, dip: f32) -> vec2<f32> {
+    if (hm_params.enabled < 0.5) {
+        return vec2<f32>(1.0, 1.0);
+    }
+    let ground = bare_surface_y(world.xz);
+    let depth = ground + min(dip, 0.0) - world.y;
+    if (depth <= 0.05) {
+        return vec2<f32>(1.0, 1.0);
+    }
+    // Where the sun ray from this point rises through the terrain's level (one refinement for
+    // sloped ground), and the point the sky is gathered at: 0.75 m out of the surface.
+    var q = world.xz;
+    let sun_up = to_sun.y > 0.02;
+    if (sun_up) {
+        let t0 = max(ground - world.y, 0.0) / to_sun.y;
+        let q0 = world.xz + vec2<f32>(to_sun.x, to_sun.z) * t0;
+        let t1 = max(bare_surface_y(q0) - world.y, 0.0) / to_sun.y;
+        q = world.xz + vec2<f32>(to_sun.x, to_sun.z) * t1;
+    }
+    var nn = vec3<f32>(0.0, 1.0, 0.0);
+    if (dot(n, n) > 1e-8) {
+        nn = normalize(n);
+    }
+    let pa = world + nn * 0.75;
+    let pa_open = pa.y >= ground - 0.05;
+    let reach_out = 2.0 + 0.15 * depth;
+
+    var nearest = 1.0e6;
+    var direct = 0.0;
+    var sky = 0.0;
+    // Per polygon: largest outward edge distance of this point, of the sun crossing and of the
+    // gather point (0 inside), and the running Lambert sum over its corners.
+    var out_p = -1.0e6;
+    var out_q = -1.0e6;
+    var out_a = -1.0e6;
+    var valid = false;
+    var whole = true;
+    var bounded = false;
+    var first = vec4<f32>(0.0);
+    var prev = vec4<f32>(0.0);
+    var have_first = false;
+    var c_first = vec3<f32>(0.0);
+    var c_last = vec3<f32>(0.0);
+    var have_corner = false;
+    var lambert = 0.0;   // about the vertical, from pa
+    var lambert_n = 0.0; // about the normal, from the surface point
+    var behind = false;  // a corner behind the surface's tangent plane: the normal form is invalid
+    let up = vec3<f32>(0.0, 1.0, 0.0);
+    let open_n = (1.0 + nn.y) * 0.5;
+    let n_rec = min(u32(max(cave_openings.info.x, 0.0)), 64u);
+    for (var i = 0u; i < n_rec; i = i + 1u) {
+        let e = cave_openings.edges[i];
+        if (e.w == 2.0) { bounded = true; continue; }
+        if (dot(e.xy, e.xy) >= 0.25) {
+            out_p = max(out_p, -(e.x * world.x + e.y * world.z + e.z));
+            out_q = max(out_q, -(e.x * q.x + e.y * q.y + e.z));
+            out_a = max(out_a, -(e.x * pa.x + e.y * pa.z + e.z));
+            valid = true;
+        } else {
+            whole = false;
+        }
+        if (!have_first) {
+            first = e;
+            have_first = true;
+        } else {
+            let c = cave_edge_corner(prev, e);
+            if (c.z < 0.5) {
+                whole = false;
+            } else {
+                let v = vec3<f32>(c.x, ground, c.y);
+                behind = behind || dot(v - world, nn) <= 0.0;
+                if (have_corner) {
+                    lambert = lambert + cave_lambert_edge(pa, c_last, v, up);
+                    lambert_n = lambert_n + cave_lambert_edge(world, c_last, v, nn);
+                } else {
+                    c_first = v;
+                    have_corner = true;
+                }
+                c_last = v;
+            }
+        }
+        prev = e;
+        if (e.w > 0.5) {
+            if (valid && !bounded) {
+                let op = max(out_p, 0.0);
+                nearest = min(nearest, op);
+                let reach = 1.0 - smoothstep(1.0, 2.5, op);
+                if (sun_up) {
+                    direct = max(direct, (1.0 - smoothstep(0.0, 0.3, max(out_q, 0.0))) * reach);
+                }
+                let c0 = cave_edge_corner(e, first);
+                if (whole && have_corner && c0.z > 0.5) {
+                    let v0 = vec3<f32>(c0.x, ground, c0.y);
+                    var f = abs(lambert + cave_lambert_edge(pa, c_last, v0, up)
+                        + cave_lambert_edge(pa, v0, c_first, up)) * 0.15915494;
+                    if (!behind && dot(v0 - world, nn) > 0.0 && open_n > 0.25) {
+                        let f_n = abs(lambert_n + cave_lambert_edge(world, c_last, v0, nn)
+                            + cave_lambert_edge(world, v0, c_first, nn)) * 0.15915494;
+                        f = max(f, f_n / open_n);
+                    }
+                    if (pa_open) {
+                        f = 1.0;
+                    }
+                    sky = sky + min(f, 1.0) * (1.0 - smoothstep(0.75, reach_out, max(out_a, 0.0)));
+                }
+            }
+            out_p = -1.0e6;
+            out_q = -1.0e6;
+            out_a = -1.0e6;
+            valid = false;
+            whole = true;
+            bounded = false;
+            have_first = false;
+            have_corner = false;
+            lambert = 0.0;
+            lambert_n = 0.0;
+            behind = false;
+        }
+    }
+    let under = smoothstep(0.05, 0.25, depth);
+    let ambient = max(1.0 - smoothstep(1.0, 9.0, nearest + 0.35 * depth), min(sky, 1.0));
+    return vec2<f32>(mix(1.0, direct, under), mix(1.0, ambient, under));
 }
 
 // Same buffer and evaluation as terrain.wgsl. The source parity test keeps this
@@ -257,6 +497,28 @@ fn hm_load(ix: i32, iz: i32) -> f32 {
     return textureLoad(hm, vec2<i32>(cx, cz), 0).x;
 }
 
+// TERRAIN-SMOOTH: the drawn ground's offset from SurfaceY, twin of terrain.wgsl ts_height_offset,
+// so ClipLandOn roads and ClipLandKeep plants ride the ground the terrain DRAWS. Vertex paths
+// only (surface_y, lattice_y); bare_surface_y stays the authored SurfaceY for the per-fragment
+// rigid-pavement and cave tests.
+fn ts_conform_offset(world_xz: vec2<f32>) -> f32 {
+    let w = ts_weight(world_xz, hm_params.smooth_w);
+    if (w <= 0.0 || hm_params.enabled < 0.5) {
+        return 0.0;
+    }
+    let step = ts_coarse_step(hm_params.land_grid, hm_params.terrain_grid);
+    let cg = hm_params.terrain_grid * f32(step);
+    let t = (world_xz - hm_params.origin) / cg;
+    let b = floor(t);
+    var p: array<f32, 16>;
+    for (var j = 0; j < 4; j++) {
+        for (var i = 0; i < 4; i++) {
+            p[j * 4 + i] = hm_load((i32(b.x) + i - 1) * step, (i32(b.y) + j - 1) * step);
+        }
+    }
+    return w * ts_offset(p, t - b, cg, world_xz);
+}
+
 // Absolute terrain height at world xz, matching Landscape::SurfaceY and the terrain
 // shader's sample_height exactly (per-cell two-triangle interpolation, NOT bilinear),
 // so conformed vegetation sits on the same ground the terrain pass renders.
@@ -305,7 +567,8 @@ fn rigid_ground_fragment(world_abs: vec3<f32>, authored_normal: vec3<f32>,
 
 fn surface_y(world_xz: vec2<f32>) -> f32 {
     if (hm_params.enabled < 0.5) { return 0.0; }
-    return bare_surface_y(world_xz) + mud_height_offset(world_xz) + sand_height_offset(world_xz) + crater_height_offset(world_xz);
+    return bare_surface_y(world_xz) + mud_height_offset(world_xz) + sand_height_offset(world_xz) + crater_height_offset(world_xz)
+        + ts_conform_offset(world_xz);
 }
 
 // ---------------------------------------------------------------------------
@@ -364,9 +627,9 @@ fn lattice_y(world_xz: vec2<f32>, step_texels: f32) -> f32 {
     let y10 = hm_load(ix, iz + n);
     let y11 = hm_load(ix + n, iz + n);
     if (f.x <= 1.0 - f.y) {
-        return y00 + (y10 - y00) * f.y + (y01 - y00) * f.x + mud_height_offset(world_xz) + sand_height_offset(world_xz) + crater_height_offset(world_xz);
+        return y00 + (y10 - y00) * f.y + (y01 - y00) * f.x + mud_height_offset(world_xz) + sand_height_offset(world_xz) + crater_height_offset(world_xz) + ts_conform_offset(world_xz);
     }
-    return y10 + (y01 - y11) - (y10 - y11) * f.x - (y01 - y11) * f.y + mud_height_offset(world_xz) + sand_height_offset(world_xz) + crater_height_offset(world_xz);
+    return y10 + (y01 - y11) - (y10 - y11) * f.x - (y01 - y11) * f.y + mud_height_offset(world_xz) + sand_height_offset(world_xz) + crater_height_offset(world_xz) + ts_conform_offset(world_xz);
 }
 
 // Absolute terrain height at world xz ON THE DRAWN SURFACE. `cam_pos` is the ABSOLUTE camera

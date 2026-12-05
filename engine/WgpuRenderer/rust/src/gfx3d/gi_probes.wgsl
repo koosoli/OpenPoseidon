@@ -48,6 +48,11 @@ struct GiParams {
     rsm: vec4<f32>,           // x = gather radius (m), y = samples, z = gain, w = valid (0/1)
     rsm_meta: vec4<f32>,      // x = texel size (m), y = resolution, z = RSM iso ablation,
                               // w = BASIS: 0 ambient cube, 1 first-order SH (REN-GI-008)
+    // REN-GI-011 (gi_voxel.rs): the voxel scene's placement, valid once rasterised.
+    vox_origin: vec4<f32>,    // xyz = absolute world of voxel (0,0,0)'s corner, w = voxel size
+    vox_dims: vec4<f32>,      // xyz = voxel counts, w = 1 when the grid holds a raster
+    vox_misc: vec4<f32>,      // x = sign taking frame.sun_dir_world to surface -> sun: 1 is
+                              // the shipped (inverted) reading, -1 the real sun (WGR_GI_SUN=1)
 };
 @group(2) @binding(0) var<uniform> gi: GiParams;
 // Fifteen vec4 per probe: 0..8 the radiance store (six ambient-cube faces +X -X +Y -Y +Z -Z,
@@ -67,6 +72,109 @@ struct GiParams {
 
 const PI: f32 = 3.14159265359;
 const BATCHES: u32 = 8u;
+
+// REN-GI-011: the probes' sun direction. frame.sun_dir_world is the light's TRAVEL direction;
+// this shader took it as surface -> sun from REN-GI-001 on, so ground hits never saw the sun and
+// the sun-proxy gather only took faces turned away from it. vox_misc.x = -1 is the real sun.
+fn gi_to_sun() -> vec3<f32> {
+    return normalize(frame.sun_dir_world.xyz) * gi.vox_misc.x;
+}
+
+#ifdef GI_VOXEL
+// The voxel scene (gi_voxel.rs / gi_voxel.wgsl): radiance from indirect light + opacity, the
+// direct-sun radiance, and the normal of the side the sun lights.
+@group(2) @binding(7) var vox_amb: texture_3d<f32>;
+@group(2) @binding(8) var vox_sun: texture_3d<f32>;
+@group(2) @binding(9) var vox_nrm: texture_3d<f32>;
+@group(2) @binding(10) var vox_samp: sampler;
+
+struct VoxHit {
+    l: vec3<f32>, // radiance gathered along the ray (already weighted by what it passed)
+    a: f32,       // opacity met
+    t: f32,       // opacity-weighted distance (divide by a)
+    ld: vec3<f32>, // GI-SKY-SHARE: the part of l the voxels hold from DIRECT light (sun, lamps)
+};
+
+// Front to back through the voxel scene from p along d, to t_max: the finest level for the first
+// 6 m, then one and two levels coarser, each stepped at 0.7 of its voxel. The sun part is only
+// taken from the side the sun lights (a wall's shaded face sends back no sun through itself).
+fn vox_march(p: vec3<f32>, d: vec3<f32>, t_max: f32) -> VoxHit {
+    var h: VoxHit;
+    h.l = vec3<f32>(0.0);
+    h.a = 0.0;
+    h.t = 0.0;
+    h.ld = vec3<f32>(0.0);
+    if (gi.vox_dims.w < 0.5) {
+        return h;
+    }
+    let size = gi.vox_origin.w;
+    let o = gi.vox_origin.xyz;
+    let ext = gi.vox_dims.xyz * size;
+    let dd = select(d, vec3<f32>(1e-6), abs(d) < vec3<f32>(1e-6));
+    let inv = 1.0 / dd;
+    let t0 = (o - p) * inv;
+    let t1 = (o + ext - p) * inv;
+    let t_in = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), min(t0.z, t1.z));
+    let t_out = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
+    var t = max(t_in, 0.35 * size);
+    let t_end = min(t_out, t_max);
+    for (var s = 0; s < 64; s++) {
+        if (t >= t_end || h.a > 0.97) {
+            break;
+        }
+        var lod = 0.0;
+        var step = 0.7 * size;
+        if (t > 6.0) {
+            lod = 1.0;
+            step = 1.4 * size;
+        }
+        if (t > 18.0) {
+            lod = 2.0;
+            step = 2.8 * size;
+        }
+        let uvw = (p + d * t - o) / ext;
+        let am = textureSampleLevel(vox_amb, vox_samp, uvw, lod);
+        if (am.a > 0.003) {
+            let sl = textureSampleLevel(vox_sun, vox_samp, uvw, lod).rgb;
+            let nm = textureSampleLevel(vox_nrm, vox_samp, uvw, lod).xyz;
+            let ln = length(nm);
+            var facing = 1.0;
+            if (ln > 0.05) {
+                facing = smoothstep(-0.15, 0.25, dot(-d, nm / ln));
+            }
+            // Opacity is per voxel of this level; a step of 0.7 voxel crosses 0.7 of it.
+            let a_step = 1.0 - pow(1.0 - min(am.a, 0.999), 0.7);
+            let w = (1.0 - h.a) * a_step;
+            h.l += w * (am.rgb + sl * facing);
+            h.ld += w * (sl * facing);
+            h.t += w * t;
+            h.a += w;
+        }
+        t += step;
+    }
+    return h;
+}
+
+// Sun visibility at a point from the sun proxy used as a shadow map (objects only: the terrain
+// and cloud proxies are applied by the caller). 1 where the proxy is invalid.
+fn rsm_sun_vis(q: vec3<f32>) -> f32 {
+    if (gi.rsm.w < 0.5 || gi.vox_dims.w < 0.5) {
+        return 1.0;
+    }
+    let clip = gi.rsm_vp * vec4<f32>(q, 1.0);
+    let uv = vec2<f32>(clip.x * 0.5 + 0.5, -clip.y * 0.5 + 0.5);
+    if (any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) {
+        return 1.0;
+    }
+    let res = gi.rsm_meta.y;
+    let tc = vec2<i32>(clamp(uv * res, vec2<f32>(0.0), vec2<f32>(res - 1.0)));
+    let dz = textureLoad(rsm_depth, tc, 0);
+    let ndc = vec2<f32>((f32(tc.x) + 0.5) / res * 2.0 - 1.0, 1.0 - (f32(tc.y) + 0.5) / res * 2.0);
+    let wq = gi.rsm_inv_vp * vec4<f32>(ndc, dz, 1.0);
+    let ahead = dot(wq.xyz / wq.w - q, gi_to_sun());
+    return 1.0 - smoothstep(0.3, 0.8, ahead);
+}
+#endif
 
 fn hm_load(ix: i32, iz: i32) -> f32 {
     let cx = clamp(ix, 0, i32(hm_params.hm_width) - 1);
@@ -132,13 +240,76 @@ fn fib_dir(i: u32, k: u32, rot: f32) -> vec3<f32> {
     return vec3<f32>(r * cos(phi), y, r * sin(phi));
 }
 
+// REN-GI-013 multi-bounce (WGR_GI_MULTIBOUNCE=1, reset.z = bounce gain, 0 = off; reset.w = clamp).
+//
+// The heightfield and dome-roof hits above are lit by the sun and the sky only: the light the
+// room or the forest itself throws onto that floor or roof never comes back to the probe. Here
+// the hit reads the probes' PREVIOUS answer (this volume's state, irradiance/pi in the stored
+// basis) and sends back albedo x gain x whatever that answer holds beyond the sky term the hit
+// already had. Each frame adds one more bounce; with gain x albedo < 1 the series converges
+// (gi_multibounce_converges_on_a_closed_white_box), and the clamp caps it regardless.
+//
+// LEAKS: a hit near the gathering probe (within two spacings) reads THAT probe -- the same side
+// of any wall the ray started on. Only farther hits read the probe nearest the hit, and those
+// rays have already crossed the voxel scene, which hides whatever lies behind a wall.
+fn gi_state_irr(idx: u32, n: vec3<f32>) -> vec3<f32> {
+    let base = idx * 15u;
+    if (state[base].a < 0.5) {
+        return vec3<f32>(0.0);
+    }
+    if (gi.rsm_meta.w > 1.5) {
+        let band0 = state[base].rgb * 0.2820948;
+        let band1 = (state[base + 1u].rgb * n.y + state[base + 2u].rgb * n.z + state[base + 3u].rgb * n.x)
+            * (0.6666667 * 0.4886025);
+        let band2 = (state[base + 4u].rgb * (1.0925484 * n.x * n.y)
+                   + state[base + 5u].rgb * (1.0925484 * n.y * n.z)
+                   + state[base + 6u].rgb * (0.3153916 * (3.0 * n.z * n.z - 1.0))
+                   + state[base + 7u].rgb * (1.0925484 * n.x * n.z)
+                   + state[base + 8u].rgb * (0.5462742 * (n.x * n.x - n.y * n.y))) * 0.25;
+        return max(band0 + band1 + band2, vec3<f32>(0.0));
+    }
+    if (gi.rsm_meta.w > 0.5) {
+        let e = state[base].rgb * 0.2820948
+            + (state[base + 1u].rgb * n.y + state[base + 2u].rgb * n.z + state[base + 3u].rgb * n.x) * 0.3257350;
+        return max(e, vec3<f32>(0.0));
+    }
+    let n2 = n * n;
+    let fx = select(0u, 1u, n.x < 0.0);
+    let fy = select(2u, 3u, n.y < 0.0);
+    let fz = select(4u, 5u, n.z < 0.0);
+    return max(state[base + fx].rgb * n2.x + state[base + fy].rgb * n2.y + state[base + fz].rgb * n2.z,
+               vec3<f32>(0.0));
+}
+
+// The bounce a hit at q (normal n, albedo alb) adds, given `first` = the indirect irradiance/pi
+// the hit was already lit with. `own` is the gathering probe's index, p its position.
+fn gi_multibounce(q: vec3<f32>, n: vec3<f32>, alb: vec3<f32>, first: vec3<f32>, p: vec3<f32>, own: u32) -> vec3<f32> {
+    if (gi.reset.z <= 0.0 || gi.reset.x > 0.5) {
+        return vec3<f32>(0.0);
+    }
+    let spacing = gi.origin.w;
+    var idx = own;
+    if (length(q - p) > 2.0 * spacing) {
+        let hi = gi.dims.xyz - vec3<f32>(1.0);
+        let c = clamp(round((q + n * 0.5 * spacing - gi.origin.xyz) / spacing - vec3<f32>(0.5)), vec3<f32>(0.0), hi);
+        idx = u32(c.x) + u32(gi.dims.x) * (u32(c.y) + u32(gi.dims.y) * u32(c.z));
+    }
+    let extra = max(gi_state_irr(idx, n) - first, vec3<f32>(0.0));
+    // The clamp is relative to the light the scene has: the sun's or the zenith sky's, whichever
+    // is larger, so it scales from noon to dusk without a per-hour constant.
+    let s = frame.sun_diffuse.rgb;
+    let k = sky_irradiance(vec3<f32>(0.0, 1.0, 0.0));
+    let lim = gi.reset.w * max(max(max(s.r, s.g), s.b), max(max(k.r, k.g), k.b));
+    return min(alb * gi.reset.z * extra, vec3<f32>(lim));
+}
+
 // Radiance arriving at probe p from direction d (sky and the two occluder proxies), and the
 // distance to what it hit (a large value when it saw the sky).
 //
 // `probe_sky` is REN-GI-010: how much of the sky THIS PROBE can see at all, already resolved by
 // the caller (once per probe, not once per ray — the dome lookup is 45 depth taps). See the
 // step-3 note below for why a probe indoors needs it.
-fn ray_radiance(p: vec3<f32>, d: vec3<f32>, probe_sky: f32) -> vec4<f32> {
+fn ray_radiance(p: vec3<f32>, d: vec3<f32>, probe_sky: f32, own: u32) -> vec4<f32> {
     let ray_len = gi.ground.w;
     // 1. Terrain: exponentially spaced march against the heightfield.
     if (hm_params.enabled > 0.5 && d.y < 0.95) {
@@ -156,10 +327,15 @@ fn ray_radiance(p: vec3<f32>, d: vec3<f32>, probe_sky: f32) -> vec4<f32> {
                     hit = qm;
                 }
                 let n = ground_normal(hit.xz);
-                let sun = normalize(frame.sun_dir_world.xyz);
-                let sun_l = frame.sun_diffuse.rgb * sun_visibility(hit) * max(dot(n, sun), 0.0) * gi.knobs.y;
+                let sun = gi_to_sun();
+                var sun_l = frame.sun_diffuse.rgb * sun_visibility(hit) * max(dot(n, sun), 0.0) * gi.knobs.y;
+#ifdef GI_VOXEL
+                // REN-GI-011: the houses and trees standing between this ground and the sun.
+                sun_l *= rsm_sun_vis(hit + n * 0.1);
+#endif
                 let sky_l = sky_irradiance(n) * sky_vis_ao(hit.xz);
-                return vec4<f32>(gi.ground.rgb * (sun_l + sky_l), length(hit - p));
+                let mb = gi_multibounce(hit, n, gi.ground.rgb, sky_l, p, own);
+                return vec4<f32>(gi.ground.rgb * (sun_l + sky_l) + mb, length(hit - p));
             }
             t_prev = t;
         }
@@ -180,7 +356,11 @@ fn ray_radiance(p: vec3<f32>, d: vec3<f32>, probe_sky: f32) -> vec4<f32> {
             // A roof or canopy: the dome map gives no distance, so charge it half the ray
             // length -- near enough for the visibility test, and never zero (which would read
             // as "this probe is inside something solid").
-            return vec4<f32>(vec3<f32>(gi.knobs.z) * sky_irradiance(-d) * 0.5, ray_len * 0.5);
+            let roof_first = sky_irradiance(-d) * 0.5;
+            // REN-GI-013: the roof's underside also takes the room's own light -- the probe's
+            // irradiance looking back down (-d) at the point the ray left from.
+            let mb = gi_multibounce(p, -d, vec3<f32>(gi.knobs.z), roof_first, p, own);
+            return vec4<f32>(vec3<f32>(gi.knobs.z) * roof_first + mb, ray_len * 0.5);
         }
     }
     // 3. Sky: nothing in the way, so the distance is "far" for the visibility test.
@@ -283,7 +463,13 @@ fn cs_gi_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     let w = 4.0 * PI / f32(k);
     for (var i = 0u; i < k; i++) {
         let d = fib_dir(i, k, rot);
-        let ray = ray_radiance(p, d, probe_sky);
+        var ray = ray_radiance(p, d, probe_sky, idx);
+#ifdef GI_VOXEL
+        // REN-GI-011: whatever the voxel scene holds in front of the far answer replaces it, in
+        // proportion to how much of the ray it stops.
+        let vh = vox_march(p, d, min(ray.w, 40.0));
+        ray = vec4<f32>(vh.l + (1.0 - vh.a) * ray.rgb, mix(ray.w, vh.t / max(vh.a, 1e-4), vh.a));
+#endif
         let l = ray.rgb * w;
         let dist = ray.w;
         let dsq = dist * dist;
@@ -339,7 +525,13 @@ fn cs_gi_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     // REN-GI-002: the first sun bounce from the sun proxy. Each sample is a sunlit surface
     // element of area A = pi r^2 / n around the probe's projection; its radiance toward the
     // probe is albedo * sun * cos(theta_sun) / pi, and it subtends A cos(theta_q) / d^2.
-    if (gi.rsm.w > 0.5) {
+    var gather_rsm = gi.rsm.w > 0.5;
+#ifdef GI_VOXEL
+    // REN-GI-011: the voxel scene carries the sun bounce (lit from the same proxy), so the
+    // gather would count every sunlit surface twice.
+    gather_rsm = gather_rsm && gi.vox_dims.w < 0.5;
+#endif
+    if (gather_rsm) {
         let clip = gi.rsm_vp * vec4<f32>(p, 1.0);
         let uv = vec2<f32>(clip.x * 0.5 + 0.5, -clip.y * 0.5 + 0.5);
         if (uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0) {
@@ -348,7 +540,7 @@ fn cs_gi_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
             let radius_px = gi.rsm.x / texel_m;
             let n = max(u32(gi.rsm.y), 4u);
             let area = PI * gi.rsm.x * gi.rsm.x / f32(n);
-            let sun = normalize(frame.sun_dir_world.xyz);
+            let sun = gi_to_sun();
             let sun_col = frame.sun_diffuse.rgb * gi.rsm.z;
             let rot2 = hash11(f32(idx) * 0.37 + 5.0 * gi.dims.w) * 6.2831853;
             for (var s = 0u; s < n; s++) {
@@ -456,4 +648,252 @@ fn cs_gi_probes(@builtin(global_invocation_id) gid: vec3<u32>) {
     store_moments(base, 3u, r3 / max(c3, 1e-4), q3 / max(c3, 1e-4), alpha, px, py, pz, ny);
     store_moments(base, 4u, r4 / max(c4, 1e-4), q4 / max(c4, 1e-4), alpha, px, py, pz, ny);
     store_moments(base, 5u, r5 / max(c5, 1e-4), q5 / max(c5, 1e-4), alpha, px, py, pz, ny);
+}
+
+// ---------------------------------------------------------------------------------------------
+// GI-PAR (WGR_GI_PROBE_PAR, on by default, =0 = cs_gi_probes above): the same update, ONE
+// WORKGROUP PER PROBE with its rays spread over the 32 lanes. cs_gi_probes runs one probe per
+// thread, so a batch is 1024 threads -- 16 workgroups on a GPU with 46 SMs, each thread marching
+// 24 rays (12 terrain steps and up to 64 voxel steps a ray) one after another: the pass is pure
+// latency. Here a batch is 1024 workgroups and a lane traces ray lane, lane + 32, ...; the RSM
+// samples are spread the same way. The sums are reduced through workgroup memory and lane 0
+// stores exactly what cs_gi_probes stores. Same rays, same directions, same formulas: only the
+// order of the float additions differs. This is the DDGI update layout (Majercik et al. 2019,
+// "Dynamic Diffuse Global Illumination with Ray-Traced Irradiance Fields", JCGT 8(2); NVIDIA
+// RTXGI-DDGI and Flax Engine's DDGI dispatch one thread group per probe the same way).
+const PAR_LANES: u32 = 32u;
+// 18 ambient-cube + 27 SH-2 + 18 distance-moment sums (mean r, mean r^2, cosine weight) a probe,
+// and GI-SKY-SHARE's two luminance sums (direct-light part, everything).
+const PAR_VALUES: u32 = 65u;
+var<workgroup> par_red: array<f32, 2080>;
+const PAR_LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
+
+@compute @workgroup_size(32)
+fn cs_gi_probes_par(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let nx = u32(gi.dims.x);
+    let ny = u32(gi.dims.y);
+    let nz = u32(gi.dims.z);
+    let total = nx * ny * nz;
+    let per_batch = (total + BATCHES - 1u) / BATCHES;
+    let batch = u32(gi.dims.w);
+    let idx = batch * per_batch + wid.x;
+    // Workgroup-uniform: every lane of a workgroup is the same probe.
+    if (wid.x >= per_batch || idx >= total) {
+        return;
+    }
+    let px = idx % nx;
+    let py = (idx / nx) % ny;
+    let pz = idx / (nx * ny);
+    let spacing = gi.origin.w;
+    let p = gi.origin.xyz + (vec3<f32>(f32(px), f32(py), f32(pz)) + vec3<f32>(0.5, 0.5, 0.5)) * spacing;
+
+    let k = max(u32(gi.knobs.w), 8u);
+    let rot = hash11(f32(idx) + 17.0 * gi.dims.w) * 6.2831853;
+    let probe_sky = mix(1.0, interior_sky_reach(p), clamp(gi.reset.y, 0.0, 1.0));
+    var e0 = vec3<f32>(0.0);
+    var e1 = vec3<f32>(0.0);
+    var e2 = vec3<f32>(0.0);
+    var e3 = vec3<f32>(0.0);
+    var e4 = vec3<f32>(0.0);
+    var e5 = vec3<f32>(0.0);
+    var r0 = 0.0; var r1 = 0.0; var r2 = 0.0; var r3 = 0.0; var r4 = 0.0; var r5 = 0.0;
+    var q0 = 0.0; var q1 = 0.0; var q2 = 0.0; var q3 = 0.0; var q4 = 0.0; var q5 = 0.0;
+    var c0 = 0.0; var c1 = 0.0; var c2 = 0.0; var c3 = 0.0; var c4 = 0.0; var c5 = 0.0;
+    var s0 = vec3<f32>(0.0);
+    var sy = vec3<f32>(0.0);
+    var sz = vec3<f32>(0.0);
+    var sx = vec3<f32>(0.0);
+    var axy = vec3<f32>(0.0);
+    var ayz = vec3<f32>(0.0);
+    var azz = vec3<f32>(0.0);
+    var axz = vec3<f32>(0.0);
+    var axx = vec3<f32>(0.0);
+    // GI-SKY-SHARE: how much of what this probe receives is light a surface sends back from a
+    // DIRECT source -- a lamp, a fire, the sun on a wall or a floor -- against everything else
+    // (the sky, and surfaces lit only by sky and earlier bounces). shade() lets the room's sky
+    // occluders (baked interior sky volume, interior AO) act on the second part only: they say how
+    // much SKY reaches a point, and a lamp's bounce inside the room is not sky.
+    var lum_dir = 0.0;
+    var lum_all = 0.0;
+    let w = 4.0 * PI / f32(k);
+    for (var i = lane; i < k; i += PAR_LANES) {
+        let d = fib_dir(i, k, rot);
+        var ray = ray_radiance(p, d, probe_sky, idx);
+#ifdef GI_VOXEL
+        let vh = vox_march(p, d, min(ray.w, 40.0));
+        ray = vec4<f32>(vh.l + (1.0 - vh.a) * ray.rgb, mix(ray.w, vh.t / max(vh.a, 1e-4), vh.a));
+        lum_dir += dot(vh.ld, PAR_LUMA) * w;
+#endif
+        lum_all += dot(ray.rgb, PAR_LUMA) * w;
+        let l = ray.rgb * w;
+        let dist = ray.w;
+        let dsq = dist * dist;
+        let wx0 = max(d.x, 0.0);
+        let wx1 = max(-d.x, 0.0);
+        let wy0 = max(d.y, 0.0);
+        let wy1 = max(-d.y, 0.0);
+        let wz0 = max(d.z, 0.0);
+        let wz1 = max(-d.z, 0.0);
+        e0 += l * wx0;
+        e1 += l * wx1;
+        e2 += l * wy0;
+        e3 += l * wy1;
+        e4 += l * wz0;
+        e5 += l * wz1;
+        r0 += dist * wx0; r1 += dist * wx1; r2 += dist * wy0; r3 += dist * wy1; r4 += dist * wz0; r5 += dist * wz1;
+        q0 += dsq * wx0; q1 += dsq * wx1; q2 += dsq * wy0; q3 += dsq * wy1; q4 += dsq * wz0; q5 += dsq * wz1;
+        c0 += wx0; c1 += wx1; c2 += wy0; c3 += wy1; c4 += wz0; c5 += wz1;
+        s0 += l * 0.2820948;
+        sy += l * (0.4886025 * d.y);
+        sz += l * (0.4886025 * d.z);
+        sx += l * (0.4886025 * d.x);
+        axy += l * (1.0925484 * d.x * d.y);
+        ayz += l * (1.0925484 * d.y * d.z);
+        azz += l * (0.3153916 * (3.0 * d.z * d.z - 1.0));
+        axz += l * (1.0925484 * d.x * d.z);
+        axx += l * (0.5462742 * (d.x * d.x - d.y * d.y));
+    }
+
+    // REN-GI-002 sun-proxy gather, its samples over the lanes (see cs_gi_probes).
+    var gather_rsm = gi.rsm.w > 0.5;
+#ifdef GI_VOXEL
+    gather_rsm = gather_rsm && gi.vox_dims.w < 0.5;
+#endif
+    if (gather_rsm) {
+        let clip = gi.rsm_vp * vec4<f32>(p, 1.0);
+        let uv = vec2<f32>(clip.x * 0.5 + 0.5, -clip.y * 0.5 + 0.5);
+        if (uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0) {
+            let res = gi.rsm_meta.y;
+            let texel_m = max(gi.rsm_meta.x, 1e-3);
+            let radius_px = gi.rsm.x / texel_m;
+            let n = max(u32(gi.rsm.y), 4u);
+            let area = PI * gi.rsm.x * gi.rsm.x / f32(n);
+            let sun = gi_to_sun();
+            let sun_col = frame.sun_diffuse.rgb * gi.rsm.z;
+            let rot2 = hash11(f32(idx) * 0.37 + 5.0 * gi.dims.w) * 6.2831853;
+            for (var s = lane; s < n; s += PAR_LANES) {
+                let o = vogel(s, n, rot2) * radius_px;
+                let tc = vec2<i32>(clamp(uv * res + o, vec2<f32>(0.0), vec2<f32>(res - 1.0)));
+                let alb = textureLoad(rsm_albedo, tc, 0);
+                if (alb.a < 0.5) {
+                    continue;
+                }
+                let depth = textureLoad(rsm_depth, tc, 0);
+                let ndc = vec2<f32>((f32(tc.x) + 0.5) / res * 2.0 - 1.0, 1.0 - (f32(tc.y) + 0.5) / res * 2.0);
+                let wq = gi.rsm_inv_vp * vec4<f32>(ndc, depth, 1.0);
+                let q = wq.xyz / wq.w;
+                let nq = normalize(textureLoad(rsm_normal, tc, 0).xyz * 2.0 - 1.0);
+                let dv = p - q;
+                let d2 = max(dot(dv, dv), 0.25);
+                let dl = sqrt(d2);
+                let dir = dv / dl;
+                let cos_q = max(dot(nq, dir), 0.0);
+                let cos_sun = max(dot(nq, sun), 0.0);
+                if (cos_q <= 0.0 || cos_sun <= 0.0) {
+                    continue;
+                }
+                let l = alb.rgb * sun_col * cos_sun / PI * (area * cos_q / d2);
+                let back = -dir;
+                lum_all += dot(l, PAR_LUMA);
+                lum_dir += dot(l, PAR_LUMA);
+                s0 += l * 0.2820948;
+                sy += l * (0.4886025 * back.y);
+                sz += l * (0.4886025 * back.z);
+                sx += l * (0.4886025 * back.x);
+                axy += l * (1.0925484 * back.x * back.y);
+                ayz += l * (1.0925484 * back.y * back.z);
+                azz += l * (0.3153916 * (3.0 * back.z * back.z - 1.0));
+                axz += l * (1.0925484 * back.x * back.z);
+                axx += l * (0.5462742 * (back.x * back.x - back.y * back.y));
+                if (gi.rsm_meta.z > 0.5) {
+                    let f = l * (1.0 / 3.0);
+                    e0 += f; e1 += f; e2 += f; e3 += f; e4 += f; e5 += f;
+                } else {
+                    e0 += l * max(back.x, 0.0);
+                    e1 += l * max(-back.x, 0.0);
+                    e2 += l * max(back.y, 0.0);
+                    e3 += l * max(-back.y, 0.0);
+                    e4 += l * max(back.z, 0.0);
+                    e5 += l * max(-back.z, 0.0);
+                }
+            }
+        }
+    }
+
+    // Reduce: every lane writes its 63 partial sums (value-major, lane-minor), then lanes sum a
+    // value each over the 32 lanes, into that value's lane-0 slot.
+    let L = PAR_LANES;
+    par_red[0u * L + lane] = e0.r; par_red[1u * L + lane] = e0.g; par_red[2u * L + lane] = e0.b;
+    par_red[3u * L + lane] = e1.r; par_red[4u * L + lane] = e1.g; par_red[5u * L + lane] = e1.b;
+    par_red[6u * L + lane] = e2.r; par_red[7u * L + lane] = e2.g; par_red[8u * L + lane] = e2.b;
+    par_red[9u * L + lane] = e3.r; par_red[10u * L + lane] = e3.g; par_red[11u * L + lane] = e3.b;
+    par_red[12u * L + lane] = e4.r; par_red[13u * L + lane] = e4.g; par_red[14u * L + lane] = e4.b;
+    par_red[15u * L + lane] = e5.r; par_red[16u * L + lane] = e5.g; par_red[17u * L + lane] = e5.b;
+    par_red[18u * L + lane] = s0.r; par_red[19u * L + lane] = s0.g; par_red[20u * L + lane] = s0.b;
+    par_red[21u * L + lane] = sy.r; par_red[22u * L + lane] = sy.g; par_red[23u * L + lane] = sy.b;
+    par_red[24u * L + lane] = sz.r; par_red[25u * L + lane] = sz.g; par_red[26u * L + lane] = sz.b;
+    par_red[27u * L + lane] = sx.r; par_red[28u * L + lane] = sx.g; par_red[29u * L + lane] = sx.b;
+    par_red[30u * L + lane] = axy.r; par_red[31u * L + lane] = axy.g; par_red[32u * L + lane] = axy.b;
+    par_red[33u * L + lane] = ayz.r; par_red[34u * L + lane] = ayz.g; par_red[35u * L + lane] = ayz.b;
+    par_red[36u * L + lane] = azz.r; par_red[37u * L + lane] = azz.g; par_red[38u * L + lane] = azz.b;
+    par_red[39u * L + lane] = axz.r; par_red[40u * L + lane] = axz.g; par_red[41u * L + lane] = axz.b;
+    par_red[42u * L + lane] = axx.r; par_red[43u * L + lane] = axx.g; par_red[44u * L + lane] = axx.b;
+    par_red[45u * L + lane] = r0; par_red[46u * L + lane] = r1; par_red[47u * L + lane] = r2;
+    par_red[48u * L + lane] = r3; par_red[49u * L + lane] = r4; par_red[50u * L + lane] = r5;
+    par_red[51u * L + lane] = q0; par_red[52u * L + lane] = q1; par_red[53u * L + lane] = q2;
+    par_red[54u * L + lane] = q3; par_red[55u * L + lane] = q4; par_red[56u * L + lane] = q5;
+    par_red[57u * L + lane] = c0; par_red[58u * L + lane] = c1; par_red[59u * L + lane] = c2;
+    par_red[60u * L + lane] = c3; par_red[61u * L + lane] = c4; par_red[62u * L + lane] = c5;
+    par_red[63u * L + lane] = lum_dir; par_red[64u * L + lane] = lum_all;
+    workgroupBarrier();
+    for (var v = lane; v < PAR_VALUES; v += L) {
+        var acc = 0.0;
+        for (var j = 0u; j < L; j++) {
+            acc += par_red[v * L + j];
+        }
+        par_red[v * L] = acc;
+    }
+    workgroupBarrier();
+    if (lane != 0u) {
+        return;
+    }
+    let base = idx * 15u;
+    let had = state[base].a;
+    // GI-SKY-SHARE rides in state[base + 1].a (store_face overwrites it with 1, so read it first)
+    // and in the alpha of radiance slab 0 of the sampled texture (always 1 before; no reader).
+    let share_prev = select(1.0, state[base + 1u].a, had > 0.5);
+    var alpha = clamp(gi.knobs.x, 0.05, 1.0);
+    if (had < 0.5 || gi.reset.x > 0.5) {
+        alpha = 1.0;
+    }
+    if (gi.rsm_meta.w > 1.5) {
+        for (var f = 0u; f < 9u; f++) {
+            let o = (18u + 3u * f) * L;
+            store_face(base, f, vec3<f32>(par_red[o], par_red[o + L], par_red[o + 2u * L]), alpha, px, py, pz, ny);
+        }
+    } else if (gi.rsm_meta.w > 0.5) {
+        for (var f = 0u; f < 4u; f++) {
+            let o = (18u + 3u * f) * L;
+            store_face(base, f, vec3<f32>(par_red[o], par_red[o + L], par_red[o + 2u * L]), alpha, px, py, pz, ny);
+        }
+        store_face(base, 4u, vec3<f32>(0.0), 1.0, px, py, pz, ny);
+        store_face(base, 5u, vec3<f32>(0.0), 1.0, px, py, pz, ny);
+    } else {
+        for (var f = 0u; f < 6u; f++) {
+            let o = 3u * f * L;
+            store_face(base, f, vec3<f32>(par_red[o], par_red[o + L], par_red[o + 2u * L]) / PI, alpha, px, py, pz, ny);
+        }
+    }
+    for (var f = 0u; f < 6u; f++) {
+        let c = max(par_red[(57u + f) * L], 1e-4);
+        store_moments(base, f, par_red[(45u + f) * L] / c, par_red[(51u + f) * L] / c, alpha, px, py, pz, ny);
+    }
+    // A probe that receives nothing (a dark night sky, no lamp) counts as all sky: the occluders
+    // then act on it exactly as before GI-SKY-SHARE.
+    let lum_tot = par_red[64u * L];
+    let share_now = select(1.0, clamp(1.0 - par_red[63u * L] / lum_tot, 0.0, 1.0), lum_tot > 1e-5);
+    let share = clamp(mix(share_prev, share_now, alpha), 0.0, 1.0);
+    let s1 = state[base + 1u];
+    state[base + 1u] = vec4<f32>(s1.rgb, share);
+    textureStore(probes_out, vec3<i32>(i32(px), i32(py), i32(pz)), vec4<f32>(state[base].rgb, share));
 }

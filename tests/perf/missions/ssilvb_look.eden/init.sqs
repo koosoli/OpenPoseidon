@@ -1,0 +1,25 @@
+; SSILVB-001 look: one scripted camera, three poses, ~20 s each (mission time).
+; Pose 1 building interior (Dum09 placed by mission.sqm), pose 2 forest interior, pose 3 forest edge,
+; pose 4 a wider edge fallback. The AO arm toggles on the wall clock (WGR_SSILVB_TOGGLE_S).
+showCinemaBorder false
+_cam = "camera" camCreate [7050, 6500, 1.6]
+_cam cameraEffect ["internal", "back"]
+_cam camSetPos [7050.5, 6500, 1.6]
+_cam camSetTarget [7040, 6500, 1.2]
+_cam camSetFOV 0.9
+_cam camCommit 0
+~20
+player setPos [5030, 6020, 0]
+_cam camSetPos [5060, 6040, 1.7]
+_cam camSetTarget [5066.8, 6058.8, 0.0]
+_cam camCommit 0
+~20
+player setPos [5060, 4210, 0]
+_cam camSetPos [5080, 4230, 1.8]
+_cam camSetTarget [5080, 4400, 6.0]
+_cam camCommit 0
+~20
+_cam camSetPos [5040, 4100, 6.0]
+_cam camSetTarget [5060, 4350, 8.0]
+_cam camCommit 0
+~30

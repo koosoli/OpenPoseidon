@@ -32,11 +32,13 @@
 #include <Poseidon/UI/Map/UIMap.hpp>
 #include <Poseidon/Graphics/Rendering/Draw/FontMapping.hpp>
 #include <Poseidon/Dev/Debug/DebugOverlay.hpp>
+#include <Poseidon/World/Weather/WindModel.hpp>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <algorithm>
 #include <cfloat>
+#include <cstdlib>
 #include <cmath>
 #include <filesystem>
 #include <string>
@@ -95,6 +97,7 @@ RString GetUserDirectory();
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <Poseidon/World/Scene/ForestTreeDestruct.hpp> // triForestDestruct
 
 using Poseidon::Foundation::LoggingSystem;
 using Poseidon::Foundation::MemoryUsed;
@@ -167,6 +170,8 @@ GameValue TriGpadLeft(const GameState*, GameValuePar);
 GameValue TriKeyUp(const GameState*, GameValuePar);
 GameValue TriScreenshot(const GameState*, GameValuePar);
 GameValue TriScreenshotNext(const GameState*, GameValuePar);
+GameValue TriCaptureFrames(const GameState*, GameValuePar);
+GameValue TriCaptureBusy(const GameState*);
 GameValue TriShadowDepthProbe(const GameState*, GameValuePar);
 GameValue TriEnableShadowMaps(const GameState*);
 GameValue TriShadowSceneDump(const GameState*, GameValuePar);
@@ -219,6 +224,9 @@ GameValue TriEnfusionGlassBreak(const GameState*, GameValuePar);
 GameValue TriEnfusionGlassCensus(const GameState*);
 GameValue TriEnfusionDoorsAll(const GameState*, GameValuePar);
 GameValue TriEnfusionGlassBreakAll(const GameState*, GameValuePar);
+GameValue TriWindowGlassShoot(const GameState*, GameValuePar);
+GameValue TriWindowGlassBlast(const GameState*, GameValuePar);
+GameValue TriWindowGlassCensus(const GameState*);
 GameValue TriDevPanelSelectShadows(const GameState*);
 GameValue TriDevPanelSelectMemory(const GameState*);
 GameValue TriShadowSunFactor(const GameState*);
@@ -238,6 +246,7 @@ GameValue TriShowMap(const GameState*, GameValuePar);
 GameValue TriMapSetScale(const GameState*, GameValuePar);
 GameValue TriMapGetScale(const GameState*);
 GameValue TriMapWheel(const GameState*, GameValuePar);
+GameValue TriMapClick(const GameState*, GameValuePar);
 GameValue TriBindAction(const GameState*, GameValuePar);
 GameValue TriShowVoiceOverlay(const GameState*, GameValuePar);
 GameValue TriClickBriefingLink(const GameState*, GameValuePar);
@@ -289,6 +298,7 @@ GameValue TriWaterStats(const GameState*);
 GameValue TriWaterNodeCount(const GameState*);
 GameValue TriWaterGpuMs(const GameState*);
 GameValue TriAssertFrameShape(const GameState*, GameValuePar);
+GameValue TriRenderTune(const GameState*, GameValuePar);
 GameValue TriResetGLErrorBaseline(const GameState*);
 GameValue TriGetGLErrorCount(const GameState*);
 GameValue TriSamplePixel(const GameState*, GameValuePar);
@@ -325,6 +335,7 @@ GameValue TriAssertPixelDarkerThan(const GameState*, GameValuePar);
 // TriAssert*/TriGet* families directly.  Their own INIT_MODULEs register the verbs.
 void EnsureGameStateExtTestGenericLinked();
 void EnsureGameStateExtTestGettersLinked();
+void EnsureGameStateExtMalpraveTestsLinked(); // GameStateExtMalpraveTests.cpp (Open Malprave imports)
 
 // Audio test surface — direct GSoundsys read/write so tests can verify
 // AudioPage's UI plumbing without scraping rendered text.
@@ -1555,6 +1566,28 @@ GameValue TriCheatWeather(const GameState* /*state*/, GameValuePar arg)
     float overcast = static_cast<float>(static_cast<GameScalarType>(arg));
     std::string out;
     DebugCheats::Cmd_SetWeather::InvokeOvercast(overcast, out);
+    return GameValue("OK");
+}
+
+/// triSetWindOverride [speed m/s, bearing deg, gustiness 0..1] — the Weather tab's dev override
+/// (local and unreplicated, like POSEIDON_WIND_OVERRIDE), so a scripted capture can turn the wind
+/// mid-mission (SMOKE-WIND). A negative speed switches the override off. Returns "OK".
+GameValue TriSetWindOverride(const GameState* /*state*/, GameValuePar arg)
+{
+    if (arg.GetType() != GameArray)
+        return GameValue("FAIL:expected_array");
+    const GameArrayType& a = arg;
+    if (a.Size() < 2)
+        return GameValue("FAIL:need_speed_bearing");
+    WindOverride o = GWind.Override();
+    const float speed = static_cast<float>(static_cast<GameScalarType>(a[0]));
+    const float bearing = static_cast<float>(static_cast<GameScalarType>(a[1]));
+    o.enabled = speed >= 0.0f;
+    o.speed = std::max(speed, 0.0f);
+    // the same bearing convention as POSEIDON_WIND_OVERRIDE (WindModel::Init)
+    o.directionRad = (90.0f - bearing) * 3.14159265f / 180.0f;
+    o.gustiness = a.Size() >= 3 ? std::clamp(static_cast<float>(static_cast<GameScalarType>(a[2])), 0.0f, 1.0f) : 0.0f;
+    GWind.SetOverride(o);
     return GameValue("OK");
 }
 
@@ -2912,6 +2945,51 @@ GameValue TriAssertNetworkAssetExistsForAnyPeerBytes(const GameState* state, Gam
 /// regular save path embeds GetBaseSubdirectory() which in simulate-server
 /// mode is an absolute TempDir path — concatenating it into the user dir
 /// produces a broken double-absolute path that CreatePath cannot mkdir.
+/// triForestDestruct -- FOREST-DESTRUCT counters: "felled=<trees felled> damaged=<blocks with tree state>
+/// falling=<blocks animating>" (ForestTreeDestruct.hpp). Also written to the log.
+GameValue TriForestDestruct(const GameState* /*state*/)
+{
+    const ForestDestruct::Stats st = ForestDestruct::GetStats();
+    char buf[192];
+    std::snprintf(buf, sizeof(buf), "felled=%d damaged=%d falling=%d simFrames=%d simUsPerFrame=%.2f", st.felled,
+                  st.damagedBlocks, st.fallingBlocks, st.simFrames, st.simFrames ? st.simMicros / st.simFrames : 0.0);
+    LOG_INFO(Core, "[tri] triForestDestruct {}", buf);
+    return GameValue(buf);
+}
+
+/// triForestLog "text" -- writes "[tri] FD <text> | <triForestDestruct counters>" to the log (diag_log exists only
+/// in the Arma 3 command set); returns the counters.
+GameValue TriForestLog(const GameState* state, GameValuePar arg)
+{
+    const char* text = static_cast<const char*>(static_cast<GameStringType>(arg));
+    const GameValue counters = TriForestDestruct(state);
+    LOG_INFO(Core, "[tri] FD {} | {}", text ? text : "", static_cast<const char*>(static_cast<GameStringType>(counters)));
+    return counters;
+}
+
+// triSetEnv "NAME=value": sets an environment variable the engine reads at run time, so a harness can A/B a switch
+// within one launch (e.g. POSEIDON_EARTH_PREFETCH, POSEIDON_EARTH_TILE_PROBE). Only POSEIDON_EARTH_* names and the
+// renderer's WGR_* switches: the rest are read once at start-up and setting them here would change nothing, silently.
+// (A WGR_* switch must itself be polled per frame -- e.g. WGR_GRASS_BROADLEAF, WGR_LAWN -- or this is a no-op too.)
+GameValue TriSetEnv(const GameState* /*state*/, GameValuePar arg)
+{
+    GameStringType text = static_cast<GameStringType>(arg);
+    const std::string assignment = (const char*)text ? (const char*)text : "";
+    const auto eq = assignment.find('=');
+    if (eq == std::string::npos || eq == 0)
+        return GameValue("FAIL:expected NAME=value");
+    const std::string name = assignment.substr(0, eq), value = assignment.substr(eq + 1);
+    if (name.rfind("POSEIDON_EARTH_", 0) != 0 && name.rfind("WGR_", 0) != 0)
+        return GameValue("FAIL:only POSEIDON_EARTH_* and WGR_* names");
+#ifdef _WIN32
+    const bool ok = _putenv_s(name.c_str(), value.c_str()) == 0;
+#else
+    const bool ok = value.empty() ? unsetenv(name.c_str()) == 0 : setenv(name.c_str(), value.c_str(), 1) == 0;
+#endif
+    LOG_INFO(Core, "[tri] triSetEnv {}={}", name, value);
+    return GameValue(ok ? "OK" : "FAIL:setenv");
+}
+
 GameValue TriSaveGame(const GameState* /*state*/, GameValuePar arg)
 {
     GameStringType label = static_cast<GameStringType>(arg);
@@ -2946,6 +3024,35 @@ GameValue TriLoadGame(const GameState* /*state*/, GameValuePar arg)
     bool ok = GWorld->LoadBin((const char*)name, 0);
     return GameValue(ok ? "OK" : "FAIL:load_failed");
 }
+
+/// triLoadGameDeferred "label" -- triLoadGame from a mission SCRIPT: the load replaces every script, the calling
+/// one included, and the script runner then read its freed variable space (crash, FOREST-DESTRUCT load run
+/// 2026-11-17). This only records the label; World::Simulate loads it at the start of the next frame, before any
+/// script runs. Returns "QUEUED".
+static RString GDeferredTriLoad;
+GameValue TriLoadGameDeferred(const GameState* /*state*/, GameValuePar arg)
+{
+    const char* labelStr = static_cast<const char*>(static_cast<GameStringType>(arg));
+    if (!labelStr || !*labelStr)
+        return GameValue("FAIL:empty_label");
+    GDeferredTriLoad = labelStr;
+    return GameValue("QUEUED");
+}
+
+namespace Poseidon
+{
+/// World::Simulate: run a load triLoadGameDeferred queued (no-op otherwise)
+void RunDeferredTriLoad()
+{
+    if (GDeferredTriLoad.GetLength() == 0 || !GWorld)
+        return;
+    const RString label = GDeferredTriLoad;
+    GDeferredTriLoad = RString();
+    const RString name = Poseidon::GetTmpSaveDirectory() + label + RString(".fps");
+    const bool ok = GWorld->LoadBin((const char*)name, 0);
+    LOG_INFO(Core, "[tri] triLoadGameDeferred \"{}\" <- {}: {}", (const char*)label, (const char*)name, ok ? "OK" : "FAIL");
+}
+} // namespace Poseidon
 
 /// triVehicleLockState "<name>" — return the current lock state of a named
 /// Transport (vehicle). Returns "LOCKED", "UNLOCKED", "DEFAULT", or
@@ -3123,7 +3230,11 @@ INIT_MODULE(GameStateExtTest, 3)
     GGameState.NewNularOp(GameNular(GameNothing, "triEndTest", TriEndTest));
     GGameState.NewFunction(GameFunction(GameString, "triSetBrightness", TriSetBrightness, GameScalar));
     GGameState.NewFunction(GameFunction(GameString, "triSaveGame", TriSaveGame, GameString));
+    GGameState.NewFunction(GameFunction(GameString, "triSetEnv", TriSetEnv, GameString));
+    GGameState.NewNularOp(GameNular(GameString, "triForestDestruct", TriForestDestruct));
+    GGameState.NewFunction(GameFunction(GameString, "triForestLog", TriForestLog, GameString));
     GGameState.NewFunction(GameFunction(GameString, "triLoadGame", TriLoadGame, GameString));
+    GGameState.NewFunction(GameFunction(GameString, "triLoadGameDeferred", TriLoadGameDeferred, GameString));
     GGameState.NewFunction(GameFunction(GameString, "triVehicleLockState", TriVehicleLockState, GameString));
     GGameState.NewFunction(GameFunction(GameString, "triIssueAutoHeal", TriIssueAutoHeal, GameArray));
     GGameState.NewNularOp(GameNular(GameBool, "triRadioEnabled", TriRadioEnabled));
@@ -3145,6 +3256,7 @@ INIT_MODULE(GameStateExtTest, 3)
     GGameState.NewNularOp(GameNular(GameScalar, "triWaterNodeCount", TriWaterNodeCount));
     GGameState.NewNularOp(GameNular(GameScalar, "triWaterGpuMs", TriWaterGpuMs));
     GGameState.NewFunction(GameFunction(GameString, "triAssertFrameShape", TriAssertFrameShape, GameArray));
+    GGameState.NewFunction(GameFunction(GameString, "triRenderTune", TriRenderTune, GameArray));
     GGameState.NewNularOp(GameNular(GameString, "triResetGLErrorBaseline", TriResetGLErrorBaseline));
     GGameState.NewNularOp(GameNular(GameString, "triDrawColorbar", TriDrawColorbar));
     GGameState.NewNularOp(GameNular(GameString, "triAssertColorbarBytes", TriAssertColorbarBytes));
@@ -3246,6 +3358,7 @@ INIT_MODULE(GameStateExtTest, 3)
         GameFunction(GameString, "triApplyPresentationViewport", TriApplyPresentationViewport, GameString));
     GGameState.NewNularOp(GameNular(GameString, "triGetWorldViewport", TriGetWorldViewport));
     GGameState.NewFunction(GameFunction(GameString, "triCheatWeather", TriCheatWeather, GameScalar));
+    GGameState.NewFunction(GameFunction(GameString, "triSetWindOverride", TriSetWindOverride, GameArray));
     GGameState.NewFunction(GameFunction(GameString, "triCheatTimeMultiplier", TriCheatTimeMultiplier, GameScalar));
     GGameState.NewNularOp(GameNular(GameScalar, "triTimeMultiplier", TriTimeMultiplier));
     GGameState.NewNularOp(GameNular(GameScalar, "triClockHour", TriClockHour));
@@ -3297,6 +3410,8 @@ INIT_MODULE(GameStateExtTest, 3)
     GGameState.NewFunction(GameFunction(GameBool, "triGpadLeft", TriGpadLeft, GameArray));
     GGameState.NewFunction(GameFunction(GameString, "triScreenshot", TriScreenshot, GameString));
     GGameState.NewFunction(GameFunction(GameString, "triScreenshotNext", TriScreenshotNext, GameString));
+    GGameState.NewFunction(GameFunction(GameString, "triCaptureFrames", TriCaptureFrames, GameArray));
+    GGameState.NewNularOp(GameNular(GameBool, "triCaptureBusy", TriCaptureBusy));
     GGameState.NewFunction(GameFunction(GameString, "triShadowDepthProbe", TriShadowDepthProbe, GameScalar));
     GGameState.NewNularOp(GameNular(GameString, "triEnableShadowMaps", TriEnableShadowMaps));
     GGameState.NewFunction(GameFunction(GameString, "triShadowSceneDump", TriShadowSceneDump, GameString));
@@ -3350,6 +3465,9 @@ INIT_MODULE(GameStateExtTest, 3)
     GGameState.NewFunction(GameFunction(GameString, "triEnfusionGlass", TriEnfusionGlass, GameArray));
     GGameState.NewFunction(GameFunction(GameString, "triEnfusionGlassBreak", TriEnfusionGlassBreak, GameScalar));
     GGameState.NewNularOp(GameNular(GameString, "triEnfusionGlassCensus", TriEnfusionGlassCensus));
+    GGameState.NewFunction(GameFunction(GameScalar, "triWindowGlassShoot", TriWindowGlassShoot, GameArray));
+    GGameState.NewFunction(GameFunction(GameScalar, "triWindowGlassBlast", TriWindowGlassBlast, GameArray));
+    GGameState.NewNularOp(GameNular(GameString, "triWindowGlassCensus", TriWindowGlassCensus));
     GGameState.NewFunction(GameFunction(GameString, "triRadioDeliveryProbe", TriRadioDeliveryProbe, GameArray));
     GGameState.NewNularOp(GameNular(GameString, "triDevPanelSelectShadows", TriDevPanelSelectShadows));
     GGameState.NewNularOp(GameNular(GameString, "triDevPanelSelectMemory", TriDevPanelSelectMemory));
@@ -3461,6 +3579,7 @@ INIT_MODULE(GameStateExtTest, 3)
     GGameState.NewNularOp(GameNular(GameString, "triOpenMap", TriOpenMap));
     GGameState.NewNularOp(GameNular(GameScalar, "triMapGetScale", TriMapGetScale));
     GGameState.NewFunction(GameFunction(GameString, "triMapWheel", TriMapWheel, GameScalar));
+    GGameState.NewFunction(GameFunction(GameString, "triMapClick", TriMapClick, GameArray));
     GGameState.NewFunction(GameFunction(GameString, "triBindAction", TriBindAction, GameArray));
     GGameState.NewFunction(GameFunction(GameString, "triShowMap", TriShowMap, GameScalar));
     GGameState.NewFunction(GameFunction(GameString, "triMapSetScale", TriMapSetScale, GameScalar));
@@ -3507,4 +3626,7 @@ INIT_MODULE(GameStateExtTest, 3)
     // link graph; their own INIT_MODULEs register the actual verbs.
     EnsureGameStateExtTestGenericLinked();
     EnsureGameStateExtTestGettersLinked();
+#if POSEIDON_DIAG
+    EnsureGameStateExtMalpraveTestsLinked();
+#endif
 };

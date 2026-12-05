@@ -1,4 +1,5 @@
 #include <Poseidon/AI/VehicleAI.hpp>
+#include <Poseidon/Dev/Diag/OpDiag.hpp> // OpDiag hooks (from Open Malprave), empty unless POSEIDON_DIAG
 #include <Poseidon/AI/AI.hpp>
 #include <Poseidon/World/World.hpp>
 #include <Poseidon/World/Entities/Vehicles/Transport.hpp>
@@ -39,11 +40,17 @@
 #include <Poseidon/IO/Serialization/ParamArchive.hpp>
 #include <Poseidon/World/Scene/ObjLine.hpp>
 
+#include <chrono>
+
 using namespace Poseidon;
 namespace Poseidon
 {
 using namespace Foundation;
 using Foundation::EnumName;
+
+// Flag cloth cost lines (OP_FLAG_CLOTH_STATS=1), Detector.cpp.
+bool FlagClothStatsOn();
+void FlagClothNoteDraw(double micros, bool posed);
 
 void EntityAI::DrawDiags()
 {
@@ -643,6 +650,25 @@ void EntityAI::DrawProxies(int level, ClipFlags clipFlags, const Matrix4& transf
 
                 Matrix4Val pTransform = transform * proxyTransform;
                 Matrix4Val invPTransform = pTransform.InverseScaled();
+                static const bool frameLog = getenv("POSEIDON_FLAG_FRAME_LOG") != nullptr;
+                if (frameLog)
+                {
+                    // (diagnostic) where the flag's frame sits in the carrier's model space: the cloth hangs from
+                    // the frame's origin (Flag::Init logs its extent), so this is where the hoist is drawn
+                    static DWORD lastFrameLog = 0;
+                    const DWORD now = Poseidon::Foundation::GlobalTickCount();
+                    if (now - lastFrameLog > 5000)
+                    {
+                        lastFrameLog = now;
+                        const Vector3 p = proxyTransform.Position(), d = proxyTransform.Direction(),
+                                      u = proxyTransform.DirectionUp(), a = proxyTransform.DirectionAside();
+                        LOG_INFO(Graphics,
+                                 "Flag frame of {} in model: pos {:.2f},{:.2f},{:.2f} dir {:.2f},{:.2f},{:.2f} up "
+                                 "{:.2f},{:.2f},{:.2f} aside {:.2f},{:.2f},{:.2f}",
+                                 (const char*)GetType()->GetName(), p.X(), p.Y(), p.Z(), d.X(), d.Y(), d.Z(), u.X(),
+                                 u.Y(), u.Z(), a.X(), a.Y(), a.Z());
+                    }
+                }
 
                 int pLevel = GScene->LevelFromDistance2(lodShape, dist2, pTransform.Scale(), pTransform.Direction(),
                                                         GScene->GetCamera()->Direction());
@@ -651,15 +677,29 @@ void EntityAI::DrawProxies(int level, ClipFlags clipFlags, const Matrix4& transf
                     continue;
                 }
 
-                _flag->SetFlagTexture(GetFlagTexture());
+                _flag->SetFlagTexture(GetShownFlagTexture());
 
                 FrameWithInverse pFrame(pTransform, invPTransform);
 
-                _flag->FlagAnimate(pFrame, pLevel);
+                const bool flagStats = FlagClothStatsOn();
+                const auto t0 = flagStats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                const uint32_t clothRevision = _flag->FlagAnimate(pFrame, pLevel);
                 Shape* shape = lodShape->LevelOpaque(pLevel);
                 shape->PrepareTextures(z2, shape->Special());
+                if (clothRevision != 0)
+                {
+                    GCurrentClothPose.owner = _flag.GetRef();
+                    GCurrentClothPose.revision = clothRevision;
+                }
                 shape->Draw(this, lights, ClipAll, shape->Special(), pTransform, invPTransform);
+                GCurrentClothPose = ClothPoseDraw();
                 _flag->FlagDeanimate(pFrame, pLevel);
+                if (flagStats)
+                {
+                    FlagClothNoteDraw(
+                        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
+                        clothRevision != 0);
+                }
             }
         }
     }
@@ -793,6 +833,18 @@ void EntityAI::GetMaterial(TLMaterial& mat, int index) const
                 if (CHECK_DIAG(DEDammage))
                 {
                     color = Color(dammage, 1 - dammage, 0);
+                }
+#endif
+#if POSEIDON_DIAG
+                // (from Open Malprave, debug idea 9) diag_dmgmat: each damage class its own colour (which faces belong
+                // to which hit point), drawn darker and redder as that hit point takes damage
+                if (Dev::OpDiag::DamageMaterialView())
+                {
+                    static const float kHue[8][3] = {{0.2f, 0.5f, 1.0f}, {1.0f, 0.85f, 0.1f}, {0.1f, 0.9f, 0.9f},
+                                                     {1.0f, 0.3f, 1.0f}, {0.5f, 1.0f, 0.2f}, {1.0f, 0.55f, 0.1f},
+                                                     {0.6f, 0.4f, 1.0f}, {1.0f, 1.0f, 1.0f}};
+                    const float* h = kHue[i % 8];
+                    color = Color(h[0] * (1 - dammage) + dammage, h[1] * (1 - dammage), h[2] * (1 - dammage));
                 }
 #endif
 

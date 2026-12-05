@@ -4,6 +4,8 @@
 #include <Poseidon/Core/Global.hpp>
 #include <Poseidon/Foundation/Framework/Log.hpp>
 #include <Poseidon/World/Effects/SmokeWorldQuery.hpp>
+#include <Poseidon/World/Scene/Camera/Camera.hpp>
+#include <Poseidon/World/Scene/Scene.hpp>
 #include <Poseidon/Graphics/Rendering/Effects/SmokeVolumetric.hpp>
 
 #include <algorithm>
@@ -57,7 +59,8 @@ float BoxWidth(const FireVolumeReport& r)
         // spreads at its foot into a skirt several crater radii out
         // (owner, 2026-10-18: "dust and debris needs to go far higher"): a 120 mm shell's box is
         // ~14 m wide, so the column has ~25 m to climb
-        return std::max(r.radius * 10.0f, 14.0f);
+        // SMOKE-LESS: a hand grenade's earth (radius 1 m) stood in the same 14 m box as a shell's
+        return std::max(r.radius * 10.0f, BlastSmokeAmount() < 0.99f ? 5.0f : 14.0f);
     if (r.kind == FireKindSmoke)
         // a cloud spreads wider than its source; the box's cells (width / 48) must stay small enough
         // for its billows, so the length downwind comes from the wind-turned box, not the width
@@ -234,6 +237,72 @@ void SpawnFireVolume(Vector3Par base, float radius, float smoke, float duration,
     timed.push_back(t);
 }
 
+float BlastSmokeAmount()
+{
+    static const float amount = []
+    {
+        const char* v = std::getenv("POSEIDON_BLAST_SMOKE");
+        const float a = v && *v ? static_cast<float>(std::atof(v)) : 0.45f;
+        return std::isfinite(a) ? std::clamp(a, 0.05f, 2.0f) : 0.45f;
+    }();
+    return amount;
+}
+
+bool BlastSpritesReplaced(Vector3Par at)
+{
+    static const bool keep = []
+    {
+        const char* v = std::getenv("POSEIDON_BLAST_SPRITES");
+        return v && v[0] == '1';
+    }();
+    if (keep || !FireVolumesEnabled() || !GScene || !GScene->GetCamera()) return false;
+    return GScene->GetCamera()->Position().Distance2(at) < Square(FireVolumeRange * 0.8f);
+}
+
+float FireSmoulderSeconds()
+{
+    static const float seconds = []
+    {
+        const char* v = std::getenv("WGR_FIRE_SMOULDER");
+        // on by default since 2026-11-01 (the owner's pick); 0 turns it off
+        // SMOKE-LESS: a crater smokes for the square of the blast-smoke share of that (0.45: 8 s of 40)
+        return (v ? std::clamp(static_cast<float>(std::atof(v)), 0.0f, 120.0f) : 40.0f) * BlastSmokeAmount() *
+               BlastSmokeAmount();
+    }();
+    return seconds;
+}
+
+void SpawnSmoulderVolume(Vector3Par base, float radius, float duration, const float* color)
+{
+    // the volumetric smoke draws it only when Fire Pro owns the game's smoke (ReportFireVolume)
+    if (!FireVolumesEnabled() || !FireProSmokeActive() || duration <= 0.0f)
+        return;
+    TimedFire t;
+    t.report.base = base;
+    t.report.radius = radius;
+    t.report.smoke = 1.0f;
+    t.report.kind = FireKindSmoke;
+    t.report.smoulder = true;
+    t.report.key = NextTimedKey();
+    if (color)
+        std::copy(color, color + 4, t.report.color);
+    t.start = Glob.time.toFloat();
+    t.duration = duration;
+    ProbeSolids(t.report);
+    auto& timed = Timed();
+    // a barrage keeps its newest few craters smoking
+    int craters = 0;
+    for (const TimedFire& f : timed)
+        craters += f.report.smoulder;
+    if (craters >= 6)
+    {
+        auto oldest = std::find_if(timed.begin(), timed.end(), [](const TimedFire& f) { return f.report.smoulder; });
+        if (oldest != timed.end())
+            timed.erase(oldest);
+    }
+    timed.push_back(t);
+}
+
 void ExtinguishFireVolumes()
 {
     Timed().clear();
@@ -277,7 +346,9 @@ void CollectFireVolumes(std::vector<FireVolumeReport>& out, Vector3Par camera)
         if (f.duration > 0)
         {
             const float u = std::clamp(age / f.duration, 0.0f, 1.0f);
-            intensity = f.report.kind == FireKindExplosion || f.report.kind == FireKindDirt
+            // FIRE-SMOULDER: a crater's smoke thins from the start
+            intensity = f.report.smoulder ? (1.0f - u) * std::sqrt(1.0f - u)
+                        : f.report.kind == FireKindExplosion || f.report.kind == FireKindDirt
                             ? std::sqrt(1.0f - u)
                             : std::min(1.0f, (1.0f - u) * 5.0f);
         }

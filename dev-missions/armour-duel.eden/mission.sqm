@@ -1,0 +1,31 @@
+version=11;
+class Mission
+{
+    randomSeed=7721;
+    class Intel { year=1985; month=6; day=21; hour=16; minute=0; startWeather=0; forecastWeather=0; startFog=0; forecastFog=0; };
+    class Groups
+    {
+        items=1;
+        class Item0
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=1;
+                // the player stands 250 m off, out of every shot's way; the camera is the harness's freefly
+                class Item0 { position[]={5300,16.33,3700}; azimut=0; id=0; side="WEST"; vehicle="SoldierWB"; player="PLAYER COMMANDER"; leader=1; skill=1; init="this allowDamage false;0 setOvercast 0;0 setRain 0;0 setFog 0;[] exec ""duel.sqs"""; };
+            };
+        };
+    };
+    class Vehicles
+    {
+        items=3;
+        // all face south, to the camera, 9 m apart: an M1A1 for the ricochets, an M1A1 for the bustle, a T-72
+        class Item0 { position[]={5052,16.33,3980}; azimut=180; id=1; side="EMPTY"; vehicle="M1Abrams"; skill=0.6; };
+        class Item1 { position[]={5061,16.33,3980}; azimut=180; id=2; side="EMPTY"; vehicle="M1Abrams"; skill=0.6; };
+        class Item2 { position[]={5070,16.33,3980}; azimut=180; id=3; side="EMPTY"; vehicle="T72"; skill=0.6; };
+    };
+};
+class Intro { randomSeed=1; class Intel {}; };
+class OutroWin { randomSeed=2; class Intel {}; };
+class OutroLoose { randomSeed=3; class Intel {}; };

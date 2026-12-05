@@ -226,6 +226,8 @@ class ParamClass : public ParamEntry
     ParamAccessMode _access;
     //! owner - can be used to determine if class can be accessed
     RStringB _owner;
+    //! parsed from `class X;` -- an external declaration that names a class, defines nothing
+    bool _external = false;
 
   public:
     bool IsClass() const override { return true; }
@@ -252,6 +254,10 @@ class ParamClass : public ParamEntry
     void ReserveEntries(int count) override;
 
     void Update(const ParamClass& source);
+    // (OP) while set, Update changes entries the retail config locks (access ReadAndCreate / ReadOnly): only for the
+    // project's own feature packs (AddonSystem::IsOwnFeaturePack) -- the rifles pack puts its model on the retail M16
+    static void SetTrustedUpdate(bool on) { s_trustedUpdate = on; }
+    static bool s_trustedUpdate;
 
     ParamEntry* FindEntry(const RStringB& name, IParamVisibleTest& visible = DefaultAccess) const override;
     ParamEntry* FindEntryNoInheritance(const RStringB& name, IParamVisibleTest& visible = DefaultAccess) const override;
@@ -265,6 +271,9 @@ class ParamClass : public ParamEntry
 
     ParamClass* AddClass(const RStringB& name, bool guaranteedUnique = false) override;
     ParamEntry* AddArray(const RStringB& name) override;
+    // append a new subclass without searching for an existing one of the same name; only for callers
+    // that know the name is new (ParamArchive saving the Item0..ItemN-1 of an array it just created)
+    ParamClass* AppendClassUnchecked(const RStringB& name);
 
     void AccessDenied(const char* name);
 

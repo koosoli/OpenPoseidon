@@ -1,4 +1,7 @@
 
+#include <unordered_map>
+#include <Poseidon/Game/Scripting/ScriptGame.hpp>
+#include <algorithm>
 #include <Poseidon/Core/Config/EngineConfig.hpp>
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
 #include <Poseidon/Core/Config/UserConfig.hpp>
@@ -76,6 +79,17 @@ RString EngineMuzzleName(const EntityAI* ai, const RString& scriptName)
         const MuzzleType* muzzle = ai->GetMagazineSlot(i)._muzzle;
         if (muzzle && Poseidon::Arma1Compat::ScriptWeaponMatches(muzzle->GetName(), scriptName))
             return muzzle->GetName();
+    }
+    // Arma 3: a muzzle of an Arma 3 weapon by its Arma 3 name (the Katiba GL's "EGLM" is the
+    // carrier's GP25Muzzle, the MX 3GL's "GL_3GL_F" its M203Muzzle)
+    for (int i = 0; i < ai->NMagazineSlots(); i++)
+    {
+        const WeaponType* weapon = ai->GetMagazineSlot(i)._weapon;
+        if (!weapon)
+            continue;
+        const int index = Poseidon::Arma1Compat::Arma3MuzzleIndex(weapon->GetName(), scriptName);
+        if (index >= 0 && index < weapon->_muzzles.Size() && weapon->_muzzles[index])
+            return weapon->_muzzles[index]->GetName();
     }
     // Arma names the Throw/Put muzzles after their magazine plus "Muzzle" (HandGrenadeMuzzle,
     // SmokeShellRedMuzzle, PipeBombMuzzle). The CWA muzzle is the one named like the
@@ -194,12 +208,26 @@ GameValue ObjAlive(const GameState* state, GameValuePar oper1)
     return (!obj->IsDammageDestroyed());
 }
 
+// Arma 3: a game logic (side logic) is no soldier and is never "unable" to move or stand. Spawn
+// AI's garbage collector kills every unit of allGroups that cannot (`setDamage 1`): answering
+// false for logics killed every module and BIS_functions_mainscope ten seconds into a mission.
+bool ArmaIsGameLogic(const Object* obj)
+{
+    const Entity* entity = obj ? dyn_cast<Entity>(const_cast<Object*>(obj)) : nullptr;
+    return entity && ScriptDialectGame() >= 3 && entity->GetTargetSide() == TLogic &&
+           !obj->IsDammageDestroyed();
+}
+
 GameValue ObjCanMove(const GameState* state, GameValuePar oper1)
 {
     Object* obj = GetObject(oper1);
     if (!obj)
     {
         return false;
+    }
+    if (ArmaIsGameLogic(obj))
+    {
+        return true;
     }
     if (obj->IsDammageDestroyed())
     {
@@ -393,6 +421,10 @@ GameValue ObjSetVehicleAmmo(const GameState* state, GameValuePar oper1, GameValu
         if (magazine && magazine->_type)
             magazine->_ammo = int(magazine->_type->_maxAmmo * fraction);
     }
+    // WP4: the smoke launchers and the flare dispenser are part of the load
+    if (Transport* transport = dyn_cast<Transport>(vehicle))
+        if (VehicleSmoke* kit = transport->CountermeasureKit())
+            kit->Rearm(fraction);
     return NOTHING;
 }
 
@@ -676,6 +708,8 @@ GameValue ObjGetSkill(const GameState* state, GameValuePar oper1)
     return unit->GetAbility();
 }
 
+static bool A3IsBinocularClass(const RString& name);
+
 GameValue ObjGetPrimaryWeapon(const GameState* state, GameValuePar oper1)
 {
     Object* obj = GetObject(oper1);
@@ -727,7 +761,12 @@ GameValue ObjGetSecondaryWeapon(const GameState* state, GameValuePar oper1)
         }
         if ((weapon->_weaponType & MaskSlotSecondary) != 0 && (weapon->_weaponType & MaskSlotPrimary) == 0)
         {
-            return Poseidon::Arma1Compat::ScriptClassName(weapon->GetName());
+            const RString name = Poseidon::Arma1Compat::ScriptClassName(weapon->GetName());
+            // Arma 3's laser designator rides a carrier with the secondary bit; it is binoculars there
+            // (tests_arsenal_87504ff: secondaryWeapon answered "LaserDesignator")
+            if (Poseidon::Arma1Compat::Generation() >= 3 && A3IsBinocularClass(name))
+                continue;
+            return name;
         }
     }
 
@@ -1112,7 +1151,7 @@ GameValue ObjAmmo(const GameState* state, GameValuePar oper1, GameValuePar oper2
     // Count the rounds of the CWA weapons that fire the same kind of shot -- the Arma
     // weapon's first magazine's ammo simulation -- so a mission that divides by them
     // (the helicopter showcase's ammo monitor) is not dividing by zero.
-    if (Poseidon::Arma1Compat::Active() && Poseidon::Arma1Compat::Generation() >= 3 && !dyn_cast<Man>(ai))
+    if (Poseidon::Arma1Compat::Active() && ScriptDialectGame() >= 3 && !dyn_cast<Man>(ai))
     {
         const ParamEntry* armaWeapon = Poseidon::Arma1Compat::FindConfigClass("CfgWeapons", RString(oper2));
         const ParamEntry* mags = armaWeapon ? armaWeapon->FindEntry("magazines") : nullptr;
@@ -1194,6 +1233,88 @@ GameValue ObjMagazinesArray(const GameState* state, GameValuePar oper1)
     return value;
 }
 
+// weaponState unit (Arma 3): [weapon, muzzle, fire mode, magazine, ammo, round reload, magazine reload] of the
+// selected weapon, from its magazine slot; a unit without one answers the empty state.
+GameValue A3WeaponState(const GameState* state, GameValuePar oper1)
+{
+    GameValue value = state->CreateGameValue(GameArray);
+    GameArrayType& a = value;
+    RString weapon, muzzle, mode, magazine;
+    float ammo = 0.0f, roundReload = 0.0f, magazineReload = 0.0f;
+    EntityAI* ai = dyn_cast<EntityAI>(GetObject(oper1));
+    const int selected = ai ? ai->SelectedWeapon() : -1;
+    if (ai && selected >= 0 && selected < ai->NMagazineSlots())
+    {
+        const MagazineSlot& slot = ai->GetMagazineSlot(selected);
+        if (slot._weapon)
+            weapon = Poseidon::Arma1Compat::ScriptClassName(slot._weapon->GetName());
+        if (slot._muzzle)
+        {
+            muzzle = slot._weapon && strcmpi(slot._muzzle->GetName(), slot._weapon->GetName()) == 0
+                         ? weapon
+                         : Poseidon::Arma1Compat::ScriptClassName(slot._muzzle->GetName());
+            // an Arma weapon fired through a CWA carrier names the carrier's muzzle ("M16Muzzle"); Arma 3 names
+            // its primary muzzle ("this") after the weapon, and any other muzzle by its muzzles[] entry
+            if (const ParamEntry* armaWeapon = Poseidon::Arma1Compat::FindConfigClass("CfgWeapons", weapon))
+            {
+                bool listed = false;
+                if (const ParamEntry* muzzles = armaWeapon->FindEntry("muzzles"); muzzles && muzzles->IsArray())
+                    for (int i = 0; i < muzzles->GetSize() && !listed; i++)
+                    {
+                        const RStringB m = (*muzzles)[i];
+                        listed = strcmpi(m, "this") != 0 && strcmpi(m, muzzle) == 0;
+                    }
+                if (!listed)
+                    muzzle = weapon;
+            }
+        }
+        if (const Magazine* mag = slot._magazine)
+        {
+            const RString unitClass = ai->GetType() ? RString(ai->GetType()->GetName()) : RString();
+            magazine = Poseidon::Arma1Compat::ScriptMagazineName(unitClass, mag->_type->GetName());
+            ammo = static_cast<float>(mag->_ammo);
+            roundReload = std::clamp(mag->_reload, 0.0f, 1.0f);
+            magazineReload = std::clamp(mag->_reloadMagazine, 0.0f, 1.0f);
+            if (const WeaponModeType* m = SlotMode(mag->_type, slot._muzzle, slot._mode))
+                mode = m->GetName();
+        }
+    }
+    a.Add(GameValue(weapon));
+    a.Add(GameValue(muzzle));
+    a.Add(GameValue(mode));
+    a.Add(GameValue(magazine));
+    a.Add(GameValue(ammo));
+    a.Add(GameValue(roundReload));
+    a.Add(GameValue(magazineReload));
+    return value;
+}
+
+// weaponState [vehicle, turret path, muzzle]: the vehicle's selected weapon (one gunner position here, so the
+// turret path and the muzzle are not told apart)
+GameValue A3WeaponStateArray(const GameState* state, GameValuePar oper1)
+{
+    const GameArrayType& a = oper1;
+    if (a.Size() < 1 || a[0].GetType() != GameObject)
+    {
+        GameValue empty = state->CreateGameValue(GameArray);
+        GameArrayType& e = empty;
+        for (int i = 0; i < 4; i++)
+            e.Add(GameValue(RString("")));
+        e.Add(GameValue(0.0f));
+        return empty;
+    }
+    return A3WeaponState(state, a[0]);
+}
+
+// isDamageAllowed object (Arma 3): what allowDamage left
+GameValue A3IsDamageAllowed(const GameState*, GameValuePar oper1)
+{
+    const EntityAI* ai = dyn_cast<EntityAI>(GetObject(oper1));
+    return GameValue(ai ? ai->GetAllowDammage() : true);
+}
+
+GameValue A3GetUnitLoadout(const GameState* state, GameValuePar unit, GameValuePar magazines); // GameStateExtA3.cpp
+
 GameValue ObjUnitLoadout(const GameState* state, GameValuePar oper1)
 {
     GameValue value = state->CreateGameValue(GameArray);
@@ -1248,6 +1369,22 @@ GameValue ObjUnitLoadout(const GameState* state, GameValuePar oper1)
         }
     }
 
+    if (ScriptDialectGame() >= 3)
+    {
+        // Arma 3's ten-slot form, with each magazine as [class, ammo]
+        GameValue pairs = state->CreateGameValue(GameArray);
+        GameArrayType& pairArray = pairs;
+        for (int i = 0; i + 1 < magazineArray.Size(); i += 2)
+        {
+            GameValue pair = state->CreateGameValue(GameArray);
+            GameArrayType& p = pair;
+            p.Add(magazineArray[i]);
+            p.Add(magazineArray[i + 1]);
+            pairArray.Add(pair);
+        }
+        return A3GetUnitLoadout(state, oper1, pairs);
+    }
+
     loadout.Add(weapons);
     loadout.Add(magazines);
     loadout.Add(selectedWeapon);
@@ -1270,7 +1407,7 @@ GameValue ObjSetUnitLoadout(const GameState* state, GameValuePar oper1, GameValu
     }
 
     const GameArrayType& loadout = oper2;
-    if (loadout.Size() >= 6 && Poseidon::Arma1Compat::Generation() >= 3)
+    if (loadout.Size() >= 6 && ScriptDialectGame() >= 3)
         return A3SetUnitLoadout(state, oper1, oper2); // Arma 3's [primary, secondary, handgun, uniform, ...]
     if (loadout.Size() < 2)
     {
@@ -1614,6 +1751,44 @@ GameValue ObjHasWeapon(const GameState* state, GameValuePar oper1, GameValuePar 
     return false;
 }
 
+// Arma 3 binoculars, rangefinders and laser designators (CfgWeapons type 4096, not night vision) are carried by
+// CWA's Binocular, which several of them share, so weapons names the carrier's Arma class. The class a unit was
+// given is kept here and binocular answers it while the unit carries such a device.
+static std::unordered_map<const Object*, RString>& A3BinocularClasses()
+{
+    static std::unordered_map<const Object*, RString> classes;
+    return classes;
+}
+
+static bool A3IsBinocularClass(const RString& name)
+{
+    const ParamEntry* cfg = Poseidon::Arma1Compat::FindConfigClass("CfgWeapons", name);
+    const ParamEntry* type = cfg ? cfg->FindEntry("type") : nullptr;
+    if (!type || type->IsClass() || type->IsArray() || static_cast<int>(*type) != 4096)
+        return false;
+    const ParamEntry* sim = cfg->FindEntry("simulation");
+    return !(sim && !sim->IsClass() && !sim->IsArray() && strcmpi(RStringB(*sim), "NVGoggles") == 0);
+}
+
+GameValue A3Binocular(const GameState*, GameValuePar oper1)
+{
+    EntityAI* ai = dyn_cast<EntityAI>(GetObject(oper1));
+    if (!ai)
+        return GameValue(RString());
+    RString carried;
+    for (int i = 0; i < ai->NWeaponSystems() && carried.GetLength() == 0; i++)
+        if (const WeaponType* weapon = ai->GetWeaponSystem(i))
+        {
+            const RString name = Poseidon::Arma1Compat::ScriptClassName(weapon->GetName());
+            if (A3IsBinocularClass(name))
+                carried = name;
+        }
+    if (carried.GetLength() == 0)
+        return GameValue(RString());
+    const auto it = A3BinocularClasses().find(ai);
+    return GameValue(it != A3BinocularClasses().end() ? it->second : carried);
+}
+
 GameValue ObjAddWeapon(const GameState* state, GameValuePar oper1, GameValuePar oper2)
 {
     EntityAI* ai = dyn_cast<EntityAI>(GetObject(oper1));
@@ -1626,8 +1801,51 @@ GameValue ObjAddWeapon(const GameState* state, GameValuePar oper1, GameValuePar 
     {
         return NOTHING; // unknown weapon (another game's class): its config reads would fail the mission
     }
-    ai->AddWeapon(weapon);
+    if (ai->AddWeapon(weapon) < 0 && Poseidon::Arma1Compat::Generation() >= 3)
+    {
+        // Arma 3 lets every man carry every kind of weapon: a civilian takes a machine gun or a
+        // launcher (the Virtual Arsenal's unit is one). A unit's CWA slots refuse them (a civilian
+        // carrier has no secondary slot; the machine-gun carrier takes primary and secondary), so
+        // when the refusal is only the unit's slots -- no weapon of its own slots is held and it is
+        // not held already -- it is added anyway.
+        // "Its own slots" are Arma 3's: config type 1 rifle, 2 handgun, 4 launcher, 4096 binocular. The CWA
+        // carriers' bits overlap where Arma 3's do not (the machine-gun carrier also takes the launcher slot).
+        const auto a3Slot = [](const RString& name)
+        {
+            const ParamEntry* cfg = Poseidon::Arma1Compat::FindConfigClass("CfgWeapons", name);
+            const ParamEntry* t = cfg ? cfg->FindEntry("type") : nullptr;
+            return t && !t->IsClass() && !t->IsArray() ? static_cast<int>(*t) & (1 | 2 | 4 | 4096) : -1;
+        };
+        Ref<WeaponType> type = WeaponTypes.New(weapon);
+        // the resolved name is the engine's (A1x_...); Arma 3's class is its script name
+        const int slot = a3Slot(RString(Poseidon::Arma1Compat::ScriptClassName(RString(weapon))));
+        bool occupied = ai->FindWeapon(type);
+        std::string why = occupied ? "held already" : "";
+        for (int i = 0; i < ai->NWeaponSystems() && !occupied; i++)
+            if (const WeaponType* held = ai->GetWeaponSystem(i))
+            {
+                // a held weapon's engine name can be its carrier's; Arma 3's class is its script name
+                const RString heldName = Poseidon::Arma1Compat::ScriptClassName(held->GetName());
+                const int heldSlot = a3Slot(heldName);
+                occupied = slot >= 0 && heldSlot >= 0 ? (slot & heldSlot) != 0
+                                                      : (held->_weaponType & type->_weaponType & ~MaskSlotItem) != 0;
+                if (occupied)
+                    why = std::string((const char*)held->GetName()) + " (" + (const char*)heldName + ", slot " +
+                          std::to_string(heldSlot) + ", bits " + std::to_string(held->_weaponType) + ")";
+            }
+        const int added = occupied ? -1 : ai->AddWeapon(type, true);
+        static int reported = 0;
+        if (occupied && reported < 40)
+        {
+            reported++;
+            LOG_INFO(Script, "A3 addWeapon {}: refused by the unit's slots (slot {}, bits {}); {}",
+                     (const char*)RString(weapon), slot, type->_weaponType,
+                     occupied ? "occupied by " + why : "added anyway, index " + std::to_string(added));
+        }
+    }
     ai->AutoReloadAll();
+    if (ScriptDialectGame() >= 3 && A3IsBinocularClass(RString(oper2)))
+        A3BinocularClasses()[ai] = RString(oper2);
     return NOTHING;
 }
 

@@ -1,3 +1,4 @@
+#include <Poseidon/World/Scene/ForestTreeDestruct.hpp> // FOREST-DESTRUCT
 #include <Poseidon/Core/Global.hpp>
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/Input/InputSubsystem.hpp>
@@ -53,6 +54,7 @@ void MotorcycleType::Load(const ParamEntry& par)
     if (_hasTurret)
     {
         _turret.Load(par >> "Turret");
+        _turret.ArmaServoSound(par);
     }
 
     _wheelCircumference = par >> "wheelCircumference";
@@ -70,6 +72,8 @@ void MotorcycleType::InitShape()
     // wheel animations
     _frontWheel.Init(_shape, "pravy predni", "pravy predni tlumic", nullptr);
     _backWheel.Init(_shape, "pravy zadni", "pravy zadni tlumic", nullptr);
+    _frontWheel.UseBoxCenter(_shape, _shape->Name()); // WHEEL-AXLE (POSEIDON_WHEEL_BOX_CENTER=1)
+    _backWheel.UseBoxCenter(_shape, _shape->Name());
     _pedals.Init(_shape, "slapky", nullptr, "osa slapek");
     _pedalL.Init(_shape, "slapka L", nullptr, "osa slapky L");
     _pedalR.Init(_shape, "slapka P", nullptr, "osa slapky P");
@@ -951,11 +955,13 @@ void Motorcycle::SimulateOneIter(float deltaT, SimulationImportance prec)
                         float dFactor = GetMass() * obj->InvMass();
                         float dSpeed = _speed.SquareSize() + _angVelocity.SquareSize();
                         float dammage = dSpeed * obj->GetInvArmor() * dFactor * 0.2;
-                        if (dammage > 0.01)
+                        // FOREST-DESTRUCT: a forest block's struck trunk takes it, as a single tree would
+                        const bool forestTree = ForestDestruct::VehicleContact(obj, this, info.pos, GetMass(), dSpeed);
+                        if (!forestTree && dammage > 0.01)
                         {
                             obj->LocalDammage(nullptr, this, VZero, dammage, obj->GetShape()->GeometrySphere());
                         }
-                        if (obj->GetDestructType() == DestructTree || obj->GetDestructType() == DestructTent ||
+                        if (forestTree || obj->GetDestructType() == DestructTree || obj->GetDestructType() == DestructTent ||
                             obj->GetDestructType() == DestructMan)
                         {
                             saturate(cFactor, 0.001, 0.5);
@@ -1498,7 +1504,7 @@ void Motorcycle::SimulateOneIter(float deltaT, SimulationImportance prec)
                 Color color = Color(0.51, 0.46, 0.33) * dustColor + Color(0.5, 0.5, 0.5) * (1 - dustColor);
                 // color.SetA(0.3);
                 _rightDust.SetColor(color);
-                _rightDust.Simulate(lPos + _speed * 0.2, _speed * 0.5, density, deltaT);
+                _rightDust.Simulate(lPos, _speed * 0.5, density, deltaT);
             }
 
             SimulateExhaust(deltaT, prec);
@@ -1753,6 +1759,7 @@ void Motorcycle::AIPilot(AIUnit* unit, float deltaT)
     float aHC = fabs(headChange);
 
     bool disableForward = false;
+    Object* blocker = nullptr;
     if (ModelSpeed().Z() < 10)
     {
         if (aHC < (H_PI * 6 / 16))
@@ -1773,10 +1780,32 @@ void Motorcycle::AIPilot(AIUnit* unit, float deltaT)
         GLandscape->ObjectCollision(retVal, this, nullptr, Position(), Position() + CollisionSize() * 1.5 * Direction(),
                                     1.5, ObjIntersectGeom);
         disableForward = (retVal.Size() > 0);
+        if (disableForward)
+        {
+            blocker = retVal[0].object;
+        }
+    }
+
+    // Getting free of a wall, as Car::AIPilot (GroundUnstick.hpp): the one-tick back-off below never frees it.
+    if (GroundUnstick::Enabled())
+    {
+        GroundUnstick::Inputs in;
+        in.speedWanted = speedWanted;
+        in.forwardSpeed = ModelSpeed().Z();
+        in.blockedAhead = disableForward;
+        in.objectContact = _objectContact;
+        in.yielding = Glob.time < _avoidSpeedTime && _avoidSpeed < 1.0f;
+        in.swimming = _waterContact && !_landContact;
+        in.rotating = fabs(_angVelocity.Y()) > 0.15f;
+        _unstick.Update(*this, deltaT, in, blocker, _forwardTimeLeft, _reverseTimeLeft);
     }
 
     bool reverse = false;
-    if (_forwardTimeLeft > 0)
+    if (_unstick.Drive(*this, deltaT, speedWanted, headChange, reverse))
+    {
+        // the back-off steers
+    }
+    else if (_forwardTimeLeft > 0)
     {
         _forwardTimeLeft -= deltaT;
     }
@@ -2323,6 +2352,10 @@ bool Motorcycle::IsAbleToMove() const
     {
         return false;
     }
+    if (_unstick.Wedged(*this, QIsManual()))
+    {
+        return false; // wedged where every back-off failed (GroundUnstick): the crew gets out
+    }
     return base::IsAbleToMove();
 }
 
@@ -2640,10 +2673,18 @@ TMError Motorcycle::TransferMsg(NetworkMessageContext& ctx)
                     static_cast<const IndicesUpdatePositionMotorcycle*>(ctx.GetIndices());
 
             Matrix3 oldTrans = Orientation();
+            // MP: a copy's first update places it (it was made facing north): no stabilisation
+            // over that jump; the hull's real movement is stabilised BEFORE the owner's turret
+            // angles, which are relative to the new hull (VBS1 Remastered 4e4ca8c)
+            const bool legacyTurret = NetLegacyTurrets();
+            const bool placement = !ctx.IsSending() && NetAwaitingPlacement() && !legacyTurret;
             TMCHECK(base::TransferMsg(ctx))
+            if (!legacyTurret && !ctx.IsSending() && !placement)
+                _turret.Stabilize(this, Type()->_turret, oldTrans, Orientation());
             if (ctx.IsSending() || !(GunnerUnit() && GunnerUnit()->GetPerson()->IsLocal()))
                 TMCHECK(ctx.IdxTransferObject(indices->turret, _turret))
-            _turret.Stabilize(this, Type()->_turret, oldTrans, Orientation());
+            if (legacyTurret)
+                _turret.Stabilize(this, Type()->_turret, oldTrans, Orientation());
         }
         break;
         default:

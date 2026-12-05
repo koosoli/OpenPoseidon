@@ -35,6 +35,7 @@ class SDLEventWindow
     bool _open = false, _resized = false;
     bool _focused = true, _focusGained = false, _focusLost = false;
     bool _mouseGrab = true;
+    int _relativeReasserts = 0; // logged the first few times only
     bool _altEnterConsumed = false;
     bool _fullscreenTransitioning = false; // blocks phantom Alt+Enter during transition
 
@@ -83,7 +84,8 @@ class SDLEventWindow
         {
             // ImGui needs every event so it can update its input state.
             // Forwarding is harmless when the overlay is hidden.
-            Poseidon::Dev::DebugOverlay::ProcessEvent(event);
+            if (Poseidon::Dev::DebugOverlay::ProcessEvent(event))
+                continue; // the overlay's own key (Ctrl+Shift+F8, the sound overlay)
 
             // When the ImGui panel is focused over a slider / text input,
             // swallow the matching SDL events so they don't ALSO move the
@@ -283,6 +285,18 @@ class SDLEventWindow
                 SDLInput_GamepadAdded(event.gdevice.which);
             else if (event.type == SDL_EVENT_GAMEPAD_REMOVED)
                 SDLInput_GamepadRemoved(event.gdevice.which);
+        }
+        // Relative mode is the only thing hiding the desktop pointer during play (the dev
+        // overlay's ImGui backend calls SDL_ShowCursor every frame). If it is off while the
+        // grab is wanted and the window has the keyboard -- a focus-gained event lost across a
+        // long load, say -- put it back rather than leave the OS arrow on screen.
+        if (_sdlWindow && _mouseGrab && SDL_GetKeyboardFocus() == _sdlWindow &&
+            !SDL_GetWindowRelativeMouseMode(_sdlWindow))
+        {
+            if (_relativeReasserts++ < 3)
+                LOG_INFO(Input, "mouse grab wanted but relative mode was off; re-enabling");
+            _focused = true;
+            SDL_SetWindowRelativeMouseMode(_sdlWindow, true);
         }
     }
 

@@ -6,7 +6,11 @@
 #include <Poseidon/World/Scene/Object.hpp>
 #include <Poseidon/Graphics/Core/Engine.hpp>
 #include <Poseidon/Foundation/Common/Filenames.hpp>
+#include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <string>
+#include <vector>
 #include <Poseidon/Foundation/Containers/Array.hpp>
 #include <Poseidon/Foundation/Containers/BoolArray.hpp>
 #include <Poseidon/Foundation/Containers/StaticArray.hpp>
@@ -62,6 +66,93 @@ bool ShapeSectionsAreUsable(const Shape& shape)
         expectedBeg = section.end;
     }
     return expectedBeg == shape.EndFaces();
+}
+
+// ODOL v7 face-stream layout ON THE WIRE: the x86 Poly of 2001 -- PolyProperties (Texture* + int,
+// 8 bytes) followed by PolyVertices (a 16-bit count and a 16-bit index per vertex). A triangle is
+// 16 bytes, a quad 18. Section bounds (ShapeSection::beg/end) are byte offsets into THAT stream:
+// the canonical ODOL reader (ODOLLoader + ShapeAdapter, the way the game loads every ODOL) walks the
+// faces with exactly this stride to turn them back into face counts.
+//
+// The in-memory stream is not that layout any more (64-bit pointer, 32-bit VertexIndex: a triangle
+// is 32 bytes), and the saver wrote its native offsets straight through. Every section of an ODOL
+// this engine wrote therefore ended at about twice its real face on load: the first sections drew
+// their neighbours' faces with their own texture, the last ones (alpha -- FindSections sorts it
+// last) got no faces at all. That is the Fab-tunnel convert of 2026-11-09: signs missing, a yellow
+// pipe grey, a switch cabinet striped. Offsets are translated at every face boundary both ways.
+#ifdef _DEBUG
+int OffsetInt(Offset o)
+{
+    return o.GetOffset();
+}
+#else
+int OffsetInt(Offset o)
+{
+    return o;
+}
+#endif
+
+constexpr int kWirePolyPropertiesSize = 8;
+constexpr int kWireVertexIndexSize = 2;
+constexpr int kWireMaxIndex = 32767; // LoadShort: signed on the engine's own reader
+
+int WireFaceSize(int n)
+{
+    return kWirePolyPropertiesSize + kWireVertexIndexSize * (1 + n);
+}
+
+struct FaceBoundaries
+{
+    std::vector<int> native; // increasing, first 0, last = EndFaces()
+    std::vector<int> wire;   // the same boundaries in the v7 wire layout
+};
+
+FaceBoundaries CollectFaceBoundaries(const Shape& shape)
+{
+    FaceBoundaries b;
+    b.native.reserve(static_cast<size_t>(shape.NFaces()) + 1);
+    b.wire.reserve(static_cast<size_t>(shape.NFaces()) + 1);
+    int wire = 0;
+    for (Offset o = shape.BeginFaces(); o < shape.EndFaces(); shape.NextFace(o))
+    {
+        b.native.push_back(OffsetInt(o));
+        b.wire.push_back(wire);
+        wire += WireFaceSize(shape.Face(o).N());
+    }
+    b.native.push_back(OffsetInt(shape.EndFaces()));
+    b.wire.push_back(wire);
+    return b;
+}
+
+// `value` looked up in the increasing boundary list `from`, answered in `to`; -1 when it is no boundary.
+int MapFaceBoundary(const std::vector<int>& from, const std::vector<int>& to, int value)
+{
+    const auto it = std::lower_bound(from.begin(), from.end(), value);
+    if (it == from.end() || *it != value)
+        return -1;
+    return to[static_cast<size_t>(it - from.begin())];
+}
+
+// The texture name an ODOL carries: the bank's own spelling (lower case, backslashes, no leading
+// separator). The canonical ODOL reader lower-cases the name before the bank sees it, and
+// CfgTextureToMaterial is matched against it with strcmpi -- a leading "\\" or a "/" would make
+// the same texture a different one there. Procedural names ("#(argb,...)") are left alone.
+RString OdolTextureName(const RString& name)
+{
+    const char* src = name.Data();
+    if (!src || !*src || *src == '#')
+        return name;
+    while (*src == '\\' || *src == '/')
+        ++src;
+    std::string out(src);
+    for (char& c : out)
+    {
+        if (c == '/')
+            c = '\\';
+        else
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return RString(out.c_str());
 }
 } // namespace
 
@@ -120,6 +211,7 @@ static void TransferVertexIndexArray16(SerializeBinStream& f, ArrayType& data)
         AutoArray<short> wire;
         wire.Realloc(size);
         wire.Resize(size);
+        bool reported = false;
         for (int i = 0; i < size; i++)
         {
             // long long, not VertexIndex: the range test below must not become a
@@ -130,12 +222,17 @@ static void TransferVertexIndexArray16(SerializeBinStream& f, ArrayType& data)
             // not be written back into this format silently truncated.
             if (v > 32767 || v < -32768)
             {
-                LOG_ERROR(Graphics, "ODOL v7 save: vertex index {} does not fit the 16-bit wire format", (int)v);
+                if (!reported)
+                    LOG_ERROR(Graphics, "ODOL v7 save: index {} does not fit the 16-bit wire format", (int)v);
+                reported = true;
                 f.SetError(SerializeBinStream::EFileStructure);
-                return;
             }
             wire[i] = static_cast<short>(v);
         }
+        // The payload is written even on an error. Returning after SaveInt(size) left a count
+        // with no data behind it, so the next array's LZSS block was read as this one's and the
+        // load failed on an "LZW checksum" far from the cause (the big Fab roadway LODs,
+        // 2026-11-09). The error flag is what refuses the file (LODShape::SaveOptimized).
         f.TransferBinaryCompressed(wire.Data(), size * 2);
     }
 }
@@ -281,7 +378,7 @@ void Shape::SerializeBin(SerializeBinStream& f)
         for (int i = 0; i < _textures.Size(); i++)
         {
             Texture* txt = _textures[i];
-            RString txtName = txt ? txt->GetName() : "";
+            RString txtName = txt ? OdolTextureName(txt->GetName()) : RString("");
             f.Transfer(txtName);
         }
     }
@@ -300,7 +397,17 @@ void Shape::SerializeBin(SerializeBinStream& f)
         int size = f.LoadInt();
         // face count + raw buffer size off the wire: each face reads several bytes below,
         // and ReserveRaw(size) allocates size — reject values the stream cannot back.
-        if (count < 0 || count > f.GetRest() || size < 0 || size > f.GetRest())
+        //
+        // `size` is the WRITER's in-memory face storage (its _face.RawSize()), not a wire
+        // length: with 32-bit VertexIndex a face holds 4-byte indices against the 2 the wire
+        // carries, so for the LAST level of a file the writer's raw size can exceed every byte
+        // left in the stream. Checked against the rest, a valid ODOL this engine wrote itself
+        // (PoseidonTools model convert, the compiled forest-ground pack) lost its last level's
+        // faces, and the error left every resolution after it garbage (2026-11-06). Bound it as
+        // an allocation instead: no more than a full MaxPoly face for every face counted.
+        if (count < 0 || count > f.GetRest() || size < 0 ||
+            static_cast<long long>(size) >
+                static_cast<long long>(count) * static_cast<long long>(32 + MaxPoly * sizeof(VertexIndex)) + 4096)
         {
             f.SetError(SerializeBinStream::EFileStructure);
             return;
@@ -343,8 +450,14 @@ void Shape::SerializeBin(SerializeBinStream& f)
     {
         // faces must be saved one by one
         // and texture pointers converted to texture indices
+        // The second int is the face storage size of the WRITER. The 2001 engine wrote its own
+        // (x86) one, which is the wire size; write that, not the 64-bit in-memory size.
+        int wireRaw = 0;
+        for (Offset o = _face.Begin(); o < _face.End(); _face.Next(o))
+            wireRaw += WireFaceSize(_face[o].N());
         f.SaveInt(_face.Size());
-        f.SaveInt(_face.RawSize());
+        f.SaveInt(wireRaw);
+        bool reported = false;
         for (Offset o = _face.Begin(); o < _face.End(); _face.Next(o))
         {
             const Poly& face = _face[o];
@@ -352,6 +465,20 @@ void Shape::SerializeBin(SerializeBinStream& f)
             f.SaveInt(face.Special());
             f.SaveShort(_textures.Find(face.GetTexture()));
             f.SaveChar(face.N());
+            for (int i = 0; i < face.N(); i++)
+            {
+                // Past 32767 the index came back negative (LoadShort) and the face was dropped
+                // or read as another vertex: refuse instead of truncating silently.
+                if (face.GetVertex(i) > kWireMaxIndex || face.GetVertex(i) < 0)
+                {
+                    if (!reported)
+                        LOG_ERROR(Graphics, "ODOL v7 save: face vertex {} does not fit the 16-bit wire format "
+                                            "({} vertices in this LOD)",
+                                  (int)face.GetVertex(i), NVertex());
+                    reported = true;
+                    f.SetError(SerializeBinStream::EFileStructure);
+                }
+            }
             // Each index as a SHORT, one at a time, because the loader above reads
             // them with LoadShort() -- a fixed two bytes. Writing
             // `face.N() * sizeof(VertexIndex)` matched that only while VertexIndex
@@ -437,13 +564,47 @@ void Shape::SerializeBin(SerializeBinStream& f)
         {
             _face._sections[i].SerializeBin(f, this);
         }
+        // Section bounds are wire offsets (see WireFaceSize). Translate them to this build's
+        // face stream when they are: the last section must end where the wire stream ends. A
+        // file whose bounds already are native offsets (written by this engine before
+        // 2026-11-18) is left as it is; ShapeSectionsAreUsable below decides about it.
+        if (size > 0 && f.GetError() == SerializeBinStream::EOK)
+        {
+            const FaceBoundaries b = CollectFaceBoundaries(*this);
+            bool wireBounds = OffsetInt(_face._sections[size - 1].end) == b.wire.back();
+            for (int i = 0; wireBounds && i < size; i++)
+            {
+                wireBounds = MapFaceBoundary(b.wire, b.native, OffsetInt(_face._sections[i].beg)) >= 0 &&
+                             MapFaceBoundary(b.wire, b.native, OffsetInt(_face._sections[i].end)) >= 0;
+            }
+            if (wireBounds)
+            {
+                for (int i = 0; i < size; i++)
+                {
+                    ShapeSection& sec = _face._sections[i];
+                    sec.beg = Offset(MapFaceBoundary(b.wire, b.native, OffsetInt(sec.beg)));
+                    sec.end = Offset(MapFaceBoundary(b.wire, b.native, OffsetInt(sec.end)));
+                }
+            }
+        }
     }
     else
     {
+        const FaceBoundaries b = CollectFaceBoundaries(*this);
         f.SaveInt(_face._sections.Size());
         for (int i = 0; i < _face._sections.Size(); i++)
         {
-            _face._sections[i].SerializeBin(f, this);
+            ShapeSection wire = _face._sections[i];
+            const int beg = MapFaceBoundary(b.native, b.wire, OffsetInt(wire.beg));
+            const int end = MapFaceBoundary(b.native, b.wire, OffsetInt(wire.end));
+            if (beg < 0 || end < 0)
+            {
+                LOG_ERROR(Graphics, "ODOL v7 save: section {} does not start and end on a face", i);
+                f.SetError(SerializeBinStream::EFileStructure);
+            }
+            wire.beg = Offset(beg < 0 ? 0 : beg);
+            wire.end = Offset(end < 0 ? 0 : end);
+            wire.SerializeBin(f, this);
         }
     }
 
@@ -790,10 +951,11 @@ bool LODShape::LoadOptimized(QIStream& f)
     }
     return true;
 }
-void LODShape::SaveOptimized(QOStream& f)
+bool LODShape::SaveOptimized(QOStream& f)
 {
     SerializeBinStream str(&f);
     SerializeBin(str);
+    return str.GetError() == SerializeBinStream::EOK;
 }
 
 bool LODShape::LoadOptimized(const char* name)
@@ -803,11 +965,12 @@ bool LODShape::LoadOptimized(const char* name)
     return LoadOptimized(f);
 }
 
-void LODShape::SaveOptimized(const char* name)
+bool LODShape::SaveOptimized(const char* name)
 {
     QOFStream f;
     f.open(name);
-    SaveOptimized(f);
+    const bool ok = SaveOptimized(f);
     f.close();
+    return ok && !f.fail();
 }
 } // namespace Poseidon

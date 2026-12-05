@@ -27,10 +27,13 @@ fn compose_sky(composer:&mut naga_oil::compose::Composer)->naga::Module {
 #[cfg(test)]
 mod reference;
 pub mod milkyway;
+// CLOUD-WORLEY (WGR_CLOUD_WORLEY=1): the Perlin-Worley shape / bubble detail bake and its mip chain.
+mod cloud_worley;
 // REFLECT-001 phase D: GGX-prefiltered mips of the reflection env map.
 pub mod env_prefilter;
 pub mod moonmap;
 pub mod starcat;
+pub mod weather;
 
 // The island game composes the sky WITHOUT the WHOLE_WORLD define (shaders::shader_defs), but tests
 // always set it -- so a whole-world identifier used outside its #ifdef composed in every test and
@@ -47,6 +50,77 @@ fn sky_wgsl_validates_outside_whole_world() {
     naga::valid::Validator::new(naga::valid::ValidationFlags::all(),naga::valid::Capabilities::all())
         .validate(&module)
         .unwrap_or_else(|e|panic!("sky.wgsl without WHOLE_WORLD fails validation: {e:?}"));
+}
+
+// CLOUD-MS (default; WGR_CLOUD_MS=0 = off): the multiple-scattering variant validates, with and without
+// WHOLE_WORLD, and actually carries the octaves; the variant without the define does not.
+#[test]
+fn sky_wgsl_validates_with_cloud_ms() {
+    for whole_world in [false,true] {
+        let mut composer=crate::shaders::build_composer();
+        let mut defs=crate::shaders::shader_defs();
+        if !whole_world { defs.remove("WHOLE_WORLD"); }
+        defs.insert("CLOUD_MS".to_string(),naga_oil::compose::ShaderDefValue::Bool(true));
+        let module=composer.make_naga_module(naga_oil::compose::NagaModuleDescriptor {
+            source:include_str!("sky.wgsl"),file_path:"sky/sky.wgsl",shader_defs:defs,..Default::default()
+        }).unwrap_or_else(|e|panic!("compose sky with CLOUD_MS: {}",e.emit_to_string(&composer)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(),naga::valid::Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e|panic!("sky.wgsl with CLOUD_MS (whole world {whole_world}) fails validation: {e:?}"));
+        assert!(format!("{module:?}").contains("ms_ph1"),"CLOUD_MS did not compile the octaves in");
+    }
+    let mut composer=crate::shaders::build_composer();
+    let mut defs=crate::shaders::shader_defs();
+    defs.remove("CLOUD_MS");
+    let module=composer.make_naga_module(naga_oil::compose::NagaModuleDescriptor {
+        source:include_str!("sky.wgsl"),file_path:"sky/sky.wgsl",shader_defs:defs,..Default::default()
+    }).unwrap_or_else(|e|panic!("compose sky: {}",e.emit_to_string(&composer)));
+    assert!(!format!("{module:?}").contains("ms_ph1"),"the sky without CLOUD_MS carries the octaves");
+    if std::env::var("WGR_CLOUD_MS").as_deref()!=Ok("0") {
+        assert!(crate::shaders::shader_defs().contains_key("CLOUD_MS"),"CLOUD_MS is not on by default");
+    }
+}
+
+// CLOUD-SHADE (default; WGR_CLOUD_SHADE=0 = off): darker bases validate with the deck, MS and WHOLE_WORLD in every mix.
+#[test]
+fn sky_wgsl_validates_with_cloud_shade() {
+    for mask in 0u32..8 {
+        let mut composer=crate::shaders::build_composer();
+        let mut defs=crate::shaders::shader_defs();
+        defs.insert("CLOUD_SHADE".to_string(),naga_oil::compose::ShaderDefValue::Bool(true));
+        if mask & 1 == 0 { defs.remove("CLOUD_MS"); }
+        if mask & 2 == 0 { defs.remove("CLOUD_DECK"); }
+        if mask & 4 == 0 { defs.remove("WHOLE_WORLD"); }
+        let module=composer.make_naga_module(naga_oil::compose::NagaModuleDescriptor {
+            source:include_str!("sky.wgsl"),file_path:"sky/sky.wgsl",shader_defs:defs,..Default::default()
+        }).unwrap_or_else(|e|panic!("compose sky with CLOUD_SHADE (mask {mask}): {}",e.emit_to_string(&composer)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(),naga::valid::Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e|panic!("sky.wgsl with CLOUD_SHADE (mask {mask}) fails validation: {e:?}"));
+        assert!(format!("{module:?}").contains("base_amb"),"CLOUD_SHADE did not compile in");
+    }
+}
+
+// CLOUD-DECK (default; WGR_CLOUD_DECK=0 = off): the two-stream deck term validates with and without CLOUD_MS and WHOLE_WORLD.
+#[test]
+fn sky_wgsl_validates_with_cloud_deck() {
+    for mask in 0u32..4 {
+        let mut composer=crate::shaders::build_composer();
+        let mut defs=crate::shaders::shader_defs();
+        defs.insert("CLOUD_DECK".to_string(),naga_oil::compose::ShaderDefValue::Bool(true));
+        if mask & 1 == 0 { defs.remove("CLOUD_MS"); }
+        if mask & 2 == 0 { defs.remove("WHOLE_WORLD"); }
+        let module=composer.make_naga_module(naga_oil::compose::NagaModuleDescriptor {
+            source:include_str!("sky.wgsl"),file_path:"sky/sky.wgsl",shader_defs:defs,..Default::default()
+        }).unwrap_or_else(|e|panic!("compose sky with CLOUD_DECK (mask {mask}): {}",e.emit_to_string(&composer)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(),naga::valid::Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e|panic!("sky.wgsl with CLOUD_DECK (mask {mask}) fails validation: {e:?}"));
+        assert!(format!("{module:?}").contains("deck_td"),"CLOUD_DECK did not compile in");
+    }
+    if std::env::var("WGR_CLOUD_DECK").as_deref()!=Ok("0") {
+        assert!(crate::shaders::shader_defs().contains_key("CLOUD_DECK"),"CLOUD_DECK is not on by default");
+    }
 }
 
 // Guards every sky.wgsl edit: parse + validate the module offline so a WGSL error
@@ -205,6 +279,33 @@ fn cloud_composite_wgsl_validates() {
     )
     .validate(&module)
     .expect("cloud_composite.wgsl validate");
+}
+
+// AA-HORIZON: the per-sample MSAA composite must reach SPIR-V (the Vulkan path the game runs)
+// with its sample-mask output and multisampled depth, for every MSAA level the menu offers.
+#[test]
+fn cloud_composite_ms_entry_points_reach_spirv() {
+    let mut composer=crate::shaders::build_composer();
+    let module=composer.make_naga_module(naga_oil::compose::NagaModuleDescriptor {
+        source:include_str!("cloud_composite.wgsl"),file_path:"cloud_composite.wgsl",
+        shader_defs:crate::shaders::shader_defs(),..Default::default()
+    }).unwrap_or_else(|e|panic!("{}",e.emit_to_string(&composer)));
+    let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+        .validate(&module).expect("validate");
+    for samples in [2.0, 4.0, 8.0] {
+        for entry in ["fs_main_ms", "fs_edge_ms", "fs_main"] {
+            let mut constants = naga::back::PipelineConstants::default();
+            constants.insert("ms_count".to_string(), samples);
+            let (pm, pi) = naga::back::pipeline_constants::process_overrides(
+                &module, &info, Some((naga::ShaderStage::Fragment, entry)), &constants)
+                .unwrap_or_else(|e| panic!("{entry} x{samples}: overrides: {e}"));
+            let mut opts = naga::back::spv::Options::default();
+            opts.lang_version = (1, 3);
+            let po = naga::back::spv::PipelineOptions { shader_stage: naga::ShaderStage::Fragment, entry_point: entry.to_string() };
+            naga::back::spv::write_vec(&pm, &pi, &opts, Some(&po))
+                .unwrap_or_else(|e| panic!("{entry} x{samples}: spv: {e}"));
+        }
+    }
 }
 
 // The three checks above are naga-ONLY, which is necessary but not sufficient: naga never
@@ -649,6 +750,25 @@ const ENV_W: u32 = 256;
 const ENV_H: u32 = 128;
 const ENV_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
+// REFLECT-001 R.1 (owner, 2026-10-30): the env map OBJECTS reflect. A car's clear coat is a
+// near-perfect mirror, and 256x128 (1.4 degrees a texel) showed every cloud as a few blurred
+// blocks in a bonnet, and the bilinear kinks between those big texels as steps across a door
+// ("Stufen"). Objects get their own bake at four times the resolution (0.35 degrees a texel);
+// water, the SH projection, fog and everything else keep the 256x128 map unchanged. The bake
+// is amortised: one horizontal band of the eight per frame (a 64-row band, 65k texels), so the
+// whole sky is fresh every eight frames -- clouds and sun move far slower than that.
+const REFLECT_ENV_W: u32 = 1024;
+const REFLECT_ENV_H: u32 = 512;
+const REFLECT_ENV_BANDS: u32 = 8;
+// R.4 (owner, 2026-10-31: "it feels a little slower"): the order the bands are baked in. The
+// object shader takes the lit ground, not the env map, for every direction more than ~7 degrees
+// below the horizon (shader3d.wgsl reflect_env_radiance), so the three lowest bands only feed
+// the widest prefiltered lobes and are refreshed a third as often: the sky and the first band
+// below the horizon are fresh every six frames (eight before), the rest every eighteen. The GGX
+// prefilter of the whole chain runs once per six frames, after the first band below the
+// horizon (band 4) -- it ran every frame before, for a chain that changed by one band.
+const REFLECT_ENV_SCHEDULE: [u32; 18] = [0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 6, 0, 1, 2, 3, 4, 7];
+
 // Cloud shape/detail noise: a tileable 3D texture sampled (Repeat) by the cloud march instead of
 // evaluating analytic fBm per step. This is BOTH the perf fix (one texture tap vs ~dozens of hash
 // evals) AND the moire fix (the old fract()-based hash lost precision at planet-scale / unbounded
@@ -801,6 +921,12 @@ struct SkyUniform {
     moon_centre: [f32; 4],
     ecef_x: [f32; 4],
     ecef_z: [f32; 4],
+    // (OP, RAIN-DECK) x: the weather's rain density, eased; the deck darkens with it. yzw unused.
+    weather: [f32; 4],
+    // (OP, LIGHTNING-002) the light inside the deck while a flash is alive (renderer-written,
+    // lightning.rs): flash0 = world xyz + power, flash1 = (spread m, on, 0, 0).
+    flash0: [f32; 4],
+    flash1: [f32; 4],
 }
 
 // The atmosphere-only fields that determine the LUTs (sun/night/exposure excluded,
@@ -1045,6 +1171,13 @@ fn cirrus_look_from_env() -> Option<(f32, f32)> {
     Some(v)
 }
 
+/// CIRRUS-PATCHES (on by default since 2026-10-27; `WGR_CIRRUS_PATCHES=0` = off): a sparse second
+/// layer's lattice is warped harder, so its cells vary instead of forming an even grid (sky.wgsl cirrus_field).
+fn cirrus_patches_enabled() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| if std::env::var("WGR_CIRRUS_PATCHES").as_deref() == Ok("0") { 0.0 } else { 1.0 })
+}
+
 /// `WGR_CIRRUS_SOFT=<0..1>` — startup override for the second layer's edge softness, for the same
 /// reason the other sky overrides exist: `--benchmark` and `--test-type screenshot` run `--no-dev`,
 /// so the Sky tab cannot be reached and the control could not otherwise be captured at all.
@@ -1186,9 +1319,18 @@ pub struct Sky {
     #[allow(dead_code)]
     env_tex: wgpu::Texture,
     env_view: wgpu::TextureView,
-    // REFLECT-001 phase D: the single-mip view the bake renders into, and the prefilter chain.
+    // REFLECT-001 phase D: the single-mip view the bake renders into.
     env_target_view: wgpu::TextureView,
-    env_prefilter: env_prefilter::EnvPrefilter,
+    // REFLECT-001 R.1: the objects' high-resolution reflection env (see REFLECT_ENV_W), its
+    // bake pipeline (fs_sky_env with twice the cloud steps), its prefilter chain, and the frame
+    // counter that picks the band.
+    refl_env_pipeline: wgpu::RenderPipeline,
+    #[allow(dead_code)]
+    refl_env_tex: wgpu::Texture,
+    refl_env_view: wgpu::TextureView,
+    refl_env_target_view: wgpu::TextureView,
+    refl_env_prefilter: env_prefilter::EnvPrefilter,
+    refl_env_frame: std::sync::atomic::AtomicU32,
     // Tileable 3D cloud noise, sampled by the cloud march (bound into sky_bind). Held to keep the
     // texture alive (the view/sampler are owned by the bind group).
     #[allow(dead_code)]
@@ -1282,6 +1424,17 @@ pub struct Sky {
     /// 1 = big masses carry a deep soft fringe instead of a defined silhouette. Weighted by local
     /// coverage in the shader, so it reaches the banks and not the isolated wisps.
     cirrus_soft: f32,
+    /// RAIN-DECK: the weather's rain density as set (`set_rain`) and as eased toward it per upload
+    rain: f32,
+    /// CLOUD-SHADE: dark-base strength 0..1 (Sky tab "Dark bases"), into `weather.y`
+    cloud_base_shade: f32,
+    /// OVERCAST-GLOOM: 0..1 (Sky tab "Overcast gloom"), into `weather.z`
+    overcast_gloom: f32,
+    rain_now: f32,
+    // LIGHTNING-002: the cloud light lanes, and whether a flash is alive (no temporal cloud reuse:
+    // a reused quarter-res pixel is up to three frames old, and a 25 ms stroke would leave blocks)
+    flash: [[f32; 4]; 2],
+    flash_hold: bool,
     /// Eased, for the same reason the others are: this changes every cloud edge on screen at once.
     cirrus_soft_now: f32,
     earth_frame: [f32; 4],
@@ -1315,6 +1468,10 @@ pub struct Sky {
     cloud_lo: Vec<CloudLoTarget>,
     cloud_composite_pipeline: wgpu::RenderPipeline,
     cloud_composite_planar_pipeline: wgpu::RenderPipeline,
+    // AA-HORIZON: the MSAA composite split per sample (main + edge draw, group(1) = the
+    // multisampled depth). None at 1x or with WGR_CLOUD_COMPOSITE_MS=0.
+    cloud_composite_ms: Option<CloudCompositeMs>,
+    cloud_composite_ms_bind: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     cloud_composite_layout: wgpu::BindGroupLayout,
     cloud_composite_bind: Option<wgpu::BindGroup>,
     cloud_composite_sampler: wgpu::Sampler,
@@ -1490,6 +1647,8 @@ impl Sky {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                // EARTH-WEATHER-MAP (weather.rs): the globe's weather, RGBA8, read with moon_map_samp (binding 14).
+                tex_entry(16),
             ],
         });
 
@@ -1577,6 +1736,29 @@ impl Sky {
             &relief.levels.concat(),
         );
         let relief_view = relief_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        // EARTH-WEATHER-MAP (SI-DEEP-AUDIT WP7): built (or read from the cache) only with WGR_EARTH_WEATHER_MAP=1,
+        // a 1x1 clear stand-in otherwise -- the binding is in the layout either way.
+        let weather_map = if weather::enabled() { weather::load_or_build() } else { weather::stand_in() };
+        if weather_map.width > 1 {
+            eprintln!("[wgr] sky: earth weather map {} ({}x{}, {} levels)", weather_map.source, weather_map.width,
+                      weather_map.height, weather_map.levels.len());
+        }
+        let weather_tex = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("wgr_sky_earth_weather"),
+                size: wgpu::Extent3d { width: weather_map.width, height: weather_map.height, depth_or_array_layers: 1 },
+                mip_level_count: weather_map.levels.len() as u32,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &weather_map.levels.concat(),
+        );
+        let weather_view = weather_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let moon_relief_range = relief.range;
         let moon_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("wgr_sky_moon_sampler"),
@@ -1687,7 +1869,63 @@ impl Sky {
             mip_level_count: Some(1),
             ..Default::default()
         });
-        let env_prefilter = env_prefilter::EnvPrefilter::new(device, &env_tex, ENV_FORMAT, ENV_W, ENV_H);
+        // REFLECT-001 R.1: the objects' reflection env -- same shader entry, same group(0), its
+        // own resolution and twice the cloud steps (ENV_STEP_SCALE): at 0.35 degrees a texel
+        // the low-step march of the 256x128 bake would show its steps as rings in a bonnet.
+        let refl_env_pipeline = {
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("wgr_sky_refl_env"),
+                bind_group_layouts: &[Some(&sky_layout)],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("wgr_sky_refl_env"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_sky_env"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: ENV_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &[("ENV_STEP_SCALE", 2.0)],
+                        ..Default::default()
+                    },
+                }),
+                multiview_mask: None,
+                cache: crate::pipeline_cache::get(&device),
+            })
+        };
+        let refl_env_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("wgr_sky_refl_env"),
+            size: wgpu::Extent3d { width: REFLECT_ENV_W, height: REFLECT_ENV_H, depth_or_array_layers: 1 },
+            mip_level_count: env_prefilter::ENV_MIPS,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: ENV_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let refl_env_view = refl_env_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let refl_env_target_view = refl_env_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("wgr_sky_refl_env_mip0"),
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            ..Default::default()
+        });
+        let refl_env_prefilter =
+            env_prefilter::EnvPrefilter::new(device, &refl_env_tex, ENV_FORMAT, REFLECT_ENV_W, REFLECT_ENV_H);
 
         // SH-9 sky-irradiance projection: reads the env map (textureLoad, non-filtering) and writes
         // 9 vec4 RGB coefficients into sh_buf (also bound UNIFORM into the camera group). Zero-init
@@ -1817,7 +2055,43 @@ impl Sky {
 
         // Tileable 3D cloud noise, baked once and uploaded. Repeat sampler so the march can sample
         // arbitrarily far / wind-scrolled coordinates without the analytic-hash precision moire.
-        let cloud_noise_tex = device.create_texture_with_data(
+        // CLOUD-WORLEY (WGR_CLOUD_WORLEY=1, default off): the volume carries the Perlin-Worley shape in B and the bubble
+        // detail in A and a full mip chain (8 levels, 128 -> 1); off, it is the single-level volume it always was.
+        let cloud_worley = crate::shaders::cloud_worley_enabled();
+        let cloud_noise_tex = if cloud_worley {
+            let n = NOISE_N as usize;
+            let levels = cloud_worley::cached_chain(n, generate_cloud_noise);
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("wgr_sky_cloud_noise"),
+                size: wgpu::Extent3d { width: NOISE_N, height: NOISE_N, depth_or_array_layers: NOISE_N },
+                mip_level_count: levels.len() as u32,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: NOISE_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            for (mip, data) in levels.iter().enumerate() {
+                let size = (NOISE_N >> mip).max(1);
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: mip as u32,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(size * 4),
+                        rows_per_image: Some(size),
+                    },
+                    wgpu::Extent3d { width: size, height: size, depth_or_array_layers: size },
+                );
+            }
+            tex
+        } else {
+        device.create_texture_with_data(
             queue,
             &wgpu::TextureDescriptor {
                 label: Some("wgr_sky_cloud_noise"),
@@ -1835,7 +2109,8 @@ impl Sky {
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             &generate_cloud_noise(),
-        );
+        )
+        };
         let cloud_noise_view = cloud_noise_tex.create_view(&wgpu::TextureViewDescriptor {
             label: Some("wgr_sky_cloud_noise_view"),
             dimension: Some(wgpu::TextureViewDimension::D3),
@@ -1848,6 +2123,8 @@ impl Sky {
             address_mode_w: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            // trilinear between the volume's mips when CLOUD-WORLEY built them (one level otherwise: no effect)
+            mipmap_filter: if cloud_worley { wgpu::MipmapFilterMode::Linear } else { wgpu::MipmapFilterMode::Nearest },
             ..Default::default()
         });
 
@@ -1934,6 +2211,10 @@ impl Sky {
                 wgpu::BindGroupEntry {
                     binding: 15,
                     resource: wgpu::BindingResource::TextureView(&relief_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: wgpu::BindingResource::TextureView(&weather_view),
                 },
             ],
         });
@@ -2435,10 +2716,11 @@ impl Sky {
             bind_group_layouts: &[Some(&cloud_composite_layout)],
             immediate_size: 0,
         });
-        let make_cloud_composite = |label: &str, samples: u32| {
+        let make_cloud_composite_with = |label: &str, samples: u32, layout: &wgpu::PipelineLayout,
+                                         entry: &str, constants: &[(&str, f64)]| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(&cloud_composite_pl),
+                layout: Some(layout),
                 vertex: wgpu::VertexState {
                     module: &composite_shader,
                     entry_point: Some("vs_main"),
@@ -2453,7 +2735,7 @@ impl Sky {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &composite_shader,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(entry),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: color_format,
                         // out = inscatter*1 + scene*src.a (src.a = cloud transmittance).
@@ -2471,14 +2753,43 @@ impl Sky {
                         }),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
                 }),
                 multiview_mask: None,
                 cache: crate::pipeline_cache::get(&device),
             })
         };
+        let make_cloud_composite = |label: &str, samples: u32| {
+            make_cloud_composite_with(label, samples, &cloud_composite_pl, "fs_main", &[])
+        };
         let cloud_composite_pipeline = make_cloud_composite("wgr_cloud_composite", sample_count);
         let cloud_composite_planar_pipeline = make_cloud_composite("wgr_cloud_composite_planar", 1);
+        let cloud_composite_ms = (sample_count > 1 && cloud_composite_ms_enabled()).then(|| {
+            let ms_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("wgr_cloud_composite_ms_layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: true,
+                    },
+                    count: None,
+                }],
+            });
+            let ms_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("wgr_cloud_composite_ms"),
+                bind_group_layouts: &[Some(&cloud_composite_layout), Some(&ms_layout)],
+                immediate_size: 0,
+            });
+            let constants = [("ms_count", f64::from(sample_count))];
+            CloudCompositeMs {
+                main: make_cloud_composite_with("wgr_cloud_composite_ms", sample_count, &ms_pl, "fs_main_ms", &constants),
+                edge: make_cloud_composite_with("wgr_cloud_composite_ms_edge", sample_count, &ms_pl, "fs_edge_ms", &constants),
+                layout: ms_layout,
+            }
+        });
         let cloud_composite_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("wgr_cloud_composite_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -2508,7 +2819,12 @@ impl Sky {
             env_tex,
             env_view,
             env_target_view,
-            env_prefilter,
+            refl_env_pipeline,
+            refl_env_tex,
+            refl_env_view,
+            refl_env_target_view,
+            refl_env_prefilter,
+            refl_env_frame: std::sync::atomic::AtomicU32::new(0),
             cloud_noise_tex,
             cloud_pipeline,
             cloud_temporal_view: None,
@@ -2517,6 +2833,8 @@ impl Sky {
             cloud_lo: Vec::new(),
             cloud_composite_pipeline,
             cloud_composite_planar_pipeline,
+            cloud_composite_ms,
+            cloud_composite_ms_bind: None,
             cloud_composite_layout,
             cloud_composite_bind: None,
             cloud_composite_sampler,
@@ -2577,6 +2895,12 @@ impl Sky {
             cirrus_amount_now: look_env.map_or(CIRRUS_AMOUNT_DEFAULT, |v| v.0),
             cirrus_match_now: look_env.map_or(CIRRUS_MATCH_DEFAULT, |v| v.1),
             cirrus_soft: soft_env.unwrap_or(CIRRUS_SOFT_DEFAULT),
+            rain: 0.0,
+            rain_now: 0.0,
+            flash: [[0.0; 4]; 2],
+            flash_hold: false,
+            cloud_base_shade: 1.0,
+            overcast_gloom: 1.0,
             cirrus_soft_now: soft_env.unwrap_or(CIRRUS_SOFT_DEFAULT),
             earth_frame: [0.0; 4],
             earth_geometry: [[0.0; 4]; 4],
@@ -2687,6 +3011,19 @@ impl Sky {
         self.cloud_shadow_map_params
     }
 
+    /// LIGHTNING-002: this frame's cloud light (lightning.rs `sky_lanes`) and whether a flash is
+    /// alive or has just ended.
+    pub fn set_lightning(&mut self, lanes: [[f32; 4]; 2], hold: bool) {
+        self.flash = lanes;
+        self.flash_hold = hold || lanes[1][1] > 0.5;
+    }
+
+    /// The main camera of the most recent upload: its camera-relative inverse view-projection
+    /// (forward z) and its absolute position.
+    pub fn last_camera(&self) -> ([[f32; 4]; 4], [f32; 3]) {
+        (self.last_ivp, self.last_cam)
+    }
+
     pub fn set_ocean_level(&mut self, level: Option<f32>) {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let enabled = *ENABLED.get_or_init(|| std::env::var("WGR_CLOUD_OCEAN_CLIP").as_deref() != Ok("0"));
@@ -2744,6 +3081,21 @@ impl Sky {
 
     /// Second-layer EDGE SOFTNESS: 0 = the layer as it rendered before this existed, 1 = the big
     /// masses carry a deep soft fringe instead of a defined silhouette. Eased in `upload`.
+    /// OVERCAST-GLOOM: how much a closing deck darkens, 0..1.
+    pub fn set_overcast_gloom(&mut self, gloom: f32) {
+        self.overcast_gloom = if gloom.is_finite() { gloom.clamp(0.0, 1.0) } else { 0.0 };
+    }
+
+    /// CLOUD-SHADE: how dark broken cloud's bases go, 0..1.
+    pub fn set_cloud_base_shade(&mut self, strength: f32) {
+        self.cloud_base_shade = if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 1.0 };
+    }
+
+    /// RAIN-DECK: the weather's rain density (0..1); the cloud deck darkens as it rains.
+    pub fn set_rain(&mut self, rain: f32) {
+        self.rain = if rain.is_finite() { rain.clamp(0.0, 1.0) } else { 0.0 };
+    }
+
     pub fn set_cirrus_softness(&mut self, softness: f32) {
         self.cirrus_soft = softness.clamp(0.0, 1.0);
     }
@@ -2830,6 +3182,8 @@ impl Sky {
             sky.cloud4[2],
         );
         self.cirrus_puff_now += (target - self.cirrus_puff_now) * CIRRUS_PUFF_EASE;
+        // RAIN-DECK: a few seconds to follow the rain, so a scripted downpour darkens the deck, not cuts it
+        self.rain_now += (self.rain - self.rain_now) * 0.03;
         // Same ease, same rate, for the two look sliders. They have no time variation of their own
         // (they are authored settings, not weather), so the target IS the setting.
         self.cirrus_amount_now += (self.cirrus_amount - self.cirrus_amount_now) * CIRRUS_PUFF_EASE;
@@ -2904,6 +3258,9 @@ impl Sky {
             // .w of the two axis lanes: the moon height map's range in metres (sky.wgsl moon_height_range).
             ecef_x: [self.earth_geometry[2][0], self.earth_geometry[2][1], self.earth_geometry[2][2], self.moon_relief_range[0]],
             ecef_z: [self.earth_geometry[3][0], self.earth_geometry[3][1], self.earth_geometry[3][2], self.moon_relief_range[1]],
+            weather: [self.rain_now, self.cloud_base_shade, self.overcast_gloom, cirrus_patches_enabled()],
+            flash0: self.flash[0],
+            flash1: self.flash[1],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
         // Terrain sun-shadow mask mapping for cs_froxel's occlusion lookup (own copy so
@@ -2996,6 +3353,13 @@ impl Sky {
         // (sky.wgsl earth_aerial), which a clear sky needs as much as a cloudy one.
         let earth_aerial = sky.cloud4[3] > 0.5 && sky.night_zenith[3] > 12000.0;
         self.linear > 0.5 && (sky.cloud0[0] > 0.001 || earth_aerial)
+    }
+
+    /// Whether every cloud lies beyond the sea's surface from this camera: below half the deck's
+    /// base no ray meets cloud before a wave, so lib.rs composites the clouds before the water.
+    /// Not for the whole world (its planet clouds and the air in front of the globe).
+    pub fn clouds_behind_water(&self, sky: &WgrSky) -> bool {
+        sky.cloud4[3] <= 0.5 && sky.night_zenith[3] < sky.cloud0[2] * 0.5
     }
 
     pub fn cloud_temporal_view(&self) -> Option<&wgpu::TextureView> {
@@ -3153,11 +3517,31 @@ impl Sky {
             let target = &mut self.cloud_lo[slot];
             let mut params = [0.0f32, (frame % 4) as f32, 0.0, 0.0];
             let mut prev_vp = [[0.0f32; 4]; 4];
-            if !reflection && cloud_temporal_enabled() && target.hist_valid {
+            if !reflection && cloud_temporal_enabled() && target.hist_valid && !self.flash_hold {
                 if let Some(prev) = target.prev_ivp {
                     let moved = (0..3).map(|i| (cur_cam[i] - target.prev_cam[i]).powi(2)).sum::<f32>();
                     let inv = glam::DMat4::from_cols_array_2d(&prev.map(|c| c.map(f64::from))).inverse();
-                    if moved < 400.0 && inv.is_finite() {
+                    // (2026-10-26) nor while the view turns fast. The history at a direction that
+                    // was behind a tree or a hill last frame holds no cloud (its march stopped at
+                    // the tree), and a fast turn uncovers it as sky: blue 2x2 blocks trailing
+                    // behind everything in front of an overcast (owner's screenshot). Over ~0.4 deg
+                    // a frame (24 deg/s at 60 fps) every pixel is marched.
+                    let centre = |m: &[[f32; 4]; 4]| {
+                        let v = glam::Mat4::from_cols_array_2d(m) * glam::Vec4::new(0.0, 0.0, 0.5, 1.0);
+                        (v.truncate() / v.w).normalize_or_zero()
+                    };
+                    // R.4 (owner, 2026-10-31: in the helicopter the clouds rebuild in pieces and
+                    // judder when turning, climbing or sinking; on foot they smear when looking up
+                    // while turning). A reused pixel is up to three frames old and carries the grain
+                    // of the screen pixel it was marched at; it lines up with the fresh quarter only
+                    // while the view holds still. At 0.4 deg a frame a slow turn, and at 20 m a frame
+                    // any flight, still reused: a cloud 2 km off moves a pixel a frame under a
+                    // helicopter at 60 m/s, so the stale three quarters trailed the fresh one. Reuse
+                    // now only while the view turns less than ~0.08 deg (5 deg/s at 60 fps) and the
+                    // camera moves less than 0.25 m a frame (15 m/s) -- standing, walking, a slow
+                    // drive -- and every pixel is marched while flying or turning.
+                    let turned = centre(&prev).cross(centre(&cur_ivp)).length() > 0.0014;
+                    if moved < 0.0625 && inv.is_finite() && !turned {
                         prev_vp = inv.as_mat4().to_cols_array_2d();
                         params[0] = 1.0;
                     }
@@ -3214,11 +3598,53 @@ impl Sky {
     // Composite the upsampled low-res clouds over the lit scene (premultiplied blend) in an
     // already-begun render pass targeting scene_view. Must run after render_cloud on the same frame.
     pub fn composite_cloud(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if let Some(bind) = self.cloud_composite_bind.as_ref() {
-            pass.set_pipeline(&self.cloud_composite_pipeline);
+        let Some(bind) = self.cloud_composite_bind.as_ref() else {
+            return;
+        };
+        // AA-HORIZON: under MSAA, split edge pixels per sample (see cloud_composite.wgsl).
+        if let (Some(ms), Some((_, ms_bind))) = (self.cloud_composite_ms.as_ref(), self.cloud_composite_ms_bind.as_ref()) {
             pass.set_bind_group(0, bind, &[]);
+            pass.set_bind_group(1, ms_bind, &[]);
+            pass.set_pipeline(&ms.main);
             pass.draw(0..3, 0..1);
+            pass.set_pipeline(&ms.edge);
+            pass.draw(0..3, 0..1);
+            return;
         }
+        pass.set_pipeline(&self.cloud_composite_pipeline);
+        pass.set_bind_group(0, bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// AA-HORIZON: drop the cached per-sample bind group once the scene depth it holds was
+    /// replaced (resize, render-scale change). Called every frame after ensure_depth: without it
+    /// a frame that never composites clouds again kept the old MSAA depth texture alive.
+    pub fn release_stale_composite_ms(&mut self, msaa_depth: Option<&wgpu::TextureView>) {
+        if self.cloud_composite_ms_bind.as_ref().is_some_and(|(v, _)| Some(v) != msaa_depth) {
+            self.cloud_composite_ms_bind = None;
+        }
+    }
+
+    /// AA-HORIZON: point the per-sample composite at this frame's multisampled scene depth.
+    /// Call before the composite pass opens; `None` (1x, no depth yet) falls back to the
+    /// single-draw composite. Rebuilt only when the view changes (ensure_depth, i.e. a resize).
+    pub fn prepare_composite_ms(&mut self, device: &wgpu::Device, msaa_depth: Option<&wgpu::TextureView>) {
+        let (Some(ms), Some(view)) = (self.cloud_composite_ms.as_ref(), msaa_depth) else {
+            self.cloud_composite_ms_bind = None;
+            return;
+        };
+        if self.cloud_composite_ms_bind.as_ref().is_some_and(|(v, _)| v == view) {
+            return;
+        }
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wgr_cloud_composite_ms_bind"),
+            layout: &ms.layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            }],
+        });
+        self.cloud_composite_ms_bind = Some((view.clone(), bind));
     }
 
     pub fn composite_cloud_planar(&self, pass: &mut wgpu::RenderPass<'_>) {
@@ -3253,9 +3679,61 @@ impl Sky {
         pass.set_bind_group(0, &self.sky_bind, &[]);
         pass.draw(0..3, 0..1);
         drop(pass);
-        // REFLECT-001 phase D: rough reflections read the prefiltered levels (no-op unless
-        // WGR_REFLECT / WGR_REFLECT_DEBUG is set).
-        self.env_prefilter.record(encoder);
+        // REFLECT-001: rough reflections read the prefiltered levels of the objects' own env
+        // (render_reflect_env). This map's prefilter ran every frame too until R.4, but since R.1
+        // nothing reads above its level 0 -- water, rivers, fog and wet ground all sample level 0
+        // explicitly -- so it is no longer recorded (owner, 2026-10-31: "a little slower").
+        self.render_reflect_env(encoder);
+    }
+
+    // REFLECT-001 R.1: one band of the objects' 1024x512 reflection env per frame (all of it on
+    // the first), then its prefilter chain. Off -- and nothing recorded -- unless WGR_REFLECT /
+    // WGR_REFLECT_DEBUG is set: no object reads it otherwise (object_env_view).
+    fn render_reflect_env(&self, encoder: &mut wgpu::CommandEncoder) {
+        if !env_prefilter::bake_enabled() {
+            // R.5: switched off at runtime -- the next switch-on starts with a whole bake.
+            self.refl_env_frame.store(0, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let frame = self.refl_env_frame.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("wgr_sky_refl_env"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.refl_env_target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: if frame == 0 { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load },
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let band = REFLECT_ENV_SCHEDULE[(frame as usize) % REFLECT_ENV_SCHEDULE.len()];
+        if frame != 0 {
+            let band_h = REFLECT_ENV_H / REFLECT_ENV_BANDS;
+            pass.set_scissor_rect(0, band * band_h, REFLECT_ENV_W, band_h);
+        }
+        pass.set_pipeline(&self.refl_env_pipeline);
+        pass.set_bind_group(0, &self.sky_bind, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        if frame == 0 || band == 4 {
+            self.refl_env_prefilter.record(encoder);
+        }
+    }
+
+    /// REFLECT-001 R.1: the env map the OBJECT paths reflect -- the 1024x512 one while
+    /// reflections are on, the shared 256x128 one (exactly as before) otherwise.
+    pub fn object_env_view(&self) -> &wgpu::TextureView {
+        if env_prefilter::bake_enabled() {
+            &self.refl_env_view
+        } else {
+            &self.env_view
+        }
     }
 
     // The reflection env map view, lent to the water bind group (water look plan Stage 4a).
@@ -3665,7 +4143,7 @@ mod cirrus_puffiness_tests {
             // AMOUNT: the coverage threshold the field remaps against, and its density coupling.
             "sh.cover = cirrus_mix3(CIRRUS_COVER_SPARSE, CIRRUS_COVER, CIRRUS_COVER_FULL, amount)",
             "CIRRUS_AMOUNT_DENSITY_SPARSE",
-            "let cover = sh.cover * smoothstep(0.02, 0.35, sky.cloud0.x);",
+            "let cover = min(sh.cover * smoothstep(0.02, 0.35, sky.cloud0.x), 0.8 * sky.cloud0.x);",
             // MATCH: altitude, feature scale, isotropy, striation, depth, opacity, step count.
             "sh.alt = mix(CIRRUS_ALT, matched_alt, m);",
             "sh.scale = mix(CIRRUS_SCALE,",
@@ -3925,6 +4403,10 @@ mod sky_uniform_layout_tests {
             "moon_centre",
             "ecef_x",
             "ecef_z",
+            "weather",
+            // LIGHTNING-002's cloud light (renderer-written).
+            "flash0",
+            "flash1",
         ];
         assert_eq!(
             wgsl, rust,
@@ -4116,3 +4598,168 @@ mod cloud_shadow_range_tests {
 #[cfg(test)]
 #[path = "reflection_probe_tests.rs"]
 mod reflection_probe_tests;
+
+// AA-HORIZON: the per-sample cloud composite's two pipelines and its group(1) layout.
+struct CloudCompositeMs {
+    main: wgpu::RenderPipeline,
+    edge: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+}
+
+/// WGR_CLOUD_COMPOSITE_MS=0 restores the single-draw MSAA cloud composite (A/B; read once at
+/// pipeline creation). Default on.
+fn cloud_composite_ms_enabled() -> bool {
+    std::env::var("WGR_CLOUD_COMPOSITE_MS").map(|v| v != "0").unwrap_or(true)
+}
+
+// CLOUD-DRAINE (SI-DEEP-AUDIT WP4a): Jendersie and d'Eon's droplet phase function.
+#[cfg(test)]
+mod cloud_draine_tests {
+    const SKY: &str = include_str!("sky.wgsl");
+
+    fn hg(c: f64, g: f64) -> f64 {
+        (1.0 - g * g) / (4.0 * std::f64::consts::PI * (1.0 + g * g - 2.0 * g * c).max(1e-4).powf(1.5))
+    }
+    /// sky.wgsl hg_peak
+    fn hg_peak(c: f64, g: f64) -> f64 {
+        let denom = (1.0 - g) * (1.0 - g) + 2.0 * g * (1.0 - c);
+        (1.0 - g * g) / (4.0 * std::f64::consts::PI * denom.max(1e-12).powf(1.5))
+    }
+    fn draine(c: f64, g: f64, a: f64) -> f64 {
+        hg_peak(c, g) * (1.0 + a * c * c) / (1.0 + a * (1.0 + 2.0 * g * g) / 3.0)
+    }
+    /// The CPU mirror of sky.wgsl cloud_droplet_phase.
+    fn droplet(c: f64, d: f64) -> f64 {
+        let d = d.clamp(5.0, 50.0);
+        let g_hg = (-0.0990567 / (d - 1.67154)).exp();
+        let g_d = (-2.20679 / (d + 3.91029) - 0.428934).exp();
+        let alpha = (3.62489 - 8.29288 / (d + 5.52825)).exp();
+        let w_d = (-0.599085 / (d - 0.641583) - 0.665888).exp();
+        (1.0 - w_d) * hg_peak(c, g_hg) + w_d * draine(c, g_d, alpha)
+    }
+    /// 2 pi times the integral over cos theta in [-1, 1]: in u = 1 - cos theta on a log grid from 1e-12 to 2, so the
+    /// forward peak (width ~ (1 - g)^2 in u) is resolved (trapezoid in ln u; the part below 1e-12 is negligible).
+    fn integral(f: impl Fn(f64) -> f64) -> f64 {
+        let (n, lo, hi) = (200_000usize, (1e-12f64).ln(), 2.0f64.ln());
+        let h = (hi - lo) / n as f64;
+        let mut sum = 0.0;
+        for i in 0..=n {
+            let u = (lo + i as f64 * h).exp();
+            let w = if i == 0 || i == n { 0.5 } else { 1.0 };
+            sum += w * f(1.0 - u) * u; // du = u d(ln u)
+        }
+        2.0 * std::f64::consts::PI * sum * h
+    }
+
+    #[test]
+    fn cloud_draine_mirror_matches_the_shader_text() {
+        for line in [
+            "let g_hg = exp(-0.0990567 / (d - 1.67154));",
+            "let g_d = exp(-2.20679 / (d + 3.91029) - 0.428934);",
+            "let alpha = exp(3.62489 - 8.29288 / (d + 5.52825));",
+            "let w_d = exp(-0.599085 / (d - 0.641583) - 0.665888);",
+            "return (1.0 - w_d) * hg_peak(cos_t, g_hg) + w_d * draine(cos_t, g_d, alpha);",
+            "return hg_peak(cos_t, g) * (1.0 + alpha * cos_t * cos_t) / (1.0 + alpha * (1.0 + 2.0 * g * g) / 3.0);",
+            "let denom = (1.0 - g) * (1.0 - g) + 2.0 * g * (1.0 - cos_t);",
+            "return (1.0 - g * g) / (4.0 * PI * pow(max(denom, 1e-12), 1.5));",
+            "let d = clamp(f32(#{CLOUD_DRAINE}), 5.0, 50.0);",
+        ] {
+            assert!(SKY.contains(line), "sky.wgsl no longer has: {line}");
+        }
+        // off: the two HG lobes, unchanged, for the sun and the moon
+        assert!(SKY.contains("#else\n    let phase_hg = mix(hg(cos_t, sky.cloud2.x), hg(cos_t, -0.15), 0.5);\n#endif"));
+        assert!(SKY.contains("#else\n    let phase_m_hg = mix(hg(cos_m, sky.cloud2.x), hg(cos_m, -0.15), 0.5);\n#endif"));
+    }
+
+    #[test]
+    fn cloud_draine_integrates_to_one() {
+        for d in [5.0, 10.0, 15.0, 20.0, 35.0, 50.0] {
+            let total = integral(|c| droplet(c, d));
+            assert!((total - 1.0).abs() < 1e-3, "d = {d}: the phase function integrates to {total}");
+        }
+        // why hg_peak: the shared hg() with its 1e-4 floor loses part of the droplet's forward peak
+        let g = (-0.0990567f64 / (15.0 - 1.67154)).exp();
+        let clipped = integral(|c| hg(c, g));
+        assert!(clipped < 0.97, "hg() at g = {g} integrates to {clipped}: the floor no longer cuts the peak?");
+    }
+
+    #[test]
+    fn cloud_draine_has_the_droplet_features() {
+        let d = 15.0;
+        // a much sharper forward peak than the HG blend it replaces (g 0.8 and -0.15, half and half)
+        let old = |c: f64| 0.5 * hg(c, 0.8) + 0.5 * hg(c, -0.15);
+        assert!(droplet(1.0, d) > 2.0 * old(1.0), "forward peak {} against {}", droplet(1.0, d), old(1.0));
+        // Draine's cos^2 term lifts the backward half above its sideways minimum (glory side)
+        let side = droplet(0.0, d);
+        assert!(droplet(-1.0, d) > side, "back {} side {side}", droplet(-1.0, d));
+        // the parameters stay physical over the whole fitted range
+        for d in [5.0f64, 10.0, 20.0, 50.0] {
+            let g_hg = (-0.0990567 / (d - 1.67154)).exp();
+            let w_d = (-0.599085 / (d - 0.641583) - 0.665888).exp();
+            assert!(g_hg > 0.9 && g_hg < 1.0 && w_d > 0.0 && w_d < 1.0, "d = {d}: g_hg {g_hg}, w_d {w_d}");
+        }
+    }
+
+    /// CLOUD-AUREOLE (WP4c): sky.wgsl's ground transmittance, beam plus aureole, capped at 1.
+    fn aureole(tau_beam: f64, tau_cone: f64) -> f64 {
+        ((-tau_beam).exp() + (-0.28 * tau_cone).exp() - (-tau_cone).exp()).min(1.0)
+    }
+
+    #[test]
+    fn cloud_aureole_soft_edge_dark_core() {
+        assert!(SKY.contains("let transmittance = min(exp(-tau_beam) + exp(-0.28 * tau_cone) - exp(-tau_cone), 1.0);"));
+        assert!(SKY.contains("#else\n    let transmittance = exp(-tau * dt * sky.cloud0.y);\n#endif"));
+        // clear sky: fully lit
+        assert_eq!(aureole(0.0, 0.0), 1.0);
+        // a thin edge lets far more through than the beam alone
+        assert!(aureole(1.0, 1.0) > 0.55 && (-1.0f64).exp() < 0.37);
+        // a thick core stays dark
+        assert!(aureole(20.0, 20.0) < 0.01);
+        // the beam blocked but the cone clear (the sun just behind a cloud's edge): only the beam is gone
+        assert!((aureole(30.0, 0.0) - 0.0).abs() < 1e-9);
+        // monotonic in the depth, never above a clear sky
+        let mut last = 2.0;
+        for i in 0..200 {
+            let t = i as f64 * 0.1;
+            let v = aureole(t, t);
+            assert!(v <= last + 1e-12 && v <= 1.0 && v >= 0.0);
+            last = v;
+        }
+    }
+
+    #[test]
+    fn cloud_draine_switch_parses_and_composes() {
+        assert_eq!(crate::shaders::cloud_draine_from(None), 0);
+        assert_eq!(crate::shaders::cloud_draine_from(Some("0")), 0);
+        assert_eq!(crate::shaders::cloud_draine_from(Some(" 15 ")), 15);
+        assert_eq!(crate::shaders::cloud_draine_from(Some("2")), 5);
+        assert_eq!(crate::shaders::cloud_draine_from(Some("90")), 50);
+        // both arms of the sky, with and without the Whole World
+        for (on, ww) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut composer = crate::shaders::build_composer();
+            let mut defs = crate::shaders::shader_defs();
+            if !on {
+                defs.remove("CLOUD_DRAINE");
+                defs.remove("CLOUD_AUREOLE");
+                defs.remove("EARTH_WEATHER_MAP");
+            }
+            if !ww {
+                defs.remove("WHOLE_WORLD");
+            }
+            let module = composer
+                .make_naga_module(naga_oil::compose::NagaModuleDescriptor {
+                    source: SKY,
+                    file_path: "sky/sky.wgsl",
+                    shader_defs: defs,
+                    ..Default::default()
+                })
+                .unwrap_or_else(|e| panic!("compose sky (draine {on}, whole world {ww}): {}", e.emit_to_string(&composer)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("sky.wgsl (draine {on}, whole world {ww}) fails validation: {e:?}"));
+            assert_eq!(format!("{module:?}").contains("cloud_droplet_phase"), on);
+            assert_eq!(format!("{module:?}").contains("cloud_shadow_tau"), on);
+            assert_eq!(format!("{module:?}").contains("earth_weather_map"), on && ww);
+        }
+    }
+}

@@ -1122,3 +1122,35 @@ TEST_CASE("ShadowMath cascade reuse: coverage holds in place and fails when the 
         }
     }
 }
+
+// SHADOW-CACHE (EngineWgpu::UpdateShadowStaticCache): a cached static layer is re-used only while a
+// fresh fit would draw the same pixels. With the box snapped to its own pixel grid (SnapTexel) a
+// camera move is a whole-pixel window shift and nothing else -- drift 0 -- while a turning sun is not.
+TEST_CASE("ShadowMath shadow cache: a moved camera is a whole-pixel shift, a moved sun is not",
+          "[Graphics][ShadowMath][CascadeReuse]")
+{
+    const Vec3 camA{5500.0f, 30.0f, -4700.0f};
+    const Vec3 camB = camA + Vec3{3.25f, 0.4f, -1.75f};
+    const CascadeBuildParams pA = ReuseParams(camA);
+    const CascadeSet csA = BuildShadowCascades(pA);
+    const CascadeSet csB = BuildShadowCascades(ReuseParams(camB));
+    for (int c = 0; c < csA.count; c++)
+    {
+        const Mat4 carried = CarryCascadeVP(csA.camRelVP[c], camA, camB);
+        // Same layer against itself: exactly nothing to correct.
+        CHECK(CascadeTexelDrift(csA.camRelVP[c], csA.camRelVP[c], csA.receiverCorners[c], csA.sunDir, csA.zPad,
+                                pA.resolution) == 0.0f);
+        // Moved camera, same sun: the fresh fit is the carried layer shifted by whole pixels.
+        CHECK(CascadeTexelDrift(carried, csB.camRelVP[c], csB.receiverCorners[c], csB.sunDir, csB.zPad,
+                                pA.resolution) < 0.01f);
+    }
+    // A sun half a degree further on moves every shadow by many pixels' worth of fraction.
+    CascadeBuildParams pS = ReuseParams(camA);
+    const float a = 0.5f * 3.14159265f / 180.0f;
+    const Vec3 s = pA.sunDir;
+    pS.sunDir = Normalize({s.x * std::cos(a) - s.z * std::sin(a), s.y, s.x * std::sin(a) + s.z * std::cos(a)});
+    const CascadeSet csS = BuildShadowCascades(pS);
+    for (int c = 0; c < csA.count; c++)
+        CHECK(CascadeTexelDrift(csA.camRelVP[c], csS.camRelVP[c], csS.receiverCorners[c], csS.sunDir, csS.zPad,
+                                pA.resolution) > 0.1f);
+}

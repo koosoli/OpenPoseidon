@@ -1,0 +1,254 @@
+version=11;
+class Mission
+{
+	addOns[]={"op_tunnelkit"};
+	addOnsAuto[]={"op_tunnelkit"};
+	randomSeed=4711;
+	class Intel
+	{
+		startWeather=0.1;
+		forecastWeather=0.1;
+		startFog=0;
+		forecastFog=0;
+		year=1985;
+		month=6;
+		day=21;
+		hour=12;
+		minute=0;
+	};
+	class Groups
+	{
+		items=4;
+		class Item0
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={4900,0,11345};
+					azimut=180;
+					id=0;
+					side="WEST";
+					vehicle="SoldierWB";
+					player="PLAYER COMMANDER";
+					leader=1;
+					skill=0.6;
+					text="pl";
+				};
+			};
+		};
+		class Item1
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={4904,0,11345};
+					azimut=180;
+					id=1;
+					side="WEST";
+					vehicle="SoldierWB";
+					leader=1;
+					skill=0.6;
+					text="a1";
+				};
+			};
+		};
+		class Item2
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={4907,0,11345};
+					azimut=180;
+					id=2;
+					side="WEST";
+					vehicle="SoldierWB";
+					leader=1;
+					skill=0.6;
+					text="a2";
+				};
+			};
+		};
+		class Item3
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={4910,0,11345};
+					azimut=180;
+					id=3;
+					side="WEST";
+					vehicle="SoldierWB";
+					leader=1;
+					skill=0.6;
+					text="a3";
+				};
+			};
+		};
+	};
+	class Sensors
+	{
+		items=10;
+		class Item0
+		{
+			position[]={4895,0,11350};
+			a=0;
+			b=0;
+			activationBy="ALPHA";
+			repeating=1;
+			interruptable=1;
+			age="UNKNOWN";
+			text="KI: in den Tunnel (gerades Stueck)";
+			expActiv="a1 doMove [4870,11295,-5]; a2 doMove [4870,11292,-5]; a3 doMove [4870,11289,-5]";
+			class Effects
+			{
+			};
+		};
+		class Item1
+		{
+			position[]={4897,0,11350};
+			a=0;
+			b=0;
+			activationBy="BRAVO";
+			repeating=1;
+			interruptable=1;
+			age="UNKNOWN";
+			text="KI: zur Kreuzung";
+			expActiv="a1 doMove [4870,11281,-5]; a2 doMove [4871.5,11282,-5]; a3 doMove [4868.5,11280,-5]";
+			class Effects
+			{
+			};
+		};
+		class Item2
+		{
+			position[]={4899,0,11350};
+			a=0;
+			b=0;
+			activationBy="CHARLIE";
+			repeating=1;
+			interruptable=1;
+			age="UNKNOWN";
+			text="KI: in den Seitengang (West)";
+			expActiv="a1 doMove [4855,11281,-5]; a2 doMove [4858,11281,-5]; a3 doMove [4861,11281,-5]";
+			class Effects
+			{
+			};
+		};
+		class Item3
+		{
+			position[]={4901,0,11350};
+			a=0;
+			b=0;
+			activationBy="DELTA";
+			repeating=1;
+			interruptable=1;
+			age="UNKNOWN";
+			text="KI: hinaus nach oben";
+			expActiv="a1 doMove [4870,11321,0]; a2 doMove [4873,11322,0]; a3 doMove [4867,11322,0]";
+			class Effects
+			{
+			};
+		};
+		class Item4
+		{
+			position[]={4903,0,11350};
+			a=0;
+			b=0;
+			activationBy="ECHO";
+			repeating=1;
+			interruptable=1;
+			age="UNKNOWN";
+			text="KI: oben ueber den Tunnel zur Kreuzung";
+			expActiv="a1 doMove [4869.5,11281,0]; a2 doMove [4872,11282,0]; a3 doMove [4867,11280,0]";
+			class Effects
+			{
+			};
+		};
+		class Item5
+		{
+			position[]={4905,0,11350};
+			a=0;
+			b=0;
+			activationBy="FOXTROT";
+			repeating=1;
+			interruptable=1;
+			age="UNKNOWN";
+			text="Leuchten an/aus";
+			expActiv="tkLampsOn = !tkLampsOn; {if (tkLampsOn) then {_x setLightBrightness 0.07} else {_x setLightBrightness 0}} forEach OP_TK_LAMPS";
+			class Effects
+			{
+			};
+		};
+		class Item6
+		{
+			position[]={4907,0,11350};
+			a=0;
+			b=0;
+			activationBy="GOLF";
+			repeating=1;
+			interruptable=1;
+			age="UNKNOWN";
+			text="Du: in den Tunnel setzen";
+			expActiv="player setPosASL [4870, 11296, tkH - 4.9]";
+			class Effects
+			{
+			};
+		};
+		class Item7
+		{
+			position[]={4909,0,11350};
+			a=0;
+			b=0;
+			activationBy="HOTEL";
+			repeating=1;
+			interruptable=1;
+			age="UNKNOWN";
+			text="Du: nach oben setzen";
+			expActiv="player setPos [4880, 11325, 0]";
+			class Effects
+			{
+			};
+		};
+		class Item8
+		{
+			position[]={4911,0,11350};
+			a=0;
+			b=0;
+			activationBy="INDIA";
+			repeating=1;
+			interruptable=1;
+			age="UNKNOWN";
+			text="KI: zu dir (auch unter der Erde)";
+			expActiv="tkPP = getPosASL player; {_x doMove [tkPP select 0, tkPP select 1, (tkPP select 2) - tkH]} forEach [a1, a2, a3]";
+			class Effects
+			{
+			};
+		};
+		class Item9
+		{
+			position[]={4913,0,11350};
+			a=0;
+			b=0;
+			activationBy="JULIET";
+			repeating=1;
+			interruptable=1;
+			age="UNKNOWN";
+			text="KI: in den hinteren Gang (ueber die Ecke)";
+			expActiv="a1 doMove [4855,11257,-5]; a2 doMove [4858,11257,-5]; a3 doMove [4861,11257,-5]";
+			class Effects
+			{
+			};
+		};
+	};
+};

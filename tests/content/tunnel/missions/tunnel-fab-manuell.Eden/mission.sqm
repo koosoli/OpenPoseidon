@@ -1,0 +1,254 @@
+version=11;
+class Mission
+{
+	addOns[]={"op_tunfab"};
+	addOnsAuto[]={"op_tunfab"};
+	randomSeed=4711;
+	class Intel
+	{
+		startWeather=0.1;
+		forecastWeather=0.1;
+		startFog=0;
+		forecastFog=0;
+		year=1985;
+		month=6;
+		day=21;
+		hour=12;
+		minute=0;
+	};
+	class Groups
+	{
+		items=4;
+		class Item0
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={6430,0,5570};
+					azimut=315;
+					id=0;
+					side="WEST";
+					vehicle="SoldierWB";
+					player="PLAYER COMMANDER";
+					leader=1;
+					skill=0.6;
+					text="pl";
+				};
+			};
+		};
+		class Item1
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={6433,0,5570};
+					azimut=315;
+					id=1;
+					side="WEST";
+					vehicle="SoldierWB";
+					leader=1;
+					skill=0.6;
+					text="a1";
+				};
+			};
+		};
+		class Item2
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={6436,0,5570};
+					azimut=315;
+					id=2;
+					side="WEST";
+					vehicle="SoldierWB";
+					leader=1;
+					skill=0.6;
+					text="a2";
+				};
+			};
+		};
+		class Item3
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={6439,0,5570};
+					azimut=315;
+					id=3;
+					side="WEST";
+					vehicle="SoldierWB";
+					leader=1;
+					skill=0.6;
+					text="a3";
+				};
+			};
+		};
+	};
+	class Sensors
+	{
+		items=10;
+		class Item0
+		{
+			position[]={6430,0,5570};
+			a=0;
+			b=0;
+			activationBy="ALPHA";
+			repeating=1;
+			interruptable=1;
+			age="UNKNOWN";
+			text="Du: in den Bahntunnel";
+			expActiv="player setPosASL [6445.6, 5598.8, fbH + (-45.946)]; player setDir 270";
+			class Effects
+			{
+			};
+		};
+		class Item1
+		{
+			position[]={6432,0,5570};
+			a=0;
+			b=0;
+			activationBy="BRAVO";
+			repeating=1;
+			interruptable=1;
+			age="UNKNOWN";
+			text="Du: in die Halle";
+			expActiv="player setPosASL [6398.8, 5606.0, fbH + (-46.174)]; player setDir 180";
+			class Effects
+			{
+			};
+		};
+		class Item2
+		{
+			position[]={6434,0,5570};
+			a=0;
+			b=0;
+			activationBy="CHARLIE";
+			repeating=1;
+			interruptable=1;
+			age="UNKNOWN";
+			text="Du: in den Ziegelgang";
+			expActiv="player setPosASL [6426.4, 5620.4, fbH + (-45.274)]; player setDir 270";
+			class Effects
+			{
+			};
+		};
+		class Item3
+		{
+			position[]={6436,0,5570};
+			a=0;
+			b=0;
+			activationBy="DELTA";
+			repeating=1;
+			interruptable=1;
+			age="UNKNOWN";
+			text="Du: nach oben an den Schacht";
+			expActiv="player setPos [6436.0, 5564.0, 0]; player setDir 315";
+			class Effects
+			{
+			};
+		};
+		class Item4
+		{
+			position[]={6438,0,5570};
+			a=0;
+			b=0;
+			activationBy="ECHO";
+			repeating=1;
+			interruptable=1;
+			age="UNKNOWN";
+			text="KI: zu dir (auch unter der Erde)";
+			expActiv="fbPP = getPosASL player; {_x doMove [fbPP select 0, fbPP select 1, (fbPP select 2) - fbH]} forEach [a1, a2, a3]";
+			class Effects
+			{
+			};
+		};
+		class Item5
+		{
+			position[]={6440,0,5570};
+			a=0;
+			b=0;
+			activationBy="FOXTROT";
+			repeating=1;
+			interruptable=1;
+			age="UNKNOWN";
+			text="KI: durch den Bahntunnel";
+			expActiv="{_x setPosASL [6445.6, 5598.8, fbH - 45.95]} forEach [a1, a2, a3]; a1 doMove [6416.8, 5598.8, -46.00]; a2 doMove [6419.2, 5598.8, -46.00]; a3 doMove [6421.6, 5598.8, -46.00]";
+			class Effects
+			{
+			};
+		};
+		class Item6
+		{
+			position[]={6442,0,5570};
+			a=0;
+			b=0;
+			activationBy="GOLF";
+			repeating=1;
+			interruptable=1;
+			age="UNKNOWN";
+			text="KI: in die Halle";
+			expActiv="a1 doMove [6398.8, 5606.0, -46.22]; a2 doMove [6401.2, 5606.0, -46.22]; a3 doMove [6396.4, 5606.0, -46.22]";
+			class Effects
+			{
+			};
+		};
+		class Item7
+		{
+			position[]={6444,0,5570};
+			a=0;
+			b=0;
+			activationBy="HOTEL";
+			repeating=1;
+			interruptable=1;
+			age="UNKNOWN";
+			text="Leuchten an/aus";
+			expActiv="fbLampsOn = !fbLampsOn; [fbLampsOn] exec ""\op_tunfab\lampen.sqs""";
+			class Effects
+			{
+			};
+		};
+		class Item8
+		{
+			position[]={6446,0,5570};
+			a=0;
+			b=0;
+			activationBy="INDIA";
+			repeating=1;
+			interruptable=1;
+			age="UNKNOWN";
+			text="Du: in den Aufzug (Aktion 'Aufzug fahren')";
+			expActiv="fbC = getPosASL OP_FAB_AUFZUG; player setPosASL [fbC select 0, fbC select 1, (fbC select 2) + 0.4]";
+			class Effects
+			{
+			};
+		};
+		class Item9
+		{
+			position[]={6448,0,5570};
+			a=0;
+			b=0;
+			activationBy="JULIET";
+			repeating=1;
+			interruptable=1;
+			age="UNKNOWN";
+			text="Du: an den Fuss der langen Leiter";
+			expActiv="fbC = getPosASL (OP_FAB_ZEIGEN select 0); player setPosASL [fbC select 0, fbC select 1, (fbC select 2) + 0.05]";
+			class Effects
+			{
+			};
+		};
+	};
+};

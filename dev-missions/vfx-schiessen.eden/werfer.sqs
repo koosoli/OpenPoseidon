@@ -1,0 +1,12 @@
+; VFX-Testmission: Ausruestung VFX-Raketenwerfer (@OP_VFXWeapons, Nachbau des RedefineFX-Werfers, getragen wie das LAW) + M16
+_u = _this select 1
+removeAllWeapons _u
+_u addMagazine "M16"
+_u addMagazine "M16"
+_u addWeapon "M16"
+_u addMagazine "OP_VFX_RocketLauncher"
+_u addMagazine "OP_VFX_RocketLauncher"
+_u addMagazine "OP_VFX_RocketLauncher"
+_u addWeapon "OP_VFX_RocketLauncher"
+_u selectWeapon "OP_VFX_RocketLauncher"
+exit

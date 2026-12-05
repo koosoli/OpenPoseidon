@@ -41,6 +41,13 @@ const GraphicsRowText kRows[] = {
     {"STR_DISP_MAIN_OPT_GRAPHICS_GRASS", "STR_DISP_MAIN_OPT_GRAPHICS_GRASS_DESC", "Grass Detail",
      "Density and draw distance of ground clutter. The most expensive single setting: Off is worth about a quarter of "
      "the GPU frame. Lower it first if the frame rate is short."},
+    {"STR_DISP_MAIN_OPT_GRAPHICS_REFLECTIONS", "STR_DISP_MAIN_OPT_GRAPHICS_REFLECTIONS_DESC", "Reflections",
+     "Reflections in vehicle paint, glass and chrome. Low mirrors the sky and the lights; Medium adds the world "
+     "on screen (people, vehicles, buildings, the ground) with a short search; High searches further; Very high "
+     "furthest."},
+    {"STR_DISP_MAIN_OPT_GRAPHICS_EFFECTS", "STR_DISP_MAIN_OPT_GRAPHICS_EFFECTS_DESC", "Screen Effects",
+     "Screen-space ambient occlusion and global illumination, and the god rays. Low leaves them out: the "
+     "picture changes little, and on a weak GPU it is worth about a fifth of the frame."},
     {"STR_DISP_MAIN_OPT_GRAPHICS_VSYNC", "STR_DISP_MAIN_OPT_GRAPHICS_VSYNC_DESC", "VSync",
      "Synchronise frame presentation to the monitor refresh. Adaptive syncs while the frame rate keeps up and shows a late frame at once instead of holding it for the next refresh, which avoids the stutter below the refresh rate (Vulkan; elsewhere it behaves like Off without tearing where possible)."},
     {"STR_DISP_MAIN_OPT_GRAPHICS_FPS_CAP", "STR_DISP_MAIN_OPT_GRAPHICS_FPS_CAP_DESC", "FPS Cap",
@@ -66,6 +73,10 @@ const GraphicsRowText kRows[] = {
      "Performance trades sharpness for the highest frame rate."},
     {"STR_DISP_MAIN_OPT_GRAPHICS_SHARPNESS", "STR_DISP_MAIN_OPT_GRAPHICS_SHARPNESS_DESC", "Sharpness",
      "Image sharpening strength (RCAS), applied by FSR 1 and on top of DLSS. Left = sharpest, right = mildest."},
+    {"STR_DISP_MAIN_OPT_GRAPHICS_DEPTH_OF_FIELD", "STR_DISP_MAIN_OPT_GRAPHICS_DEPTH_OF_FIELD_DESC", "Depth of Field",
+     "Softens what is very close to the eye (your weapon, grass at your feet) and pulls focus to what you look at. "
+     "Distant terrain and units always stay sharp; scopes and binoculars are never blurred. Cinematic is stronger, "
+     "mostly in cut-scenes and behind menus."},
 };
 constexpr int kFpsCapValues[] = {0, 30, 60, 90, 120, 144, 240};
 constexpr int kMsaaValues[] = {0, 2, 4, 8};
@@ -191,11 +202,27 @@ const char* GraphicsPage::CloseDescription()
     return LocalizeString("STR_DISP_MAIN_OPT_CLOSE_DESC");
 }
 
+namespace
+{
+bool UiGerman()
+{
+    return strcmpi(GLanguage, "German") == 0;
+}
+} // namespace
+
 const char* GraphicsPage::GraphicsProvider::RowLabel(int row) const
 {
     static_assert(sizeof(kRows) / sizeof(kRows[0]) == kRowCount, "GraphicsPage row table out of sync with kRowCount");
     if (row < 0 || row >= kRowCount)
         return "";
+    // REFLECT-001 R.5: the data packages carry no key for this row; the fallback speaks the
+    // UI language for the two the owner plays in.
+    if (row == kRowReflections && UiGerman())
+        return LocalizeStringWithFallback(kRows[row].label, "Spiegelungen");
+    if (row == kRowEffects && UiGerman())
+        return LocalizeStringWithFallback(kRows[row].label, "Bildeffekte");
+    if (row == kRowDepthOfField && UiGerman())
+        return LocalizeStringWithFallback(kRows[row].label, "Tiefenunsch\xC3\xA4rfe");
     return LocalizeStringWithFallback(kRows[row].label, kRows[row].labelEn);
 }
 
@@ -210,10 +237,31 @@ const char* GraphicsPage::GraphicsProvider::RowDescription(int row) const
         static std::string s_upscalerDesc;
         const std::string ver = DlssRuntimeVersionString();
         s_upscalerDesc = std::string(LocalizeStringWithFallback(kRows[row].desc, kRows[row].descEn));
-        s_upscalerDesc += ver.empty() ? " Installed: FSR 1.0 (no DLSS runtime found)."
-                                      : " Installed: DLSS " + ver + " and FSR 1.0.";
+        s_upscalerDesc += ver.empty() ? " Installed: FSR 1.0 and TAA (no DLSS runtime found)."
+                                      : " Installed: DLSS " + ver + ", FSR 1.0 and TAA.";
+        s_upscalerDesc += " TAA: the engine's own temporal anti-aliasing and upscaler, for any GPU"
+                          " (Upscaler Quality sets its render scale, 75 % on Auto).";
         return s_upscalerDesc.c_str();
     }
+    if (row == kRowReflections && UiGerman())
+        return LocalizeStringWithFallback(
+            kRows[row].desc,
+            "Spiegelungen in Lack, Glas und Chrom. Niedrig spiegelt Himmel und Lichter; Mittel zus\xC3\xA4tzlich die "
+            "Welt auf dem Bildschirm (Menschen, Fahrzeuge, Geb\xC3\xA4ude, Boden) mit kurzer Suche; Hoch sucht weiter; "
+            "Sehr hoch am weitesten.");
+    if (row == kRowDepthOfField && UiGerman())
+        return LocalizeStringWithFallback(
+            kRows[row].desc,
+            "Macht sehr Nahes weich (die eigene Waffe, Gras vor den F\xC3\xBC\xC3\x9F" "en) und stellt auf das "
+            "scharf, was man ansieht. Ferne Landschaft und Einheiten bleiben immer scharf, Zielfernrohre und "
+            "Ferngl\xC3\xA4ser werden nie unscharf. Filmisch ist st\xC3\xA4rker, vor allem in Zwischensequenzen "
+            "und hinter Men\xC3\xBCs.");
+    if (row == kRowEffects && UiGerman())
+        return LocalizeStringWithFallback(
+            kRows[row].desc,
+            "Umgebungsverdeckung und indirektes Licht im Bildschirmraum sowie die Lichtstrahlen. Niedrig l\xC3\xA4sst "
+            "sie weg: Das Bild \xC3\xA4ndert sich wenig, auf einer schwachen GPU bringt es etwa ein F\xC3\xBCnftel "
+            "der Bildzeit.");
     return LocalizeStringWithFallback(kRows[row].desc, kRows[row].descEn);
 }
 
@@ -236,6 +284,10 @@ OptionsScrollList::RowDef GraphicsPage::GraphicsProvider::RowFor(int row) const
             // they are identities rather than positions, so appending one keeps every
             // existing row's id stable instead of renumbering the tail.
             return {632, m_page->m_grassCStrs.data(), 5};
+        case kRowReflections:
+            return {672, m_page->m_reflectionCStrs.data(), 5}; // fresh id, see Grass
+        case kRowEffects:
+            return {682, m_page->m_effectsCStrs.data(), 2}; // fresh id, see Grass
         case kRowVsync:
             return {552, m_page->m_vsyncCStrs.data(), 3};
         case kRowFpsCap:
@@ -253,11 +305,13 @@ OptionsScrollList::RowDef GraphicsPage::GraphicsProvider::RowFor(int row) const
         case kRowMultitexturing:
             return {622, m_page->m_offOnCStrs.data(), 2};
         case kRowUpscaler:
-            return {642, m_page->m_upscalerCStrs.data(), 4};
+            return {642, m_page->m_upscalerCStrs.data(), 5};
         case kRowUpscalerQuality:
             return {652, m_page->m_upscalerQualityCStrs.data(), 4};
         case kRowSharpness:
             return {662, nullptr, -1}; // slider
+        case kRowDepthOfField:
+            return {692, m_page->m_dofCStrs.data(), 3}; // fresh id, see Grass
     }
     return {-1, nullptr, 0};
 }
@@ -292,6 +346,11 @@ int GraphicsPage::GraphicsProvider::RowValue(int row) const
         case kRowGrass:
             // TierOff (0) -> 0; TierLow..TierUltra (1..4) -> 1..4.
             return (int)c.grassQuality;
+        case kRowReflections:
+            return (int)c.reflectionQuality;
+        case kRowEffects:
+            // TierLow -> 0, TierHigh -> 1.
+            return c.effectsQuality == GraphicsConfig::TierLow ? 0 : 1;
         case kRowParticles:
         {
             // Off (0) → 0; Low (1) → 1; High (3) → 2.
@@ -314,8 +373,8 @@ int GraphicsPage::GraphicsProvider::RowValue(int row) const
         case kRowMultitexturing:
             return c.multitexturing ? 1 : 0;
         case kRowUpscaler:
-            // Auto(-1)->0, Off(0)->1, DLSS(1)->2, FSR(2)->3.
-            return c.dlssMode >= 0 && c.dlssMode <= 2 ? c.dlssMode + 1 : 0;
+            // Auto(-1)->0, Off(0)->1, DLSS(1)->2, FSR(2)->3, TAA(3)->4.
+            return c.dlssMode >= 0 && c.dlssMode <= 3 ? c.dlssMode + 1 : 0;
         case kRowUpscalerQuality:
             return c.upscalerQuality == 67 ? 1 : c.upscalerQuality == 58 ? 2 : c.upscalerQuality == 50 ? 3 : 0;
         case kRowSharpness:
@@ -328,6 +387,8 @@ int GraphicsPage::GraphicsProvider::RowValue(int row) const
             return GraphicsPage::BrightnessToSlider(c.brightness);
         case kRowGamma:
             return GraphicsPage::GammaToSlider(c.gamma);
+        case kRowDepthOfField:
+            return std::clamp(c.depthOfField, 0, 2);
     }
     return 0;
 }
@@ -355,6 +416,7 @@ void GraphicsPage::GraphicsProvider::SetRowValue(int row, int v)
         return;
     GraphicsConfig& c = m_page->m_cfg;
     bool tierTouched = false;
+    bool msaaProposedOff = false;   // set when switching to TAAU turned MSAA off (persisted below)
     switch (row)
     {
         case kRowPreset:
@@ -415,6 +477,21 @@ void GraphicsPage::GraphicsProvider::SetRowValue(int row, int v)
                 tierTouched = true;
             }
             break;
+        case kRowReflections:
+            // Index 0..4 -> TierOff..TierUltra ("Very high"), one to one.
+            if (v >= 0 && v < 5)
+            {
+                c.reflectionQuality = static_cast<GraphicsConfig::Tier>(v);
+                tierTouched = true;
+            }
+            break;
+        case kRowEffects:
+            if (v == 0 || v == 1)
+            {
+                c.effectsQuality = v == 0 ? GraphicsConfig::TierLow : GraphicsConfig::TierHigh;
+                tierTouched = true;
+            }
+            break;
         case kRowAntiAliasing:
             c.msaaSamples = GraphicsPage::MsaaIndexToSamples(v);
             break;
@@ -425,9 +502,22 @@ void GraphicsPage::GraphicsProvider::SetRowValue(int row, int v)
             c.multitexturing = v != 0;
             break;
         case kRowUpscaler:
-            // 0 Auto, 1 Off, 2 DLSS, 3 FSR 1.
-            if (v >= 0 && v <= 3)
+            // 0 Auto, 1 Off, 2 DLSS, 3 FSR 1, 4 TAA (the engine's own TAAU).
+            if (v >= 0 && v <= 4)
+            {
+                // UMBAU-F.3 (owner 2026-11-20): switching TO the engine TAAU proposes MSAA off. TAAU
+                // already resolves edges from its jittered history; MSAA on top doubled the edge work
+                // and cost ~4 ms GPU a frame (Everon firefight 75 -> 107 fps at 1920x1080, edges in
+                // the picture sheet near identical). Only on the switch itself: a saved profile is
+                // never rewritten at load, and MSAA can be raised again on the next row.
+                const bool toTaau = (v - 1) == 3 && c.dlssMode != 3;
                 c.dlssMode = v - 1;
+                if (toTaau && c.msaaSamples != 0)
+                {
+                    c.msaaSamples = 0;
+                    msaaProposedOff = true;
+                }
+            }
             break;
         case kRowUpscalerQuality:
         {
@@ -453,6 +543,10 @@ void GraphicsPage::GraphicsProvider::SetRowValue(int row, int v)
         case kRowGamma:
             c.gamma = GraphicsPage::SliderToGamma(v);
             break;
+        case kRowDepthOfField:
+            if (v >= 0 && v <= 2)
+                c.depthOfField = v;
+            break;
     }
 
     // Tier change → re-derive Preset (drops to Custom on divergence).
@@ -461,6 +555,13 @@ void GraphicsPage::GraphicsProvider::SetRowValue(int row, int v)
 
     // Live-apply: push the whole cfg to the engine every time, idempotent.
     ApplyGraphicsConfigToEngine(c);
+
+    // MSAA only takes effect on the next launch (the renderer's pipelines are fixed per run), so it
+    // must not depend on Unmount running: a game closed from this screen, or ended by a test harness,
+    // never unmounts, and the choice came back at its old value on the next start (01.11.: "MSAA 0
+    // requested", next launch 8x again). Persist it at once; Unmount still writes the final state.
+    if ((row == kRowAntiAliasing || msaaProposedOff) && !c.Save(GraphicsCfgPath()))
+        LOG_WARN(Graphics, "GraphicsPage: failed to write graphics.cfg after an MSAA change");
 }
 
 // GraphicsPage — Mount snapshots cfg, Unmount persists it.
@@ -535,6 +636,27 @@ void GraphicsPage::RefreshLocalizedChoices()
     for (size_t i = 0; i < m_grassLabels.size(); ++i)
         m_grassCStrs[i] = m_grassLabels[i].c_str();
 
+    m_reflectionLabels[0] = m_grassLabels[0];
+    m_reflectionLabels[1] = m_grassLabels[1];
+    m_reflectionLabels[2] = m_grassLabels[2];
+    m_reflectionLabels[3] = m_grassLabels[3];
+    m_reflectionLabels[4] = LocalizeStringWithFallback("STR_DISP_MAIN_OPT_VALUE_VERY_HIGH",
+                                                       UiGerman() ? "Sehr hoch" : "Very high");
+    for (size_t i = 0; i < m_reflectionLabels.size(); ++i)
+        m_reflectionCStrs[i] = m_reflectionLabels[i].c_str();
+
+    m_effectsLabels[0] = m_grassLabels[1]; // Low
+    m_effectsLabels[1] = m_grassLabels[3]; // High
+    for (size_t i = 0; i < m_effectsLabels.size(); ++i)
+        m_effectsCStrs[i] = m_effectsLabels[i].c_str();
+
+    m_dofLabels[0] = LocalizeString("STR_DISP_MAIN_OPT_VALUE_OFF");
+    m_dofLabels[1] = LocalizeStringWithFallback("STR_DISP_MAIN_OPT_VALUE_SUBTLE", UiGerman() ? "Dezent" : "Subtle");
+    m_dofLabels[2] =
+        LocalizeStringWithFallback("STR_DISP_MAIN_OPT_VALUE_CINEMATIC", UiGerman() ? "Filmisch" : "Cinematic");
+    for (size_t i = 0; i < m_dofLabels.size(); ++i)
+        m_dofCStrs[i] = m_dofLabels[i].c_str();
+
     m_msaaLabels[0] = LocalizeString("STR_DISP_MAIN_OPT_VALUE_OFF");
     m_msaaLabels[1] = "2x";
     m_msaaLabels[2] = "4x";
@@ -558,6 +680,7 @@ void GraphicsPage::RefreshLocalizedChoices()
     m_upscalerLabels[1] = LocalizeString("STR_DISP_MAIN_OPT_VALUE_OFF");
     m_upscalerLabels[2] = dlssVer.empty() ? std::string("DLSS (not found)") : "DLSS " + dlssVer;
     m_upscalerLabels[3] = "FSR 1.0";
+    m_upscalerLabels[4] = "TAA";
     for (size_t i = 0; i < m_upscalerLabels.size(); ++i)
         m_upscalerCStrs[i] = m_upscalerLabels[i].c_str();
 

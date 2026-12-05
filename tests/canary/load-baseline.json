@@ -1,0 +1,46 @@
+﻿{
+    "//":  "Load canary baseline (scripts/Check-LoadCanary.ps1). Re-record only from a known-good build, and say why in the commit.",
+    "recorded":  "2026-11-18 03:32",
+    "note":  "trunk f26fa2953 = game-folder pair (deployed 2026-11-17 23:38), warm caches, quiet machine",
+    "canaryRepoHead":  "dcd68cca6",
+    "exeCommit":  "f26fa2953",
+    "exeSha256":  "B3F929237FDCA7AED97733BA2BCAB7B5DDC3A3FF5CDFDDD4425E082F71BF2089",
+    "reforgerBuildId":  "26266485",
+    "tolerances":  {
+                       "timeWarnPct":  20,
+                       "timeFailPct":  50,
+                       "timeFloorMs":  2000,
+                       "countWarnPct":  1,
+                       "countFailPct":  5
+                   },
+    "worlds":  {
+                   "ofp":  {
+                               "loadDataMs":  18422,
+                               "readyMs":  20065,
+                               "errr":  33,
+                               "counts":  {
+                                              "objectSlots":  108746,
+                                              "resolvedShapes":  104078,
+                                              "namedClass":  6637,
+                                              "buildings":  360
+                                          }
+                           },
+                   "reforger":  {
+                                    "loadDataMs":  15094,
+                                    "readyMs":  16077,
+                                    "errr":  0,
+                                    "counts":  {
+                                                   "objectSlots":  3070,
+                                                   "resolvedShapes":  3070,
+                                                   "namedClass":  0,
+                                                   "buildings":  0,
+                                                   "wstStatics":  1109844,
+                                                   "entPlacements":  123234,
+                                                   "placements":  1233078,
+                                                   "resolved":  1220181,
+                                                   "distinctMeshes":  1653,
+                                                   "binned":  1382956
+                                               }
+                                }
+               }
+}

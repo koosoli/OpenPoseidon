@@ -124,7 +124,7 @@ static void PaceToFps(int targetFps, Foundation::unsigned64 frameStartUs)
         {
             gLastPace.sleepReqUs = static_cast<int64_t>(sleepMillis) * 1000;
             const Foundation::unsigned64 t0 = Poseidon::Foundation::getSystemTime();
-            ::Sleep(static_cast<DWORD>(sleepMillis));
+            Sleep(static_cast<DWORD>(sleepMillis)); // unqualified: a macro off Windows (platform.hpp)
             gLastPace.sleepActUs = static_cast<int64_t>(Poseidon::Foundation::getSystemTime() - t0);
         }
         return;
@@ -202,6 +202,8 @@ static float LockstepDeltaT()
     }();
     return v;
 }
+
+bool TriCaptureFrameBegin(float& deltaT); // GameStateExtTestRender.cpp (VFX-VIDEO)
 
 bool LockstepPacingActive()
 {
@@ -512,6 +514,9 @@ bool AppIdle()
     {
         deltaT = lockstepDeltaT;
     }
+    // VFX-VIDEO: a running triCaptureFrames pins this frame's step to its game-time dt and
+    // queues the frame's picture (GameStateExtTestRender.cpp). No-op unless a capture runs.
+    TriCaptureFrameBegin(deltaT);
     if (GApp->m_canRender)
     {
         // Dispatch UI key events buffered by SDL input processing

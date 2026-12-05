@@ -169,7 +169,9 @@ DEFINE_ENUM_END(TMError)
 	XX(FORMAT_SIMPLE, Dummy, IncomingMissile, "Transfer message about fired missile to other clients.", Broadcast) \
 	XX(FORMAT_SIMPLE, Dummy, PublicExec, "Transfers command to exec.", Broadcast) \
 	XX(FORMAT_SIMPLE, Dummy, RemoteExec, "Targeted remote code execution with JIP support.", Broadcast) \
-	XX(FORMAT_SIMPLE, Dummy, DateTimeWeather, "World clock and weather, sent to a joining player.", Broadcast)
+	XX(FORMAT_SIMPLE, Dummy, DateTimeWeather, "World clock and weather, sent to a joining player.", Broadcast) \
+	/* armour: a round's verdict against a vehicle's armour (World/Entities/Vehicles/Armor/VehicleArmor.hpp); new types go at the end */ \
+	XX(FORMAT_SIMPLE, Dummy, ArmorHit, "A round against a vehicle's armour: ricochet / no penetration / penetration / module event, to every machine.", Broadcast)
 
 #define NMT_DEFINE_ENUM(macro, class, name, description, group) NMT##name,
 

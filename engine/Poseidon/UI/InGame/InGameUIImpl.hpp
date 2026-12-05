@@ -213,8 +213,11 @@ enum MenuType
 //	MTTank,
 };
 
+struct InteractAccess;
+
 class InGameUI: public AbstractUI
 {
+	friend struct InteractAccess; // the interaction prompt (InteractPrompt.cpp)
 	protected:
 
 	UIMode _mode;
@@ -370,6 +373,12 @@ class InGameUI: public AbstractUI
 
 	void ShowMenu() {_lastMenuTime = Glob.uiTime;}
 	bool IsCommandMenuOpen() const override { return _menuType != MTNone; }
+	void ShowConversationMenu(const AutoArray<RString>& replies, void (*choose)(int index)) override;
+	bool IsConversationMenuOpen() const override { return _menuConversation && _menuType != MTNone && _menuCurrent == _menuConversation; }
+	Object* GetCursorTargetObject() const override;
+	Ref<Menu> _menuConversation;
+	void (*_conversationChoose)(int index) = nullptr;
+	void CloseConversationMenu(int chosen);
 
 	// used to handle mouse movements
 	Vector3 GetCursorDirection() const override; // get world cursor direction

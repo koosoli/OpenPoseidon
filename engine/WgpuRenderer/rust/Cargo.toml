@@ -33,6 +33,8 @@ raw-window-handle = "0.6"
 pollster = "0.4"
 slotmap = "1.0"
 bytemuck = "1.25.0"
+# DUST-005: unpacks the embedded dust flipbook (debris/dust_impact.rgba.z). Already in the lock.
+flate2 = "1"
 glam = { version = "0.33.2", features = ["bytemuck"] }
 # Fast, non-DoS-resistant hasher (FxHashMap) for hot per-frame maps — the draw
 # instancing plan's BucketKey coalesce, the shadow-caster bucketing, and the
@@ -45,6 +47,12 @@ rustc-hash = "2"
 # wrapped back into wgpu via wgpu-hal from_raw/device_from_raw. Version MUST match the
 # ash wgpu-hal 30 pins (0.38, unchanged from 29), or the two disagree about handle types.
 ash = { version = "0.38" }
+
+# macOS: the renderer names wgpu's Vulkan HAL directly (VRAM probes in lib.rs, scene_depth.rs), and
+# wgpu builds that backend on Apple only with "vulkan-portability" (MoltenVK). Without it the macOS
+# builds stopped with "cannot find type `Vulkan` in module `wgpu::hal::api`". Windows/Linux unchanged.
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30.0.1", features = ["naga-ir", "counters", "vulkan-portability"] }
 
 [dev-dependencies]
 # dlss bring-up diagnostics only (LoadLibrary probe of the NGX snippet DLL).

@@ -17,7 +17,7 @@ Python requirement. For an already built tool:
 ```
 
 Output is `dist/x64-win-<configuration>/assets/Mods/@OP_VisualUpgrade`, containing mod.json
-and AddOns/op_ground_materials.pbo, plus `@OP_VehicleActions`, `@OP_Swim`, `@OP_TidewaterBoat` and
+and AddOns/op_ground_materials.pbo, plus `@OP_VehicleActions`, `@OP_Swim`, `@OP_TidewaterBoat`, `@OP_Battleship` and
 `@OP_TidewaterWildlife` beside it. Engine feature packs live in `assets/Mods` (owner, 2026-10-20): the
 game is `OpenPoseidon.exe` + `wgpu_renderer.dll` + `assets/`, and `scripts/Package-Share.ps1` builds
 exactly that for a player who has Cold War Assault installed. Maps (`@OP_Fusion`, `@OP_Showcase`,
@@ -108,3 +108,12 @@ The gravel candidate maps `data/cesta.paa` from `Dta/Data.pbo`; inspected
 `cesta25.p3d` has width 3.5 m and V=-2..2 over 25 m, giving a 3.5 by 6.25 m tile.
 Test placement: 2221.7/4788.8, height 38.2 m. These are authored candidates, not a
 claim that photorealism or the complete visual/roughness test matrix is accepted.
+
+## Retail-derived textures (@OP_RetailHD)
+
+`Build.ps1 -LocalRetailBuildingTextures` (or `scripts/Build-RetailHDPack.ps1 [-Zip]`) builds the upscaled retail
+building textures into `dist/<cfg>/retail-hd/@OP_RetailHD`. They are derived from Bohemia Interactive data, so the
+pack is APL-SA (content/retail-hd), not GPL: it is kept out of `assets/`, out of `Package-Share.ps1` and out of the
+default pack list. It holds only the eight Bohemia-derived sets and its own `op_retail_hd\materials-extra.json`;
+the engine merges any mounted pack's `<prefix>\materials-extra.json` (same schema as `material-overrides.json`) over the
+base list, so mount it beside @OP_VisualUpgrade. Licence analysis and open questions: docs/licensing/RETAIL-DERIVED-ASSETS.md.

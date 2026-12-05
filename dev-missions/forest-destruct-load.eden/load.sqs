@@ -1,0 +1,10 @@
+; FOREST-DESTRUCT save/load check: loads the save forest-destruct.eden wrote (triSaveGame "fd") and looks at
+; it from the freefly pose (the harness gives a far one: past the FOREST-VOX band, where a damaged block's own
+; coarse levels would show its felled trees standing). The saved script resumes after its save line, takes
+; "05_saved" and ends the test.
+~6
+triScreenshot "10_before_load"
+triForestLog "preload"
+; deferred to the next frame: a load from inside a script frees that script under the runner
+triLoadGameDeferred "fd"
+~30

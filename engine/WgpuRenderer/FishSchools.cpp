@@ -14,6 +14,7 @@
 // are chosen from the water depth anywhere in OFP's seas rather than an authored reef.
 
 #include "FishSchools.hpp"
+#include "RendererOwnerCheck.hpp" // thread-role check on direct wgr_* calls
 #include "EngineWgpu.hpp"
 #include "WildlifeWorld.hpp"
 #include <Poseidon/Core/Global.hpp>
@@ -355,7 +356,7 @@ void FishSchools::EnsureMeshes()
                 MeshBuilder m;
                 BuildFish(SpeciesTable[s], l, float(p) / Phases, amp, m);
                 const size_t i = (size_t(s) * Lods + l) * Phases + p;
-                _meshes[i] = wgr_mesh_create(_renderer, WgrSlice<WgrMeshVertex>(m.v), WgrSlice<uint32_t>(m.idx));
+                _meshes[i] = wgr_mesh_create(WGR_OWNED(_renderer), WgrSlice<WgrMeshVertex>(m.v), WgrSlice<uint32_t>(m.idx));
                 _indexCounts[i] = uint32_t(m.idx.size());
             }
         constexpr int TW = 64, TH = 64;
@@ -370,7 +371,7 @@ void FishSchools::EnsureMeshes()
                 q[2] = uint8_t(std::clamp(c.b, 0.0f, 1.0f) * 255);
                 q[3] = 255;
             }
-        _textures.push_back(wgr_texture_create(_renderer, TW, TH, WGR_TEXTURE_RGBA8, 1, WGR_TEXTURE_GEN_MIPS, px.data(),
+        _textures.push_back(wgr_texture_create(WGR_OWNED(_renderer), TW, TH, WGR_TEXTURE_RGBA8, 1, WGR_TEXTURE_GEN_MIPS, px.data(),
                                                uint32_t(px.size())));
     }
     LOG_INFO(Graphics, "Fish: {} species x {} levels x {} swim phases baked", SpeciesCount, Lods, Phases);

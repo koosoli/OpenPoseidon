@@ -307,8 +307,15 @@ impl RainWater {
                 cache: crate::pipeline_cache::get(&device),
             })
         };
-        let pipeline = make_pipeline("vs_main");
-        let fine_pipeline = make_pipeline("vs_fine");
+        // KALTSTART-001: the coarse and the fine variant compile at the same time
+        // (WGR_RAIN_WATER_PARALLEL_PSO=0 or WGR_PARALLEL_PSO=0: one after the other).
+        let parallel = crate::pso_parallel::enabled("RAIN_WATER");
+        let make_pipeline = &make_pipeline;
+        let (pipeline, fine_pipeline) = std::thread::scope(|s| {
+            let coarse = crate::pso_parallel::pso_build!(s, parallel, make_pipeline, "vs_main");
+            let fine = crate::pso_parallel::pso_build!(s, parallel, make_pipeline, "vs_fine");
+            (coarse.get(), fine.get())
+        });
         let fine_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("rain_water_fine_records"),
             size: wgpu::Extent3d {

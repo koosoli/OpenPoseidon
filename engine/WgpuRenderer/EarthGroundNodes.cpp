@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "EarthGroundNodes.hpp"
+#include "RendererOwnerCheck.hpp" // thread-role check on direct wgr_* calls
+#include "EarthCities.hpp"
 #include "EarthCoordinates.hpp"
+#include "EarthOcean.hpp"
 #include "EngineWgpu.hpp"
 
 #include <Poseidon/Foundation/Framework/Log.hpp>
@@ -100,19 +103,60 @@ EarthGroundNodes::EarthGroundNodes(EngineWgpu& engine, WgrRenderer* renderer, co
     skirt([](int k) { return uint32_t(GridN * (GridN + 1) + k); });         // south
     skirt([](int k) { return uint32_t(k * (GridN + 1)); });                 // west
     skirt([](int k) { return uint32_t(k * (GridN + 1) + GridN); });         // east
-    _grid = wgr_mesh_create(_renderer, WgrSlice<WgrMeshVertex>(vertices), WgrSlice<uint32_t>(indices));
+    _grid = wgr_mesh_create(WGR_OWNED(_renderer), WgrSlice<WgrMeshVertex>(vertices), WgrSlice<uint32_t>(indices));
     _gridIndices = uint32_t(indices.size());
-    wgr_earth_heights(_renderer, _heights->Atlas(), _heights->Lookup());
+    wgr_earth_heights(WGR_OWNED(_renderer), _heights->Atlas(), _heights->Lookup());
+    wgr_earth_cover(WGR_OWNED(_renderer), _heights->Cover());
+    if (EarthCities::Enabled())
+        _cities = std::make_unique<EarthCities>(_renderer);
     LOG_INFO(Graphics, "Earth ground from the elevation pyramid: on (POSEIDON_EARTH_HEIGHT_PYRAMID=0 for the patch meshes)");
 }
 
 EarthGroundNodes::~EarthGroundNodes()
 {
+    _cities.reset();
     if (_renderer)
     {
-        wgr_earth_heights(_renderer, 0, 0);
+        wgr_earth_ocean(WGR_OWNED(_renderer), 0);
+        for (const WgrTexture t : {_ocean, _oceanStandIn})
+            if (t)
+                wgr_texture_destroy(WGR_OWNED(_renderer), t);
+        wgr_earth_heights(WGR_OWNED(_renderer), 0, 0);
+        wgr_earth_cover(WGR_OWNED(_renderer), 0);
         if (_grid)
-            wgr_mesh_destroy(_renderer, _grid);
+            wgr_mesh_destroy(WGR_OWNED(_renderer), _grid);
+    }
+}
+
+// EARTH-COAST: read every frame, so triSetEnv "POSEIDON_EARTH_COAST=0/1" A/Bs it in one launch. The grid loads on its own
+// thread the first time the switch is on (and downloads once, EarthOcean::Load); until then -- or if it never comes --
+// the stand-in keeps the coast on with the pyramid's shoreline field alone.
+void EarthGroundNodes::BindOcean()
+{
+    WgrTexture want = 0;
+    if (EarthOcean::Switch())
+    {
+        EarthOcean* ocean = EarthOcean::Get();
+        if (ocean && ocean->Ready() && !_ocean)
+        {
+            const auto& bytes = ocean->Texture();
+            _ocean = wgr_texture_create(WGR_OWNED(_renderer), EarthOcean::Width, EarthOcean::Height, WGR_TEXTURE_RGBA8, 1, 0, bytes.data(),
+                                        uint32_t(bytes.size()));
+            LOG_INFO(Graphics, "Earth coast: ETOPO ocean grid on the GPU ({} x {})", EarthOcean::Width, EarthOcean::Height);
+        }
+        if (!_ocean && !_oceanStandIn)
+        {
+            const uint8_t zero[8] = {};
+            _oceanStandIn = wgr_texture_create(WGR_OWNED(_renderer), 2, 1, WGR_TEXTURE_RGBA8, 1, 0, zero, sizeof(zero));
+        }
+        want = _ocean ? _ocean : _oceanStandIn;
+    }
+    if (want != _oceanBound)
+    {
+        wgr_earth_ocean(WGR_OWNED(_renderer), want);
+        _oceanBound = want;
+        LOG_INFO(Graphics, "Earth coast: {}", want == 0 ? "off" : want == _ocean ? "on (ETOPO grid + shoreline field)"
+                                                                                 : "on (shoreline field; the ETOPO grid is not ready)");
     }
 }
 
@@ -206,7 +250,8 @@ bool EarthGroundNodes::Visible(const View& view, int z, int x, int y, double cx,
 }
 
 void EarthGroundNodes::Draw(double cameraX, double cameraY, double cameraZ, double groundY, double originLatitude,
-                            double originLongitude, double horizon, bool gameplayWindow, const View& view)
+                            double originLongitude, double horizon, bool gameplayWindow, const View& view, double leadX,
+                            double leadZ)
 {
     if (!Ready())
         return;
@@ -220,6 +265,17 @@ void EarthGroundNodes::Draw(double cameraX, double cameraY, double cameraZ, doub
     _horizon = horizon;
     _sinP0 = std::sin(originLatitude * Pi / 180.0);
     _cosP0 = std::cos(originLatitude * Pi / 180.0);
+    if (_cities)
+    {
+        try
+        {
+            const Earth::Coordinate at = Earth::FromLocal(originLatitude, originLongitude, cameraX, cameraZ);
+            _cities->Update(at.latitude, at.longitude);
+        }
+        catch (const std::out_of_range&)
+        {
+        }
+    }
     for (int z = 0; z <= MaxZoom; ++z)
     {
         _rows[z].clear();
@@ -257,12 +313,15 @@ void EarthGroundNodes::Draw(double cameraX, double cameraY, double cameraZ, doub
     const auto camera = Earth::FromDirection(originLatitude, originLongitude,
                                              {cameraX - Earth::Anchor, Earth::Radius + cameraY, cameraZ - Earth::Anchor});
     const auto tWanted = std::chrono::steady_clock::now();
-    _heights->Want(camera.latitude, camera.longitude, wanted);
+    const auto ahead = Earth::FromDirection(originLatitude, originLongitude,
+                                            {cameraX + leadX - Earth::Anchor, Earth::Radius + cameraY, cameraZ + leadZ - Earth::Anchor});
+    _heights->Want(camera.latitude, camera.longitude, wanted, ahead.latitude, ahead.longitude);
     // the terrain sun shadow's maps follow the camera (gfx3d/earth_shadow.rs)
     static const bool terrainShadow = [] { const char* v = std::getenv("POSEIDON_EARTH_TERRAIN_SHADOW"); return !(v && v[0] == '0'); }();
-    wgr_earth_shadow_input(_renderer, terrainShadow ? 1u : 0u, float(cameraX), float(cameraZ), originLatitude, originLongitude);
+    wgr_earth_shadow_input(WGR_OWNED(_renderer), terrainShadow ? 1u : 0u, float(cameraX), float(cameraZ), originLatitude, originLongitude);
     const auto tWant = std::chrono::steady_clock::now();
     _heights->Install();
+    BindOcean();
     const auto tInstall = std::chrono::steady_clock::now();
 
     const double p0 = originLatitude * Pi / 180.0;

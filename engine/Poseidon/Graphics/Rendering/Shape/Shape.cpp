@@ -1,5 +1,7 @@
 #include <string.h>
 #include <cmath>
+#include <algorithm>
+#include <chrono>
 #include <map>
 #include <vector>
 #include <Poseidon/Foundation/Common/FltOpts.hpp>
@@ -47,6 +49,130 @@ using Poseidon::Foundation::QSort;
 #ifdef _MSC_VER
 #pragma warning(disable : 4355)
 #endif
+
+// RDW-IDX (13.11.2026): see Shape::RoadwayFaceIndex. Built once on first use, published with compare-exchange:
+// two threads that build at the same time keep the first and drop the other, and nothing ever frees an index a
+// reader may hold until the Shape itself goes. Shapes with few faces keep the plain loop.
+const Shape::RoadwayFaceIndex* Shape::GetRoadwayFaceIndex() const
+{
+    constexpr int kMinFaces = 64;      // below this the plain loop is as fast
+    constexpr int kMaxCells = 1 << 18; // at most 512 x 512 cells
+    const int nFaces = NFaces();
+    if (nFaces < kMinFaces)
+    {
+        return nullptr;
+    }
+    if (RoadwayFaceIndex* idx = _roadwayIndex.p.load(std::memory_order_acquire))
+    {
+        // the shape changed since (a breach, a rebuild): scan everything, as before
+        return (idx->nFaces == nFaces && idx->nPos == NPos()) ? idx : nullptr;
+    }
+    // x/z box of every face (model space), and of the whole level
+    std::vector<float> box(size_t(nFaces) * 4);
+    float x0 = 1e30f, z0 = 1e30f, x1 = -1e30f, z1 = -1e30f;
+    int fi = 0;
+    for (Offset f = BeginFaces(), e = EndFaces(); f < e; NextFace(f), fi++)
+    {
+        const Poly& face = Face(f);
+        float bx0 = 1e30f, bz0 = 1e30f, bx1 = -1e30f, bz1 = -1e30f;
+        for (int v = 0; v < face.N(); v++)
+        {
+            Vector3Val p = Pos(face.GetVertex(v));
+            bx0 = std::min(bx0, p.X());
+            bx1 = std::max(bx1, p.X());
+            bz0 = std::min(bz0, p.Z());
+            bz1 = std::max(bz1, p.Z());
+        }
+        float* b = &box[size_t(fi) * 4];
+        b[0] = bx0;
+        b[1] = bz0;
+        b[2] = bx1;
+        b[3] = bz1;
+        x0 = std::min(x0, bx0);
+        z0 = std::min(z0, bz0);
+        x1 = std::max(x1, bx1);
+        z1 = std::max(z1, bz1);
+    }
+    if (!(x1 >= x0 && z1 >= z0))
+    {
+        return nullptr;
+    }
+    // about one face per cell, never finer than 0.25 m, never more than kMaxCells
+    const float eps = 0.01f; // a point on a face's edge still finds it (InsideFromTop has its own tolerance)
+    x0 -= eps;
+    z0 -= eps;
+    x1 += eps;
+    z1 += eps;
+    const float area = std::max((x1 - x0) * (z1 - z0), 1e-4f);
+    float cell = std::max(0.25f, std::sqrt(area / float(nFaces)));
+    while ((x1 - x0) / cell * (z1 - z0) / cell > float(kMaxCells))
+    {
+        cell *= 1.5f;
+    }
+    auto* idx = new RoadwayFaceIndex;
+    idx->x0 = x0;
+    idx->z0 = z0;
+    idx->invCell = 1.0f / cell;
+    idx->nx = std::max(1, int(std::ceil((x1 - x0) / cell)));
+    idx->nz = std::max(1, int(std::ceil((z1 - z0) / cell)));
+    idx->nFaces = nFaces;
+    idx->nPos = NPos();
+    const int nCells = idx->nx * idx->nz;
+    auto cellRange = [&](const float* b, int& cx0, int& cz0, int& cx1, int& cz1)
+    {
+        cx0 = std::clamp(int(std::floor((b[0] - eps - x0) * idx->invCell)), 0, idx->nx - 1);
+        cz0 = std::clamp(int(std::floor((b[1] - eps - z0) * idx->invCell)), 0, idx->nz - 1);
+        cx1 = std::clamp(int(std::floor((b[2] + eps - x0) * idx->invCell)), 0, idx->nx - 1);
+        cz1 = std::clamp(int(std::floor((b[3] + eps - z0) * idx->invCell)), 0, idx->nz - 1);
+    };
+    // two passes: count, then fill -- in face order, so each cell lists its faces in the order of the full loop
+    std::vector<int> count(size_t(nCells) + 1, 0);
+    for (int k = 0; k < nFaces; k++)
+    {
+        int cx0, cz0, cx1, cz1;
+        cellRange(&box[size_t(k) * 4], cx0, cz0, cx1, cz1);
+        for (int cz = cz0; cz <= cz1; cz++)
+            for (int cx = cx0; cx <= cx1; cx++)
+                count[size_t(cz) * idx->nx + cx + 1]++;
+    }
+    idx->start.Resize(nCells + 1);
+    idx->start[0] = 0;
+    for (int c = 0; c < nCells; c++)
+    {
+        idx->start[c + 1] = idx->start[c] + count[size_t(c) + 1];
+    }
+    idx->items.Resize(idx->start[nCells] * 2);
+    std::vector<int> fill(idx->start.Data(), idx->start.Data() + nCells);
+    fi = 0;
+    for (Offset f = BeginFaces(), e = EndFaces(); f < e; NextFace(f), fi++)
+    {
+        int cx0, cz0, cx1, cz1;
+        cellRange(&box[size_t(fi) * 4], cx0, cz0, cx1, cz1);
+        for (int cz = cz0; cz <= cz1; cz++)
+            for (int cx = cx0; cx <= cx1; cx++)
+            {
+                const int at = fill[size_t(cz) * idx->nx + cx]++;
+                idx->items[at * 2] = OffsetDiff(f, Offset(0)); // the face offset as int (debug and release)
+                idx->items[at * 2 + 1] = fi;
+            }
+    }
+    RoadwayFaceIndex* expected = nullptr;
+    if (!_roadwayIndex.p.compare_exchange_strong(expected, idx, std::memory_order_acq_rel))
+    {
+        delete idx; // another thread was first
+        idx = expected;
+    }
+    else
+    {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 8)
+        {
+            LOG_INFO(Physics, "RDW-IDX roadway face grid: {} faces in {} x {} cells of {:.2f} m ({} entries)", nFaces,
+                     idx->nx, idx->nz, cell, idx->items.Size() / 2);
+        }
+    }
+    return (idx->nFaces == nFaces && idx->nPos == NPos()) ? idx : nullptr;
+}
 
 void Shape::Clear()
 {
@@ -780,6 +906,11 @@ void Shape::AddSection(const ShapeSection& sec)
     // add all constructed sections
     for (int i = 0; i < sections.Size(); i++)
     {
+        // MAT-LEGACY-RVMAT: a legacy (SP3X) section has no material of its own. An addon can give its
+        // texture one through CfgTextureToMaterial naming an .rvmat file -- specular, SMDI, emissive --
+        // without leaving the format the legacy loader reads (the Fab tunnel pack, 2026-11-12).
+        if (sections[i].surfMat.IsNull())
+            sections[i].surfMat = GTexMaterialBank.TextureToRvMaterial(sections[i].properties.GetTexture());
         _face._sections.Add(sections[i]);
     }
 }
@@ -835,6 +966,21 @@ class IntervalArray
     // LOAD-003: `for (i : idx) if (IsPresent(i)) { dst.Add(i); Delete(i); }` -- the same intervals in
     // the same order, without the linear scans. See the definition.
     void MoveIndicesTo(const VertexIndex* idx, int n, IntervalArray& dst);
+
+    // LOAD-006: does any interval contain one of the `n` ascending indices in `sorted`?
+    bool IntersectsSorted(const VertexIndex* sorted, int n) const
+    {
+        for (int i = 0; i < _data.Size(); i++)
+        {
+            const Interval& iv = _data[i];
+            const VertexIndex* hit = std::lower_bound(sorted, sorted + n, static_cast<VertexIndex>(iv.beg));
+            if (hit != sorted + n && *hit < iv.end)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
 
     bool CheckIntegrity() const;
 };
@@ -1152,7 +1298,7 @@ struct FindShapeSections
 
     void SplitByNamedSelection(ShapeSectionWork& src,
                                ShapeSectionWork& split, // what is split-out
-                               const NamedSelection& sel);
+                               const VertexIndex* idx, int n);
 
     void SplitByNamedSelection(const NamedSelection& sel);
 
@@ -1210,31 +1356,43 @@ FindShapeSections::FindShapeSections(Shape* shape) : _shape(shape) {}
 
 void FindShapeSections::SplitByNamedSelection(ShapeSectionWork& src,
                                               ShapeSectionWork& split, // what is split-out
-                                              const NamedSelection& sel)
+                                              const VertexIndex* idx, int n)
 {
     split.material = src.material;
     split.properties = src.properties;
-    const Selection& faces = sel.Faces();
     // if a face is in both section and selection, move it to split (LOAD-003: in one pass)
-    std::vector<VertexIndex> idx(static_cast<size_t>(faces.Size()));
-    for (int i = 0; i < faces.Size(); i++)
-    {
-        idx[static_cast<size_t>(i)] = faces[i];
-    }
-    src._faces.MoveIndicesTo(idx.data(), faces.Size(), split._faces);
+    src._faces.MoveIndicesTo(idx, n, split._faces);
     // src and split are now both correct in relation to sel
     // one (both?) of them may be empty now
 }
 
 void FindShapeSections::SplitByNamedSelection(const NamedSelection& sel)
 {
+    // LOAD-006: the selection's face list was copied once per SECTION, and every section built
+    // a map over its intervals even when it shares no face with the selection (most of them:
+    // a section is one texture, a selection one moving part). Copy it once, and skip a section
+    // that no face of the selection falls into -- MoveIndicesTo would have moved nothing and the
+    // section would have been skipped below, so the result is the same.
+    const Selection& faces = sel.Faces();
+    const int n = faces.Size();
+    std::vector<VertexIndex> idx(static_cast<size_t>(n));
+    for (int f = 0; f < n; f++)
+    {
+        idx[static_cast<size_t>(f)] = faces[f];
+    }
+    std::vector<VertexIndex> sorted(idx);
+    std::sort(sorted.begin(), sorted.end());
     int ns = _sections.Size();
     // if _sections will grow, there is no need to test new sections
     for (int i = 0; i < ns; i++)
     {
         ShapeSectionWork& sw = _sections[i];
+        if (!sw._faces.IntersectsSorted(sorted.data(), n))
+        {
+            continue;
+        }
         ShapeSectionWork split;
-        SplitByNamedSelection(sw, split, sel);
+        SplitByNamedSelection(sw, split, idx.data(), n);
         if (split._faces.IsEmpty())
         {
             continue;
@@ -1390,6 +1548,13 @@ void FindShapeSections::Perform(bool forceMaterial0)
             {
                 openSec->end = _shape->EndFaces();
             }
+            // MAT-LEGACY-RVMAT (see the general path below): the already-contiguous case returns early
+            for (int i = 0; i < sections.Size(); i++)
+            {
+                if (sections[i].surfMat.IsNull())
+                    sections[i].surfMat =
+                        GTexMaterialBank.TextureToRvMaterial(sections[i].properties.GetTexture());
+            }
             // convert information from sections to _sections
             _shape->Faces().SetSections(sections.Data(), sections.Size());
 
@@ -1397,6 +1562,8 @@ void FindShapeSections::Perform(bool forceMaterial0)
         }
     }
 
+    using PerfClock = std::chrono::steady_clock;
+    const auto perfT0 = PerfClock::now();
     CreateOffsets();
     // define sections by properties
     int lastSection = -1;
@@ -1446,6 +1613,7 @@ void FindShapeSections::Perform(bool forceMaterial0)
         // we must check all sections against this one
         SplitByNamedSelection(sel);
     }
+    const auto perfTSplit = PerfClock::now();
 
     // sort faces to that sections are contiguos
     AUTO_STATIC_ARRAY(SortSecPoly, sortFaces, 256);
@@ -1472,6 +1640,7 @@ void FindShapeSections::Perform(bool forceMaterial0)
     PoseidonAssert(sortFaces.Size() <= _shape->NFaces());
     // sort by alpha, texture, material ... as neccessary
     QSort(sortFaces.Data(), sortFaces.Size(), CompareSecPoly);
+    const auto perfTSort = PerfClock::now();
     // sortFaces is sorted
     // we have to reorder faces in shape now
 
@@ -1546,8 +1715,17 @@ void FindShapeSections::Perform(bool forceMaterial0)
     {
         sections.Add(sec);
     }
+    // MAT-LEGACY-RVMAT: this is the path every loaded shape takes (Shape::FindSections). The first version of
+    // the hook sat only in Shape::AddSection, which the merge path alone calls, so no Fab-tunnel section ever
+    // got its material (log 2026-11-12: "layers SKIPPED (section has no surfMat)" for all of them).
+    for (int i = 0; i < sections.Size(); i++)
+    {
+        if (sections[i].surfMat.IsNull())
+            sections[i].surfMat = GTexMaterialBank.TextureToRvMaterial(sections[i].properties.GetTexture());
+    }
     sorted.SetSections(sections.Data(), sections.Size());
     _shape->SetFaces(sorted);
+    const auto perfTMerge = PerfClock::now();
     // now we have to check which selections contain which sections
     // check on by-selection basis
     // it is guranteed now section is either contained whole
@@ -1567,6 +1745,18 @@ void FindShapeSections::Perform(bool forceMaterial0)
         }
         sel.FaceOffsets(_shape); // get ready face offsets
         sel.RescanSections(_shape);
+    }
+    // LOAD-006 timing: which part of the section build a large LOD pays for
+    const auto perfTEnd = PerfClock::now();
+    const auto ms = [](PerfClock::time_point a, PerfClock::time_point b)
+    { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    if (ms(perfT0, perfTEnd) > 150.0)
+    {
+        LOG_INFO(Graphics,
+                 "Slow FindSections: {:.1f} ms | split {:.1f} sort {:.1f} reorder+merge {:.1f} rescan {:.1f} "
+                 "({} faces, {} sections)",
+                 ms(perfT0, perfTEnd), ms(perfT0, perfTSplit), ms(perfTSplit, perfTSort), ms(perfTSort, perfTMerge),
+                 ms(perfTMerge, perfTEnd), _shape->NFaces(), _sections.Size());
     }
 }
 

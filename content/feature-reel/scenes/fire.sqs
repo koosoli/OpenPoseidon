@@ -1,0 +1,75 @@
+; Showcase: the explosion and smoke test, by day and by night (generate_showcase.py fire-day / fire-night; owner,
+; 2026-11-01: "the session that worked on the smoke did had a cool explosion smoke test for day and night, can you
+; include that too?"). The smoke session's FIRE-FROXEL barrage (dev-missions/fire-barrage.eden): two salvos of six
+; 120 mm shells into one 35 m patch of Everon's field at 5092,3995, at its fixed offsets, the wind at 3 m/s from the
+; east (Start-Showcase.ps1 sets POSEIDON_WIND_OVERRIDE as Capture-FireBarrage.ps1 does) -- again every 50 s. The camera:
+; its own two poses (80 m back for the whole barrage, 30 m for the fire's light, the shake and the debris), then round
+; the smoke column as it rises and leans in the wind, and low across the field through the drifting smoke.
+showCinemaBorder false
+[] exec "noborder.sqs"
+enableRadio false
+camUseNVG false
+setViewDistance 2000
+_o = [[0,0],[12,6],[-10,8],[6,-12],[-14,-6],[18,-2],[-4,14],[9,-4],[-18,2],[3,9],[14,12],[-8,-14]]
+_cam = "camera" camCreate [5092, 4075, 26]
+_cam camSetTarget [5092, 3995, 4]
+_cam cameraEffect ["internal", "back"]
+_cam camSetFov 0.7
+_cam camCommit 0
+titleCut ["", "BLACK IN", 3]
+~3
+#round
+; the whole barrage from 80 m back (the smoke session's day pose), drifting in a little as salvo A lands
+_cam camSetPos [5092, 4075, 26]
+_cam camSetTarget [5092, 3995, 4]
+_cam camCommit 0
+~0.1
+_cam camSetPos [5088, 4058, 22]
+_cam camCommit 12
+~1.5
+_i = 0
+#salvoA
+_s = "Shell120" camCreate [5092 + ((_o select _i) select 0), 3995 + ((_o select _i) select 1), 60]
+_s setVelocity [0, 0, -300]
+~0.5
+_i = _i + 1
+? _i < 6 : goto "salvoA"
+~7.5
+
+; close, 30 m (its night pose): salvo B, the fire lighting the ground, the camera shaking, the debris
+_cam camSetPos [5092, 4030, 22]
+_cam camSetTarget [5092, 3995, 2]
+_cam camCommit 0
+~1
+#salvoB
+_s = "Shell120" camCreate [5092 + ((_o select _i) select 0), 3995 + ((_o select _i) select 1), 60]
+_s setVelocity [0, 0, -300]
+~0.5
+_i = _i + 1
+? _i < 12 : goto "salvoB"
+~7
+
+; round the smoke column as it rises and leans in the wind, a quarter at a time
+_cam camSetPos [5092 + 55, 3995 + 20, 10]
+_cam camSetTarget [5092, 3995, 14]
+_cam camCommit 0
+~0.1
+_cam camSetPos [5092 + 50, 3995 - 35, 14]
+_cam camCommit 6
+~6
+_cam camSetPos [5092 + 5, 3995 - 60, 18]
+_cam camCommit 6
+~6
+_cam camSetPos [5092 - 45, 3995 - 40, 20]
+_cam camCommit 6
+~6
+
+; low across the field through the drifting smoke
+_cam camSetPos [5092 - 70, 3995 + 30, 2]
+_cam camSetTarget [5092, 3995, 6]
+_cam camCommit 0
+~0.1
+_cam camSetPos [5092 - 40, 3995 + 45, 3]
+_cam camCommit 10
+~10
+goto "round"

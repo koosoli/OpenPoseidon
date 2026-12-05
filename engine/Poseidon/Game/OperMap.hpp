@@ -161,6 +161,8 @@ public:
 	int ResultPath(AIUnit* unit);
 	void InitStaticStorage();
 	bool IsAlternateGoal() const {return _alternateGoal;}
+	//! OpDiag diag_opermap (from Open Malprave): one item's cost as the planner sees it
+	float DiagItemCost(int x, int z, EntityAI *veh, bool soldier) {return GetFieldCost(x, z, true, veh, soldier);}
 
 protected:
 	OperItem* Item(int x, int z);

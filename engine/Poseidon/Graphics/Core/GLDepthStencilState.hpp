@@ -33,6 +33,15 @@ inline void StencilEqualZeroIncr()
     glStencilFunc(GL_EQUAL, 0, 0xFF);
     glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
 }
+// A pass that has no use for the stencil (hasStencil false: gamma, shadow depth) turns its test
+// off. It used to keep whatever the last pass had set -- the projected shadows' EQUAL 0 -- and
+// failed it wherever a shadow had counted the stencil up. Ported from VBS1 Remastered (GPLv3)
+// f9bc6dc (there a whole blast went missing from some views).
+inline void NoStencil(bool hasStencil)
+{
+    if (!hasStencil)
+        glDisable(GL_STENCIL_TEST);
+}
 } // namespace detail
 
 // Standard depth test + write enabled.  Stencil ALWAYS + REPLACE 0
@@ -43,6 +52,7 @@ inline void Normal(bool hasStencil)
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
     glDepthMask(GL_TRUE);
+    detail::NoStencil(hasStencil);
     if (hasStencil)
         detail::StencilAlwaysReplaceZero();
 }
@@ -54,6 +64,7 @@ inline void ReadOnly(bool hasStencil)
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
     glDepthMask(GL_FALSE);
+    detail::NoStencil(hasStencil);
     if (hasStencil)
         detail::StencilAlwaysReplaceZero();
 }
@@ -64,6 +75,7 @@ inline void Disabled(bool hasStencil)
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_ALWAYS);
     glDepthMask(GL_FALSE);
+    detail::NoStencil(hasStencil);
     if (hasStencil)
         detail::StencilAlwaysReplaceZero();
 }

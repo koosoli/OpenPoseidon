@@ -211,7 +211,13 @@ impl Gfx2d {
             [
                 std::array::from_fn(|b| make_pipeline(blends[b], false, false, format, samples, "fs_main")),
                 std::array::from_fn(|b| make_pipeline(blends[b], true, false, format, samples, "fs_main")),
-                std::array::from_fn(|b| make_pipeline(blends[b], true, true, format, samples, "fs_main")),
+                // Test + write. The opaque blend keeps fs_main (alpha is not coverage there);
+                // the two blended variants drop fully transparent fragments so they do not
+                // write depth -- see fs_write_blended.
+                std::array::from_fn(|b| {
+                    let fragment = if b == 0 { "fs_main" } else { "fs_write_blended" };
+                    make_pipeline(blends[b], true, true, format, samples, fragment)
+                }),
                 std::array::from_fn(|b| make_pipeline(blends[b], true, true, format, samples, "fs_cutout")),
             ]
         };

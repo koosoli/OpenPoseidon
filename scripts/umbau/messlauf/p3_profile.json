@@ -1,0 +1,67 @@
+{
+ "name": "p3_profile",
+ "build": "bin_33c7807",
+ "expectCommit": "33c7807",
+ "reps": 2,
+ "resolutions": [
+  "1920x1080",
+  "2560x1080"
+ ],
+ "scenes": [
+  {
+   "id": "gm",
+   "mission": "EveronGefechtMess.eden",
+   "timeout": 220
+  },
+  {
+   "id": "ef",
+   "mission": "EveronFlug.eden",
+   "timeout": 220
+  },
+  {
+   "id": "eb",
+   "mission": "EveronBilder.eden",
+   "timeout": 140,
+   "shots": "33s,46s,58s,70s,82s",
+   "resolutions": [
+    "1920x1080"
+   ]
+  }
+ ],
+ "commonEnv": {
+  "POSEIDON_FPS_CAP": "0",
+  "POSEIDON_VSYNC": "0",
+  "WGR_FRAME_STATS": "1"
+ },
+ "arms": [
+  {
+   "id": "heute_taau67_m8"
+  },
+  {
+   "id": "taau67_m4",
+   "cfg": {
+    "msaaSamples": "4"
+   }
+  },
+  {
+   "id": "taau67_m2",
+   "cfg": {
+    "msaaSamples": "2"
+   }
+  },
+  {
+   "id": "taau67_m0",
+   "cfg": {
+    "msaaSamples": "0"
+   }
+  },
+  {
+   "id": "fsr67_m4",
+   "cfg": {
+    "dlssMode": "2",
+    "upscalerQuality": "67",
+    "msaaSamples": "4"
+   }
+  }
+ ]
+}

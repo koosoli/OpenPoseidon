@@ -6,6 +6,8 @@
 
 #include <Poseidon/World/Entities/Weapons/Shots.hpp>
 #include <Poseidon/World/Scene/Scene.hpp>
+#include <Poseidon/World/Simulation/FrameInv.hpp>
+#include <Poseidon/Graphics/Textures/TextureBank.hpp>
 #include <Poseidon/World/World.hpp>
 #include <Poseidon/World/Terrain/Landscape.hpp>
 #include <Poseidon/World/Entities/Infantry/SoldierOld.hpp>
@@ -22,9 +24,11 @@
 #include <Poseidon/Network/Network.hpp>
 
 #include <Poseidon/Foundation/Enums/EnumNames.hpp>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <unordered_map>
+#include <vector>
 #include <Poseidon/Foundation/Containers/Array.hpp>
 #include <Poseidon/Foundation/Framework/DebugLog.hpp>
 #include <Poseidon/Foundation/Framework/Log.hpp>
@@ -64,6 +68,7 @@ void ShipType::Load(const ParamEntry& par)
     base::Load(par);
 
     _turret.Load(par >> "Turret");
+    _turret.ArmaServoSound(par);
 }
 
 void ShipType::InitShape()
@@ -83,7 +88,53 @@ void ShipType::InitShape()
     // radar
     _radar.Init(_shape, "radar", nullptr, "osa radaru");
     _twWheel.Init(_shape, "tw_wheel", nullptr, "osa volantu");
-    _twFlag.Init(_shape, "tw_flag", nullptr);
+    // Tidewater's ensign (generate_tidewater_boat.py): its own model, drawn at the hoist with the fabric flying aft
+    _twEnsignType = RString();
+    if (const ParamEntry* ensign = par.FindEntry("tidewaterEnsign"))
+    {
+        // Hung on the drawn flagstaff (selection "tw_ensign_staff" of the first LOD): its axis, at its top. The
+        // memory point "tw_ensign" (the same place in the file) put the ensign ~0.3 m off the staff in game.
+        bool found = false;
+        Vector3 hoist;
+        const Shape* visual = _shape->Level(0);
+        const int staffSel = visual ? visual->FindNamedSel("tw_ensign_staff") : -1;
+        if (staffSel >= 0 && visual->NamedSel(staffSel).Size() > 0)
+        {
+            const NamedSelection& staff = visual->NamedSel(staffSel);
+            float x = 0, z = 0, top = -1e10f;
+            for (int i = 0; i < staff.Size(); i++)
+            {
+                const Vector3& p = visual->Pos(staff[i]);
+                x += p.X(), z += p.Z();
+                saturateMax(top, p.Y());
+            }
+            hoist = Vector3(x / staff.Size(), top, z / staff.Size());
+            found = true;
+        }
+        const Shape* memory = _shape->MemoryLevel();
+        const int point = memory ? memory->PointIndex("tw_ensign") : -1;
+        if (point >= 0)
+        {
+            const Vector3 m = memory->Pos(point);
+            LOG_INFO(Graphics, "{}: ensign hoist staff {} ({:.3f},{:.3f},{:.3f}) memory ({:.3f},{:.3f},{:.3f})",
+                     (const char*)GetName(), found ? "yes" : "no", hoist.X(), hoist.Y(), hoist.Z(), m.X(), m.Y(),
+                     m.Z());
+            if (!found)
+                hoist = m, found = true;
+        }
+        if (found)
+        {
+            _twEnsignType = *ensign;
+            // the fabric's z along the boat's +x (starboard) and its y up make its x the boat's aft (-z)
+            _twEnsignFrame.SetDirectionAndUp(Vector3(1, 0, 0), Vector3(0, 1, 0));
+            _twEnsignFrame.SetPosition(hoist);
+        }
+        else
+        {
+            LOG_WARN(Graphics, "{}: tidewaterEnsign without 'tw_ensign_staff' or 'tw_ensign'; no ensign is flown",
+                     (const char*)GetName());
+        }
+    }
 
     // camera positions
     level = _shape->FindLevel(VIEW_PILOT);
@@ -135,6 +186,8 @@ void ShipType::InitShape()
         _gunnerPilotPos = cockpit->NamedPosition("pilot");
     }
 
+    InitBattery();
+
     // turret animations
     _turret.InitShape(par >> "Turret", _shape);
     _turret.ArmaGunPoints(par, _shape);
@@ -145,6 +198,96 @@ void ShipType::InitShape()
     _animFire.Init(_shape, "zasleh", nullptr);
 
     LoadTidewaterHull(par);
+    SynthesizeDeck();
+}
+
+// (OP) Everything a deck gives a boat -- men on it carried as it moves (CarryRiders), stepping out onto it and
+// changing seats under way, climbing aboard from the water -- keys off the model's roadway LOD, and only the
+// generated Tidewater boat has one: the PBR and every 2001 boat have none, so nobody could stand on them under
+// way. Their geometry LOD is a solid hull block whose top is the deck (plus blocks for a cabin or a gun tub):
+// its level faces, as a roadway, are the deck to stand on (the roadway query takes the highest face under a man,
+// so the hull's flat underside below the deck never wins). Made once per type, before any instance counts its
+// deck (Ship::Ship). OP_SHIP_DECK=0 leaves such ships deckless.
+void ShipType::SynthesizeDeck()
+{
+    static const bool enabled = []
+    {
+        const char* v = std::getenv("OP_SHIP_DECK");
+        return !(v && v[0] == '0');
+    }();
+    if (!enabled || !_shape || _shape->FindRoadwayLevel() >= 0 || _shape->NLevels() >= MAX_LOD_LEVELS)
+        return;
+    const Shape* geometry = _shape->GeometryLevel();
+    if (!geometry || geometry->NFaces() == 0 || geometry->NPos() == 0)
+        return;
+    Shape* road = new Shape(*geometry, false);
+    // Only the TOPS: a roadway's lowest point is taken as the deck's sole (Ship::DeckPointNear), so the hull's flat
+    // underside must not be in it. Which way a face looks is told from its own convex component (the faces joined
+    // by shared points), not from its winding: a face looks away from its component's centre.
+    const int nPos = road->NPos();
+    std::vector<int> parent(nPos);
+    for (int i = 0; i < nPos; i++)
+        parent[i] = i;
+    const auto find = [&](int i)
+    {
+        while (parent[i] != i)
+            i = parent[i] = parent[parent[i]];
+        return i;
+    };
+    for (Offset f = road->BeginFaces(), e = road->EndFaces(); f < e; road->NextFace(f))
+    {
+        const Poly& face = road->Face(f);
+        for (int k = 1; k < face.N(); k++)
+            parent[find(face.GetVertex(k))] = find(face.GetVertex(0));
+    }
+    std::vector<Vector3> centreSum(nPos, VZero);
+    std::vector<int> centreCount(nPos, 0);
+    for (int i = 0; i < nPos; i++)
+    {
+        centreSum[find(i)] += road->Pos(i);
+        centreCount[find(i)]++;
+    }
+    std::vector<int> drop;
+    float top = -1e10f;
+    int fi = 0;
+    for (Offset f = road->BeginFaces(), e = road->EndFaces(); f < e; road->NextFace(f), fi++)
+    {
+        const Poly& face = road->Face(f);
+        bool up = false;
+        if (face.N() >= 3)
+        {
+            const Vector3 p0 = road->Pos(face.GetVertex(0));
+            Vector3 n = (road->Pos(face.GetVertex(1)) - p0).CrossProduct(road->Pos(face.GetVertex(2)) - p0);
+            Vector3 c = VZero;
+            for (int k = 0; k < face.N(); k++)
+                c += road->Pos(face.GetVertex(k));
+            c = c * (1.0f / face.N());
+            const int comp = find(face.GetVertex(0));
+            if (n.DotProduct(c - centreSum[comp] * (1.0f / centreCount[comp])) < 0)
+                n = n * -1.0f;
+            const float n2 = n.SquareSize();
+            // a top within ~45 degrees of level
+            up = n2 > 1e-10f && n.Y() > 0 && Square(n.Y()) > 0.5f * n2;
+        }
+        if (!up)
+        {
+            drop.push_back(fi);
+            continue;
+        }
+        for (int k = 0; k < face.N(); k++)
+            saturateMax(top, road->Pos(face.GetVertex(k)).Y());
+    }
+    if (drop.size() == size_t(fi))
+    {
+        delete road;
+        return;
+    }
+    for (auto it = drop.rbegin(); it != drop.rend(); ++it)
+        road->DeleteFace(*it);
+    road->InvalidateNormals();
+    _shape->AddShape(road, 3e15f);
+    LOG_INFO(Physics, "{}: deck made from the geometry LOD: {} of {} faces level, highest at y {:.2f}",
+             (const char*)GetName(), fi - int(drop.size()), fi, top);
 }
 
 // class TidewaterHull (generate_tidewater_boat.py): Tidewater's boat frame (+X port, +Z forward, +Y up, y = 0
@@ -265,9 +408,18 @@ void Ship::Sound(bool inside, float deltaT)
 {
     _turret.Sound(Type()->_turret, inside, deltaT, *this, Speed());
     base::Sound(inside, deltaT);
-    // (OP) Tidewater's hull sounds for the boat that carries its hull (SoundScape.js: lapping at rest, water rushing
-    // past with speed, chop slapping the hull while running)
-    if (Type()->GetTidewaterHull().valid)
+    // (OP) Tidewater's hull sounds (SoundScape.js: lapping at rest, water rushing past with speed, chop slapping the
+    // hull while running) and its diesel, for every small ship -- the ones that sail on Tidewater's hull model
+    // (Ship::Simulate's smallShip), the PBR among them. Their only sound of their own was OFP's one generic ship
+    // engine loop (SmallShip soundEngine, "Vehicles\GuardShip"), which these replace (owner, 2026-10-28).
+    // OP_SHIP_TW_SOUNDS=0 keeps it for every boat but Tidewater's own.
+    static const bool twSoundsForAll = []
+    {
+        const char* v = std::getenv("OP_SHIP_TW_SOUNDS");
+        return !(v && v[0] == '0');
+    }();
+    const bool smallShip = GetMass() < 8584999.0f * 0.1f;
+    if (Type()->GetTidewaterHull().valid || (twSoundsForAll && smallShip))
     {
         const auto smooth = [](float a, float b, float x)
         {
@@ -455,75 +607,17 @@ void Ship::MoveWeapons(float deltaT)
     }
 }
 
-// Tidewater's ensign (BoatMaterials.createFittings vertex animation, BoatModel.update): the cloth streams from the
-// hoist down the apparent wind, drooping as the wind falls away and fluttering toward the fly. The model's flag flies
-// aft (-z) from its hoist; each vertex keeps its height on the hoist and its distance out along the fly.
-void Ship::FlyFlag(int level, bool restore)
-{
-    const int si = Type()->_twFlag.GetSelection(level);
-    Shape* shape = _shape->Level(level);
-    if (si < 0 || !shape)
-        return;
-    const NamedSelection& sel = shape->NamedSel(si);
-    if (sel.Size() == 0)
-        return;
-    shape->SaveOriginalPos();
-    if (restore)
-    {
-        for (int i = 0; i < sel.Size(); i++)
-            shape->SetPos(sel[i]) = shape->OrigPos(sel[i]);
-        shape->InvalidateBuffer();
-        return;
-    }
-    // the hoist: the flag's forward edge
-    float hoistZ = -1e9f, flyZ = 1e9f, hoistX = 0;
-    for (int i = 0; i < sel.Size(); i++)
-    {
-        const Vector3& p = shape->OrigPos(sel[i]);
-        hoistZ = std::max(hoistZ, p.Z());
-        flyZ = std::min(flyZ, p.Z());
-    }
-    int nx = 0;
-    for (int i = 0; i < sel.Size(); i++)
-        if (shape->OrigPos(sel[i]).Z() > hoistZ - 0.02f)
-            hoistX += shape->OrigPos(sel[i]).X(), nx++;
-    hoistX /= std::max(nx, 1);
-    const float len = std::max(hoistZ - flyZ, 0.05f);
-    const float t = Glob.time.toFloat(), w = _twFlagWind;
-    const Vector3 dir = _twFlagDir;
-    const Vector3 lat(dir.Z(), 0, -dir.X());
-    for (int i = 0; i < sel.Size(); i++)
-    {
-        const Vector3& p = shape->OrigPos(sel[i]);
-        const float along = std::max(hoistZ - p.Z(), 0.0f);
-        const float fu = along / len; // 0 at the hoist .. 1 at the fly
-        const float droop = (1 - w) * 1.15f * (fu * 0.5f + 0.5f);
-        const float flutter = std::sin(fu * 9 - t * (w * 9 + 4) + p.Y() * 4) * fu * (w * 0.05f + 0.015f);
-        shape->SetPos(sel[i]) = Vector3(hoistX, p.Y() - along * std::sin(droop), hoistZ) +
-                                dir * (along * std::cos(droop)) + lat * flutter;
-    }
-    shape->InvalidateBuffer();
-}
-
 void Ship::Simulate(float deltaT, SimulationImportance prec)
 {
-    // (OP) Tidewater's flag: the apparent wind (the wind less the boat's own motion) in model space, eased
-    if (Type()->GetTidewaterHull().valid && GLandscape && deltaT > 0)
+    // (OP) a deck longer than the landscape's road search reaches: listed so men stand on all of it, not only the part
+    // near her middle (the New Jersey's men fell through her foredeck)
+    if (!_wideRoadway && GLandscape && GetShape() && GetShape()->RoadwayLevel() && GetShape()->BoundingSphere() > 25.0f)
     {
-        Vector3 app = DirectionWorldToModel(GLandscape->GetWind() - Speed());
-        app[1] = 0;
-        const float speed = app.Size();
-        if (speed > 1e-3f)
-        {
-            const float k = 1 - std::exp(-deltaT * 3);
-            Vector3 d = _twFlagDir + (app / speed - _twFlagDir) * k;
-            if (d.SquareSize() < 1e-4f)
-                d = app / speed;
-            _twFlagDir = d.Normalized();
-        }
-        _twFlagWind += (std::clamp(speed / 9.0f, 0.0f, 1.0f) - _twFlagWind) * (1 - std::exp(-deltaT * 2));
+        GLandscape->AddWideRoadway(this);
+        _wideRoadway = true;
+        LOG_INFO(Physics, "Ship deck: {} ({:.0f} m across) is looked at by every road query", (const char*)GetDebugName(),
+                 2.0f * GetShape()->BoundingSphere());
     }
-
     if (_isDead)
     {
         SmokeSourceVehicle* smoke = dyn_cast<SmokeSourceVehicle>(GetSmoke());
@@ -554,6 +648,7 @@ void Ship::Simulate(float deltaT, SimulationImportance prec)
     float delta;
 
     MoveWeapons(deltaT);
+    SimulateBattery(deltaT);
 
     if (_isDead || _isUpsideDown)
     {
@@ -617,11 +712,18 @@ void Ship::Simulate(float deltaT, SimulationImportance prec)
         }
 
         // apply left/right thrust
+        // (OP) The propeller drives only through water: the 2001 rule (any contact, land included) let a beached
+        // boat motor across the sand -- a PBR on a dry beach made 28.7 m in 8 s, at 22 km/h. Afloat full power;
+        // aground, it grows from none at half the hull's contacts in water to full with all of them, so a boat
+        // with its stern in the water can still back off a beach and one up on the sand stays there.
+        const float propellerGrip = !_waterContact  ? 0.0f
+                                    : !_landContact ? 1.0f
+                                                    : std::clamp((_waterShare - 0.5f) * 2.0f, 0.0f, 1.0f);
         if (!_engineOff)
         {
-            if (_landContact || _objectContact || _waterContact)
+            if (propellerGrip > 0)
             {
-                float power = Type()->GetMaxSpeed() * (1.0 / 50) * 0.13;
+                float power = Type()->GetMaxSpeed() * (1.0 / 50) * 0.13 * propellerGrip;
                 //  water movement is much less efficient
                 if (smallShip)
                 {
@@ -734,6 +836,15 @@ void Ship::Simulate(float deltaT, SimulationImportance prec)
                 {
                     // info.pos is relative to object
                     CollisionInfo& info = collision[i];
+                    // (OP) what the deck carries (the battleship's helicopter) does not push the hull about: a 6000 t
+                    // ship was thrown 12 m astern and 7 m down by the helicopter parked on her quarterdeck
+                    bool carried = false;
+                    for (int r = 0; r < _riders.Size() && !carried; r++)
+                        carried = info.object && _riders[r] && _riders[r].GetLink() == info.object;
+                    for (int r = 0; r < _parked.Size() && !carried; r++)
+                        carried = info.object && _parked[r].vehicle.GetLink() == info.object;
+                    if (carried)
+                        continue;
                     if (info.object)
                     {
                         if (info.object->GetMass() >= 100)
@@ -867,6 +978,7 @@ void Ship::Simulate(float deltaT, SimulationImportance prec)
                 }
                 _landContact = false;
                 _waterContact = false;
+                int waterContacts = 0, landContacts = 0;
                 if (gCollision.Size() > 0)
                 {
 #define MAX_UNDER 4.0
@@ -891,6 +1003,8 @@ void Ship::Simulate(float deltaT, SimulationImportance prec)
                         if (info.type == GroundWater)
                         {
                             _waterContact = true;
+                            ++waterContacts;
+                            _waterShare = float(waterContacts) / float(waterContacts + landContacts);
                             // simulate swimming force
                             const float coefNPoints = 12.0 / 12.0;
                             // first is water is "pushing" everything up - causing some momentum
@@ -920,7 +1034,7 @@ void Ship::Simulate(float deltaT, SimulationImportance prec)
                                 // areas of hull). Here only the drag: it keeps reading the depth the legacy
                                 // lift would give at the same load, so top speed, acceleration and turning
                                 // stay as tuned.
-                                const float draft = smallShip ? 0.35f : floatMax(1.0f, 4.0f * sizeCoef);
+                                const float draft = smallShip ? 0.35f : Type()->_opDraft > 0.0f ? Type()->_opDraft : floatMax(1.0f, 4.0f * sizeCoef);
                                 const float fwd = floatMax(speed[2], 0);
                                 const float legacyGain = smallShip ? 20 + floatMin(fwd * 6, 100) : 1.0f;
                                 const float legacyStiffness = (1200000 / baseMass) * GetMass() * legacyGain;
@@ -1058,6 +1172,8 @@ void Ship::Simulate(float deltaT, SimulationImportance prec)
                         else
                         {
                             _landContact = true;
+                            ++landContacts;
+                            _waterShare = float(waterContacts) / float(waterContacts + landContacts);
                             if (maxUnder < info.under)
                             {
                                 maxUnder = info.under;
@@ -1191,7 +1307,7 @@ void Ship::Simulate(float deltaT, SimulationImportance prec)
                     const Vector3 com = GetCenterOfMass();
                     const float halfX = floatMin(com.X() - lo.X(), hi.X() - com.X()) * 0.85f;
                     const float halfZ = floatMin(com.Z() - lo.Z(), hi.Z() - com.Z()) * 0.9f;
-                    const float draft = smallShip ? 0.35f : floatMax(1.0f, 4.0f * sizeCoef);
+                    const float draft = smallShip ? 0.35f : Type()->_opDraft > 0.0f ? Type()->_opDraft : floatMax(1.0f, 4.0f * sizeCoef);
                     const float hullDepthCap = floatMax(draft * 4.0f, 1.0f);
                     constexpr int Along = 5, Across = 3;
                     constexpr float Patches = float(Along * Across);
@@ -1202,18 +1318,64 @@ void Ship::Simulate(float deltaT, SimulationImportance prec)
                     const float patchDamping = 2.0f * omega * GetMass() / Patches;
                     float lift = 0.0f, surfaceSum = 0.0f, keelSum = 0.0f;
                     int wet = 0, sampled = 0;
+                    // (OP) A big hull rides the sea averaged over her length (owner, 2026-10-28: at the strongest wind
+                    // the battleship "gets partially submerged ... they should be able to take that kind of waves"):
+                    // waves taller than her draft left the patches over the troughs dry, the rest carried her, and
+                    // she settled until the crests came over the deck. Each patch sees the mean sea along the hull
+                    // and only part of its own departure from it; she still pitches and rolls with the swell.
+                    Vector3 patchAt[Along * Across];
+                    float patchSea[Along * Across];
+                    bool patchWater[Along * Across];
+                    float seaMean = 0.0f;
+                    int seaCount = 0;
                     for (int a = 0; a < Along; ++a)
                     {
                         for (int c = 0; c < Across; ++c)
                         {
+                            const int i = a * Across + c;
                             const float u = (a + 0.5f) / Along, w = (c + 0.5f) / Across;
                             // The footprint is a little inside the bounding box (bow and stern taper).
                             const Vector3 model(com.X() + halfX * (2.0f * w - 1.0f), lo.Y(),
                                                 com.Z() + halfZ * (2.0f * u - 1.0f));
-                            const Vector3 world = moveTrans.PositionModelToWorld(model);
-                            if (!GLandscape->SeaAt(world.X(), world.Z()))
+                            patchAt[i] = moveTrans.PositionModelToWorld(model);
+                            patchWater[i] = GLandscape->SeaAt(patchAt[i].X(), patchAt[i].Z());
+                            patchSea[i] = patchWater[i] ? SwimWaterSurfaceY(patchAt[i].X(), patchAt[i].Z()) : 0.0f;
+                            if (patchWater[i])
+                            {
+                                seaMean += patchSea[i];
+                                ++seaCount;
+                            }
+                        }
+                    }
+                    seaMean /= floatMax(float(seaCount), 1.0f);
+                    const float seaFollow = smallShip ? 1.0f : 0.4f;
+                    // ... and in time: the storm test's sea rose 11 m and fell 21 m under the battleship within 6 s
+                    // near the shore; she was thrown clear of the water, fell into the trough and the next crest
+                    // closed over her deck. A big hull answers the swell, not each steep wave (2.5 s).
+                    if (!smallShip && Along * Across <= 15)
+                    {
+                        const float k = _seaFilterSet ? 1.0f - std::exp(-deltaT / 2.5f) : 1.0f;
+                        for (int i = 0; i < Along * Across; ++i)
+                        {
+                            const float sea = patchWater[i] ? patchSea[i] : seaMean;
+                            _seaFiltered[i] += (sea - _seaFiltered[i]) * k;
+                            patchSea[i] = _seaFiltered[i];
+                        }
+                        float filteredMean = 0.0f;
+                        for (int i = 0; i < Along * Across; ++i)
+                            filteredMean += _seaFiltered[i];
+                        seaMean = filteredMean / float(Along * Across);
+                        _seaFilterSet = true;
+                    }
+                    for (int a = 0; a < Along; ++a)
+                    {
+                        for (int c = 0; c < Across; ++c)
+                        {
+                            const int i = a * Across + c;
+                            const Vector3 world = patchAt[i];
+                            if (!patchWater[i])
                                 continue; // this patch is over land
-                            const float surface = SwimWaterSurfaceY(world.X(), world.Z()) + _sink * -1.0f;
+                            const float surface = seaMean + (patchSea[i] - seaMean) * seaFollow + _sink * -1.0f;
                             const float depth = floatMin(surface - world.Y(), hullDepthCap);
                             surfaceSum += surface;
                             keelSum += world.Y();
@@ -1287,6 +1449,13 @@ void Ship::Simulate(float deltaT, SimulationImportance prec)
 
         // apply all forces
         ApplyForces(deltaT, force, torque, friction, torqueFriction);
+        if (!smallShip && !_isDead && Driver() && _waterContact)
+            SteerBigShip(deltaT);
+        else
+        {
+            _helmSpeed = ModelSpeed().Z(); // a helmsman taking over starts from the way she has on
+            _helmYaw = _angVelocity * VUp;
+        }
 
         if (_pilotBrake)
         {
@@ -1457,6 +1626,67 @@ Matrix4 Ship::GunTurretTransform() const
     return MIdentity;
 }
 
+// Flag cloth cost lines (OP_FLAG_CLOTH_STATS=1), Detector.cpp.
+bool FlagClothStatsOn();
+void FlagClothNoteDraw(double micros, bool posed);
+
+void Ship::DrawProxies(int level, ClipFlags clipFlags, const Matrix4& transform, const Matrix4& invTransform,
+                       float dist2, float z2, const LightList& lights)
+{
+    base::DrawProxies(level, clipFlags, transform, invTransform, dist2, z2, lights);
+    if (Type()->_twEnsignType.GetLength() > 0)
+    {
+        DrawEnsign(transform, dist2, z2, lights);
+    }
+}
+
+// Tidewater's ensign, flown as the engine's flags are (EntityAI::DrawProxies, Flag, ClothObject): the cloth is
+// pinned at the hoist and blown by the wind the boat sails through -- the pole's own motion is in the cloth's
+// velocities, so under way it streams aft. Its own small mesh, so posing it never touches the hull's ~46k vertices
+// (the vertex flutter this replaces re-dirtied the whole hull every frame).
+void Ship::DrawEnsign(const Matrix4& transform, float dist2, float z2, const LightList& lights)
+{
+    const Matrix4 frame = transform * Type()->_twEnsignFrame;
+    if (!_twEnsign)
+    {
+        if (_twEnsignTried)
+            return;
+        _twEnsignTried = true;
+        _twEnsign = dyn_cast<Flag>(NewNonAIVehicle(Type()->_twEnsignType));
+        if (!_twEnsign || !_twEnsign->GetShape())
+        {
+            LOG_WARN(Graphics, "{}: ensign '{}' is not a flag; none is flown", (const char*)GetType()->GetName(),
+                     (const char*)Type()->_twEnsignType);
+            _twEnsign = nullptr;
+            return;
+        }
+        _twEnsign->Init(frame);
+    }
+    LODShapeWithShadow* lodShape = _twEnsign->GetShape();
+    const Matrix4 invFrame = frame.InverseScaled();
+    const int level =
+        GScene->LevelFromDistance2(lodShape, dist2, frame.Scale(), frame.Direction(), GScene->GetCamera()->Direction());
+    if (level == LOD_INVISIBLE)
+        return;
+    const bool stats = FlagClothStatsOn();
+    const auto t0 = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    FrameWithInverse pFrame(frame, invFrame);
+    const uint32_t revision = _twEnsign->FlagAnimate(pFrame, level);
+    Shape* shape = lodShape->LevelOpaque(level);
+    shape->PrepareTextures(z2, shape->Special());
+    if (revision != 0)
+    {
+        GCurrentClothPose.owner = _twEnsign.GetRef();
+        GCurrentClothPose.revision = revision;
+    }
+    shape->Draw(this, lights, ClipAll, shape->Special(), frame, invFrame);
+    GCurrentClothPose = ClothPoseDraw();
+    _twEnsign->FlagDeanimate(pFrame, level);
+    if (stats)
+        FlagClothNoteDraw(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
+                          revision != 0);
+}
+
 void Ship::Draw(int level, ClipFlags clipFlags, const FrameBase& pos)
 {
     base::Draw(level, clipFlags, pos);
@@ -1501,6 +1731,7 @@ void Ship::Animate(int level)
     }
 
     _turret.Animate(Type()->_turret, this, level);
+    AnimateBattery(level);
 
     Shape* geom = _shape->GeometryLevel();
     geom->CalculateMinMax();
@@ -1535,7 +1766,6 @@ void Ship::Animate(int level)
     // Tidewater's wheel: three quarters of a turn each way from the centre, with the rudder (BoatModel.setSteering)
     if (Type()->_twWheel.GetSelection(level) >= 0)
         Type()->_twWheel.Rotate(_shape, -_tw.rudder * 0.75f * 2.0f * H_PI, level);
-    FlyFlag(level, false);
 
     if (_mGunFireFrames > 0 || Glob.uiTime < _mGunFireTime + 0.05)
     {
@@ -1560,6 +1790,7 @@ void Ship::Deanimate(int level)
     base::Deanimate(level);
 
     _turret.Deanimate(Type()->_turret, _shape, level);
+    DeanimateBattery(level);
 
     if (Type()->_drivingWheel.GetSelection(level) >= 0)
     {
@@ -1574,7 +1805,6 @@ void Ship::Deanimate(int level)
     Type()->_radar.Restore(_shape, level);
     if (Type()->_twWheel.GetSelection(level) >= 0)
         Type()->_twWheel.Restore(_shape, level);
-    FlyFlag(level, true);
 }
 
 bool Ship::AnimateTexture(int level, float phaseL, float phaseR, float speedL, float speedR)
@@ -1597,15 +1827,20 @@ bool Ship::DeckPointNear(Vector3Par worldPos, Vector3& deck) const
 {
     if (!_hasDeck || !GLandscape || !_shape || !_shape->RoadwayLevel())
         return false;
-    // the deck's outline from the roadway's own points (the LOD's cached box is not kept for a roadway)
+    // the deck's outline from the points its faces use (the LOD's cached box is not kept for a roadway, and a
+    // deck made from a geometry LOD keeps that LOD's unused points, the keel's among them)
     const Shape* road = _shape->RoadwayLevel();
-    if (road->NPos() <= 0)
+    if (road->NFaces() <= 0)
         return false;
-    Vector3 lo = road->Pos(0), hi = road->Pos(0);
-    for (int i = 1; i < road->NPos(); ++i)
+    Vector3 lo(1e10f, 1e10f, 1e10f), hi(-1e10f, -1e10f, -1e10f);
+    for (Offset f = road->BeginFaces(), e = road->EndFaces(); f < e; road->NextFace(f))
     {
-        SaturateMin(lo, road->Pos(i));
-        SaturateMax(hi, road->Pos(i));
+        const Poly& face = road->Face(f);
+        for (int k = 0; k < face.N(); ++k)
+        {
+            SaturateMin(lo, road->Pos(face.GetVertex(k)));
+            SaturateMax(hi, road->Pos(face.GetVertex(k)));
+        }
     }
     const Vector3 m = PositionWorldToModel(worldPos);
     static const bool diag = std::getenv("POSEIDON_BOAT_DIAG") != nullptr;
@@ -1621,6 +1856,46 @@ bool Ship::DeckPointNear(Vector3Par worldPos, Vector3& deck) const
     }
     const float ox = std::max({lo.X() - m.X(), m.X() - hi.X(), 0.0f});
     const float oz = std::max({lo.Z() - m.Z(), m.Z() - hi.Z(), 0.0f});
+    // (OP) a big ship (the battleships): from anywhere alongside, up her side however high it is, onto the main deck
+    // straight inboard of him (owner, 2026-10-28: "if i swim to the ship that i can board it just no matter where i
+    // am near to the ship"). Her deck stands 5-7 m over the sea, out of a boat's 3.5 m reach.
+    if (_shape->BoundingSphere() > 25.0f)
+    {
+        if (diag)
+        {
+            static float nextBig = 0;
+            if (Glob.time.toFloat() >= nextBig)
+            {
+                nextBig = Glob.time.toFloat() + 0.5f;
+                LOG_INFO(Physics, "Deck reach (big): swimmer model {:.2f},{:.2f},{:.2f} off the deck {:.2f} m, {:.2f} m under it",
+                         m.X(), m.Y(), m.Z(), std::sqrt(ox * ox + oz * oz), lo.Y() - m.Y());
+            }
+        }
+        // (within 8 m of her deck's outline: a swimmer beside her is pushed off her side by the hull and the swell,
+        // 3 to 5 m out in a few seconds)
+        if (ox * ox + oz * oz > Square(8.0f) || m.Y() < lo.Y() - 12.0f || m.Y() > lo.Y() + 1.0f)
+            return false;
+        Ship* self = const_cast<Ship*>(this);
+        const float cx = 0.5f * (lo.X() + hi.X());
+        const float sx = std::clamp(m.X(), lo.X() + 0.4f, hi.X() - 0.4f);
+        for (const float dz : {0.0f, -1.0f, 1.0f, -2.0f, 2.0f, -4.0f, 4.0f})
+        {
+            const float z = std::clamp(m.Z() + dz, lo.Z() + 0.4f, hi.Z() - 0.4f);
+            for (const float s : {0.9f, 0.75f, 0.6f, 0.45f, 0.3f})
+            {
+                // the highest deck face under a point over her: the main deck, not a house's roof (within 4 m of
+                // her lowest deck)
+                const Vector3 over = PositionModelToWorld(Vector3(cx + (sx - cx) * s, hi.Y() + 1.0f, z));
+                float y = 0.0f;
+                if (self->DeckY(over, y) && PositionWorldToModel(Vector3(over.X(), y, over.Z())).Y() < lo.Y() + 4.0f)
+                {
+                    deck = Vector3(over.X(), y, over.Z());
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
     if (ox * ox + oz * oz > Square(3.0f) || m.Y() < lo.Y() - 3.5f || m.Y() > lo.Y() + 1.0f)
         return false;
     const float cx = 0.5f * (lo.X() + hi.X());
@@ -1659,10 +1934,19 @@ void Ship::GetActions(UIActions& actions, AIUnit* unit, bool now)
                                (IsPersonHidden(unit->GetPerson()) || unit->IsInCargo());
         if (!stopped)
             actions.Add(ATGetOut, this, 0.9f, 0, true);
-        if (!baseSeats && unit == PilotUnit() && GetManCargo().Size() > 0)
+        if (baseSeats)
+            return;
+        // between the helm, the gun and the passenger seats directly, every way (an empty seat): the gun boat's
+        // gunner as well as the helmsman (owner, 2026-10-28: "swap position more or less seamlessly")
+        const bool driver = unit == PilotUnit();
+        const bool gunner = Gunner() && unit->GetPerson() == Gunner();
+        const bool cargo = unit->IsInCargo();
+        if ((driver || gunner) && GetManCargo().Size() > 0)
             actions.Add(ATMoveToCargo, this, 0.01f);
-        else if (!baseSeats && unit->IsInCargo() && Type()->HasDriver() && !PilotUnit())
+        if ((cargo || gunner) && Type()->HasDriver() && !PilotUnit())
             actions.Add(ATMoveToDriver, this, 0.04f);
+        if ((cargo || driver) && Type()->HasGunner() && !Gunner())
+            actions.Add(ATMoveToGunner, this, 0.03f);
         return;
     }
     if (!unit->IsFreeSoldier())
@@ -1671,6 +1955,47 @@ void Ship::GetActions(UIActions& actions, AIUnit* unit, bool now)
     Vector3 deck;
     if (person && person->IsSwimming() && DeckPointNear(person->WorldPosition(), deck))
         actions.Add(ATClimbAboard, this, 0.95f, 0, true, true);
+}
+
+// (OP) A ship flies its side's flag on its model's flag proxy (the PBR's mast, the LST's staff) -- the 2001 engine
+// showed that proxy only for a captured flag a crewman carried, which still takes it. Crewed, the commander's side;
+// empty, the side the type is built for; a wreck none (GetTargetSide is civilian). West the US flag, East the
+// Soviet, Resistance its own. Drawing only: the flag game never sees it (GetFlagTexture). OP_SHIP_FLAG=0 restores
+// the old rule.
+RString FindPicture(RString name); // DisplayUI.hpp
+
+Texture* Ship::GetShownFlagTexture()
+{
+    if (Texture* carried = GetFlagTexture())
+        return carried;
+    static const bool enabled = []
+    {
+        const char* v = std::getenv("OP_SHIP_FLAG");
+        return !(v && v[0] == '0');
+    }();
+    if (!enabled || _isDead)
+        return nullptr;
+    const TargetSide side = CommanderUnit() ? GetTargetSide() : GetType()->GetTypicalSide();
+    static const char* const names[] = {"usa_vlajka.pac", "rus_vlajka.pac", "guba_vlajka.pac"};
+    // never destroyed: a static Ref<Texture> is released by the C runtime after the graphics
+    // engine is gone, and GL33's texture destructor then crashed at exit (laptop run 52, 0xC0000005
+    // in TextureGL33::ReleaseMemory from an atexit destructor, 10 missions with a ship)
+    static Ref<Texture>* const flags = new Ref<Texture>[3];
+    static bool loaded[3] = {false, false, false};
+    const int i = side == TWest ? 0 : side == TEast ? 1 : side == TGuerrila ? 2 : -1;
+    if (i < 0)
+        return nullptr;
+    if (!loaded[i])
+    {
+        loaded[i] = true;
+        RString path = Poseidon::FindPicture(names[i]);
+        if (path.GetLength() > 0)
+        {
+            path.Lower();
+            flags[i] = GlobLoadTexture(path);
+        }
+    }
+    return flags[i];
 }
 
 RString Ship::GetActionName(const UIAction& action)
@@ -1691,6 +2016,126 @@ void Ship::PerformAction(const UIAction& action, AIUnit* unit)
     Vector3 deck;
     if (man && man->IsSwimming() && DeckPointNear(man->WorldPosition(), deck))
         man->ClimbOntoDeck(this, deck);
+}
+
+// (OP) A big ship's helm (the battleship: owner, 2026-10-28: "make that the gunship can be controlled by the player").
+// The 2001 force model drives a ship by thrust on two lever arms; on a 6000 t hull that made 4 m and turned 3 degrees in
+// 30 s at full throttle and rudder. Here the throttle sets the speed through the water (maxSpeed, gained at 0.25 m/s^2,
+// lost a little faster) and the rudder the rate of turn (up to 3 degrees a second, less while she has little way on),
+// both reached at a big ship's pace; buoyancy, pitch and roll stay with the force model.
+void Ship::SteerBigShip(float deltaT)
+{
+    const float maxSpeed = GetType()->GetMaxSpeed() * (1.0f / 3.6f);
+    const float throttle = (_thrustL + _thrustR) * 0.5f, rudder = (_thrustR - _thrustL) * 0.5f;
+    const float speed = ModelSpeed().Z();
+    const float wanted = _engineOff ? 0.0f : throttle * maxSpeed;
+    // the helm keeps its own speed and rate of turn, reached at a big ship's pace, and holds the hull to them (an
+    // increment per frame was eaten by the force model's water drag and angular damping: 2 degrees in 15 s)
+    _helmSpeed += std::clamp(wanted - _helmSpeed, -0.35f * deltaT, 0.25f * deltaT);
+    _speed += Direction() * (_helmSpeed - speed);
+    // which way a turn about the up axis swings the bow, measured (the rudder to starboard turns her to starboard)
+    const Vector3 dir = Direction();
+    const Vector3 starboard(dir.Z(), 0.0f, -dir.X());
+    const float sense = VUp.CrossProduct(dir) * starboard >= 0.0f ? 1.0f : -1.0f;
+    const float way = std::clamp(0.3f + std::abs(_helmSpeed) / 5.0f, 0.0f, 1.0f);
+    const float yawWanted = sense * rudder * 0.052f * way * (_helmSpeed < -0.5f ? -1.0f : 1.0f);
+    const float yaw = _angVelocity * VUp;
+    _helmYaw += std::clamp(yawWanted - _helmYaw, -0.02f * deltaT, 0.02f * deltaT);
+    _angMomentum += _invAngInertia.InverseGeneral() * (VUp * (_helmYaw - yaw));
+    _angVelocity = _invAngInertia * _angMomentum;
+}
+
+// (OP) What a ship carries does not sink her: the storm test's battleship was destroyed outright by the blast of the
+// helicopter lashed to her own helipad (its blast, 35 times her armour, came from 70 m along her own deck), and the
+// Kirov by her own Mi-17 crashing into her as it took off. A vehicle on her deck (parked or riding), or one that left it
+// within the last 30 s, does a two-hundredth of its damage to her: a helicopter blowing up on the helipad costs her
+// about a sixth.
+void Ship::DoDammage(EntityAI* owner, Vector3Par pos, float val, float valRange, RString ammo)
+{
+    base::DoDammage(owner, pos, owner && Carries(owner) ? val * 0.005f : val, valRange, ammo);
+}
+
+bool Ship::Carries(const Object* obj) const
+{
+    for (int i = 0; i < _parked.Size(); i++)
+        if (_parked[i].vehicle.GetLink() == obj)
+            return true;
+    for (int i = 0; i < _riders.Size(); i++)
+        if (_riders[i] && _riders[i].GetLink() == obj)
+            return true;
+    if (Glob.time < _lostCargoAt + 30.0f) // (destroyed on her deck, or just lifted off it and crashed into her)
+        for (int i = 0; i < _lostCargo.Size(); i++)
+            if (_lostCargo[i] && _lostCargo[i].GetLink() == obj)
+                return true;
+    return false;
+}
+
+bool Ship::DeckY(Vector3Par pos, float& y)
+{
+    LODShape* lShape = GetShape();
+    Shape* shape = lShape ? lShape->RoadwayLevel() : nullptr;
+    if (!shape)
+        return false;
+    Vector3 modelPos = GetInvTransform().FastTransform(pos);
+    const float top = modelPos.Y();
+    bool found = false;
+    float best = -1e10f;
+    Animate(lShape->FindRoadwayLevel());
+    shape->InitPlanes();
+    shape->RecalculateNormalsAsNeeded();
+    int fi = 0;
+    for (Offset f = shape->BeginFaces(), e = shape->EndFaces(); f < e; shape->NextFace(f), fi++)
+    {
+        Vector3 p = modelPos;
+        float pdX, pdZ;
+        if (shape->Face(f).InsideFromTop(*shape, shape->GetPlane(fi), p, &p[1], &pdX, &pdZ) && p.Y() <= top && p.Y() > best)
+        {
+            best = p.Y();
+            found = true;
+        }
+    }
+    Deanimate(lShape->FindRoadwayLevel());
+    if (found)
+        y = PositionModelToWorld(Vector3(modelPos.X(), best, modelPos.Z())).Y();
+    return found;
+}
+
+void Ship::LoseCargo(Vehicle* v)
+{
+    if (Glob.time > _lostCargoAt + 30.0f)
+        _lostCargo.Clear();
+    _lostCargo.Add(v);
+    _lostCargoAt = Glob.time;
+}
+
+void Ship::MoveCarrying(const Matrix4& to)
+{
+    const Matrix4 before = Transform();
+    MoveNetAware(to);
+    CarryRiders(before);
+}
+
+void Ship::Park(Vehicle* vehicle, bool crewed)
+{
+    if (!vehicle)
+        return;
+    Parked p;
+    p.vehicle = vehicle;
+    p.local = GetInvTransform() * vehicle->Transform();
+    p.crewed = crewed;
+    _parked.Add(p);
+}
+
+void Ship::Unpark(Vehicle* vehicle)
+{
+    for (int i = 0; i < _parked.Size(); i++)
+        if (_parked[i].vehicle.GetLink() == vehicle)
+        {
+            _parked.Delete(i);
+            AddRider(vehicle);
+            LoseCargo(vehicle); // a crash on its way off the deck is still the deck's
+            return;
+        }
 }
 
 void Ship::AddRider(Vehicle* rider)
@@ -1719,12 +2164,77 @@ void Ship::RemoveRider(Vehicle* rider)
 // walked to.
 void Ship::CarryRiders(const Matrix4& before)
 {
+    for (int i = 0; i < _parked.Size();)
+    {
+        Vehicle* v = _parked[i].vehicle.GetLink();
+        const Transport* t = v ? dyn_cast<const Transport>(v) : nullptr;
+        // its crew starting up: unlashed once the engine has run long enough to lift off (a helicopter's rotor spins
+        // up in about that time); a crew sitting in it with the engine off, or one held for orders, stays lashed
+        const bool running = t && t->Driver() && t->EngineIsOn() && !_parked[i].crewed;
+        if (!running)
+            _parked[i].running = TIME_MAX;
+        else if (_parked[i].running == TIME_MAX)
+            _parked[i].running = Glob.time;
+        if (!v || v->IsDammageDestroyed() || (running && Glob.time > _parked[i].running + 8.0f))
+        {
+            LOG_INFO(Physics, "Ship deck: {} unlashed ({})", v ? (const char*)v->GetDebugName() : "a vehicle",
+                     !v ? "gone" : v->IsDammageDestroyed() ? "destroyed" : "its crew is taking off");
+            if (v && !v->IsDammageDestroyed())
+                AddRider(v);
+            if (v)
+                LoseCargo(v);
+            _parked.Delete(i);
+            continue;
+        }
+        v->Move(Transform() * _parked[i].local);
+        v->SetSpeed(Speed());
+        // lashed down, it does not crash against the deck it is moved with, nor in the sea washing over it (in the storm
+        // test the waves wrecked the helicopter on the helipad); weapons still hit it
+        v->DisableDammageUntil(Glob.time + 1.0f);
+        ++i;
+    }
     if (_riders.Size() == 0)
         return;
     const Matrix4 delta = Transform() * before.InverseGeneral();
     for (int i = 0; i < _riders.Size();)
     {
-        Man* man = _riders[i] ? dyn_cast<Man>(_riders[i].GetLink()) : nullptr;
+        Vehicle* rider = _riders[i] ? _riders[i].GetLink() : nullptr;
+        Man* man = rider ? dyn_cast<Man>(rider) : nullptr;
+        // (OP) a vehicle parked on the deck (the battleship's helicopter): carried while it still stands on this
+        // deck, let go once it has lifted off or rolled off
+        if (rider && !man)
+        {
+            const Vector3 at = rider->Position();
+            const float base = at.Y() + (rider->GetShape() ? rider->GetShape()->Min().Y() : 0.0f);
+            // her own deck, looked for from just over its skids (the landscape's road search missed the New Jersey's
+            // helipad, 89 m from her middle: her helicopter was let go the moment it was unlashed and fell through her)
+            float y = 0.0f;
+            const bool onDeck = DeckY(Vector3(at.X(), base + 1.5f, at.Z()), y);
+            if (!onDeck || std::abs(base - y) > 1.5f)
+            {
+                const Vector3 local = PositionWorldToModel(at);
+                LOG_INFO(Physics, "Ship deck: {} let go ({}; its base {:.2f} m, the deck {:.2f} m, at {:.1f},{:.1f} on her)",
+                         (const char*)rider->GetDebugName(), !onDeck ? "off her deck" : "lifted off", base, y,
+                         local.X(), local.Z());
+                LoseCargo(rider);
+                _riders.Delete(i);
+                continue;
+            }
+            Matrix4 moved = delta * rider->Transform();
+            // stood on her deck: its own ground contact looks for her with the landscape's road search too, and far from
+            // her middle finds only the sea under her (it sank through the New Jersey's helipad)
+            if (base < y)
+            {
+                moved.SetPosition(moved.Position() + VUp * (y - base));
+                Vector3 v = rider->Speed();
+                if (v.Y() < Speed().Y())
+                    rider->SetSpeed(Vector3(v.X(), Speed().Y(), v.Z()));
+            }
+            rider->Move(moved);
+            rider->DisableDammageUntil(Glob.time + 1.0f);
+            ++i;
+            continue;
+        }
         if (!man || !man->CarryOnPlatform(this, delta))
         {
             _riders.Delete(i);
@@ -1782,6 +2292,11 @@ Vector3 Ship::PlaceGetInPos(Person* person, Vector3Par memPos, Vector3Par upos) 
             pos[1] = y;
             return pos;
         }
+        // A 2001 boat's door (the PBR's) is over the water beside the hull, made for a boat nobody could stand
+        // on: with a deck now (ShipType::SynthesizeDeck), step out onto the deck inboard of it instead.
+        Vector3 inboard;
+        if (DeckPointNear(memPos, inboard))
+            return inboard;
     }
     if (swims && GLandscape && _shape)
     {
@@ -1873,8 +2388,19 @@ void Ship::KeyboardPilot(AIUnit* unit, float deltaT)
 
     auto& input = InputSubsystem::Instance();
     constexpr InputContext ctx = InputContext::ShipDriver;
-    float forward = (input.GetMoveForward(ctx) - input.GetAction(ctx, UAMoveBack)) * 0.75f;
-    forward += input.GetMoveFastForward(ctx);
+    // (OP) a ship with a battery: the arrow keys lay the guns (HelmGunsInput), so they do not also steer her (by default
+    // they are bound with W, S, A and D to the moves and turns); fire fires them
+    const bool battery = Type()->BatteryTurrets() > 0;
+    const bool arrowUp = battery && input.IsKeyDown(SDL_SCANCODE_UP) && !input.IsKeyDown(SDL_SCANCODE_W);
+    const bool arrowDown = battery && input.IsKeyDown(SDL_SCANCODE_DOWN) && !input.IsKeyDown(SDL_SCANCODE_S);
+    const bool arrowLeft = battery && input.IsKeyDown(SDL_SCANCODE_LEFT) && !input.IsKeyDown(SDL_SCANCODE_A);
+    const bool arrowRight = battery && input.IsKeyDown(SDL_SCANCODE_RIGHT) && !input.IsKeyDown(SDL_SCANCODE_D);
+    // fire: the Fire key (Left Ctrl) or a left click (owner, 2026-10-31: "be able to fire them with mouse click")
+    if (battery)
+        HelmGunsInput(deltaT, arrowLeft, arrowRight, arrowUp, arrowDown,
+                      input.GetActionToDo(ctx, UAFire) || input.GetMouseLToDo());
+    float forward = ((arrowUp ? 0.0f : input.GetMoveForward(ctx)) - (arrowDown ? 0.0f : input.GetAction(ctx, UAMoveBack))) * 0.75f;
+    forward += arrowUp ? 0.0f : input.GetMoveFastForward(ctx);
     forward += input.GetAction(ctx, UAMoveSlowForward) * 0.33f;
     _thrustRWanted = _thrustLWanted = forward;
 
@@ -1901,7 +2427,7 @@ void Ship::KeyboardPilot(AIUnit* unit, float deltaT)
     }
     else
     {
-        turnWanted = input.GetAction(ctx, UATurnRight) - input.GetAction(ctx, UATurnLeft);
+        turnWanted = (arrowRight ? 0.0f : input.GetAction(ctx, UATurnRight)) - (arrowLeft ? 0.0f : input.GetAction(ctx, UATurnLeft));
     }
 
     _thrustLWanted -= turnWanted;
@@ -2785,10 +3311,18 @@ TMError ShipWithAI::TransferMsg(NetworkMessageContext& ctx)
                     static_cast<const IndicesUpdatePositionShip*>(ctx.GetIndices());
 
             Matrix3 oldTrans = Orientation();
+            // MP: a copy's first update places it (it was made facing north): no stabilisation
+            // over that jump; the hull's real movement is stabilised BEFORE the owner's turret
+            // angles, which are relative to the new hull (VBS1 Remastered 4e4ca8c)
+            const bool legacyTurret = NetLegacyTurrets();
+            const bool placement = !ctx.IsSending() && NetAwaitingPlacement() && !legacyTurret;
             TMCHECK(base::TransferMsg(ctx))
+            if (!legacyTurret && !ctx.IsSending() && !placement)
+                _turret.Stabilize(this, Type()->_turret, oldTrans, Orientation());
             if (ctx.IsSending() || !(GunnerUnit() && GunnerUnit()->GetPerson()->IsLocal()))
                 TMCHECK(ctx.IdxTransferObject(indices->turret, _turret))
-            _turret.Stabilize(this, Type()->_turret, oldTrans, Orientation());
+            if (legacyTurret)
+                _turret.Stabilize(this, Type()->_turret, oldTrans, Orientation());
         }
         break;
         default:

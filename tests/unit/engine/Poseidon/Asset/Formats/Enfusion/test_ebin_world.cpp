@@ -355,3 +355,105 @@ TEST_CASE("A road generator inside a prefab keeps the prefab its material comes 
     CHECK(world.placements[2].className == "GenericEntity");
     CHECK(world.placements[2].prefabGuid.empty());
 }
+
+// RFG-WST: the trees, bushes and rocks of a world left the .ent for <world>.wst in Reforger's
+// 2026-11-05 update. A two-cell file built by hand from the layout in EbinWorld.hpp.
+namespace
+{
+void Be32(std::vector<uint8_t>& b, uint32_t v)
+{
+    for (int s = 24; s >= 0; s -= 8)
+        b.push_back(uint8_t(v >> s));
+}
+template <class T> void Le(std::vector<uint8_t>& b, T v)
+{
+    const auto* p = reinterpret_cast<const uint8_t*>(&v);
+    b.insert(b.end(), p, p + sizeof(T));
+}
+void Chunk(std::vector<uint8_t>& b, const char* id, const std::vector<uint8_t>& body)
+{
+    b.insert(b.end(), id, id + 4);
+    Be32(b, uint32_t(body.size()));
+    b.insert(b.end(), body.begin(), body.end());
+}
+} // namespace
+
+TEST_CASE("A .wst adds its world statics as placements", "[enfusion][ebin][wst]")
+{
+    using Poseidon::Asset::Formats::Enfusion::AppendWorldStatics;
+    std::vector<uint8_t> pref;
+    for (const char* s : {"{00c9c289a467e096}Prefabs/Trees/a.et", "{038844285FEE0D7A}Prefabs/Rocks/b.et"})
+    {
+        Le<uint32_t>(pref, uint32_t(std::strlen(s) + 1));
+        pref.insert(pref.end(), s, s + std::strlen(s) + 1);
+    }
+    std::vector<uint8_t> vers;
+    Le<uint32_t>(vers, 1);
+    // file layout: FORM(8) WSTR(4) VERS(8+4) PREF(8+n) HEAD(8+24+2*16) GRID(8+...)
+    const size_t headSize = 24 + 2 * 16;
+    const size_t gridStart = 12 + (8 + 4) + (8 + pref.size()) + (8 + headSize) + 8;
+    // cell 1: one group, two trees; cell 2: one group, one rock
+    std::vector<uint8_t> grid;
+    const auto instance = [&](float x, float y, float z, float scale, float qx, float qy, float qz, float qw)
+    {
+        Le(grid, x), Le(grid, y), Le(grid, z), Le(grid, scale), Le(grid, qx), Le(grid, qy), Le(grid, qz), Le(grid, qw);
+        Le<uint32_t>(grid, 0x503);
+    };
+    const uint32_t cell1 = uint32_t(gridStart);
+    Le<uint32_t>(grid, 2), Le<uint32_t>(grid, 0);
+    const float s45 = 0.38268343f, c45 = 0.92387953f; // 45 degrees about +Y
+    instance(100.0f, 55.0f, 200.0f, 0.8f, 0.0f, s45, 0.0f, c45);
+    instance(101.0f, 56.0f, 201.0f, 1.2f, 0.0f, 0.0f, 0.0f, 1.0f);
+    const uint32_t cell2 = uint32_t(gridStart + grid.size());
+    Le<uint32_t>(grid, 1), Le<uint32_t>(grid, 1);
+    const float s10 = 0.08715574f, c10 = 0.9961947f; // 10 degrees about +X
+    instance(400.0f, -3.0f, 500.0f, 1.0f, s10, 0.0f, 0.0f, c10);
+    std::vector<uint8_t> head;
+    for (int32_t v : {-100, -100, 12000, 12000, 3, 350})
+        Le<int32_t>(head, v);
+    for (uint32_t v : {0u, 1u, 2u, cell1, (1u << 16) | 1u, 1u, 1u, cell2})
+        Le<uint32_t>(head, v);
+    std::vector<uint8_t> body;
+    body.insert(body.end(), {'W', 'S', 'T', 'R'});
+    Chunk(body, "VERS", vers);
+    Chunk(body, "PREF", pref);
+    Chunk(body, "HEAD", head);
+    Chunk(body, "GRID", grid);
+    std::vector<uint8_t> file{'F', 'O', 'R', 'M'};
+    Be32(file, uint32_t(body.size()));
+    file.insert(file.end(), body.begin(), body.end());
+    REQUIRE(gridStart == 12 + 12 + 8 + pref.size() + 8 + head.size() + 8);
+
+    EbinWorld world;
+    world.placements.emplace_back(); // what the .ent already held stays
+    std::string error;
+    REQUIRE(AppendWorldStatics(file.data(), file.size(), world, error) == 3);
+    REQUIRE(error.empty());
+    REQUIRE(world.placements.size() == 4);
+    const EbinPlacement& tree = world.placements[1];
+    CHECK(tree.prefabGuid == "00C9C289A467E096");
+    CHECK(tree.position[0] == Catch::Approx(100.0f));
+    CHECK(tree.position[1] == Catch::Approx(55.0f));
+    CHECK(tree.scale == Catch::Approx(0.8f));
+    CHECK(tree.angles[1] == Catch::Approx(45.0f).margin(1e-3));
+    CHECK(tree.angles[0] == Catch::Approx(0.0f).margin(1e-3));
+    CHECK(tree.hasFlags);
+    CHECK((tree.flagsClear & 0x80000u) != 0); // absolute Y
+    CHECK(world.placements[2].angles[1] == Catch::Approx(0.0f).margin(1e-3));
+    const EbinPlacement& rock = world.placements[3];
+    CHECK(rock.prefabGuid == "038844285FEE0D7A");
+    CHECK(rock.angles[0] == Catch::Approx(10.0f).margin(1e-3));
+    CHECK(rock.position[1] == Catch::Approx(-3.0f));
+
+    SECTION("a damaged file adds nothing")
+    {
+        std::vector<uint8_t> bad = file;
+        bad[8] = 'X';
+        EbinWorld w2;
+        CHECK(AppendWorldStatics(bad.data(), bad.size(), w2, error) == 0);
+        CHECK_FALSE(error.empty());
+        std::vector<uint8_t> cut(file.begin(), file.end() - 20);
+        CHECK(AppendWorldStatics(cut.data(), cut.size(), w2, error) == 0);
+        CHECK(w2.placements.empty());
+    }
+}

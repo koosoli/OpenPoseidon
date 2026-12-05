@@ -1511,7 +1511,38 @@ const ParamEntry& AICenter::NextSoldierIdentity(bool woman)
     const char* nameType = woman ? "Women" : "Soldiers";
     int& index = woman ? _nWoman : _nSoldier;
 
-    const ParamEntry& cfgSide = Pars >> "CfgWorlds" >> nameSide;
+    // A side / type without names (a mod's civilian woman: CfgWorlds >> Civilian has no Women)
+    // crashed reading entry 0 of nothing. Take the side's soldiers, then another side's list
+    // (VBS1 Remastered 4514370).
+    const ParamEntry* cfgSidePtr = nullptr;
+    {
+        const ParamEntry* worlds = Pars.FindEntry("CfgWorlds");
+        const char* sides[] = {nameSide, "West", "East", "Guerrila", "Civilian"};
+        const char* types[] = {nameType, "Soldiers"};
+        for (const char* sideName : sides)
+        {
+            const ParamEntry* side = worlds && sideName ? worlds->FindEntry(sideName) : nullptr;
+            for (const char* typeName : types)
+            {
+                const ParamEntry* list = side ? side->FindEntry(typeName) : nullptr;
+                if (list && list->IsClass() && list->GetEntryCount() > 0)
+                {
+                    cfgSidePtr = side;
+                    nameType = typeName;
+                    break;
+                }
+            }
+            if (cfgSidePtr)
+            {
+                break;
+            }
+        }
+    }
+    if (!cfgSidePtr)
+    {
+        Fail("No soldier identities in CfgWorlds");
+    }
+    const ParamEntry& cfgSide = cfgSidePtr ? *cfgSidePtr : Pars >> "CfgWorlds" >> nameSide;
     int nNames = (cfgSide >> nameType).GetEntryCount();
 
     while (true)

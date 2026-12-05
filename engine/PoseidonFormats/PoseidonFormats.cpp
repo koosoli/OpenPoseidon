@@ -204,6 +204,19 @@ PF_API int pf_model_autocenter(PF_HANDLE model) {
     return static_cast<PFModel*>(model)->model.autoCenterEnabled;
 }
 
+// (OP) An ODOL model's mass per point of its geometry LOD (Model::massArray), so a build script can carry it into an
+// MLOD it rebuilds the model as; an MLOD's mass is the geometry LOD mesh's vertexMass instead.
+PF_API int pf_model_mass_count(PF_HANDLE model) {
+    if (!model) return 0;
+    return static_cast<int>(static_cast<PFModel*>(model)->model.massArray.size());
+}
+
+PF_API void pf_model_get_mass(PF_HANDLE model, float* mass) {
+    if (!model || !mass) return;
+    const auto& a = static_cast<PFModel*>(model)->model.massArray;
+    std::copy(a.begin(), a.end(), mass);
+}
+
 // ── Geometry ───────────────────────────────────────────────────────────────
 
 PF_API int pf_lod_vertex_count(PF_HANDLE model, int lod) {

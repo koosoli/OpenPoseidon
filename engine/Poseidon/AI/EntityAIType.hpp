@@ -3,6 +3,7 @@
 #include <unordered_map>
 
 #include <Poseidon/World/Scene/Object.hpp>
+#include <Poseidon/AI/VisionModes.hpp>
 #include <Poseidon/World/Entities/Vehicles/Vehicle.hpp>
 #include <Poseidon/AI/Path/AITypes.hpp>
 #include <Poseidon/World/Simulation/Animation/Animation.hpp>
@@ -530,6 +531,7 @@ class EntityAIType: public EntityType
 
 	bool _attendant;
 	bool _nightVision;
+	VisionModes::Capability _visionModes; // N in a seat cycles these (VisionModes.hpp)
 
 	bool _preferRoads;
 	bool _hideUnitInfo;
@@ -617,6 +619,7 @@ class EntityAIType: public EntityType
 	__forceinline bool GetIRScanGround() const {return _irScanGround;} // IR tracks ground targets
 
 	__forceinline bool GetNightVision() const {return _nightVision;}
+	const VisionModes::Capability &GetVisionModes() const {return _visionModes;}
 
 	__forceinline bool PreferRoads() const {return _preferRoads;}
 	__forceinline UnitInfoType GetUnitInfoType() const {return _unitInfoType;}

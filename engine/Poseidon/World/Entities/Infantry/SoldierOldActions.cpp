@@ -232,7 +232,7 @@ void Soldier::KeyboardPilot(float deltaT, SimulationImportance prec)
                 // (SoldierOldUpperBody.cpp); standing still or prone it is the full-body move, as before
                 // (RELOAD-LAYER: standing still too, so he can start moving while he reloads)
                 const bool moving = fabs(fbWanted) > 0.01f || fabs(rlWanted) > 0.01f;
-                if (StartReloadOnUpperBody(magazine->_type, context, false, moving))
+                if (StartReloadOnUpperBody(magazine->_type, context, false, moving, slot._weapon))
                 {
                     PlayReloadMagazineSound(_currentWeapon, slot._muzzle);
                 }
@@ -579,6 +579,23 @@ void Soldier::KeyboardPilot(float deltaT, SimulationImportance prec)
     }
 
     MoveId moveWanted = map ? map->GetAction(selAction) : GetDefaultMove();
+
+    // Diagnostic (2026-10-28, OP_MOVE_DIAG=1): what the player's input asks the move graph for
+    static const bool moveDiag = [] {
+        const char* e = getenv("OP_MOVE_DIAG");
+        return e && *e == '1';
+    }();
+    if (moveDiag)
+    {
+        static float lastLog = -1e10f;
+        if (Glob.time.toFloat() - lastLog > 1.0f)
+        {
+            lastLog = Glob.time.toFloat();
+            LOG_INFO(Physics, "PILOTDIAG primary={} map={} action={} wanted={} force={}",
+                     (const char*)Type()->GetMoveName(_primaryMove.id), map ? 1 : 0, (int)selAction,
+                     (const char*)Type()->GetMoveName(moveWanted), (const char*)Type()->GetMoveName(_forceMove.id));
+        }
+    }
 
     if (_forceMove.id != MoveIdNone)
     {
@@ -2129,6 +2146,21 @@ void Man::MoveWeapons(float deltaT, bool forceRecalcMatrix)
     {
         float gunXRotWanted = _gunXRotWanted;
         float gunYRotWanted = _gunYRotWanted;
+
+        // (OP) he breathes: the aim drifts in a slow figure of eight -- about half a degree standing, less
+        // kneeling and least prone (the stance's aimPrecision), wider and quicker when he is tired. The weapon, its
+        // 3D sights and its rounds follow it (owner, 2026-10-31: "make soldiers breaf a little so aiming is not like
+        // he is on a tripod"). Each man breathes at his own phase.
+        if (!freeCargoAim)
+        {
+            const MoveInfo* prim = Type()->GetMoveInfo(_primaryMove.id);
+            const float stance = prim ? std::clamp(prim->GetAimPrecision(), 0.25f, 2.0f) : 1.0f;
+            const float amp = 0.008f * stance * (1.0f + 3.0f * _tired);
+            const float w = 2.0f * H_PI / (4.0f - 1.5f * _tired); // a breath every 4 s, 2.5 s out of breath
+            const float t = Glob.time.toFloat() + static_cast<float>(reinterpret_cast<uintptr_t>(this) % 1021) * 0.013f;
+            gunYRotWanted += amp * std::sin(w * t);
+            gunXRotWanted += amp * 0.6f * std::sin(2.0f * w * t + 0.7f);
+        }
 
         if (!freeCargoAim)
         {

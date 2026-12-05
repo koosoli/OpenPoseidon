@@ -911,6 +911,8 @@ struct PlayerRole : public NetworkSimpleObject
 	bool roleLocked;
 	// DirectPlay ID of assigned player (AI_PLAYER or NO_PLAYER if unassigned)
 	int player;
+	// the editor's MP description of the unit ("" = the vehicle's displayName)
+	RString description;
 
 	NetworkMessageType GetNMType(NetworkMessageClass cls) const override {return NMTPlayerRole;}
 	static NetworkMessageFormat &CreateFormat

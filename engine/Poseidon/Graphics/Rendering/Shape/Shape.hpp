@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory> // std::shared_ptr<Model::Model> in ShapeBank::NewFromModel
+#include <atomic> // RDW-IDX: Shape::RoadwayFaceIndexHolder
 
 // Forward declarations for ShapeAdapter friend access
 
@@ -314,6 +315,17 @@ extern ConformPlane GCurrentConformPlane;
 // Stage 2), so roads, characters, fences etc. don't pick up the leaf glow. Default false; GL33
 // ignores it.
 extern bool GCurrentIsVegetation;
+// Set by the flag proxy draw (EntityAI::DrawProxies) while it draws a flag whose fabric the cloth
+// simulation has just written into the SHARED flag shape. Every flag of a model shares one vertex
+// buffer, so the wgpu BeginMeshTL keeps a vertex copy per `owner` (the flag) and re-uploads it only
+// when `revision` (unique per cloth step) changes -- between steps a posed flag draws as cheaply as
+// a rigid one. owner == nullptr: not a cloth draw. GL33 ignores it.
+struct ClothPoseDraw
+{
+	const void* owner = nullptr;
+	uint32_t revision = 0;
+};
+extern ClothPoseDraw GCurrentClothPose;
 // Per-draw foliage class for the WGPU direct path: 0 = non-vegetation, 1 = bush,
 // 2 = tree/forest. The fragment-side vegetation gate only needs a boolean, while
 // the vertex shader needs the distinction to choose radial-crown normal settings.
@@ -443,7 +455,43 @@ class Shape: public Poseidon::VertexTable
 	const ProxyObject &Proxy(int i) const {return *_proxy[i];}
 	
 	int NFaces() const {return _face.Size();}
-	int FacesRawSize() const {return _face.RawSize();}
+
+    // RDW-IDX (13.11.2026): a 2D grid over this level's faces in model space (x, z), built once on first use by
+    // Landscape::RoadSurfaceY. Without it every height query tested EVERY roadway face of every object around the
+    // point, and the operative path planner asks twice per geometry component of every object in the area
+    // (OperField::CreateField): with the Fab tunnel's roadway (up to 42 000 faces per cell) a plan took ~650 ms
+    // and the game stood still (koll2). Each face is listed, in face order, in every cell its x/z box touches, so a
+    // scan of one cell sees the same faces in the same order as the full loop -- the result is identical.
+    // Only for faces that do not move: the caller checks Object::IsAnimated. Built once; if the face or vertex
+    // count changed since (a breach, a rebuild), GetRoadwayFaceIndex returns null and callers scan everything.
+    struct RoadwayFaceIndex
+    {
+        float x0 = 0, z0 = 0, invCell = 1;
+        int nx = 0, nz = 0, nFaces = 0, nPos = 0;
+        AutoArray<int> start; // nx*nz+1 offsets into items (in pairs)
+        AutoArray<int> items; // pairs: face offset, face (plane) index
+    };
+    // null: too few faces to be worth it, or the shape changed since the index was built
+    const RoadwayFaceIndex* GetRoadwayFaceIndex() const;
+    // RDW-IDX: the face grid above. A copy of a Shape starts without one (it may be edited after the copy).
+    struct RoadwayFaceIndexHolder
+    {
+        mutable std::atomic<RoadwayFaceIndex*> p{nullptr};
+        RoadwayFaceIndexHolder() = default;
+        RoadwayFaceIndexHolder(const RoadwayFaceIndexHolder&) {}
+        RoadwayFaceIndexHolder& operator=(const RoadwayFaceIndexHolder&)
+        {
+            delete p.exchange(nullptr);
+            return *this;
+        }
+        ~RoadwayFaceIndexHolder() { delete p.load(); }
+    };
+
+  private:
+    RoadwayFaceIndexHolder _roadwayIndex;
+
+  public:
+    int FacesRawSize() const {return _face.RawSize();}
 
 	// conversion to and from original shape (Objektiv) points
 	int VertexToPoint(int i) const {return _vertexToPoint[i];}
@@ -534,6 +582,9 @@ class Shape: public Poseidon::VertexTable
 	(
 		const Landscape *land, const Matrix4 &toWorld, float y , float useOrigY
 	);
+	//! ROAD-LOAD: cut every face along x/z grid lines `grid` apart (and their diagonals) in the space
+	//! `toWorld` maps to; positions and ClipLand hints are kept. SurfaceSplit = this + the terrain fit.
+	void SplitFacesToGrid(const Matrix4 &toWorld, float grid);
 	void Triangulate();
 
 	void UntileTextures(const MTextureMap *mapping, int nMapping);
@@ -983,9 +1034,9 @@ class LODShape: public RefCountWithLinks
 	bool LoadOptimized(QIStream &f); // true if OK
 
 	// save to optimized binary file
-	void SaveOptimized(const char *name); // true if OK
+	bool SaveOptimized(const char *name); // true if OK (false: the file is not a valid ODOL v7)
 	// save to optimized binary stream
-	void SaveOptimized(QOStream &f); // true if OK
+	bool SaveOptimized(QOStream &f); // true if OK (false: see CheckOdolV7Limits)
 
 	// constructor - construct empty shape
 	LODShape();
@@ -1344,6 +1395,19 @@ class ShapeBank
 	}
 
 	void Clear();
+
+	// GETREADY-001: a world load AFTER the first one. OptimizeAll has run for the previous world,
+	// so every shape the new world loads used to build its direct-path vertex buffers one by one,
+	// at load, before the retained renderer had registered it -- an own pool copy of every level
+	// (1.8 GB on Everon from the menu, beside 1.7 GB of retained meshes: the vertex pool doubled
+	// past the 4 GiB buffer limit, every object draw failed, and the mission sat on "Get ready").
+	// A first world load never did this (OptimizeAll has not run yet), which is why --test-mission
+	// starts were fine. This puts the bank back into that state: no per-shape buffers until the
+	// next OptimizeAll (World::InitVehicles runs it after every world switch), whose rebuild then
+	// shares the registered retained meshes. Measured on the owner's profile, menu -> CONQUEST ->
+	// Everon: direct-path pool bytes during the load 1831 MB -> 12 MB.
+	void BeginWorldLoad() { _bulkOptimizeDone = false; }
+	bool BulkOptimizeDone() const { return _bulkOptimizeDone; }
 
 	private:
 	static thread_local uint32_t _cpuOnlyLoadDepth;

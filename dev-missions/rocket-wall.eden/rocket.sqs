@@ -1,0 +1,43 @@
+; ROCKET-001 harness (VFX project, 2026-11-21): rocket hits on a house wall near the Morton pillar ground on Everon,
+; to set beside the RedefineFX "rocket launcher" clip frame by frame. A camCreated LAW steers its own way whatever
+; it is turned or thrown to (r67-r69: north, then east), so the stand-in is a HEAT shell of the LAW's blast (Heat105,
+; indirectHit 150), which flies where it is thrown, into the south face of dum_mesto3 (about z 4002.6 by x 5072).
+; Camera 5072 3990 2.0 0 3, 12.6 m from the wall: the rockets start 3 m in front of it, each `s` metres to the side,
+; and each is photographed once, at its own delay -- a screenshot stalls the game for 0.3 s, so one rocket a picture
+; keeps the delays true. Heights above the ground.
+player setPos [5240, 4260, 0]
+~8
+triScreenshot "pre"
+; ROCKET-013 (2026-11-24): the holes grew into each other (a rocket a metre beside the last flew into its breach and
+; burst inside the house -- r74-r82 showed nothing at 1 s and later). Each rocket now has a fresh spot of its own,
+; four along the wall at two heights (the wall ends about 1.5 m right of the camera: r80 rockets right of it hit the
+; corner and the ground), 2 m apart.
+_spots = [[-4.5, 1.5], [-0.5, 3.8], [-2.5, 1.5], [-4.5, 3.8], [-0.5, 1.5], [-2.5, 3.8], [-6.5, 1.5], [-6.5, 3.8]]
+_n = 0
+_delays = [0.03, 0.08, 0.15, 0.25, 0.4, 1.0, 1.6, 2.5]
+#fire
+_d = _delays select _n
+_sp = _spots select _n
+_r = "Heat105" camCreate [5072 + (_sp select 0), 3993, _sp select 1]
+_r setVelocity [0, 60.0, 0.6]
+; until it has burst (the shot is gone), then the delay
+_t = _time
+@ (isNull _r) || (_time > _t + 3)
+~_d
+triScreenshot format ["law%1", _n]
+~6
+_n = _n + 1
+? _n < count _delays : goto "fire"
+; rifle rounds on the wall: the sparks a tenth of a second on
+_n = 0
+#rifle
+_b = "BulletSingle" camCreate [5070 + 0.5 * _n, 3993, 1.6]
+_b setVelocity [0, 850.0, 0]
+~0.06
+? _n == 3 : triScreenshot "rifle006"
+~0.1
+_n = _n + 1
+? _n < 8 : goto "rifle"
+~1
+triScreenshot "rifle"
+triEndTest

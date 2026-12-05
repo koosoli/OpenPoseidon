@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "EarthOverture.hpp"
 #include "EarthImageryTiles.hpp" // EarthDownloadShare
+#include "EarthMvt.hpp"
 
 #include <Poseidon/Foundation/Framework/Log.hpp>
 #include <cjson/cJSON.h>
 #include <curl/curl.h>
-#include <stb_image.h> // stbi_zlib_decode_noheader_malloc (implemented in Poseidon, Graphics/Textures/Image.cpp)
 
 #include <algorithm>
 #include <chrono>
@@ -99,99 +99,8 @@ bool Get(const std::string& url, const std::string& range, std::vector<uint8_t>&
     }
     return false;
 }
-// gzip (or bare) to bytes.
-bool Gunzip(const std::vector<uint8_t>& in, std::vector<uint8_t>& out)
-{
-    if (in.size() < 18 || in[0] != 0x1f || in[1] != 0x8b || in[2] != 8)
-    {
-        out = in; // not gzip'd
-        return true;
-    }
-    const uint8_t flags = in[3];
-    size_t p = 10;
-    if (flags & 4)
-    {
-        if (p + 2 > in.size())
-            return false;
-        p += 2 + size_t(in[p] | in[p + 1] << 8);
-    }
-    if (flags & 8)
-        while (p < in.size() && in[p++] != 0) {}
-    if (flags & 16)
-        while (p < in.size() && in[p++] != 0) {}
-    if (flags & 2)
-        p += 2;
-    if (p >= in.size())
-        return false;
-    int length = 0;
-    char* raw = stbi_zlib_decode_noheader_malloc(reinterpret_cast<const char*>(in.data() + p), int(in.size() - p), &length);
-    if (!raw)
-        return false;
-    out.assign(raw, raw + length);
-    stbi_image_free(raw);
-    return true;
-}
-struct Reader
-{
-    const uint8_t* p;
-    const uint8_t* end;
-    bool ok = true;
-    uint64_t Varint()
-    {
-        uint64_t v = 0;
-        for (int shift = 0; shift < 64; shift += 7)
-        {
-            if (p >= end)
-            {
-                ok = false;
-                return 0;
-            }
-            const uint8_t b = *p++;
-            v |= uint64_t(b & 0x7f) << shift;
-            if (!(b & 0x80))
-                return v;
-        }
-        ok = false;
-        return 0;
-    }
-    bool More() const { return ok && p < end; }
-    // a protobuf field: its number and wire type, and for length-delimited the bytes
-    bool Field(uint32_t& number, uint32_t& wire, Reader& sub, uint64_t& value)
-    {
-        const uint64_t key = Varint();
-        number = uint32_t(key >> 3);
-        wire = uint32_t(key & 7);
-        switch (wire)
-        {
-        case 0: value = Varint(); break;
-        case 1:
-            if (end - p < 8) { ok = false; return false; }
-            std::memcpy(&value, p, 8);
-            p += 8;
-            break;
-        case 2:
-        {
-            const uint64_t n = Varint();
-            if (!ok || uint64_t(end - p) < n) { ok = false; return false; }
-            sub = {p, p + n};
-            p += n;
-            break;
-        }
-        case 5:
-        {
-            uint32_t v32 = 0;
-            if (end - p < 4) { ok = false; return false; }
-            std::memcpy(&v32, p, 4);
-            value = v32;
-            p += 4;
-            break;
-        }
-        default: ok = false; return false;
-        }
-        return ok;
-    }
-};
-int64_t Zigzag(uint64_t v) { return int64_t(v >> 1) ^ -int64_t(v & 1); }
+using EarthMvt::Gunzip;
+using EarthMvt::Reader;
 
 // PMTiles v3: tile (z, x, y) on the Hilbert curve
 uint64_t TileId(int z, uint32_t x, uint32_t y)
@@ -233,107 +142,18 @@ std::string Clean(std::string s)
 void DecodeTile(const std::vector<uint8_t>& mvt, uint32_t tx, uint32_t ty, double south, double west, double north, double east,
                 std::map<std::string, Building>& out)
 {
-    Reader tile{mvt.data(), mvt.data() + mvt.size()};
-    const double n = double(1u << TileZoom);
-    while (tile.More())
+    for (auto& layer : EarthMvt::Decode(mvt, {"building"}))
     {
-        uint32_t number, wire;
-        Reader layer{nullptr, nullptr};
-        uint64_t value = 0;
-        if (!tile.Field(number, wire, layer, value))
-            break;
-        if (number != 3 || wire != 2)
-            continue;
-        // the layer: its name, keys and values first (they may follow the features), then the features
-        std::string name;
-        std::vector<std::string> keys, values;
-        std::vector<Reader> features;
-        double extent = 4096;
-        while (layer.More())
+        const double extent = layer.extent;
+        for (auto& feature : layer.features)
         {
-            Reader sub{nullptr, nullptr};
-            if (!layer.Field(number, wire, sub, value))
-                break;
-            if (number == 1 && wire == 2)
-                name.assign(reinterpret_cast<const char*>(sub.p), size_t(sub.end - sub.p));
-            else if (number == 2 && wire == 2)
-                features.push_back(sub);
-            else if (number == 3 && wire == 2)
-                keys.emplace_back(reinterpret_cast<const char*>(sub.p), size_t(sub.end - sub.p));
-            else if (number == 4 && wire == 2)
-            {
-                std::string text;
-                while (sub.More())
-                {
-                    uint32_t vn, vw;
-                    Reader s{nullptr, nullptr};
-                    uint64_t v = 0;
-                    if (!sub.Field(vn, vw, s, v))
-                        break;
-                    char buffer[48];
-                    switch (vn)
-                    {
-                    case 1: text.assign(reinterpret_cast<const char*>(s.p), size_t(s.end - s.p)); break;
-                    case 2: { float f; uint32_t b = uint32_t(v); std::memcpy(&f, &b, 4); std::snprintf(buffer, sizeof(buffer), "%g", f); text = buffer; break; }
-                    case 3: { double d; std::memcpy(&d, &v, 8); std::snprintf(buffer, sizeof(buffer), "%g", d); text = buffer; break; }
-                    case 4: case 5: std::snprintf(buffer, sizeof(buffer), "%lld", (long long)v); text = buffer; break;
-                    case 6: std::snprintf(buffer, sizeof(buffer), "%lld", (long long)Zigzag(v)); text = buffer; break;
-                    case 7: text = v ? "true" : "false"; break;
-                    default: break;
-                    }
-                }
-                values.push_back(std::move(text));
-            }
-            else if (number == 5 && wire == 0)
-                extent = double(std::max<uint64_t>(value, 1));
-        }
-        if (name != "building")
-            continue;
-        for (Reader feature : features)
-        {
-            std::vector<uint64_t> tags, geometry;
-            uint64_t type = 0;
-            while (feature.More())
-            {
-                Reader sub{nullptr, nullptr};
-                if (!feature.Field(number, wire, sub, value))
-                    break;
-                if ((number == 2 || number == 4) && wire == 2)
-                    while (sub.More())
-                        (number == 2 ? tags : geometry).push_back(sub.Varint());
-                else if (number == 3 && wire == 0)
-                    type = value;
-            }
-            if (type != 3) // polygons only
+            if (feature.type != 3) // polygons only
                 continue;
-            std::map<std::string, std::string> attributes;
-            for (size_t i = 0; i + 1 < tags.size(); i += 2)
-                if (tags[i] < keys.size() && tags[i + 1] < values.size())
-                    attributes[keys[tags[i]]] = values[tags[i + 1]];
+            auto& attributes = feature.attributes;
             if (attributes["is_underground"] == "true")
                 continue;
             // exterior rings (positive area in tile coordinates, y down); holes are left out, as for OSM outlines
-            std::vector<std::vector<std::pair<int64_t, int64_t>>> rings;
-            int64_t x = 0, y = 0;
-            for (size_t i = 0; i < geometry.size();)
-            {
-                const uint32_t command = uint32_t(geometry[i] & 7), count = uint32_t(geometry[i] >> 3);
-                ++i;
-                if (command == 1 || command == 2)
-                {
-                    for (uint32_t k = 0; k < count && i + 1 < geometry.size(); ++k, i += 2)
-                    {
-                        x += Zigzag(geometry[i]);
-                        y += Zigzag(geometry[i + 1]);
-                        if (command == 1)
-                            rings.emplace_back();
-                        if (!rings.empty())
-                            rings.back().push_back({x, y});
-                    }
-                }
-                else if (command != 7)
-                    break;
-            }
+            const auto& rings = feature.parts;
             int part = 0;
             for (const auto& ring : rings)
             {
@@ -353,11 +173,7 @@ void DecodeTile(const std::vector<uint8_t>& mvt, uint32_t tx, uint32_t ty, doubl
                     continue; // a hole
                 cx /= 3.0 * area;
                 cy /= 3.0 * area;
-                const auto toGeo = [&](double px, double py)
-                {
-                    const double mx = (tx + px / extent) / n, my = (ty + py / extent) / n;
-                    return std::make_pair(std::atan(std::sinh(Pi * (1.0 - 2.0 * my))) * 180.0 / Pi, mx * 360.0 - 180.0);
-                };
+                const auto toGeo = [&](double px, double py) { return EarthMvt::ToGeo(TileZoom, tx, ty, extent, px, py); };
                 const auto centre = toGeo(cx, cy);
                 if (!(centre.first >= south && centre.first < north && centre.second >= west && centre.second < east))
                     continue;

@@ -661,13 +661,21 @@ void NetPeerUDP::unregisterChannel(NetChannel* ch)
     {
         return;
     }
+    // registerChannel, close and the listener / sender threads change and walk chMap under the
+    // peer lock; these two did not, so a channel could vanish in the middle of udpSend's round
+    // robin or the listener's lookup on a reconnect (unregister + register). Same recursive lock
+    // and order as registerChannel (VBS1 Remastered e367673).
+    enter();
     chMap.remove(ch);
+    leave();
 }
 
 NetChannel* NetPeerUDP::findChannel(const struct sockaddr_in& distant)
 {
     RefD<NetChannel> result;
+    enter(); // see unregisterChannel
     chMap.get(sockaddrKey(distant), result);
+    leave();
     return result;
 }
 

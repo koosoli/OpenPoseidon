@@ -1,0 +1,31 @@
+{
+ "name": "p5_timeout",
+ "build": "bin_b034caf",
+ "expectCommit": "b034caf",
+ "reps": 1,
+ "resolutions": [
+  "1920x1080"
+ ],
+ "scenes": [
+  {
+   "id": "ef45",
+   "mission": "EveronFlug.eden",
+   "timeout": 45
+  },
+  {
+   "id": "gm60",
+   "mission": "EveronGefechtMess.eden",
+   "timeout": 60
+  }
+ ],
+ "commonEnv": {
+  "POSEIDON_FPS_CAP": "0",
+  "POSEIDON_VSYNC": "0",
+  "WGR_FRAME_STATS": "1"
+ },
+ "arms": [
+  {
+   "id": "basis"
+  }
+ ]
+}

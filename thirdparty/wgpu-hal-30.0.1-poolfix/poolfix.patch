@@ -1,0 +1,29 @@
+--- a/src/vulkan/descriptor.rs
++++ b/src/vulkan/descriptor.rs
+@@ -309,7 +309,7 @@
+         capacity = (u32::MAX / count.max(1)).min(capacity);
+     }
+ 
+-    let pool_sizes = counts
++    let mut pool_sizes = counts
+         .into_iter()
+         .filter(|&(_, count)| count != 0)
+         .map(|(ty, count)| vk::DescriptorPoolSize {
+@@ -318,6 +318,17 @@
+         })
+         .collect::<ArrayVec<_, NR_OF_DESCRIPTOR_TYPES>>();
+ 
++    // Open Poseidon patch (remove with wgpu 31; upstream gfx-rs/wgpu#10124, issue #9845):
++    // poolSizeCount must be >= 1 before Vulkan 1.3.215. Older Intel drivers (igvk64) crash
++    // on the empty bind group layout wgpu-core creates in Device::new. The placeholder
++    // sampler slot is never allocated from.
++    if pool_sizes.is_empty() {
++        pool_sizes.push(vk::DescriptorPoolSize {
++            ty: vk::DescriptorType::SAMPLER,
++            descriptor_count: 1,
++        });
++    }
++
+     let mut flags = vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET;
+     if key.update_after_bind {
+         flags |= vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND;

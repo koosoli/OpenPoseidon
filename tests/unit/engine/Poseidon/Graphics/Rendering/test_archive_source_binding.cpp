@@ -684,7 +684,9 @@ TEST_CASE("Actual cached PAA hands off proof and preserves two initialized sourc
 #ifndef _WIN32
     SKIP("Strong archive identity is Windows-only.");
 #else
-    REQUIRE(ArchiveSourceBinding::CacheHandoffEnabled()); // Dedicated fresh four-flag process.
+    // Dedicated fresh four-flag process (the WGR_OBJECT_STREAM_* flags CacheHandoffEnabled reads); a plain
+    // ctest run has none of them, so skip there as the PAC proof test above does.
+    if (!ArchiveSourceBinding::CacheHandoffEnabled()) SKIP("Requires a fresh four-flag cache-handoff process.");
     REQUIRE(QFileAccess::MappingSupported());
     Archives files; ServerScope server; ArchiveSourceBinding::ModelReadScope purpose;
     const auto before = ArchiveSourceBinding::SnapshotStats();
@@ -757,7 +759,8 @@ TEST_CASE("Failed actual cached PAA Init clears only its bootstrap lease and kee
 #ifndef _WIN32
     SKIP("Strong archive identity is Windows-only.");
 #else
-    REQUIRE(ArchiveSourceBinding::CacheHandoffEnabled()); REQUIRE(QFileAccess::MappingSupported());
+    if (!ArchiveSourceBinding::CacheHandoffEnabled()) SKIP("Requires a fresh four-flag cache-handoff process.");
+    REQUIRE(QFileAccess::MappingSupported());
     Archives files; ServerScope server; ArchiveSourceBinding::ModelReadScope purpose;
     const auto before = ArchiveSourceBinding::SnapshotStats();
     QIFStreamB cached; cached.open(files.first, "malformed.paa"); REQUIRE_FALSE(cached.fail());
@@ -789,7 +792,8 @@ TEST_CASE("Cache handoff OFF preserves the original strong mapped wrapper", "[ar
     CHECK(off.weakWrappersPublished == 0); CHECK(off.weakInitializedHandoffs == 0);
     CHECK(off.weakFailedInitCompletions == 0); CHECK(off.weakPeakReservationCells == 0);
     CHECK(off.weakPeakReservationBytes == 0);
-    REQUIRE(ArchiveSourceBinding::SnapshotStats().enabled); REQUIRE(QFileAccess::MappingSupported());
+    if (!ArchiveSourceBinding::SnapshotStats().enabled) SKIP("Requires fresh WARM_TEXTURES=1 process.");
+    REQUIRE(QFileAccess::MappingSupported());
     Archives files; ServerScope server; ArchiveSourceBinding::ModelReadScope purpose;
     const auto before = ArchiveSourceBinding::SnapshotStats();
     QIFStreamB cached; cached.open(files.first, "texture.paa"); REQUIRE_FALSE(cached.fail());

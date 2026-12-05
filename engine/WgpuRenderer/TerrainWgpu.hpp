@@ -1,5 +1,7 @@
 #pragma once
 #include <chrono>
+#include <memory>
+#include <mutex>
 
 #include <Poseidon/Graphics/Core/Engine.hpp>
 #include <Poseidon/Graphics/Core/ITerrainRenderer.hpp>
@@ -12,9 +14,13 @@
 #include "TerrainWgpuTidewaterGround.hpp"
 #include "EarthTerrainStream.hpp"
 #include "EarthBuildingStream.hpp"
+#include "EarthFacades.hpp"
+#include "EarthHorizonTrees.hpp"
 #include "EarthSurfaceStream.hpp"
 #include "EarthFeatureStream.hpp"
+#include "EarthPhoto3D.hpp"
 #include "EarthWorldgen.hpp"
+#include "EarthMotionLead.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -26,7 +32,7 @@
 #include <string>
 #include <Poseidon/IO/Streams/QBStream.hpp>
 
-class LODShapeWithShadow;
+namespace Poseidon { class LODShapeWithShadow; class AsyncModelPreload; } // forward, in its own namespace: a global one clashes with `using ::Poseidon::LODShapeWithShadow`
 
 namespace Poseidon
 {
@@ -122,6 +128,10 @@ class TerrainWgpu : public ITerrainRenderer
     // OFP world and on any world whose clutter did not resolve -- both keep the
     // procedural blades. Read by EngineWgpu to auto-enable the photo-tuft path.
     bool GrassHasMapClutterAtlas() const { return !_clutterAtlas.empty() && _clutterAtlasLayers > 1; }
+    // ARMA-GRASS (2026-11-22): the map's clutter is Arma 1's (ODOL rev 40 models), whose cards
+    // read as sparse pale tufts over bare ground; the procedural meadow is drawn instead.
+    // OP_ARMA_PROC_GRASS=0 keeps the Arma 1 cards. Arma 2/3 clutter is unaffected.
+    bool GrassMapClutterPrefersProcedural() const;
     // RFG-062: the native Enfusion clutter binding (TerrainWgpuEnfusionClutter.cpp).
     // `HasEnfusionSurfaces` is false on every world that is not a natively loaded
     // Reforger one, which is what the dev panel greys the checkbox on.
@@ -160,6 +170,8 @@ class TerrainWgpu : public ITerrainRenderer
     Vector3 _earthPrefetchPos = VZero, _earthPrefetchVelocity = VZero;
     std::chrono::steady_clock::time_point _earthPrefetchAt{};
     uint64_t _earthPrefetchRevision = 0;
+    // Prefetch along the motion for the tile pyramids (EarthTileCache, EarthHeightCache): the lead, once a frame.
+    EarthMotionLead _earthLead;
     // A newer patch held back until its imagery is ready (or 12 s pass), so the textured ground stays up.
     std::unique_ptr<EarthTerrainStream::Patch> _earthPendingPatch;
     // A newer patch that arrived while the pending one's imagery was still being built; it goes next.
@@ -167,6 +179,7 @@ class TerrainWgpu : public ITerrainRenderer
     std::chrono::steady_clock::time_point _earthPendingAt{};
     std::string _earthImageryPath; // globe/overview image: POSEIDON_EARTH_IMAGERY or the provider overview
     std::unique_ptr<EarthFeatureStream> _earthFeatures;
+    std::unique_ptr<EarthPhoto3D> _earthPhoto; // FABLEFLIGHT WP3: Google 3D tiles, player key only
     std::unique_ptr<EarthWorldgen> _earthWorldgen;
     std::unique_ptr<EarthWorldgen::Snapshot> _earthWorldgenSnapshot;
     std::unordered_set<std::string> _earthWorldgenAttemptedModels;
@@ -176,7 +189,7 @@ class TerrainWgpu : public ITerrainRenderer
     std::array<WgrMesh,EarthFeatureStream::KindCount> _earthFeatureMeshes{};
     std::array<uint32_t,EarthFeatureStream::KindCount> _earthFeatureIndices{};
     std::array<WgrTexture,EarthFeatureStream::KindCount> _earthFeatureTextures{};
-    uint64_t _earthFeatureGeneration=0;
+    uint64_t _earthFeatureGeneration=0,_earthFeatureRevision=UINT64_MAX;
     WgrMesh _earthNearMesh=0;
     uint32_t _earthNearIndices=0;
     WgrTexture _earthSurfaceTexture=0;
@@ -197,9 +210,61 @@ class TerrainWgpu : public ITerrainRenderer
     std::unique_ptr<class BeachDebris> _debris;
     std::unique_ptr<class ProceduralTrees> _ezTrees;
     std::unique_ptr<class EarthTreeDetail> _earthTreeDetail;
+    // EARTH-ROADS2 (EarthRoads2.hpp): the road ribbons in pieces, uploaded one piece a frame (the old set drawn until
+    // the new one is complete); EARTH-TRAFFIC (EarthTraffic.hpp): the cars on them
+    std::vector<WgrMesh> _earthRoads2Meshes;
+    std::vector<uint32_t> _earthRoads2Indices;
+    std::unique_ptr<EarthRoads2::Output> _earthRoads2Pending;
+    size_t _earthRoads2Cursor = 0, _earthRoads2Queued = 0;
+    // the pieces created on the render thread (EngineWgpu::QueueRendererCallback): the main thread never waits for the
+    // producer window for them; `abandoned` makes a late piece destroy itself
+    struct EarthRoads2Upload
+    {
+        std::mutex mutex;
+        std::vector<WgrMesh> meshes;
+        std::vector<uint32_t> counts;
+        size_t done = 0;
+        bool abandoned = false;
+    };
+    std::shared_ptr<EarthRoads2Upload> _earthRoads2Upload;
+    void RetireEarthRoads2(std::vector<WgrMesh> meshes);
+    std::unique_ptr<class EarthTraffic> _earthTraffic;
+    void UploadEarthRoads2Piece();
+    void ClearEarthRoads2();
     float _surfaceGrid = 0.0f; // RFG-PBR: metres per native surface-map texel, 0 = none
     bool _earthTreeModels = false; // the game's own tree models carry the trees (PlaceEarthTreeModels)
     bool PlaceEarthTreeModels(const std::vector<EarthFeatureStream::TreeInstance>& trees);
+    // EARTH-LOAD-TREES (gap 2): the tree models parse and convert on the task pool (AsyncModelPreload); a placement
+    // that needs one still on the way waits (draws nothing new) and is redone once they are all resident.
+    std::unique_ptr<AsyncModelPreload> _earthTreePreload;
+    bool _earthTreeModelsWaiting = false;
+    std::chrono::steady_clock::time_point _earthTreePreloadAt{};
+    int _earthTreePreloadBand = 0; // 1 Mediterranean, 2 north of 42 degrees (the set requested)
+    std::future<void> _earthClusterPrefetch; // their cluster-LOD cache entries, read ahead (ClusterLodBuild PrefetchNamed)
+    void PumpEarthTreePreload(double latitude);
+    // EARTH-LOAD-TREES (gap 3): the near patch's canopy trees and grass mask from ESA WorldCover alone, built on a
+    // worker as soon as WorldCover covers the patch, instead of waiting for the window's final imagery.
+    struct EarthCoverPlacement
+    {
+        uint64_t generation = 0, revision = 0;
+        bool ready = false; // WorldCover covered the patch (else: retry, or the imagery path)
+        float known = 0.0f;
+        std::vector<EarthFeatureStream::TreeInstance> trees;
+        std::vector<uint32_t> grass; // 512 x 512 geography words (0x80000000 = grass), as UploadEarthGrass
+        size_t grassCells = 0;
+        double buildMs = 0.0;
+    };
+    static EarthCoverPlacement BuildEarthCoverPlacement(std::shared_ptr<const EarthTerrainStream::Patch> patch, uint64_t revision);
+    std::future<EarthCoverPlacement> _earthCoverBuild;
+    bool _earthCoverBuilding = false;
+    uint64_t _earthCoverGeneration = ~0ull, _earthCoverRevision = ~0ull; // the patch the cover placement is for
+    bool _earthCoverPlaced = false; // that patch's trees and grass came from WorldCover: the imagery path keeps them
+    int _earthCoverTries = 0;
+    float _earthCoverKnown = 0.0f; // the WorldCover share the standing cover placement knew
+    std::chrono::steady_clock::time_point _earthCoverRetryAt{};
+    std::chrono::steady_clock::time_point _earthCoverPatchAt{};
+    uint64_t _earthImageryPlacedGeneration = ~0ull; // the patch whose trees and grass the final imagery placed
+    void UpdateEarthCoverPlacement(uint64_t revision);
     // the model tier's two sources: the OSM features' trees and the forest canopy the satellite atlas
     // shows (EarthCanopyTrees); RefreshEarthTreeModels places their union
     std::vector<EarthFeatureStream::TreeInstance> _earthFeatureTreeSet, _earthForestTreeSet, _earthCanopyTrees;
@@ -216,7 +281,11 @@ class TerrainWgpu : public ITerrainRenderer
     std::array<Ref<Texture>,2> _earthRoadTextures{};
     bool _earthRoadTexturesTried=false;
     WgrTexture _earthBuildingTexture=0; // wall/roof colour palette (EarthBuildingStream::Palette)
-    uint64_t _earthBuildingGeneration=0;
+    uint64_t _earthBuildingGeneration=0,_earthBuildingRevision=UINT64_MAX;
+    // EARTH-FACADES (WGR_EARTH_FACADES=1): the buildings by chunks, facades near the camera (EarthFacades.hpp)
+    std::unique_ptr<EarthFacades::Chunks> _earthFacades;
+    // EARTH-HORIZON-TREES (WGR_EARTH_HORIZON_TREES=1): trees beyond the near patch, to the horizon
+    std::unique_ptr<EarthHorizonTrees> _earthHorizonTrees;
     WgrMesh _earthHorizonMesh = 0;
     uint32_t _earthHorizonIndices = 0;
     WgrMesh _earthGlobeMesh = 0;
@@ -243,6 +312,11 @@ class TerrainWgpu : public ITerrainRenderer
     std::unique_ptr<EarthSurfaceStream::Atlas> _earthAtlasWaiting; // waits for its window's meshes
     // Whole World grass: the near patch's heights and a grass mask read from its satellite atlas
     bool UploadEarthGrass(const EarthTerrainStream::Patch& patch,const struct EarthSurfaceStreamAtlasRef& atlas);
+    // FABLEFLIGHT WP2: WorldCover over the near patch as ground-material layer weights (EngineWgpu::SetEarthGroundClasses)
+    float UploadEarthGroundClasses(const EarthTerrainStream::Patch& patch); // the share WorldCover knew
+    uint64_t _earthClassGeneration = 0, _earthClassFrames = 0;
+    int _earthClassTries = 0;
+    float _earthClassKnown = 0;
     bool _earthGrass=false;
     bool _earthMoonHeightmap=false; // the flat heightmap of the moon frame is uploaded
     uint64_t _earthFarFloorRevision=~0ull;float _earthFarFloorX=0,_earthFarFloorZ=0,_earthFarFloorCell=0; // last far sea floor sent
@@ -267,6 +341,10 @@ class TerrainWgpu : public ITerrainRenderer
     TidewaterGround _twGround;
     std::string _twGroundWorld;
     std::vector<std::pair<Texture*, Ref<Texture>>> _twGroundBaked;
+    // ARMA-GROUND-POM (TerrainWgpuArmaRelief.hpp): per Arma 1 / Arma 2 / DayZ surface normal map, the image the
+    // march reads instead (red inverted or integrated from the normal), null where the original is used.
+    // Decided once per image; kept for the renderer's lifetime like the names it is keyed on.
+    std::unordered_map<std::string, Ref<Texture>> _armaRelief;
     Texture* TidewaterGroundLayer(const Landscape& land, Texture* layer);
     // Tidewater's detail heights (TerrainWgpuTidewaterDetail.hpp), built once, bound as a ground
     // layer for the shader's sand and rock (TerrainMaterial.middle on those legacy layers)
@@ -305,6 +383,10 @@ class TerrainWgpu : public ITerrainRenderer
     uint64_t _snowMarksRevision = 0;
     int _snowMarksX = 0, _snowMarksZ = 0;
     bool _snowMarksUploaded = false;
+    // FOOTPRINT-POM: prints/tracks packed last frame (re-sent every frame while any live, once more to clear)
+    int _groundDentsLast = 0;
+    uint64_t _groundDentsRev = 0;
+    float _groundDentsX = 0.0f, _groundDentsZ = 0.0f, _groundDentsT = -1.0e9f;
     uint64_t _sandRevision = 0;
     int _sandWindowX = 0, _sandWindowZ = 0;
     bool _sandUploaded = false;
@@ -347,6 +429,15 @@ class TerrainWgpu : public ITerrainRenderer
     // Drops every near-clutter instance and, with `forgetModels`, the cached plant models too --
     // a world unload must not keep references to shapes from content that is going away.
     void ResetNativeClutterMeshes(bool forgetModels = false);
+    // FLOOR-3D: small 3D pieces on the forest floor near the camera (twig bundles, moss and litter
+    // mounds, pebble clusters; the packs' floor_clutter.json), GPU-driven render-only instances like
+    // the native clutter above. TerrainWgpuFloorClutter.cpp; WGR_FLOOR_CLUTTER=1.
+    void UpdateFloorClutter(const Landscape& land, const Vector3& camera);
+    void ResetFloorClutter(bool forgetModels = false);
+    // SNOW-ELEMENTS: snow-covered rocks and shrubs on open ground and drifts against buildings, near the camera
+    // while snow lies (op_coast_rocks\snow_clutter.json). TerrainWgpuSnowClutter.cpp; WGR_SNOW_ELEMENTS=1.
+    void UpdateSnowClutter(const Landscape& land, const Vector3& camera);
+    void ResetSnowClutter(bool forgetModels = false);
 
   private:
     const Landscape* _grassRoadLand = nullptr;
@@ -402,6 +493,18 @@ class TerrainWgpu : public ITerrainRenderer
     // GPU eviction. Shared surface albedos stay resident because object models
     // may legitimately reference the same Texture object.
     std::vector<TextureWgpu*> _terrainPageTextures;
+    // GROUND-WHITE: every image the current ground-layer bind samples, flagged TerrainBound so
+    // the texture LRU and adaptive-mip passes leave it resident (see TextureWgpu::SetTerrainBound).
+    std::vector<Ref<Texture>> _terrainBoundTextures;
+    // PERF-PAGE-MEMO (WGR_TERRAIN_PAGE_MEMO=0 off): every ground re-centre recomputed each material's puddle
+    // flags (25 name-token scans per surface name; Altis: 14,731 materials x up to 6 surfaces) although they
+    // depend on the world alone. Kept from the first bind of a world, keyed on the landscape, its name and its
+    // material count (and the Enfusion palette size, which feeds the same flags).
+    std::vector<uint32_t> _pageMemoPuddleFlags;
+    const void* _pageMemoLand = nullptr;
+    std::string _pageMemoName;
+    int _pageMemoCount = -1;
+    size_t _pageMemoEnfusion = 0;
     bool _pagedGroundMaterials = false;
     // PERF-TERRAIN-TILE-PREP: page tiles (s_*_lco and friends) a re-centre needs that are not on the
     // GPU yet are read + LZO-decoded in the background instead of in the update; their layers use the
@@ -421,6 +524,7 @@ class TerrainWgpu : public ITerrainRenderer
     bool _terrainPageQueuedBindAllowed = false;
     bool _terrainPageCenterSet = false;
     bool QueueTerrainTilePrep(TextureWgpu* texture);
+    void PrepareTerrainImagesParallel(const std::vector<Texture*>& textures); // PERF-TERRAIN-PARALLEL-PREP
     int _terrainPageCenterX = -0x3fffffff;
     int _terrainPageCenterZ = -0x3fffffff;
     int _terrainPageRadius = 64;
@@ -555,6 +659,8 @@ class TerrainWgpu : public ITerrainRenderer
     float _clutterLayerScale[32][2] = {};
     //! RFG-116: bit per atlas layer whose surface names no PlantMat (wgr_grass_set_blade_skip).
     uint32_t _clutterBladeSkip = 0;
+    //! ARMA-GRASS: most of this world's clutter cards came from Arma 1 (ODOL rev <= 40) models.
+    bool _clutterArma1 = false;
     //! RFG-138: bit per atlas layer whose run grows blades only (wgr_grass_set_blade_sets).
     uint32_t _clutterCardSkip = 0;
     //! RFG-143: bit per atlas layer whose cards are a crop field's distance card (full coverage).
@@ -581,6 +687,57 @@ class TerrainWgpu : public ITerrainRenderer
     size_t _clutterMeshFootprintsSeen = 0;
     std::vector<float> _clutterMeshRoads, _clutterMeshBoxes;
     uint32_t _clutterMeshLogTick = 0;
+    //! FLOOR-3D and UNDERGROWTH-RICH (TerrainWgpuFloorClutter.cpp): the pieces from the packs' manifests, the ring.
+    struct FloorPiece
+    {
+        std::string model;
+        float weight = 1.0f, scaleMin = 1.0f, scaleMax = 1.0f, sink = 0.0f, tilt = 1.0f, range = 20.0f;
+        // UNDERGROWTH-RICH: species patches (`patch` m value noise, 0 = none, salted by `group`), and weight
+        // multipliers under the canopy / at forest edges and clearings / on open ground just beyond the forest
+        float patch = 0.0f, inner = 1.0f, edge = 1.0f, outside = 0.0f;
+        uint32_t group = 0;
+        // DEADWOOD layer: > 0 = this piece is placed by its own density (pieces of one group per m^2 of forest floor),
+        // not drawn from the shared weight pool
+        float perM2 = 0.0f;
+        // ROUND 11: `clear` m = no plant within this distance of the piece (deadwood lies on bare litter); `thin` = the
+        // share of this piece's plants dropped deep inside the forest. capA/capB/capR: the piece's lying axis in model
+        // XZ (principal axis of its first level) and half-width, measured when the shape loads
+        float clear = 0.0f, thin = 0.0f;
+        float capA[2] = {0.0f, 0.0f}, capB[2] = {0.0f, 0.0f}, capR = 0.0f;
+        Ref<LODShapeWithShadow> shape;
+        bool failed = false;
+    };
+    struct FloorRing
+    {
+        const char* name = "";
+        std::vector<FloorPiece> pieces;
+        bool loaded = false, rich = false;
+        float weightTotal = 0.0f, radius = 22.0f, spacing = 0.8f, density = 0.7f;
+        struct DeadLayer
+        {
+            float perM2 = 0.0f, weightSum = 0.0f;
+            std::vector<size_t> pieces;
+        };
+        std::vector<DeadLayer> dead;       // the deadwood groups (one layer per group)
+        std::vector<uint32_t> placedPerPiece; // instances placed per piece since the start (the log's histogram)
+        std::vector<float> ranges; // the pieces' ranges: cells near one thin by distance and follow the camera
+        std::unordered_map<int64_t, ClutterMeshCell> cells;
+        std::vector<uint32_t> freeIds;
+        // the cell offsets of the ring, nearest first (the build budget goes to the cells round the camera first)
+        std::vector<std::pair<int, int>> order;
+        int orderReach = -1;
+        uint32_t idBase = 0, nextId = 0, shapeEpoch = 0, logTick = 0, cellLogs = 0;
+    };
+    FloorRing _floorRing, _richRing;
+    void UpdateFloorRing(FloorRing& ring, const Landscape& land, const Vector3& camera);
+    void ResetFloorRing(FloorRing& ring, bool forgetModels);
+    //! SNOW-ELEMENTS (TerrainWgpuSnowClutter.cpp): pieces (range = the lee-drift chance), drifts (range = length).
+    std::vector<FloorPiece> _snowElemPieces, _snowElemDrifts;
+    bool _snowElemLoaded = false;
+    float _snowElemWeightTotal = 0.0f;
+    std::unordered_map<int64_t, ClutterMeshCell> _snowElemCells;
+    std::vector<uint32_t> _snowElemFreeIds;
+    uint32_t _snowElemNextId = 0, _snowElemShapeEpoch = 0, _snowElemLogTick = 0;
     //! RFG-138: per-surface PlantMat blade sets. Set index per palette surface (-1 = names no
     //! PlantMat), the PlantMat per set (commonest ground first, at most 8), whether a set's
     //! surface is blades-only (crop: its authored Height in metres), and the per-set tuft

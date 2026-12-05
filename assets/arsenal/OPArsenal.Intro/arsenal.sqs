@@ -1,0 +1,3 @@
+; the action menu's "Arsenal": [target, caller, id]
+opArsenal (_this select 1)
+exit

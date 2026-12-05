@@ -1,0 +1,58 @@
+; FRACTURE-STRESS (VFX project, 2026-11-20): `pN` breakable pillars in rows of ten, 4 m apart, west of the
+; Morton cafe on Everon, all shot and then all shelled at once -- the cost of a whole street coming down.
+; The owner: "wenn später eine gesamte Stadt mit vielen Gebäuden zerstört oder bombardiert wird darf es
+; keine schlechte Performance machen". Rows run back from the first pillar (5079.5 / 3980) along -0.8/-0.6,
+; columns across along 0.6/-0.8. Run with POSEIDON_PILLAR_MAX=64 (16 stand otherwise).
+; The watcher's phases: quiet 2-8 s, fire 8-26 s, blast and rubble 26-64 s.
+player setPos [5240, 4260, 0]
+_i = 0
+#stand
+_c = _i mod 10
+_r = (_i - _c) / 10
+_x = 5079.5 + 0.6 * 4 * (_c - 4.5) - 0.8 * 4 * _r
+_z = 3980 - 0.8 * 4 * (_c - 4.5) - 0.6 * 4 * _r
+op_breakablePillar [_x, _z, 53]
+_i = _i + 1
+? _i < pN : goto "stand"
+~8
+triScreenshot "pre"
+; fire: three rifle rounds into every pillar, spread over the 18 s
+_k = 0
+#fire
+_i = 0
+#fireone
+_c = _i mod 10
+_r = (_i - _c) / 10
+_x = 5079.5 + 0.6 * 4 * (_c - 4.5) - 0.8 * 4 * _r
+_z = 3980 - 0.8 * 4 * (_c - 4.5) - 0.6 * 4 * _r
+_b = "BulletSingle" camCreate [_x - 3.2, _z - 2.4, 1.3 + 0.3 * _k]
+_b setVelocity [680.0, 510.0, 0]
+_i = _i + 1
+? _i < pN : goto "fireone"
+~5.5
+_k = _k + 1
+? _k < 3 : goto "fire"
+triScreenshot "fire"
+~1
+; every pillar shelled within half a second
+_i = 0
+#blast
+_c = _i mod 10
+_r = (_i - _c) / 10
+_x = 5079.5 + 0.6 * 4 * (_c - 4.5) - 0.8 * 4 * _r
+_z = 3980 - 0.8 * 4 * (_c - 4.5) - 0.6 * 4 * _r
+_s = "Shell120" camCreate [_x - 3.2, _z - 2.4, 2.9]
+_s setVelocity [240.0, 180.0, 0]
+~0.01
+_i = _i + 1
+? _i < pN : goto "blast"
+~0.5
+triScreenshot "blast05"
+~2.5
+triScreenshot "blast3s"
+~7
+triScreenshot "blast10s"
+~25
+triScreenshot "rest35s"
+~2
+triEndTest

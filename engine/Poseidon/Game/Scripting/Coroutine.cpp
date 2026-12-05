@@ -1,4 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// Before any include: macOS keeps the (deprecated, still working) ucontext routines behind _XOPEN_SOURCE; without it
+// <ucontext.h> errors out and getcontext/makecontext/swapcontext are undeclared. _DARWIN_C_SOURCE
+// keeps the rest of the Darwin API visible. Linux and Windows: unchanged.
+#if defined(__APPLE__) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 600
+#define _DARWIN_C_SOURCE 1
+#endif
 #include <Poseidon/Game/Scripting/Coroutine.hpp>
 
 #include <cstdint>

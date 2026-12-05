@@ -12,6 +12,7 @@
 #include <Poseidon/World/Entities/Vehicles/MudClods.hpp>
 #include <Poseidon/World/Weather/MudCoat.hpp>
 #include <Poseidon/World/Weather/MudVehiclePrototype.hpp>
+#include <Poseidon/World/Entities/Vehicles/Ground/GroundUnstick.hpp>
 
 namespace Poseidon
 {
@@ -51,6 +52,9 @@ class CarType: public TankOrCarType
 	float _wheelCircumference;
 	float _turnCoef;
 	float _terrainCoef;
+	// (OP) config opAISpeedCoef (optional, 0.3-1.5): the AI driver's wanted speed is scaled by it,
+	// up to maxSpeed (Car::AIPilot); 1, CWA's driver.
+	float _aiSpeedCoef = 1.0f;
 
 	float _damperSize;
 	float _damperForce;
@@ -155,6 +159,8 @@ class Car: public TankOrCar
 	float _reverseTimeLeft; // force reverse state
 	float _forwardTimeLeft; // force forward state
 
+	GroundUnstick _unstick; // getting free of a wall the pilot above only backs off from for one tick
+
 	TrackOptimizedFour _track;
 	
 	float _thrustWanted,_thrust;
@@ -250,7 +256,6 @@ class Car: public TankOrCar
 	void KeyboardPilot(AIUnit *unit, float deltaT ) override;
 	void FakePilot( float deltaT ) override;
 	void AIPilot(AIUnit *unit, float deltaT ) override;
-
 	RString DiagText() const override;
 
 	float GetPathCost( const GeographyInfo &info, float dist ) const override;

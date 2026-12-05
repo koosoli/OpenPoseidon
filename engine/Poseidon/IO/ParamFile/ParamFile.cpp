@@ -1612,6 +1612,19 @@ ParamClass* ParamClass::AddClass(const RStringB& name, bool guaranteedUnique)
     return entry->GetClassInterface();
 }
 
+ParamClass* ParamClass::AppendClassUnchecked(const RStringB& name)
+{
+    if (_access >= PAReadOnly)
+    {
+        AccessDenied(name);
+        return nullptr;
+    }
+    ParamClass* entry = new ParamClass(name);
+    entry->_parent = this;
+    _entries.Add(entry);
+    return entry;
+}
+
 ParamEntry* ParamClass::AddArray(const RStringB& name)
 {
     if (_access >= PAReadOnly)
@@ -1791,7 +1804,11 @@ void ParamClass::Parse(QIStream& in, ParamFile* file)
                         // after values of the module (Site_BLUFOR: `faction = ...;` and
                         // `class Arguments: Arguments { class faction: faction {...} }`),
                         // which ended the merged Arma 3 config in the middle of CfgVehicles.
-                        ErrorMessage("%s: '%s' is not class", (const char*)GetContext(word), (const char*)base);
+                        // Name lookup also ignores case, so `class Burst: Burst` can resolve to
+                        // an inherited `burst=1` value (CWR-CE ba8dbb9, mods like LLX); only a
+                        // warning, the class is kept without a base.
+                        LOG_WARN(Core, "{}: '{}' is not class, ignoring the base", (const char*)GetContext(word),
+                                 (const char*)base);
                     }
                 }
                 c = in.get();
@@ -1815,6 +1832,7 @@ void ParamClass::Parse(QIStream& in, ParamFile* file)
                 // is exactly what ParamClass::Update wants: for a class the destination
                 // already has, zero entries and no base means "leave it alone"; for a
                 // derived class beside it, the base is found by NAME in the destination.
+                section->_external = true;
                 newEntry = section;
             }
             else
@@ -1904,23 +1922,69 @@ void ParamClass::Parse(QIStream& in, ParamFile* file)
                 }
                 c = in.get();
             }
-            GetWord(word, sizeof(word), in, ")");
-            c = in.get();
-            if (c == ')')
+            // The code runs to the matching ')' -- several statements over several lines, as
+            // Arma 2 PMC's campaign description.ext writes it ("__EXEC(\n\t_a = ...;\\\n\t_b
+            // = ...;\\\n)"): brackets and quoted strings are skipped over, a backslash at a
+            // line end continues the line. Before, the code ended at the first line end.
+            std::string code;
+            int depth = 0;
+            bool quoted = false;
+            for (;;)
             {
                 c = in.get();
-                while (isspace(c) || c == ';')
+                if (c == EOF)
                 {
-                    c = in.get();
+                    ErrorMessage("%s: end of file inside __EXEC", (const char*)GetContext());
+                    return;
                 }
-                in.unget();
+                if (quoted)
+                {
+                    code.push_back(static_cast<char>(c));
+                    if (c == '"')
+                        quoted = false;
+                    continue;
+                }
+                if (c == '"')
+                {
+                    quoted = true;
+                    code.push_back('"');
+                    continue;
+                }
+                if (c == '\\')
+                {
+                    const int d = in.get();
+                    if (d == '\r' || d == '\n')
+                    {
+                        if (d == '\r')
+                        {
+                            const int e = in.get();
+                            if (e != '\n')
+                                in.unget();
+                        }
+                        code.push_back(' ');
+                        continue;
+                    }
+                    in.unget();
+                    code.push_back('\\');
+                    continue;
+                }
+                if (c == '(')
+                    depth++;
+                else if (c == ')')
+                {
+                    if (depth == 0)
+                        break;
+                    depth--;
+                }
+                code.push_back(static_cast<char>(c));
             }
-            else
+            c = in.get();
+            while (isspace(c) || c == ';')
             {
-                ErrorMessage("%s: '%c' encountered instead of ')'", (const char*)GetContext(), c);
-                return;
+                c = in.get();
             }
-            file->ExecuteInternal(word);
+            in.unget();
+            file->ExecuteInternal(code.c_str());
         }
         else
         {
@@ -2080,9 +2144,13 @@ void ParamClass::Parse(QIStream& in, ParamFile* file)
     CheckInheritedAccess();
 }
 
+bool ParamClass::s_trustedUpdate = false;
+
 void ParamClass::Update(const ParamClass& source)
 {
-    if (_access >= PAReadOnly)
+    // (OP) the project's own feature packs may change what the retail config locks (ParamClass::SetTrustedUpdate)
+    const ParamAccessMode access = s_trustedUpdate ? PADefault : _access;
+    if (access >= PAReadOnly)
     {
         if (source.GetEntryCount() > 0)
         {
@@ -2099,6 +2167,23 @@ void ParamClass::Update(const ParamClass& source)
         ParamEntry* dstEntry = Find(srcEntry.GetName(), false, false, DefaultAccess);
         if (srcEntry.IsClass())
         {
+            // An external declaration (`class CivilStandActions;`) only names a class. Where this
+            // scope already inherits one of that name, adding it as an empty member SHADOWS the
+            // inherited class: Arma 1's cutscene addon declares `class Actions: Actions {
+            // class CivilStandActions; ... }` in CfgMovesMaleSdr, and every unarmed stand state
+            // lost its actions -- a man who dropped his weapon froze after getting up (owner,
+            // 2026-10-27; diagnosed 2026-10-28 with every input mapping to no move).
+            {
+                const ParamClass* srcCls = static_cast<const ParamClass*>(&srcEntry);
+                if (srcCls->_external && srcCls->GetEntryCount() == 0 && !srcCls->_base)
+                {
+                    if (dstEntry)
+                        continue;
+                    const ParamEntry* inherited = Find(srcEntry.GetName(), false, true, DefaultAccess);
+                    if (inherited && inherited->IsClass())
+                        continue;
+                }
+            }
             if (!dstEntry)
             {
                 dstEntry = new ParamClass(srcEntry.GetName());
@@ -2187,7 +2272,7 @@ void ParamClass::Update(const ParamClass& source)
                 Fail("Cannot update non array from array");
                 return;
             }
-            else if (_access >= PAReadAndCreate)
+            else if (access >= PAReadAndCreate)
             {
                 // Existing array property is locked (PAReadAndCreate = add-only): skip
                 // it and keep merging — do NOT abandon the rest of the update, or a
@@ -2201,7 +2286,7 @@ void ParamClass::Update(const ParamClass& source)
             ParamArray* dstArr = static_cast<ParamArray*>(dstEntry);
             dstArr->Copy(*srcArr);
         }
-        else if (_access >= PAReadAndCreate)
+        else if (access >= PAReadAndCreate)
         {
             AccessDenied("**Update**");
         }
@@ -2215,7 +2300,7 @@ void ParamClass::Update(const ParamClass& source)
                     dstEntry = new ParamValueFloat(srcEntry.GetName());
                     NewEntry(dstEntry, true);
                 }
-                else if (_access >= PAReadAndCreate)
+                else if (access >= PAReadAndCreate)
                 {
                     AccessDenied("**Update**");
                     return;
@@ -2229,7 +2314,7 @@ void ParamClass::Update(const ParamClass& source)
                     dstEntry = new ParamValueInt(srcEntry.GetName());
                     NewEntry(dstEntry, true);
                 }
-                else if (_access >= PAReadAndCreate)
+                else if (access >= PAReadAndCreate)
                 {
                     AccessDenied("**Update**");
                     return;
@@ -2240,7 +2325,7 @@ void ParamClass::Update(const ParamClass& source)
             {
                 // A text value replacing a numeric one (an addon redefining `x=0.5` as
                 // `x="0.5*y"`): the numeric entry cannot hold text, so it is replaced.
-                if (dstEntry && _access < PAReadAndCreate && (dstEntry->IsFloatValue() || dstEntry->IsIntValue()))
+                if (dstEntry && access < PAReadAndCreate && (dstEntry->IsFloatValue() || dstEntry->IsIntValue()))
                 {
                     Delete(srcEntry.GetName());
                     dstEntry = nullptr;
@@ -2250,7 +2335,7 @@ void ParamClass::Update(const ParamClass& source)
                     dstEntry = new ParamValue(srcEntry.GetName());
                     NewEntry(dstEntry, true);
                 }
-                else if (_access >= PAReadAndCreate)
+                else if (access >= PAReadAndCreate)
                 {
                     AccessDenied("**Update**");
                     return;

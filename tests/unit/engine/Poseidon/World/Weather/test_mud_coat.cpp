@@ -125,6 +125,43 @@ int main()
         std::printf("pitched bonnet height %.3f m (world drop %.2f m)\n", h, 3.0f * std::sin(p));
         assert(std::abs(h - 1.8f) < 0.02f);
     }
+    // VBS1R-RUTS: the dust film builds on dry dusty ground at speed, washes in water and rain, and rides in
+    // the encoding without disturbing the wheel and body steps.
+    {
+        MudCoat c;
+        for (float t = 0; t < 30.0f; t += 1.0f / 60.0f) AdvanceDustCoat(c, 1.0f / 60.0f, 0.8f, 1.0f, 12.0f, 0, 0);
+        const float dusty30 = c.dust;
+        for (float t = 0; t < 90.0f; t += 1.0f / 60.0f) AdvanceDustCoat(c, 1.0f / 60.0f, 0.8f, 1.0f, 12.0f, 0, 0);
+        std::printf("dust: %.2f after 30 s, %.2f after 2 min\n", dusty30, c.dust);
+        assert(dusty30 > 0.5f && dusty30 < 0.95f && c.dust > 0.9f);
+        MudCoat still, wet, road;
+        for (float t = 0; t < 60.0f; t += 1.0f / 60.0f)
+        {
+            AdvanceDustCoat(still, 1.0f / 60.0f, 0.8f, 1.0f, 0.0f, 0, 0);   // parked: nothing
+            AdvanceDustCoat(wet, 1.0f / 60.0f, 0.8f, 0.0f, 12.0f, 0, 0);    // wet soil: no dust
+            AdvanceDustCoat(road, 1.0f / 60.0f, 0.02f, 1.0f, 12.0f, 0, 0);  // clean tarmac: barely any
+        }
+        assert(still.dust == 0.0f && wet.dust == 0.0f && road.dust < 0.2f);
+        MudCoat washed = c;
+        for (float t = 0; t < 12.0f; t += 1.0f / 60.0f) AdvanceDustCoat(washed, 1.0f / 60.0f, 0.8f, 1.0f, 5.0f, 0.6f, 0);
+        assert(washed.dust < 0.3f);
+        MudCoat rained = c;
+        for (float t = 0; t < 600.0f; t += 1.0f / 60.0f) AdvanceDustCoat(rained, 1.0f / 60.0f, 0.0f, 0.0f, 0.0f, 0, 1.0f);
+        assert(rained.dust < 0.05f);
+        for (float w : {0.0f, 0.4f, 1.0f})
+            for (float b : {0.0f, 0.5f})
+                for (float d : {0.0f, 0.27f, 0.6f, 1.0f})
+                {
+                    const MudCoat e = DecodeMudCoat(EncodeMudCoat({w, b, d}));
+                    assert(std::abs(e.wheels - w) <= 0.5f / 127.0f + 1e-5f);
+                    assert(std::abs(e.body - b) < 1e-3f);
+                    assert(std::abs(e.dust - d) <= 0.5f / 15.0f + 1e-5f);
+                }
+        assert(EncodeMudCoat({0, 0, 0}) == -1.0f && EncodeMudCoat({0, 0, 1.0f}) < -1.0f);
+        MudCoat bad{nan, nan, nan};
+        AdvanceDustCoat(bad, 1, nan, nan, nan, nan, nan);
+        assert(bad.dust == 0.0f);
+    }
     std::printf("Mud coat pick-up, washing, rinsing and render encoding tests passed.\n");
     return 0;
 }

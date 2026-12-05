@@ -1,0 +1,221 @@
+{
+ "pieces": {
+  "boulder_01": {
+   "asset": "boulder_01",
+   "object": null,
+   "mesh": "meshes/boulder_01.npz",
+   "texture": "boulder_01",
+   "normal": true,
+   "scale": 1.0,
+   "sink": 0.1,
+   "weight": 3,
+   "solid": true,
+   "source_tris": 66122,
+   "tris": [
+    1400,
+    450,
+    140
+   ],
+   "size": [
+    1.27,
+    1.0,
+    1.83
+   ]
+  },
+  "boulder_05": {
+   "asset": "coast_rocks_05",
+   "object": null,
+   "mesh": "meshes/boulder_05.npz",
+   "texture": "coast_rocks_05",
+   "normal": true,
+   "scale": 1.0,
+   "sink": 0.1,
+   "weight": 3,
+   "solid": true,
+   "source_tris": 771724,
+   "tris": [
+    1399,
+    450,
+    193
+   ],
+   "size": [
+    4.01,
+    1.32,
+    3.75
+   ]
+  },
+  "stones_01": {
+   "asset": "sand_rocks_small_01",
+   "object": null,
+   "mesh": "meshes/stones_01.npz",
+   "texture": "sand_rocks_small_01",
+   "normal": true,
+   "scale": 1.0,
+   "sink": 0.02,
+   "weight": 2,
+   "solid": false,
+   "source_tris": 739469,
+   "tris": [
+    2400,
+    800,
+    240
+   ],
+   "size": [
+    4.63,
+    0.53,
+    3.89
+   ]
+  },
+  "outcrop_02": {
+   "asset": "coast_land_rocks_02",
+   "object": null,
+   "mesh": "meshes/outcrop_02.npz",
+   "texture": "coast_land_rocks_02",
+   "normal": true,
+   "scale": 1.0,
+   "sink": 0.15,
+   "weight": 1,
+   "solid": true,
+   "source_tris": 1291146,
+   "tris": [
+    3200,
+    999,
+    300
+   ],
+   "size": [
+    4.88,
+    1.35,
+    10.44
+   ]
+  },
+  "outcrop_03": {
+   "asset": "coast_land_rocks_03",
+   "object": null,
+   "mesh": "meshes/outcrop_03.npz",
+   "texture": "coast_land_rocks_03",
+   "normal": true,
+   "scale": 1.0,
+   "sink": 0.15,
+   "weight": 1,
+   "solid": true,
+   "source_tris": 1096655,
+   "tris": [
+    3199,
+    1000,
+    300
+   ],
+   "size": [
+    8.98,
+    1.52,
+    5.62
+   ]
+  },
+  "shelf_04": {
+   "asset": "coast_land_rocks_04",
+   "object": null,
+   "mesh": "meshes/shelf_04.npz",
+   "texture": "coast_land_rocks_04",
+   "normal": true,
+   "scale": 1.0,
+   "sink": 0.1,
+   "weight": 1,
+   "solid": true,
+   "source_tris": 1086668,
+   "tris": [
+    3199,
+    999,
+    300
+   ],
+   "size": [
+    9.96,
+    0.81,
+    11.47
+   ]
+  },
+  "reef_03": {
+   "asset": "coast_rocks_03",
+   "object": null,
+   "mesh": "meshes/reef_03.npz",
+   "texture": "coast_rocks_03",
+   "normal": true,
+   "scale": 1.0,
+   "sink": 0.3,
+   "weight": 0.3,
+   "solid": true,
+   "source_tris": 813464,
+   "tris": [
+    5999,
+    1999,
+    600
+   ],
+   "size": [
+    21.13,
+    3.15,
+    28.29
+   ]
+  }
+ },
+ "credits": {
+  "boulder_01": {
+   "name": "Boulder 01",
+   "authors": [
+    "Rico Cilliers"
+   ],
+   "url": "https://polyhaven.com/a/boulder_01",
+   "licence": "CC0 1.0 (https://polyhaven.com/license)"
+  },
+  "coast_rocks_05": {
+   "name": "Coast Rocks 05",
+   "authors": [
+    "Rob Tuytel"
+   ],
+   "url": "https://polyhaven.com/a/coast_rocks_05",
+   "licence": "CC0 1.0 (https://polyhaven.com/license)"
+  },
+  "sand_rocks_small_01": {
+   "name": "Sand Rocks Small 01",
+   "authors": [
+    "Rob Tuytel",
+    "Rico Cilliers"
+   ],
+   "url": "https://polyhaven.com/a/sand_rocks_small_01",
+   "licence": "CC0 1.0 (https://polyhaven.com/license)"
+  },
+  "coast_land_rocks_02": {
+   "name": "Coast Land Rocks 02",
+   "authors": [
+    "Rob Tuytel",
+    "Rico Cilliers"
+   ],
+   "url": "https://polyhaven.com/a/coast_land_rocks_02",
+   "licence": "CC0 1.0 (https://polyhaven.com/license)"
+  },
+  "coast_land_rocks_03": {
+   "name": "Coast Land Rocks 03",
+   "authors": [
+    "Rob Tuytel",
+    "Rico Cilliers"
+   ],
+   "url": "https://polyhaven.com/a/coast_land_rocks_03",
+   "licence": "CC0 1.0 (https://polyhaven.com/license)"
+  },
+  "coast_land_rocks_04": {
+   "name": "Coast Land Rocks 04",
+   "authors": [
+    "Rob Tuytel",
+    "Rico Cilliers"
+   ],
+   "url": "https://polyhaven.com/a/coast_land_rocks_04",
+   "licence": "CC0 1.0 (https://polyhaven.com/license)"
+  },
+  "coast_rocks_03": {
+   "name": "Coast Rocks 03",
+   "authors": [
+    "Rob Tuytel",
+    "Rico Cilliers"
+   ],
+   "url": "https://polyhaven.com/a/coast_rocks_03",
+   "licence": "CC0 1.0 (https://polyhaven.com/license)"
+  }
+ }
+}

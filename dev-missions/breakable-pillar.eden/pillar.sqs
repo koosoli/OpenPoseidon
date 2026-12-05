@@ -1,0 +1,116 @@
+; FRACTURE-002 harness (VFX project, 2026-11-14): a breakable concrete pillar on the open ground west of the
+; Morton cafe on Everon, and rounds of every class into it. The pillar stands at 5079.5 / 3980, turned 53 degrees;
+; the rounds come from the south-west along 0.8/0.6 (start 5076.3 / 3977.6, 4 m in front of it), `s` metres to
+; the left of the middle (-0.6/0.8). Fixed positions, no random.
+; Run with POSEIDON_FREEFLY_AGL=1 and the camera 5075.1 3976.7 1.7 53 4 (5.5 m in front of the pillar).
+; Heights in camCreate are above the ground.
+player setPos [5240, 4260, 0]
+op_breakablePillar [5079.5, 3980, 53]
+~8
+triScreenshot "pre"
+; one rifle round at chest height: the dust, and the block it has started
+_b = "BulletSingle" camCreate [5076.3, 3977.6, 1.7]
+_b setVelocity [680.0, 510.0, 0]
+~0.15
+triScreenshot "single015"
+~0.85
+triScreenshot "single100"
+; a rifle at one spot, left of the middle: after a few rounds the block comes out, and the next behind it
+_n = 0
+#rifle
+_b = "BulletSingle" camCreate [5076.48, 3977.36, 1.3 + 0.02 * (_n mod 3)]
+_b setVelocity [680.0, 510.0, 0]
+~0.12
+_n = _n + 1
+? _n < 12 : goto "rifle"
+~1.5
+triScreenshot "rifle"
+; a machine gun drawn across the pillar above head height
+_n = 0
+#mg
+_b = "Bullet7_6" camCreate [5076.54 - 0.016 * _n, 3977.28 + 0.0213 * _n, 2.0 + 0.1 * (_n mod 4)]
+_b setVelocity [624.0, 468.0, 0]
+~0.1
+_n = _n + 1
+? _n < 30 : goto "mg"
+~1.5
+triScreenshot "mg"
+; a heavy machine gun low down: each round takes a block and cracks the ones round it
+_n = 0
+#hmg
+_b = "Bullet12_7" camCreate [5076.48 - 0.0257 * _n, 3977.36 + 0.0343 * _n, 0.7 + 0.1 * (_n mod 3)]
+_b setVelocity [664.0, 498.0, 0]
+~0.2
+_n = _n + 1
+? _n < 14 : goto "hmg"
+~1.5
+triScreenshot "hmg"
+; sustained machine-gun fire into one storey (1.4 to 1.9 m), all across: down to the cage
+_n = 0
+#dig
+_s = -0.5 + ((_n * 37) mod 100) / 100
+_h = 1.4 + ((_n * 53) mod 50) / 100
+_b = "Bullet7_6" camCreate [5076.3 - 0.6 * _s, 3977.6 + 0.8 * _s, _h]
+_b setVelocity [624.0, 468.0, 0]
+~0.07
+_n = _n + 1
+? _n == 60 : triScreenshot "dig60"
+? _n < 160 : goto "dig"
+~2
+triScreenshot "cage"
+; a hand grenade at its foot
+_g = "GrenadeHand" camCreate [5077.74, 3978.68, 1.0]
+_g setVelocity [8.0, 6.0, 0]
+~5.0
+triScreenshot "gren02"
+~0.6
+triScreenshot "gren08"
+~1.2
+triScreenshot "gren2s"
+~2
+triScreenshot "grenade"
+; a 120 mm shell high up
+_s = "Shell120" camCreate [5076.3, 3977.6, 2.9]
+_s setVelocity [240.0, 180.0, 0]
+~0.25
+triScreenshot "blast025"
+~0.25
+triScreenshot "blast05"
+~0.3
+triScreenshot "blast08"
+~0.4
+triScreenshot "blast12"
+~0.8
+triScreenshot "blast2s"
+~1.5
+triScreenshot "blast35"
+~2.5
+triScreenshot "blast6s"
+~4
+triScreenshot "rest10s"
+; FRACTURE-005: a jeep without a driver, shoved past the foot at 6 m/s through what lies there
+_j = "Jeep" createVehicle [5073.2, 3984.1, 0]
+_j setDir 143
+_n = 0
+#push
+_j setVelocity [3.6, -4.8, 0]
+~0.3
+_n = _n + 1
+? _n == 4 : triScreenshot "push1"
+? _n == 8 : triScreenshot "push2"
+? _n < 12 : goto "push"
+triScreenshot "push3"
+~2
+triScreenshot "push5s"
+; FRACTURE-006: rifle rounds fanned low over the rubble at the foot -- they should end in the pieces
+_n = 0
+#rubble
+_b = "BulletSingle" camCreate [5076.3, 3977.6, 0.6]
+_b setVelocity [700 + 25 * (_n mod 5) - 50, 530 - 30 * (_n mod 5) + 60, -170 - 10 * (_n mod 3)]
+~0.1
+_n = _n + 1
+? _n < 15 : goto "rubble"
+~0.5
+triScreenshot "rubble"
+~1
+triEndTest

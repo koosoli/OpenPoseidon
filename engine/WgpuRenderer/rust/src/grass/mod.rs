@@ -1,4 +1,6 @@
 mod blade_atlas;
+mod craster;
+pub(crate) use craster::{requested as craster_requested, FEATURES as CRASTER_FEATURES};
 mod wind;
 #[cfg(test)]
 mod footprint_tests;
@@ -397,7 +399,8 @@ struct GrassParams {
     tuft_set_aspect: [f32; 64],
     tuft_set_scale: [f32; 64],
     // .x = bit per atlas layer whose run grows blades only (a PlantMat surface with no
-    // ClutterConfig: Reforger's crop fields); the card rings place nothing there. .yzw spare.
+    // ClutterConfig: Reforger's crop fields); the card rings place nothing there. .w = 1 when the
+    // steppe look is on (steppe_look_from_env; grass.wgsl steppe_mods).
     card_skip: [u32; 4],
     // RFG-159: how the native near ring's PlantMat tufts are lit (grass.wgsl native_tuft_shade).
     // Renderer-owned, read once from the environment (native_look_from_env).
@@ -416,7 +419,9 @@ struct GrassParams {
     // WGPU-036 (grass.wgsl `mid_lod`): the procedural mid ring's screen-density LOD.
     // .x = distance (m) past which a mid blade is narrower than WGR_GRASS_MID_LOD_PX pixels and
     // clumps thin as d0/d; 0 = off. .y = widening exponent of the survivors (1 = the expected
-    // coverage per pixel is kept exactly). .zw spare. Renderer-owned (mid_lod_lanes).
+    // coverage per pixel is kept exactly). .z = WGPU-039: distance (m) past which a blade is narrower
+    // than WGR_GRASS_MID_SEG_PX pixels and draws as one segment instead of three; 0 = off. .w = the
+    // VBS1R-FOG-SHADOW runtime lane (fog_shadow_lane). Renderer-owned (mid_lod_lanes).
     mid_lod: [f32; 4],
 }
 
@@ -442,18 +447,84 @@ fn mid_lod_px_from_env() -> f32 {
 /// only thing a sub-pixel blade contributes under MSAA -- is unchanged, and so is everything
 /// nearer than d0. RFG-160 does the same for the native near ring. Mean mid half-width is
 /// 0.027 m (`mix(0.016, 0.038)` in vs_grass_mid), scaled by the width slider.
-const MID_LOD_PX_DEFAULT: f32 = 0.5;
+///
+/// Default 0.1, not 0.5 (owner's PC, 23.10.): the expected-area argument fails where the far
+/// carpet's blades overlap completely -- thinned survivors then stand as single dark strokes on
+/// lighter ground. At 0.5 two of five meadow views differed on 10-13 % of the pixels (noise
+/// 0.5-0.9 %); at 0.1 on 2.4-3.8 %, hard to see side by side, for +15 % on Malden instead of +39 %.
+const MID_LOD_PX_DEFAULT: f32 = 0.1;
 
-fn mid_lod_lanes(blade_width_scale: f32, px_per_radian: f32, px: f32) -> [f32; 4] {
+/// WGPU-039: how thin (in pixels) a mid blade may get before it is drawn as one segment instead of
+/// three. Its curve then spans a few pixels at most; the clump, its blades and their tips stay put,
+/// only the two upper segments (two thirds of the ring's triangles there) go. 0 = off.
+///
+/// OFF by default (owner's PC, 23.10.): at 0.5 px it bought +6 % on Malden (colour pass 3.8 -> 2.6 ms,
+/// prepass unchanged) but changed two of five meadow views beyond noise -- 5-7 % of the pixels, the far
+/// carpet ~1 level darker and 3-5 % less textured, because a straight blade's width profile and
+/// coverage are not the curved one's. Kept switchable (WGR_GRASS_MID_SEG_PX) for slower GPUs.
+const MID_SEG_PX_DEFAULT: f32 = 0.0;
+
+fn mid_seg_px_from_env() -> f32 {
+    static PX: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *PX.get_or_init(|| {
+        std::env::var("WGR_GRASS_MID_SEG_PX")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(MID_SEG_PX_DEFAULT)
+            .clamp(0.0, 8.0)
+    })
+}
+
+/// The pixel threshold `px` as a distance: where a mid blade of the mean width is `px` wide.
+fn mid_px_distance(blade_width_scale: f32, px_per_radian: f32, px: f32) -> f32 {
     if !(px > 0.0) || !(px_per_radian > 0.0) || !px_per_radian.is_finite() {
-        return [0.0; 4];
+        return 0.0;
     }
     let full_width = 2.0 * 0.027 * blade_width_scale.clamp(0.25, 6.0);
-    let d0 = full_width * px_per_radian / px;
-    if !d0.is_finite() {
-        return [0.0; 4];
+    let d = full_width * px_per_radian / px;
+    if d.is_finite() { d.max(1.0) } else { 0.0 }
+}
+
+/// VBS1R-FOG-SHADOW (grass.wgsl grass_sun_open; after VBS1 Remastered 1627182 "no shadows through fog"):
+/// `WGR_FOG_SHADOW=1` compiles the fog's dimming of the sun into the grass shading (shaders::shader_defs,
+/// `FOG_SHADOW`) and this lane switches it at run time. Default off: a look change, until the owner has seen
+/// the A/B. `WGR_FOG_SHADOW_TOGGLE_S=<p>` is a one-launch A/B: on only in odd <p>-second windows of the wall
+/// clock, each flip logged with its unix time to match the screenshots' file times.
+pub(crate) fn fog_shadow_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WGR_FOG_SHADOW").as_deref() == Ok("1"))
+}
+
+fn fog_shadow_lane() -> f32 {
+    if !fog_shadow_enabled() {
+        return 0.0;
     }
-    [d0.max(1.0), 1.0, 0.0, 0.0]
+    static P: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    let Some(p) = *P.get_or_init(|| {
+        std::env::var("WGR_FOG_SHADOW_TOGGLE_S").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0)
+    }) else {
+        // WGR_FOG_SHADOW_LANE=0 (live, triRenderTune) switches the compiled-in term off for an A/B in one run.
+        return if crate::tunables::tune_flag("WGR_FOG_SHADOW_LANE", true) { 1.0 } else { 0.0 };
+    };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let on = ((now / p).floor() as i64) % 2 == 1;
+    static LAST: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+    if LAST.swap(on as i8, std::sync::atomic::Ordering::Relaxed) != on as i8 {
+        eprintln!("[wgr] VBS1R fog shadow toggle: {} at unix_ms {}", if on { "ON" } else { "OFF" }, (now * 1000.0) as u64);
+    }
+    if on { 1.0 } else { 0.0 }
+}
+
+fn with_fog_shadow_lane(mut lanes: [f32; 4]) -> [f32; 4] {
+    lanes[3] = fog_shadow_lane();
+    lanes
+}
+
+fn mid_lod_lanes(blade_width_scale: f32, px_per_radian: f32, px: f32, seg_px: f32) -> [f32; 4] {
+    let d0 = mid_px_distance(blade_width_scale, px_per_radian, px);
+    let dseg = mid_px_distance(blade_width_scale, px_per_radian, seg_px);
+    [d0, if d0 > 0.0 { 1.0 } else { 0.0 }, dseg, 0.0]
 }
 
 #[cfg(test)]
@@ -463,17 +534,44 @@ mod mid_lod_tests {
     #[test]
     fn mid_lod_starts_where_a_blade_drops_below_the_pixel_threshold() {
         // 1125 px tall at a 60 degree vertical FOV: (1125/2) * (1/tan 30deg) = 974 px per radian.
-        let l = mid_lod_lanes(1.0, 974.0, 0.5);
+        let l = mid_lod_lanes(1.0, 974.0, 0.5, 0.0);
         assert!((l[0] - 0.054 * 974.0 / 0.5).abs() < 0.01, "{l:?}");
         assert_eq!(l[1], 1.0);
+        assert_eq!(l[2], 0.0, "segment LOD off");
         // A wider blade or a stricter threshold moves the start outwards.
-        assert!(mid_lod_lanes(2.0, 974.0, 0.5)[0] > l[0]);
-        assert!(mid_lod_lanes(1.0, 974.0, 0.25)[0] > l[0]);
+        assert!(mid_lod_lanes(2.0, 974.0, 0.5, 0.0)[0] > l[0]);
+        assert!(mid_lod_lanes(1.0, 974.0, 0.25, 0.0)[0] > l[0]);
         // Off: no threshold, no projection yet, or a degenerate one.
-        assert_eq!(mid_lod_lanes(1.0, 974.0, 0.0), [0.0; 4]);
-        assert_eq!(mid_lod_lanes(1.0, 0.0, 0.5), [0.0; 4]);
-        assert_eq!(mid_lod_lanes(1.0, f32::NAN, 0.5), [0.0; 4]);
+        assert_eq!(mid_lod_lanes(1.0, 974.0, 0.0, 0.0), [0.0; 4]);
+        assert_eq!(mid_lod_lanes(1.0, 0.0, 0.5, 0.5), [0.0; 4]);
+        assert_eq!(mid_lod_lanes(1.0, f32::NAN, 0.5, 0.5), [0.0; 4]);
     }
+
+    #[test]
+    fn mid_segment_lod_is_independent_of_the_thinning() {
+        // WGPU-039 (off by default, MID_SEG_PX_DEFAULT): thinning off, segment collapse on.
+        let l = mid_lod_lanes(1.0, 974.0, 0.0, 0.5);
+        assert_eq!((l[0], l[1]), (0.0, 0.0));
+        assert!((l[2] - 0.054 * 974.0 / 0.5).abs() < 0.01, "{l:?}");
+        // Both on: a smaller pixel threshold starts further out.
+        let both = mid_lod_lanes(1.0, 974.0, 0.1, 0.5);
+        assert!(both[0] > both[2]);
+        let shader = include_str!("grass.wgsl");
+        assert!(shader.contains("fn mid_segments_collapsed(distance: f32) -> bool {"));
+        assert!(shader.contains("b.collapsed = mid_segments_collapsed(length(inst.xz - frame.cam_pos.xz));"));
+        assert!(shader.contains("if (row > 0u && b.collapsed) { t = 1.0; }"));
+    }
+
+}
+
+/// GRASS-TRACKS: the stamped slots first, in their order, so eval_flatten (grass.wgsl) stops at the
+/// first empty one instead of walking all 256 for every placed blade.
+fn packed_tracks(tracks: &[WgrGrassTrack; WGR_GRASS_TRACK_COUNT]) -> [WgrGrassTrack; WGR_GRASS_TRACK_COUNT] {
+    let mut out = [<WgrGrassTrack as bytemuck::Zeroable>::zeroed(); WGR_GRASS_TRACK_COUNT];
+    for (slot, track) in out.iter_mut().zip(tracks.iter().filter(|t| t.radius.abs() > 0.01)) {
+        *slot = *track;
+    }
+    out
 }
 
 /// PERF-GRASS-TRACK-BOUNDS: the xz box holding every stamped footprint's whole radius (plus a
@@ -486,11 +584,40 @@ fn track_bounds(tracks: &[crate::ffi::WgrGrassTrack]) -> [f32; 4] {
         return [-1.0e30, -1.0e30, 1.0e30, 1.0e30];
     }
     let mut b = [1.0e30f32, 1.0e30, -1.0e30, -1.0e30];
-    for t in tracks.iter().filter(|t| t.radius > 0.01) {
-        let r = t.radius + 0.05 + 1.0e-4 * t.x.abs().max(t.z.abs());
+    for t in tracks.iter().filter(|t| t.radius.abs() > 0.01) {
+        // a vehicle line carries a negative radius (grass.wgsl eval_flatten)
+        let r = t.radius.abs() + 0.05 + 1.0e-4 * t.x.abs().max(t.z.abs());
         b = [b[0].min(t.x - r), b[1].min(t.z - r), b[2].max(t.x + r), b[3].max(t.z + r)];
     }
     b
+}
+
+/// STEPPE look -- ~5% tall stems over a height-varied carpet, golden patches (grass.wgsl
+/// `steppe_mods` and the tint after `albedo`), OFP procedural grass only. ON by default since the
+/// owner chose it on freefly A/B captures (2026-10-31); `WGR_GRASS_LOOK=stock` restores the previous
+/// meadow exactly. Read once; carried in `card_skip.w`.
+fn steppe_look_from_env() -> u32 {
+    static ON: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WGR_GRASS_LOOK").map_or(true, |v| !v.trim().eq_ignore_ascii_case("stock"));
+        // Carpet blade width in percent of stock (bits 8-15): WGR_GRASS_STEPPE_WIDTH, default 100.
+        let width = std::env::var("WGR_GRASS_STEPPE_WIDTH")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map_or(100, |v| (v * 100.0).round().clamp(40.0, 200.0) as u32);
+        u32::from(on) | (width << 8)
+    })
+}
+
+/// GRASS GI: grass ambient reads the hybrid GI probe volume (grass.wgsl `grass_gi_ambient`). ON by
+/// default since 2026-10-31: four alternating freefly pairs on Everon put the grass colour pass at
+/// 3.30 ms off vs 3.21 ms on (no measurable cost; the probes are maintained for objects anyway), and
+/// the owner's rule was "if it costs nothing, turn it on". `WGR_GRASS_GI=0` restores the sky-fill
+/// ambient exactly. Bit 1 of `card_skip.w` (bit 0 is the steppe look).
+fn grass_gi_from_env() -> u32 {
+    static ON: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| u32::from(std::env::var("WGR_GRASS_GI").map_or(true, |v| v.trim() != "0")) << 1)
 }
 
 /// GRS-VAR: the shipped look weights (Engine.hpp GrassSettings::lookWeights mirrors them).
@@ -506,29 +633,68 @@ fn resolve_variety(caller: [f32; 4]) -> [f32; 4] {
     [
         if set("WGR_GRASS_VARIETY") { env[0] } else if caller[0] > 0.5 { 1.0 } else { 0.0 },
         if set("WGR_GRASS_HEAD_BRIGHTNESS") { env[1] } else { caller[1].clamp(0.0, 2.0) },
-        if set("WGR_GRASS_HEAD_SHARE") { env[2] } else { caller[2].clamp(0.0, 1.0) },
+        if set("WGR_GRASS_HEAD_SHARE") { env[2] } else if crate::shaders::grass_look2() { caller[2].clamp(0.8, 1.0) } else { caller[2].clamp(0.0, 1.0) },
         if set("WGR_GRASS_LOOK_DRIFT") { env[3] } else if caller[3] > 0.0 { caller[3].clamp(0.005, 1.0) } else { env[3] },
     ]
 }
 
+/// GRASS-LOOK2 species mix (weed, flower): 30 % of the clumps weeds (stock 37 %), 25 % flowers (stock 12 %), in the
+/// ~25 m patch field pick_species already uses -- so patches, not a uniform sprinkle.
+const LOOK2_SPECIES_MIX: [f32; 2] = [0.30, 0.25];
+/// GRASS-LOOK2 look weights: dock as common as plain grass, flowers even. Round 2 (owner's
+/// reference: lush green, not straw): the seeding grasses (foxtail 1, fescue 14) whose buff
+/// panicles turned the field beige are rare (0.4 each, round 1 1.5 / 1.0).
+const LOOK2_ROUND1_LOOK_WEIGHTS: [f32; 16] =
+    [1.5, 1.5, 1.0, 2.0, 1.0, 1.0, 1.0, 1.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+const LOOK2_LOOK_WEIGHTS: [f32; 16] =
+    [1.5, 0.4, 1.0, 2.0, 1.0, 1.0, 1.0, 1.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.4, 1.0];
+
 fn resolve_look_weights(caller: [f32; 16]) -> [f32; 16] {
     let mut w = caller.map(|v| if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 });
     // An unset block (every lane 0) is a caller that predates the weights: shipped defaults.
-    if w.iter().all(|&v| v == 0.0) {
-        w = DEFAULT_LOOK_WEIGHTS;
+    // GRASS-LOOK2 replaces the shipped defaults (never weights a caller actually moved).
+    let look2 = crate::shaders::grass_look2();
+    if w.iter().all(|&v| v == 0.0) || (look2 && w == DEFAULT_LOOK_WEIGHTS) {
+        w = if !look2 {
+            DEFAULT_LOOK_WEIGHTS
+        } else if crate::shaders::grass_look2_round1() {
+            LOOK2_ROUND1_LOOK_WEIGHTS
+        } else {
+            LOOK2_LOOK_WEIGHTS
+        };
     }
     w
+}
+
+/// GRASS-NO-ROSETTES (owner 2026-11-21): the near ring's GRASS-LOOK2 broadleaf weeds -- the rosettes of
+/// flat lanceolate leaves (dock, nettle, thistle) and the clover stalks, look2_broadleaf_vertex -- read
+/// as a cheap painted-plant ground texture from eye height ("looks cheap next to our real grass"), on
+/// the Whole World ground and on every island alike. Off by default: LOOK2's weed patches become plain
+/// meadow grass and the flower patches stay. `WGR_GRASS_BROADLEAF=1` brings them back. Polled per
+/// frame, so one launch can A/B it (triSetEnv).
+pub(crate) fn broadleaf_weeds_on() -> bool {
+    std::env::var("WGR_GRASS_BROADLEAF").is_ok_and(|v| v.trim() == "1")
+}
+
+/// GRASS-LOOK2's weed share with the broadleaf weeds on or off.
+fn look2_species_mix(broadleaf: bool) -> [f32; 2] {
+    [if broadleaf { LOOK2_SPECIES_MIX[0] } else { 0.0 }, LOOK2_SPECIES_MIX[1]]
 }
 
 /// GRS-VAR: `WGR_GRASS_SPECIES_MIX=weed,flower` overrides the Grass tab's species mix -- a fixed
 /// A/B lever for captures, read once.
 fn species_mix_override() -> Option<[f32; 2]> {
     static MIX: std::sync::OnceLock<Option<[f32; 2]>> = std::sync::OnceLock::new();
-    *MIX.get_or_init(|| {
+    let explicit = *MIX.get_or_init(|| {
         let v = std::env::var("WGR_GRASS_SPECIES_MIX").ok()?;
         let mut it = v.split(',').map(|x| x.trim().parse::<f32>().ok().filter(|f| f.is_finite()));
         Some([it.next()??, it.next()??])
-    })
+    });
+    // GRASS-LOOK2: wildflower and weed patches mixed into the meadow by default (the owner wants
+    // visibly new plants, not a recolour). Same clumps, same vertices: a share of them become
+    // the existing GRS-VAR weeds and flowers (real flower heads on the near ring). The weeds only
+    // with WGR_GRASS_BROADLEAF=1 (GRASS-NO-ROSETTES).
+    explicit.or_else(|| crate::shaders::grass_look2().then(|| look2_species_mix(broadleaf_weeds_on())))
 }
 
 /// GRS-VAR: the procedural meadow's per-clump looks (flower heads, weed tints, seeding grass).
@@ -635,6 +801,15 @@ pub enum GrassPass {
     ColorNoWrite,
     Prepass,
 }
+
+/// GRASS-PLANTS: first plant layer in the tuft atlas and the number of plant cards; must match
+/// grass.wgsl PLANT_LAYER0 / PLANT_CARD_COUNT and TerrainWgpu.cpp's plant upload.
+const PLANT_LAYER0: u32 = 9;
+const PLANT_CARDS: u32 = 20;
+/// grass.wgsl PLANT_MID_LIST_MAX: mid clumps carrying a flower dot, at most.
+const PLANT_MID_LIST_MAX: u32 = 262_143;
+/// Two crossed cards, four corners each, the two triangles of a card sharing its diagonal.
+const PLANT_INDICES: [u32; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
 
 /// GRS-A instance accounting. Counts are the compacted instance totals read back
 /// from the three atomic placement counters; the candidate totals are the fixed
@@ -749,9 +924,18 @@ pub struct Grass {
     // placeholder in that mode), with its own geography; see set_earth_ground.
     earth: Option<EarthGround>,
     earth_gen: u64,
+    // LAWN (lawn/mod.rs): the layer's atlas is resident (lib.rs sets it), whether the mid ring hands over to
+    // it this frame, the rings it takes over from -- [mid end, dissolve band, the mid end without the layer] --
+    // and a generation of the native geography (the layer binds it).
+    lawn_ready: bool,
+    lawn_active: bool,
+    lawn_rings: [f32; 3],
+    geography_gen: u64,
     // Sinkhole W1: the placement's own copy of the terrain hole edges, refreshed when the terrain's changes.
     holes: wgpu::Buffer,
     craters: wgpu::Buffer,
+    /// GRASS-FIRE: the terrain's crater views (placeholder until prepare_terrain has the terrain)
+    burn: wgpu::Buffer,
     holes_gen: u64,
     have_heightmap: bool,
     place_pipeline: wgpu::ComputePipeline,
@@ -830,12 +1014,30 @@ pub struct Grass {
     // Set from render_frame, where both are already in scope. 0 = not yet known,
     // which disables the projected-size clamp rather than collapsing the ring.
     px_per_radian: f32,
+    // WGPU-036: the same metric for the mid ring's screen-density LOD only. Kept apart from
+    // px_per_radian because render_frame does not feed that one (the near-ring clamp it drives
+    // is disabled, lib.rs) -- and while it stayed 0 the mid LOD was silently off.
+    lod_px_per_radian: f32,
     // The last params the game pushed, unmodified. Kept so a resize can re-derive
     // the clamp without waiting for the next push -- the derivation runs forward
     // from the raw slider values, and re-clamping an already-clamped radius would
     // ratchet it down every frame.
     last_raw_params: WgrGrassParams,
     have_tuft: bool,
+    // GRASS-PLANTS (WGR_GRASS_PLANTS=1): [prepass, colour, colour no-write] for vs_grass_plant,
+    // built only when the switch is on (the entry point is compiled out otherwise), its identity
+    // index table and indirect args (12 indices, instance count = the near ring's), and whether
+    // the uploaded tuft atlas actually carries the plant layers.
+    plant_pipelines: Option<[wgpu::RenderPipeline; 6]>,
+    plant_index: wgpu::Buffer,
+    plant_indirect: wgpu::Buffer,
+    plant_mid_indirect: wgpu::Buffer,
+    plant_list_pipeline: Option<wgpu::ComputePipeline>,
+    plant_mid_count: wgpu::Buffer,
+    plant_mid_bind: wgpu::BindGroup,
+    plant_mid_bind_cs: wgpu::BindGroup,
+    empty_bind: wgpu::BindGroup,
+    have_plants: bool,
     // have_tuft = the PAA loaded; tuft_enabled = the Grass tab also asked for it.
     // Default off: the procedural mid ribbons are the known-good look.
     tuft_enabled: bool,
@@ -872,6 +1074,8 @@ pub struct Grass {
     // every set_params / set_tufts. eprintln! goes to a stderr the launcher
     // discards, so a lever announced only there cannot be proven from a run.
     pending_log: Vec<String>,
+    /// PERF-GRASS-MID-CRASTER (test, WGR_GRASS_MID_CRASTER=1): the mid prepass in compute.
+    craster: Option<craster::MidCraster>,
     // The last card state announced, so set_params (called every frame) only
     // writes a line when something actually changes.
     announced_cards: Option<CardStateKey>,
@@ -929,6 +1133,10 @@ impl Grass {
             _pad2: 0.0,
             _pad3: 0.0,
             _pad4: 0.0,
+            snow_melt: 0.0,
+            snow_slush: 0.0,
+            snow_meltwater: 0.0,
+            _pad5: 0.0,
         };
         queue.write_buffer(&terrain_params, 0, bytemuck::bytes_of(&terrain_default));
         let grass_params = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1097,7 +1305,7 @@ impl Grass {
             tuft_sets: [0.0; 64],
             tuft_set_aspect: [1.0; 64],
             tuft_set_scale: [1.0; 64],
-            card_skip: [0; 4],
+            card_skip: [0, 0, 0, steppe_look_from_env() | grass_gi_from_env()],
             native_look: native_look_from_env().0,
             native_look2: native_look_from_env().1,
             native_ring: native_ring_from_env(),
@@ -1184,7 +1392,8 @@ impl Grass {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::COMPUTE,
+                    // FRAGMENT: PERF-GRASS-MID-CRASTER rebuilds mid blades per pixel (grass_mid_vertex).
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -1249,6 +1458,19 @@ impl Grass {
                     },
                     count: None,
                 },
+                // GRASS-FIRE: the terrain's crater views (its snow buffer); placement grows
+                // nothing where a grass fire left scorched ground
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        // the header vec4 and one element of the array, aligned (grass.wgsl GrassBurn)
+                        min_binding_size: wgpu::BufferSize::new(32),
+                    },
+                    count: None,
+                },
             ],
         });
         let satellite_view = create_satellite_placeholder(device, queue);
@@ -1259,6 +1481,14 @@ impl Grass {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // GRASS-FIRE: until the terrain's buffer is known, 32 zero bytes (no crater views)
+        let burn = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wgr_grass_burn_placeholder"),
+            size: 32,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: true,
+        });
+        burn.unmap();
         let holes = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wgr_grass_terrain_holes"),
             size: crate::terrain::TERRAIN_HOLES_BYTES,
@@ -1309,6 +1539,22 @@ impl Grass {
             size: 12 * 5 * 6 * 4,
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
+        });
+        use wgpu::util::DeviceExt as _;
+        let plant_index = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("wgr_grass_plant_index"),
+            contents: bytemuck::cast_slice(&PLANT_INDICES),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let plant_indirect = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("wgr_grass_plant_indirect"),
+            contents: bytemuck::cast_slice(&[12u32, 0, 0, 0, 0]),
+            usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+        });
+        let plant_mid_indirect = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("wgr_grass_plant_mid_indirect"),
+            contents: bytemuck::cast_slice(&[12u32, 0, 0, 0, 0]),
+            usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
         });
         let mid_index = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wgr_grass_mid_index"),
@@ -1390,7 +1636,8 @@ impl Grass {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::COMPUTE,
+                    // FRAGMENT: PERF-GRASS-MID-CRASTER rebuilds mid blades per pixel (grass_mid_vertex).
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: false },
                         has_dynamic_offset: false,
@@ -1479,6 +1726,7 @@ impl Grass {
             &satellite_view,
             &road_cells,
             &craters,
+            &burn,
         );
         let data_bind = make_data_bind(
             device,
@@ -1559,23 +1807,46 @@ impl Grass {
         let medium_lighting = std::env::var("WGR_GRASS_MEDIUM_LIGHTING")
             .map_or(true, |value| value != "0");
         eprintln!("Wgpu grass medium lighting: {} (WGR_GRASS_MEDIUM_LIGHTING)", medium_lighting);
+        // GRASS-SKY-TRANSMIT: default ON at a small strength; WGR_GRASS_SKY_TRANSMIT=0 off, a number sets it.
+        let sky_transmit: f64 = std::env::var("WGR_GRASS_SKY_TRANSMIT")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .map_or(0.30, |v| v.clamp(0.0, 2.0));
+        eprintln!("Wgpu grass sky transmission: {} (WGR_GRASS_SKY_TRANSMIT)", sky_transmit);
         let shading_constants = [
+            ("GRASS_SKY_TRANSMIT", sky_transmit),
             ("GRASS_FILTER_SUBPIXEL", if filter_subpixel { 1.0 } else { 0.0 }),
             ("GRASS_MEDIUM_LIGHTING", if medium_lighting { 1.0 } else { 0.0 }),
+            ("GRASS_SHADOW_CHEAP", if grass_shadow_cheap() { 1.0 } else { 0.0 }),
+            ("GRASS_SEASON_DRY", if crate::forest_vox::grove_seasons_from_env() { 1.0 } else { 0.0 }),
+            // EVERON-LOOK: the blades take the grass ground's desaturation (WGR_GROUND_GRASS_DESAT, default 0.5)
+            ("GRASS_GROUND_DESAT", crate::shaders::grass_ground_desat()),
         ];
+        let mut craster_log = Vec::new();
+        let craster = craster::MidCraster::new(
+            device,
+            camera_layout,
+            &terrain_layout,
+            &data_layout,
+            sample_count,
+            surface_format,
+            &shading_constants,
+            &mut craster_log,
+        );
         // `a2c`: alpha-to-coverage for the photo-card pipelines. Only ever true
         // under MSAA (wgpu validation rejects it at 1x), and only for entries
         // that write a vec4 whose .a is the coverage (fs_grass_mid_tuft_a2c and
         // its prepass twin). Everything else passes false.
-        let make_pipeline_a2c = |label: &str,
-                                 vertex_entry: &str,
-                                 entry: &str,
-                                 target: wgpu::TextureFormat,
-                                 depth_write: bool,
-                                 a2c: bool| {
+        let make_pipeline_in = |pipeline_layout: &wgpu::PipelineLayout,
+                                label: &str,
+                                vertex_entry: &str,
+                                entry: &str,
+                                target: wgpu::TextureFormat,
+                                depth_write: bool,
+                                a2c: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(&layout),
+                layout: Some(pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some(vertex_entry),
@@ -1616,6 +1887,14 @@ impl Grass {
                 cache: crate::pipeline_cache::get(&device),
             })
         };
+        let make_pipeline_a2c = |label: &str,
+                                 vertex_entry: &str,
+                                 entry: &str,
+                                 target: wgpu::TextureFormat,
+                                 depth_write: bool,
+                                 a2c: bool| {
+            make_pipeline_in(&layout, label, vertex_entry, entry, target, depth_write, a2c)
+        };
         let make_pipeline = |label: &str,
                              vertex_entry: &str,
                              entry: &str,
@@ -1644,149 +1923,282 @@ impl Grass {
         } else {
             ("fs_grass", "fs_grass", "fs_grass_prepass", "fs_grass_prepass")
         };
-        let color_pipeline = make_pipeline(
-            "wgr_grass_color",
-            "vs_grass",
-            fs_color_near,
-            surface_format,
-            true,
-        );
-        let color_no_write_pipeline = make_pipeline(
-            "wgr_grass_color_no_write",
-            "vs_grass",
-            fs_color_near,
-            surface_format,
-            false,
-        );
-        let cards_color_pipeline = make_pipeline(
-            "wgr_grass_color_cards",
-            "vs_grass",
-            "fs_grass_cards",
-            surface_format,
-            true,
-        );
-        let cards_color_no_write_pipeline = make_pipeline(
-            "wgr_grass_color_cards_no_write",
-            "vs_grass",
-            "fs_grass_cards",
-            surface_format,
-            false,
-        );
-        let prepass_pipeline = make_pipeline(
-            "wgr_grass_prepass",
-            "vs_grass",
-            fs_prepass_near,
-            NORMAL_FORMAT,
-            true,
-        );
-        // RFG-117: the near ring as Reforger tuft cards (native worlds, native_tuft.x). Cut out by
-        // the atlas alpha in BOTH passes, A2C under MSAA like the mid tufts.
-        let (native_fs, native_prepass_fs) = if card_a2c {
-            ("fs_grass_native_tuft_a2c", "fs_grass_native_tuft_prepass_a2c")
-        } else {
-            ("fs_grass_native_tuft", "fs_grass_native_tuft_prepass")
+        // KALTSTART-001: the blade, card and tuft variants below are independent pipelines of one
+        // shader; with an empty pipeline cache they compile on scoped threads instead of one after
+        // another (crate::pso_parallel; WGR_GRASS_PARALLEL_PSO=0 builds them in the old order).
+        let parallel = crate::pso_parallel::enabled("GRASS");
+        let (mp, mpa) = (&make_pipeline, &make_pipeline_a2c);
+        let (
+            color_pipeline,
+            color_no_write_pipeline,
+            cards_color_pipeline,
+            cards_color_no_write_pipeline,
+            prepass_pipeline,
+            native_tuft_color_pipeline,
+            native_tuft_color_no_write_pipeline,
+            native_tuft_prepass_pipeline,
+            mid_prepass_pipeline,
+            mid_color_pipeline,
+            mid_color_no_write_pipeline,
+            mid_tuft_prepass_pipeline,
+            mid_tuft_color_pipeline,
+            mid_tuft_color_no_write_pipeline,
+            near_tuft_prepass_pipeline,
+            near_tuft_color_pipeline,
+            near_tuft_color_no_write_pipeline,
+            far_color_pipeline,
+            far_color_no_write_pipeline,
+        ) = std::thread::scope(|s| {
+            let color_pipeline = crate::pso_parallel::pso_build!(s, parallel, mp,
+                "wgr_grass_color",
+                "vs_grass",
+                fs_color_near,
+                surface_format,
+                true,
+            );
+            let color_no_write_pipeline = crate::pso_parallel::pso_build!(s, parallel, mp,
+                "wgr_grass_color_no_write",
+                "vs_grass",
+                fs_color_near,
+                surface_format,
+                false,
+            );
+            let cards_color_pipeline = crate::pso_parallel::pso_build!(s, parallel, mp,
+                "wgr_grass_color_cards",
+                "vs_grass",
+                "fs_grass_cards",
+                surface_format,
+                true,
+            );
+            let cards_color_no_write_pipeline = crate::pso_parallel::pso_build!(s, parallel, mp,
+                "wgr_grass_color_cards_no_write",
+                "vs_grass",
+                "fs_grass_cards",
+                surface_format,
+                false,
+            );
+            let prepass_pipeline = crate::pso_parallel::pso_build!(s, parallel, mp,
+                "wgr_grass_prepass",
+                "vs_grass",
+                fs_prepass_near,
+                NORMAL_FORMAT,
+                true,
+            );
+            // RFG-117: the near ring as Reforger tuft cards (native worlds, native_tuft.x). Cut out by
+            // the atlas alpha in BOTH passes, A2C under MSAA like the mid tufts.
+            let (native_fs, native_prepass_fs) = if card_a2c {
+                ("fs_grass_native_tuft_a2c", "fs_grass_native_tuft_prepass_a2c")
+            } else {
+                ("fs_grass_native_tuft", "fs_grass_native_tuft_prepass")
+            };
+            let native_tuft_color_pipeline = crate::pso_parallel::pso_build!(s, parallel, mpa,
+                "wgr_grass_native_tuft_color",
+                "vs_grass",
+                native_fs,
+                surface_format,
+                true,
+                card_a2c,
+            );
+            let native_tuft_color_no_write_pipeline = crate::pso_parallel::pso_build!(s, parallel, mpa,
+                "wgr_grass_native_tuft_color_no_write",
+                "vs_grass",
+                native_fs,
+                surface_format,
+                false,
+                card_a2c,
+            );
+            let native_tuft_prepass_pipeline = crate::pso_parallel::pso_build!(s, parallel, mpa,
+                "wgr_grass_native_tuft_prepass",
+                "vs_grass",
+                native_prepass_fs,
+                NORMAL_FORMAT,
+                true,
+                card_a2c,
+            );
+            let mid_prepass_pipeline = crate::pso_parallel::pso_build!(s, parallel, mp,
+                "wgr_grass_mid_prepass",
+                "vs_grass_mid",
+                fs_prepass_mid,
+                NORMAL_FORMAT,
+                true,
+            );
+            let mid_color_pipeline = crate::pso_parallel::pso_build!(s, parallel, mp,
+                "wgr_grass_mid_color",
+                "vs_grass_mid",
+                fs_color_mid,
+                surface_format,
+                true,
+            );
+            let mid_color_no_write_pipeline = crate::pso_parallel::pso_build!(s, parallel, mp,
+                "wgr_grass_mid_color_no_write",
+                "vs_grass_mid",
+                fs_color_mid,
+                surface_format,
+                false,
+            );
+            let mid_tuft_prepass_pipeline = crate::pso_parallel::pso_build!(s, parallel, mpa,
+                "wgr_grass_mid_tuft_prepass",
+                "vs_grass_mid_tuft",
+                tuft_prepass_fs,
+                NORMAL_FORMAT,
+                true,
+                card_a2c,
+            );
+            let mid_tuft_color_pipeline = crate::pso_parallel::pso_build!(s, parallel, mpa,
+                "wgr_grass_mid_tuft_color",
+                "vs_grass_mid_tuft",
+                tuft_fs,
+                surface_format,
+                true,
+                card_a2c,
+            );
+            let mid_tuft_color_no_write_pipeline = crate::pso_parallel::pso_build!(s, parallel, mpa,
+                "wgr_grass_mid_tuft_color_no_write",
+                "vs_grass_mid_tuft",
+                tuft_fs,
+                surface_format,
+                false,
+                card_a2c,
+            );
+            let near_tuft_prepass_pipeline = crate::pso_parallel::pso_build!(s, parallel, mpa,
+                "wgr_grass_near_tuft_prepass",
+                "vs_grass_mid_tuft",
+                tuft_prepass_fs,
+                NORMAL_FORMAT,
+                true,
+                card_a2c,
+            );
+            let near_tuft_color_pipeline = crate::pso_parallel::pso_build!(s, parallel, mpa,
+                "wgr_grass_near_tuft_color",
+                "vs_grass_mid_tuft",
+                tuft_fs,
+                surface_format,
+                true,
+                card_a2c,
+            );
+            let near_tuft_color_no_write_pipeline = crate::pso_parallel::pso_build!(s, parallel, mpa,
+                "wgr_grass_near_tuft_color_no_write",
+                "vs_grass_mid_tuft",
+                tuft_fs,
+                surface_format,
+                false,
+                card_a2c,
+            );
+            let far_color_pipeline = crate::pso_parallel::pso_build!(s, parallel, mp,
+                "wgr_grass_far_color",
+                "vs_grass_far",
+                "fs_grass_far",
+                surface_format,
+                false,
+            );
+            let far_color_no_write_pipeline = crate::pso_parallel::pso_build!(s, parallel, mp,
+                "wgr_grass_far_color_no_write",
+                "vs_grass_far",
+                "fs_grass_far",
+                surface_format,
+                false,
+            );
+            (
+                color_pipeline.get(),
+                color_no_write_pipeline.get(),
+                cards_color_pipeline.get(),
+                cards_color_no_write_pipeline.get(),
+                prepass_pipeline.get(),
+                native_tuft_color_pipeline.get(),
+                native_tuft_color_no_write_pipeline.get(),
+                native_tuft_prepass_pipeline.get(),
+                mid_prepass_pipeline.get(),
+                mid_color_pipeline.get(),
+                mid_color_no_write_pipeline.get(),
+                mid_tuft_prepass_pipeline.get(),
+                mid_tuft_color_pipeline.get(),
+                mid_tuft_color_no_write_pipeline.get(),
+                near_tuft_prepass_pipeline.get(),
+                near_tuft_color_pipeline.get(),
+                near_tuft_color_no_write_pipeline.get(),
+                far_color_pipeline.get(),
+                far_color_no_write_pipeline.get(),
+            )
+        });
+        // GRASS-PLANTS: the mid-tuft fragment entries (tuft_shade knows a plant by blade_uv.w).
+        // PERF: group 3 = the mid flower list (cs_plant_mid_list writes it, vs_grass_plant_mid reads it).
+        // Two layouts over the one buffer: the grass groups 0..2 already hold 8 COMPUTE-visible storage
+        // buffers (the per-stage limit), so the list pipeline gets EMPTY groups 0 and 1 (it reads no
+        // camera or terrain data) and the render side a VERTEX-only entry.
+        let plant_entry = |visibility| wgpu::BindGroupLayoutEntry {
+            binding: 3,
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
         };
-        let native_tuft_color_pipeline =
-            make_pipeline_a2c("wgr_grass_native_tuft_color", "vs_grass", native_fs, surface_format, true, card_a2c);
-        let native_tuft_color_no_write_pipeline = make_pipeline_a2c(
-            "wgr_grass_native_tuft_color_no_write",
-            "vs_grass",
-            native_fs,
-            surface_format,
-            false,
-            card_a2c,
-        );
-        let native_tuft_prepass_pipeline = make_pipeline_a2c(
-            "wgr_grass_native_tuft_prepass",
-            "vs_grass",
-            native_prepass_fs,
-            NORMAL_FORMAT,
-            true,
-            card_a2c,
-        );
-        let mid_prepass_pipeline = make_pipeline(
-            "wgr_grass_mid_prepass",
-            "vs_grass_mid",
-            fs_prepass_mid,
-            NORMAL_FORMAT,
-            true,
-        );
-        let mid_color_pipeline = make_pipeline(
-            "wgr_grass_mid_color",
-            "vs_grass_mid",
-            fs_color_mid,
-            surface_format,
-            true,
-        );
-        let mid_color_no_write_pipeline = make_pipeline(
-            "wgr_grass_mid_color_no_write",
-            "vs_grass_mid",
-            fs_color_mid,
-            surface_format,
-            false,
-        );
-        let mid_tuft_prepass_pipeline = make_pipeline_a2c(
-            "wgr_grass_mid_tuft_prepass",
-            "vs_grass_mid_tuft",
-            tuft_prepass_fs,
-            NORMAL_FORMAT,
-            true,
-            card_a2c,
-        );
-        let mid_tuft_color_pipeline = make_pipeline_a2c(
-            "wgr_grass_mid_tuft_color",
-            "vs_grass_mid_tuft",
-            tuft_fs,
-            surface_format,
-            true,
-            card_a2c,
-        );
-        let mid_tuft_color_no_write_pipeline = make_pipeline_a2c(
-            "wgr_grass_mid_tuft_color_no_write",
-            "vs_grass_mid_tuft",
-            tuft_fs,
-            surface_format,
-            false,
-            card_a2c,
-        );
-        let near_tuft_prepass_pipeline = make_pipeline_a2c(
-            "wgr_grass_near_tuft_prepass",
-            "vs_grass_mid_tuft",
-            tuft_prepass_fs,
-            NORMAL_FORMAT,
-            true,
-            card_a2c,
-        );
-        let near_tuft_color_pipeline = make_pipeline_a2c(
-            "wgr_grass_near_tuft_color",
-            "vs_grass_mid_tuft",
-            tuft_fs,
-            surface_format,
-            true,
-            card_a2c,
-        );
-        let near_tuft_color_no_write_pipeline = make_pipeline_a2c(
-            "wgr_grass_near_tuft_color_no_write",
-            "vs_grass_mid_tuft",
-            tuft_fs,
-            surface_format,
-            false,
-            card_a2c,
-        );
-        let far_color_pipeline = make_pipeline(
-            "wgr_grass_far_color",
-            "vs_grass_far",
-            "fs_grass_far",
-            surface_format,
-            false,
-        );
-        let far_color_no_write_pipeline = make_pipeline(
-            "wgr_grass_far_color_no_write",
-            "vs_grass_far",
-            "fs_grass_far",
-            surface_format,
-            false,
-        );
+        let plant_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wgr_grass_plant_mid_layout_vs"),
+            entries: &[plant_entry(wgpu::ShaderStages::VERTEX)],
+        });
+        let plant_layout_cs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wgr_grass_plant_mid_layout_cs"),
+            entries: &[plant_entry(wgpu::ShaderStages::COMPUTE)],
+        });
+        let empty_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wgr_grass_empty_layout"),
+            entries: &[],
+        });
+        // [0] = count, [1..] = mid instance indices.
+        let plant_mid_count = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("wgr_grass_plant_mid_list"),
+            size: (PLANT_MID_LIST_MAX as u64 + 1) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let plant_mid_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wgr_grass_plant_mid_bind_vs"),
+            layout: &plant_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 3, resource: plant_mid_count.as_entire_binding() }],
+        });
+        let plant_mid_bind_cs = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wgr_grass_plant_mid_bind_cs"),
+            layout: &plant_layout_cs,
+            entries: &[wgpu::BindGroupEntry { binding: 3, resource: plant_mid_count.as_entire_binding() }],
+        });
+        let empty_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wgr_grass_empty_bind"),
+            layout: &empty_layout,
+            entries: &[],
+        });
+        let plant_list_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("wgr_grass_plant_mid_list_layout"),
+            bind_group_layouts: &[Some(&empty_layout), Some(&empty_layout), Some(&data_layout), Some(&plant_layout_cs)],
+            immediate_size: 0,
+        });
+        let plant_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("wgr_grass_plant_mid_pipeline_layout"),
+            bind_group_layouts: &[Some(camera_layout), Some(&terrain_layout), Some(&data_layout), Some(&plant_layout)],
+            immediate_size: 0,
+        });
+        let plant_list_pipeline = crate::shaders::grass_plants().then(|| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("wgr_grass_plant_mid_list"),
+                layout: Some(&plant_list_layout),
+                module: &shader,
+                entry_point: Some("cs_plant_mid_list"),
+                compilation_options: Default::default(),
+                cache: crate::pipeline_cache::get(&device),
+            })
+        });
+        let plant_pipelines = crate::shaders::grass_plants().then(|| {
+            [
+                make_pipeline_a2c("wgr_grass_plant_prepass", "vs_grass_plant", tuft_prepass_fs, NORMAL_FORMAT, true, card_a2c),
+                make_pipeline_a2c("wgr_grass_plant_color", "vs_grass_plant", tuft_fs, surface_format, true, card_a2c),
+                make_pipeline_a2c("wgr_grass_plant_color_no_write", "vs_grass_plant", tuft_fs, surface_format, false, card_a2c),
+                make_pipeline_in(&plant_pipeline_layout, "wgr_grass_plant_mid_prepass", "vs_grass_plant_mid", tuft_prepass_fs, NORMAL_FORMAT, true, card_a2c),
+                make_pipeline_in(&plant_pipeline_layout, "wgr_grass_plant_mid_color", "vs_grass_plant_mid", tuft_fs, surface_format, true, card_a2c),
+                make_pipeline_in(&plant_pipeline_layout, "wgr_grass_plant_mid_color_no_write", "vs_grass_plant_mid", tuft_fs, surface_format, false, card_a2c),
+            ]
+        });
         let shadow_shader = crate::shaders::make_module(
             device,
             composer,
@@ -2001,6 +2413,16 @@ impl Grass {
             near_index,
             mid_index,
             near_index_mode: std::cell::Cell::new(u8::MAX),
+            plant_pipelines,
+            plant_index,
+            plant_indirect,
+            plant_mid_indirect,
+            plant_list_pipeline,
+            plant_mid_count,
+            plant_mid_bind,
+            plant_mid_bind_cs,
+            empty_bind,
+            have_plants: false,
             mid_index_mode: std::cell::Cell::new(u8::MAX),
             mid_placement_count,
             mid_indirect,
@@ -2019,8 +2441,13 @@ impl Grass {
             terrain_generation: u64::MAX,
             earth: None,
             earth_gen: 0,
+            lawn_ready: false,
+            lawn_active: false,
+            lawn_rings: [0.0; 3],
+            geography_gen: 0,
             holes,
             craters,
+            burn,
             holes_gen: 0,
             have_heightmap: false,
             place_pipeline,
@@ -2090,6 +2517,7 @@ impl Grass {
             have_blade_atlas: false,
             tuft_view,
             px_per_radian: 0.0,
+            lod_px_per_radian: 0.0,
             last_raw_params: bytemuck::Zeroable::zeroed(),
             have_tuft: false,
             tuft_enabled: false,
@@ -2104,7 +2532,12 @@ impl Grass {
             card_a2c,
             card_tone,
             card_tone_off: false,
-            pending_log: vec![cards_line, shadow_line],
+            pending_log: {
+                let mut log = vec![cards_line, shadow_line];
+                log.append(&mut craster_log);
+                log
+            },
+            craster,
             announced_cards: None,
         }
     }
@@ -2206,6 +2639,17 @@ impl Grass {
         };
         self.tuft_view = view;
         self.have_tuft = true;
+        // GRASS-PLANTS: the OFP atlas is 9 clump layers + the plant cards (TerrainWgpu.cpp);
+        // any other layer count is a map's clutter atlas, whose layers are not plants.
+        self.have_plants = self.plant_pipelines.is_some() && layers == PLANT_LAYER0 + PLANT_CARDS;
+        if self.plant_pipelines.is_some() {
+            eprintln!(
+                "Wgpu grass plants: {} ({} tuft layers, want {})",
+                if self.have_plants { "on" } else { "OFF - atlas has no plant layers" },
+                layers,
+                PLANT_LAYER0 + PLANT_CARDS
+            );
+        }
         // Trim bounds are a property of the atlas, so they are computed here and
         // republished with the params below -- never taken from the caller.
         let bounds = blade_atlas::tuft_bounds(width, height, layers, rgba);
@@ -2517,7 +2961,7 @@ impl Grass {
             }
             self.last_params.blade_skip[1..4].copy_from_slice(&bits);
         }
-        self.last_params.card_skip = [card_skip, card_full, self.last_params.card_skip[2], 0];
+        self.last_params.card_skip = [card_skip, card_full, self.last_params.card_skip[2], self.last_params.card_skip[3]];
         for i in 0..64 {
             self.last_params.tuft_sets[i] = finite(sets.get(i).copied().unwrap_or(0.0), 0.0);
             self.last_params.tuft_set_aspect[i] = finite(aspect.get(i).copied().unwrap_or(1.0), 1.0).clamp(0.1, 6.0);
@@ -2558,6 +3002,7 @@ impl Grass {
             },
         );
         self.geography = geography;
+        self.geography_gen += 1;
         self.geography_view = self
             .geography
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -2573,6 +3018,7 @@ impl Grass {
             &self.satellite_view,
             &self.road_cells,
             &self.craters,
+            &self.burn,
         );
     }
 
@@ -2636,11 +3082,66 @@ impl Grass {
             geo_cell,
             geo_n,
             sea_level,
+            height_range: earth_height_range(&heights[..(hm_n * hm_n) as usize]),
         });
     }
 
     /// Back to the native island's ground (leaving Whole World, or relocating before the next patch).
     /// Whole World: the grass stands on a streamed Earth patch, not the native island.
+    /// LAWN: the layer's atlas is resident; the mid ring may hand over to it (next set_params).
+    pub fn set_lawn_ready(&mut self, ready: bool) {
+        self.lawn_ready = ready;
+    }
+
+    /// LAWN (lawn/mod.rs): what the terrain's parallax grass layer takes from the grass this frame --
+    /// the geography it grows on, the rings it takes over, the wind and density fields. None on the
+    /// Earth ground (the layer is in terrain.wgsl, and the Earth's ground is not drawn by it).
+    pub fn lawn_inputs(&self) -> Option<crate::lawn::LawnInputs> {
+        if self.earth.is_some() {
+            return None;
+        }
+        self.lawn_inputs_any()
+    }
+
+    /// LAWN on the Whole World ground (gfx3d shader3d.wgsl EARTH_LAWN): the layer does not take over from the
+    /// blade rings there (they stay as they are, on the near patch's geography), it continues the grass past the
+    /// mid ring's end, to WGR_LAWN_EARTH_END, wherever the imagery shows meadow. None off the Earth ground.
+    pub fn lawn_earth_inputs(&self) -> Option<crate::lawn::LawnInputs> {
+        self.earth.as_ref()?;
+        let mut i = self.lawn_inputs_any()?;
+        i.start = self.lawn_rings[2];
+        i.fade_end = crate::lawn::earth_end_from_env().max(i.start + 10.0);
+        i.enabled = self.enabled && crate::lawn::earth_on_now();
+        Some(i)
+    }
+
+    fn lawn_inputs_any(&self) -> Option<crate::lawn::LawnInputs> {
+        let p = &self.last_params;
+        Some(crate::lawn::LawnInputs {
+            geography: self.geography_view.clone(),
+            geography_gen: self.geography_gen,
+            start: self.lawn_rings[0],
+            band: self.lawn_rings[1],
+            fade_end: self.lawn_rings[2],
+            enabled: self.enabled && self.lawn_active,
+            wind: [p.wind_strength, p.wind_direction, p._native2_pad[1], p._native2_pad[0]],
+            wind_advection: p.wind_advection,
+            wind_flutter: p.wind_flutter,
+            grass: [
+                p.debug_ignore_geography_exclusions,
+                // (the grass's coverage relative to its default, 0.5 = the meadow the tile was made to look like:
+                // the tile's own coverage is the meadow's; a thinner setting thins the layer the same way)
+                (p.density / 0.5).min(1.0) * p.mid_density.clamp(0.0, 1.0),
+                p.density_noise_scale,
+                p.density_noise_strength,
+            ],
+            grass2: [p.clumping, 0.0, 0.0, 0.0],
+            palette: [p.tint_procedural[0], p.tint_procedural[1], p.tint_procedural[2],
+                      if crate::forest_vox::grove_seasons_from_env() { 1.0 } else { 0.0 }],
+            dry: [p.dry_patches, p.dry_patch_scale],
+        })
+    }
+
     pub fn earth_active(&self) -> bool {
         self.earth.is_some()
     }
@@ -2749,8 +3250,20 @@ impl Grass {
         // Keep the complete requested mid disc inside the fixed grid budget.
         // Extra coverage beyond it broadens the rendered clumps, avoiding both
         // a smaller grass field and an unbounded candidate/instance allocation.
-        let mid_radius = params.mid_radius.clamp(8.0, MID_RING_MAX);
+        let mid_requested = params.mid_radius.clamp(8.0, MID_RING_MAX);
+        // LAWN (lawn/mod.rs): with the parallax layer on (and its atlas resident), the mid ring ends at
+        // WGR_LAWN_START -- never inside near + 10 m, mid_ring_end()'s floor -- and dissolves there over
+        // the LOD band as it always did at its end; the layer fades in under it over the same band and
+        // takes over to the mid ring's old reach. Not on the Earth ground (its ground is not terrain.wgsl).
+        let lawn_on = self.lawn_ready && crate::lawn::on_now() && self.earth.is_none();
+        let mid_radius = if lawn_on {
+            mid_requested.min(crate::lawn::start_from_env().max(near_radius + 10.0))
+        } else {
+            mid_requested
+        };
         let mid_natural = (near_radius + 10.0).max((near_radius * 2.5).min(MID_RING_MAX));
+        let mid_end_requested = if mid_requested > near_radius { mid_requested } else { mid_natural }
+            .clamp(near_radius + 10.0, MID_RING_MAX);
         let mid_end = if mid_radius > near_radius {
             mid_radius
         } else {
@@ -2770,7 +3283,7 @@ impl Grass {
             density: params.density.clamp(0.0, 2.0),
             spacing,
             near_radius,
-            enabled: if params.enabled != 0.0 && !self.force_off {
+            enabled: if params.enabled != 0.0 && std::env::var("WGR_GRASS").map(|v| v != "0").unwrap_or(true) {
                 1.0
             } else {
                 0.0
@@ -2785,7 +3298,7 @@ impl Grass {
             // 1.5 is a renderer-side marker for the controlled helicopter's
             // rotor wash; grass.wgsl clamps its physical crush to one.
             interactor_strength: params.interactor_strength.clamp(0.0, 1.5),
-            tracks: params.tracks,
+            tracks: packed_tracks(&params.tracks),
             downwash: params.downwash,
             debug_ignore_geography_exclusions: params.debug_ignore_geography_exclusions,
             clumping: params.clumping.clamp(0.0, 1.0),
@@ -2931,7 +3444,7 @@ impl Grass {
             look_weights: resolve_look_weights(params.look_weights),
             height_bounds: self.last_params.height_bounds,
             track_bounds: track_bounds(&params.tracks),
-            mid_lod: mid_lod_lanes(params.blade_width_scale, self.px_per_radian, mid_lod_px_from_env()),
+            mid_lod: with_fog_shadow_lane(mid_lod_lanes(params.blade_width_scale, self.lod_px_per_radian, mid_lod_px_from_env(), mid_seg_px_from_env())),
         };
         self.near_grid_dim = near_grid_dim;
         self.mid_grid_dim = mid_grid_dim;
@@ -2940,7 +3453,10 @@ impl Grass {
         self.casts_shadows = params.cast_shadows != 0.0;
         // A zero far radius means the outer ring is off: skip its whole dispatch
         // rather than running 147k candidate threads that all reject.
-        self.far_enabled = params.far_radius > 1.0;
+        self.far_enabled = params.far_radius > 1.0 && !lawn_on;
+        self.lawn_active = lawn_on;
+        // (cs_place_mid's band: min(lod_band(), near_radius * 0.5))
+        self.lawn_rings = [mid_end, params.lod_blend.min(params.near_radius * 0.5), mid_end_requested];
         // The photo cards need BOTH the texture and the dev-tool opt-in; the
         // uniform's use_photo_tuft was derived from the same pair above.
         self.tuft_enabled = cards_mid;
@@ -2967,6 +3483,25 @@ impl Grass {
     /// Passing 0, a negative, or a non-finite value disables the clamp and leaves
     /// the slider radius alone -- which is what a zero viewport height mid-resize,
     /// or an orthographic/degenerate projection, must do.
+    /// WGPU-036: pixels per radian of the main view for the mid ring's screen-density LOD,
+    /// `(viewport_height / 2) * proj[1][1]`, fed every frame by render_frame. Independent of
+    /// `set_screen_metrics` (the near-ring clamp, disabled): only on a material change (1%) it
+    /// rewrites the uniform's `mid_lod` lanes, nothing else. 0 / non-finite turns the LOD off.
+    pub fn set_lod_screen_metrics(&mut self, queue: &wgpu::Queue, px_per_radian: f32) {
+        let clean = if px_per_radian.is_finite() && px_per_radian > 0.0 { px_per_radian } else { 0.0 };
+        if (clean - self.lod_px_per_radian).abs() <= self.lod_px_per_radian.max(1.0) * 0.01 {
+            return;
+        }
+        self.lod_px_per_radian = clean;
+        let lanes = with_fog_shadow_lane(mid_lod_lanes(self.last_params.blade_width_scale, clean, mid_lod_px_from_env(), mid_seg_px_from_env()));
+        self.last_params.mid_lod = lanes;
+        queue.write_buffer(
+            &self.grass_params,
+            std::mem::offset_of!(GrassParams, mid_lod) as u64,
+            bytemuck::bytes_of(&lanes),
+        );
+    }
+
     pub fn set_screen_metrics(&mut self, queue: &wgpu::Queue, px_per_radian: f32) {
         let clean = if px_per_radian.is_finite() && px_per_radian > 0.0 {
             px_per_radian
@@ -3010,15 +3545,19 @@ impl Grass {
         self.last_params.wind_flutter = flutter;
         // PERF-GRASS-VIEW-PREFILTER: the heightmap's bounds, widened by what sample_height adds
         // (mud ruts, sand, craters: centimetres to a few metres) -- the placement's view
-        // prefilter must bound EVERY height it can return. Unknown on the Earth ground.
+        // prefilter must bound EVERY height it can return.
+        // PERF-GRASS-EARTH-PREFILTER: on the Earth ground, the patch's own range (same 25 m widening).
         let bounds = terrain.native_height_bounds();
-        self.last_params.height_bounds = if self.earth.is_none() && terrain.has_heightmap() && bounds[1] >= bounds[0] {
-            [bounds[0] - 25.0, bounds[1] + 25.0, 1.0, 0.0]
-        } else {
-            [0.0; 4]
+        self.last_params.height_bounds = match &self.earth {
+            Some(e) => match e.height_range {
+                Some(r) => [r[0] - 25.0, r[1] + 25.0, 1.0, 0.0],
+                None => [0.0; 4],
+            },
+            None if terrain.has_heightmap() && bounds[1] >= bounds[0] => [bounds[0] - 25.0, bounds[1] + 25.0, 1.0, 0.0],
+            None => [0.0; 4],
         };
         queue.write_buffer(&self.grass_params, 0, bytemuck::bytes_of(&self.last_params));
-        queue.write_buffer(&self.terrain_params, 0, bytemuck::bytes_of(&params));
+        queue.write_buffer(&self.terrain_params, 0, bytemuck::bytes_of(&crate::terrain::gpu_params(params)));
         // Sinkhole W1: the placement's copy of the terrain holes follows the terrain's.
         if self.holes_gen != terrain.holes_gen() {
             self.holes_gen = terrain.holes_gen();
@@ -3033,6 +3572,7 @@ impl Grass {
                     "Wgpu grass: placing on the Earth ground (enabled {}, heightmap {})", self.enabled, self.have_heightmap));
             }
             self.terrain_generation = wanted;
+            self.burn = terrain.snow_buffer().clone();
             let (heightmap, geography) = match &self.earth {
                 Some(e) => (e.heightmap_view.clone(), e.geography_view.clone()),
                 None => {
@@ -3050,6 +3590,7 @@ impl Grass {
                 &self.satellite_view,
                 &self.road_cells,
                 &self.craters,
+                &self.burn,
             );
         }
     }
@@ -3107,10 +3648,39 @@ impl Grass {
         // atomic placement counter separate avoids a STORAGE_READ_WRITE/INDIRECT
         // conflict in wgpu's command-encoder validation.
         encoder.copy_buffer_to_buffer(&self.placement_count, 0, &self.indirect, 4, 4);
+        if self.have_plants {
+            encoder.copy_buffer_to_buffer(&self.placement_count, 0, &self.plant_indirect, 4, 4);
+            if let Some(list) = self.plant_list_pipeline.as_ref() {
+                encoder.clear_buffer(&self.plant_mid_count, 0, Some(4));
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("wgr_grass_plant_mid_list"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(list);
+                pass.set_bind_group(0, &self.empty_bind, &[]);
+                pass.set_bind_group(1, &self.empty_bind, &[]);
+                pass.set_bind_group(2, &self.mid_data_bind, &[]);
+                pass.set_bind_group(3, &self.plant_mid_bind_cs, &[]);
+                pass.dispatch_workgroups(MAX_MID_INSTANCES / 64, 1, 1);
+                drop(pass);
+                encoder.copy_buffer_to_buffer(&self.plant_mid_count, 0, &self.plant_mid_indirect, 4, 4);
+            }
+        }
         // The shadow draw is the same near instances with the stride's index table.
         encoder.copy_buffer_to_buffer(&self.placement_count, 0, &self.shadow_indirect, 4, 4);
         encoder.copy_buffer_to_buffer(&self.mid_placement_count, 0, &self.mid_indirect, 4, 4);
         encoder.copy_buffer_to_buffer(&self.far_placement_count, 0, &self.far_indirect, 4, 4);
+        if let (Some(craster), false, 0) = (self.craster.as_ref(), self.tuft_enabled, ring_skip() & RING_SKIP_MID) {
+            craster.dispatch(
+                encoder,
+                camera_bind,
+                camera_offset,
+                &self.terrain_bind,
+                &self.mid_data_bind,
+                MAX_MID_INSTANCES,
+                timers,
+            );
+        }
         // Same three counters into a mappable slot for the Grass tab's counts. The
         // fragment census rides along: this runs before the frame's render passes,
         // so the counters hold the PREVIOUS frame's fragments -- copied out here and
@@ -3136,6 +3706,14 @@ impl Grass {
 
     /// Kick map_async on freshly copied slots and drain completed ones. Call once
     /// per frame after queue.submit, alongside GpuTimers::harvest.
+    /// PERF-GRASS-MID-CRASTER: size the key buffer for this frame's prepass target. Call before
+    /// `dispatch`; a frame that does not dispatch keeps the hardware mid prepass.
+    pub fn prepare_mid_craster(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: (u32, u32)) {
+        if let Some(craster) = self.craster.as_mut() {
+            craster.prepare(device, queue, size);
+        }
+    }
+
     pub fn harvest_stats(&mut self, device: &wgpu::Device) {
         for (buf, state) in &mut self.stats_buffers {
             if matches!(state, StatsSlot::Pending) {
@@ -3407,7 +3985,8 @@ impl Grass {
         // Far grass skips the normal/depth prepass: it is a sparse, one-triangle
         // visual fill. Draw it before the dense near cards so near blades retain
         // normal depth writing and naturally cover the transition.
-        if self.far_enabled && !matches!(kind, GrassPass::Prepass) {
+        let skip = ring_skip();
+        if self.far_enabled && skip & RING_SKIP_FAR == 0 && !matches!(kind, GrassPass::Prepass) {
             let far_pipeline = match kind {
                 GrassPass::Color => &self.far_color_pipeline,
                 GrassPass::ColorNoWrite => &self.far_color_no_write_pipeline,
@@ -3427,12 +4006,19 @@ impl Grass {
             (GrassPass::ColorNoWrite, false) => &self.mid_color_no_write_pipeline,
             (GrassPass::Prepass, false) => &self.mid_prepass_pipeline,
         };
-        pass.set_pipeline(mid_pipeline);
-        pass.set_bind_group(0, camera_bind, &[camera_offset]);
-        pass.set_bind_group(1, &self.terrain_bind, &[]);
-        pass.set_bind_group(2, &self.mid_data_bind, &[]);
-        pass.set_index_buffer(self.mid_index.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed_indirect(&self.mid_indirect, 0);
+        let craster = self.craster.as_ref().filter(|c| !self.tuft_enabled && c.covers(camera_offset));
+        if skip & RING_SKIP_MID != 0 {
+            // GRASS-RING-SKIP (diagnostic): no mid ring this frame.
+        } else if let Some(craster) = craster {
+            craster.draw(pass, kind, camera_bind, camera_offset, &self.terrain_bind, &self.mid_data_bind);
+        } else {
+            pass.set_pipeline(mid_pipeline);
+            pass.set_bind_group(0, camera_bind, &[camera_offset]);
+            pass.set_bind_group(1, &self.terrain_bind, &[]);
+            pass.set_bind_group(2, &self.mid_data_bind, &[]);
+            pass.set_index_buffer(self.mid_index.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed_indirect(&self.mid_indirect, 0);
+        }
         let near_pipeline = match (
             kind,
             self.near_draws_cards(),
@@ -3442,12 +4028,32 @@ impl Grass {
             (GrassPass::Prepass, true) => &self.near_tuft_prepass_pipeline,
             _ => pipeline,
         };
+        if skip & RING_SKIP_NEAR != 0 {
+            timers.end_pass(pass, region);
+            return;
+        }
         pass.set_pipeline(near_pipeline);
         pass.set_bind_group(0, camera_bind, &[camera_offset]);
         pass.set_bind_group(1, &self.terrain_bind, &[]);
         pass.set_bind_group(2, &self.data_bind, &[]);
         pass.set_index_buffer(self.near_index.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed_indirect(&self.indirect, 0);
+        // GRASS-PLANTS: meadow plant cards over the same near instances (same bind groups).
+        if let (Some(plants), true, false) = (self.plant_pipelines.as_ref(), self.have_plants, native_tufts) {
+            let index = match kind {
+                GrassPass::Prepass => 0,
+                GrassPass::Color => 1,
+                GrassPass::ColorNoWrite => 2,
+            };
+            pass.set_pipeline(&plants[index]);
+            pass.set_index_buffer(self.plant_index.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed_indirect(&self.plant_indirect, 0);
+            // The mid ring's flower dots over the mid instances.
+            pass.set_pipeline(&plants[3 + index]);
+            pass.set_bind_group(2, &self.mid_data_bind, &[]);
+            pass.set_bind_group(3, &self.plant_mid_bind, &[]);
+            pass.draw_indexed_indirect(&self.plant_mid_indirect, 0);
+        }
         timers.end_pass(pass, region);
     }
 
@@ -3540,6 +4146,13 @@ impl Grass {
         timers: &crate::gpu_timers::GpuTimers,
     ) {
         if !self.casts_shadows || !self.enabled || !self.have_heightmap {
+            return;
+        }
+        // SSS-BEND-001: while the screen-space sun shadow is on, grass stays out of the cascades.
+        if !crate::gfx3d::sss_bend::grass_casts_into_shadow_map() {
+            return;
+        }
+        if ring_skip() & RING_SKIP_NEAR != 0 {
             return;
         }
         use crate::gpu_timers::Region;
@@ -3652,6 +4265,28 @@ struct EarthGround {
     geo_cell: f32,
     geo_n: u32,
     sea_level: f32,
+    /// PERF-GRASS-EARTH-PREFILTER: min/max of `heights` (NaN-free), for the placement's view prefilter.
+    height_range: Option<[f32; 2]>,
+}
+
+/// PERF-GRASS-EARTH-PREFILTER: the lowest and highest height of an Earth patch, so the placement's view
+/// prefilter (grass.wgsl place_may_be_visible) also runs on the Whole World ground. hm_load clamps to the
+/// patch, so every height sample_height_linear returns lies in this range. None for a non-finite sample
+/// (the prefilter then stays off, as before) or with WGR_GRASS_EARTH_PREFILTER=0.
+fn earth_height_range(heights: &[f32]) -> Option<[f32; 2]> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("WGR_GRASS_EARTH_PREFILTER").map_or(true, |v| v.trim() != "0")) {
+        return None;
+    }
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for &h in heights {
+        if !h.is_finite() {
+            return None;
+        }
+        lo = lo.min(h);
+        hi = hi.max(h);
+    }
+    (lo <= hi).then_some([lo, hi])
 }
 
 fn make_geography_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
@@ -3681,6 +4316,7 @@ fn make_terrain_bind(
     satellite: &wgpu::TextureView,
     road_cells: &wgpu::Buffer,
     craters: &wgpu::Buffer,
+    burn: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("wgr_grass_terrain_bind"),
@@ -3713,6 +4349,10 @@ fn make_terrain_bind(
             wgpu::BindGroupEntry {
                 binding: 6,
                 resource: craters.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: burn.as_entire_binding(),
             },
         ],
     })
@@ -3813,6 +4453,38 @@ mod tests {
     const SHADER: &str = include_str!("grass.wgsl");
     const SHADOW: &str = include_str!("grass_shadow.wgsl");
 
+    // VBS1R-FOG-SHADOW: grass.wgsl composes and validates with and without FOG_SHADOW, and outside
+    // WHOLE_WORLD (the island game's variant; tests set it by default), and the switch really compiles
+    // the fog term in and out. Every shading path takes the sun through grass_sun_open.
+    #[test]
+    fn grass_wgsl_validates_with_and_without_fog_shadow() {
+        for fog in [false, true] {
+            for whole_world in [false, true] {
+                let mut composer = crate::shaders::build_composer();
+                let mut defs = crate::shaders::shader_defs();
+                if !whole_world { defs.remove("WHOLE_WORLD"); }
+                if !fog { defs.remove("FOG_SHADOW"); }
+                let module = composer.make_naga_module(naga_oil::compose::NagaModuleDescriptor {
+                    source: SHADER, file_path: "grass/grass.wgsl", shader_defs: defs, ..Default::default()
+                }).unwrap_or_else(|e| panic!("compose grass (fog {fog}, whole world {whole_world}): {}", e.emit_to_string(&composer)));
+                naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                    .validate(&module)
+                    .unwrap_or_else(|e| panic!("grass.wgsl (fog {fog}, whole world {whole_world}) fails validation: {e:?}"));
+                let text = format!("{module:?}");
+                assert_eq!(text.contains("layer_fog_solar_tex"), fog, "FOG_SHADOW {fog} but the solar table use is the other way");
+            }
+        }
+        assert_eq!(SHADER.matches("let cloud_lit = grass_sun_open(in.world_rel, world.xz);").count(), 4);
+        assert!(!SHADER.contains("let cloud_lit = cloud_sun_shadow("));
+    }
+
+    #[test]
+    fn fog_shadow_lane_is_off_without_the_switch() {
+        if std::env::var("WGR_FOG_SHADOW").is_err() {
+            assert_eq!(with_fog_shadow_lane([1.0, 2.0, 3.0, 4.0]), [1.0, 2.0, 3.0, 0.0]);
+        }
+    }
+
     // Colour and shadow must consume the same integrated wind phase.
     #[test]
     fn both_grass_shaders_consume_integrated_wind_phases()
@@ -3876,9 +4548,20 @@ mod tests {
             "return grass.variety.x > 0.5 && grass.native.x <= 0.0 && grass.native2.w < 0.5;"
         ));
         // A caller that leaves the block zeroed gets the shipped weights, never an empty group.
-        assert_eq!(resolve_look_weights([0.0; 16]), DEFAULT_LOOK_WEIGHTS);
-        assert_eq!(resolve_look_weights([f32::NAN; 16])[0], DEFAULT_LOOK_WEIGHTS[0]);
+        // (GRASS-LOOK2 ships its own defaults when WGR_GRASS_LOOK2=1 is set for the run.)
+        let shipped = if crate::shaders::grass_look2() { LOOK2_LOOK_WEIGHTS } else { DEFAULT_LOOK_WEIGHTS };
+        assert_eq!(resolve_look_weights([0.0; 16]), shipped);
+        assert_eq!(resolve_look_weights([f32::NAN; 16])[0], shipped[0]);
         assert!(fn_body(SHADER, "pick_look").starts_with("fn pick_look(world_xz: vec2<f32>, species: u32) -> u32 {\n    if (!variety_on()) { return 0u; }"));
+    }
+
+    #[test]
+    fn look2_broadleaf_weeds_are_off_unless_asked_for() {
+        // GRASS-NO-ROSETTES: without WGR_GRASS_BROADLEAF=1 no clump is a weed (so no near-ring rosette or
+        // clover), the flower share is LOOK2's, and the switch restores LOOK2's weed share exactly.
+        assert_eq!(look2_species_mix(false), [0.0, LOOK2_SPECIES_MIX[1]]);
+        assert_eq!(look2_species_mix(true), LOOK2_SPECIES_MIX);
+        assert!(SHADER.contains("if (group_noise < flower + weed) {"), "a zero weed share must pick no weed");
     }
 
     #[test]
@@ -4234,6 +4917,29 @@ mod tests {
         p
     }
 
+    // KALTSTART-001: every grass pipeline built on a real device in whichever mode
+    // WGR_GRASS_PARALLEL_PSO selects; errors from the build threads are collected through the
+    // uncaptured-error handler, as in Renderer::new (error scopes are per thread in wgpu 30).
+    #[test]
+    fn grass_pipelines_build_on_device_without_errors() {
+        let Some((device, queue)) = headless() else { return; };
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        {
+            let errors = errors.clone();
+            device.on_uncaptured_error(std::sync::Arc::new(move |e| errors.lock().unwrap().push(e.to_string())));
+        }
+        let camera_layout = crate::gfx3d::camera_layout_for_tests(&device);
+        let shadow_layout = shadow_pass_layout(&device);
+        let mut composer = crate::shaders::build_composer();
+        let mode = if crate::pso_parallel::enabled("GRASS") { "parallel" } else { "serial" };
+        let t = std::time::Instant::now();
+        let _grass = Grass::new(&device, &queue, &camera_layout, &shadow_layout, crate::HDR_FORMAT, 4, &mut composer);
+        eprintln!("KALTSTART-001 Grass::new ({mode}): {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let errors = errors.lock().unwrap();
+        assert!(errors.is_empty(), "grass pipelines ({mode}) raised device errors: {errors:?}");
+    }
+
     #[test]
     fn coverage_above_one_adds_candidates_and_respects_grid_caps() {
         let Some((device, queue)) = headless() else { return; };
@@ -4325,6 +5031,45 @@ mod tests {
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     }
 
+    // PERF-GRASS-MID-CRASTER: the compute rasteriser's module (u64 atomics, MID_CRASTER) and its
+    // resolve build on a real device that has the features, and a frame records cleanly.
+    #[test]
+    fn mid_craster_pipelines_build_and_record_on_a_real_device() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            return;
+        };
+        let need = wgpu::Features::VERTEX_WRITABLE_STORAGE | craster::FEATURES;
+        if !adapter.features().contains(need) {
+            return;
+        }
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: need,
+            required_limits: wgpu::Limits {
+                max_sampled_textures_per_shader_stage: adapter.limits().max_sampled_textures_per_shader_stage.clamp(16, 64),
+                ..Default::default()
+            },
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = errors.clone();
+        device.on_uncaptured_error(std::sync::Arc::new(move |e| sink.lock().unwrap().push(e.to_string())));
+        let camera_layout = crate::gfx3d::camera_layout_for_tests(&device);
+        let shadow_layout = shadow_pass_layout(&device);
+        craster::FORCE_FOR_TESTS.with(|f| f.set(true));
+        let mut composer = crate::shaders::build_composer();
+        let mut grass = Grass::new(&device, &queue, &camera_layout, &shadow_layout, crate::HDR_FORMAT, 1, &mut composer);
+        craster::FORCE_FOR_TESTS.with(|f| f.set(false));
+        assert!(grass.craster.is_some(), "{:?}", grass.drain_log());
+        grass.prepare_mid_craster(&device, &queue, (64, 32));
+        assert!(grass.craster.as_ref().is_some_and(|c| c.has_keys()));
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert!(errors.lock().unwrap().is_empty(), "{:?}", errors.lock().unwrap());
+    }
+
     // Builds every grass pipeline on a real device at 4x (alpha-to-coverage
     // card pipelines) and at 1x (hard cutout), which is where an A2C pipeline
     // over an Rg16Float prepass target or a vec4-vs-vec2 entry mismatch would
@@ -4398,8 +5143,13 @@ mod tests {
             &mut composer,
         );
         // Construction queues the config lines (spacing / a2c / coverage default,
-        // then the shadow stride and census state).
-        let boot = grass.drain_log();
+        // then the shadow stride and census state). At 4x MSAA the compute mid ring
+        // (on by default) also says once that it is unavailable; that line is not ours.
+        let boot: Vec<String> = grass
+            .drain_log()
+            .into_iter()
+            .filter(|l| !l.starts_with("PERF-GRASS-MID-CRASTER"))
+            .collect();
         assert_eq!(boot.len(), 2, "{boot:?}");
         assert!(boot[0].starts_with("Wgpu grass cards: spacing 1.11 m"));
         assert!(boot[0].contains("coverage default 0.24"));
@@ -4532,6 +5282,15 @@ mod tests {
     }
 }
 
+/// PERF-GRASS-SHADOW: the shadows cast onto the blades take one filtered tap (grass.wgsl
+/// `GRASS_SHADOW_CHEAP`). Default since 2026-11-05 (owner A/B on the Everon meadow: same look,
+/// grass colour 1.86 -> 0.85 ms at 1080p); WGR_GRASS_SHADOW=full keeps the full receiver filter.
+fn grass_shadow_cheap() -> bool {
+    let on = !std::env::var("WGR_GRASS_SHADOW").is_ok_and(|v| v.trim().eq_ignore_ascii_case("full"));
+    eprintln!("Wgpu grass cast shadow: {} (WGR_GRASS_SHADOW)", if on { "cheap" } else { "full" });
+    on
+}
+
 #[cfg(test)]
 mod blade_index_tests
 {
@@ -4595,4 +5354,33 @@ mod blade_index_tests
         let ids = identity_indices(12);
         assert_eq!(ids, (0..12).collect::<Vec<u32>>());
     }
+
+    /// GRASS-PLANTS: the Rust gate (tuft layer count), the shader table and its layer offset agree,
+    /// and every plant term sits behind the define (the stock shader is untouched).
+    #[test]
+    fn plant_cards_agree_and_are_compiled_out() {
+        const SHADER: &str = include_str!("grass.wgsl");
+        let table = format!("const PLANT_CARDS = array<vec2<f32>, {PLANT_CARDS}>(");
+        assert!(SHADER.contains(&table), "grass.wgsl PLANT_CARDS length != {PLANT_CARDS}");
+        assert!(SHADER.contains(&format!("const PLANT_CARD_COUNT: u32 = {PLANT_CARDS}u;")));
+        assert!(SHADER.contains(&format!("const PLANT_LAYER0: u32 = {PLANT_LAYER0}u;")));
+        assert!(PLANT_LAYER0 + PLANT_CARDS <= blade_atlas::TUFT_LAYERS as u32);
+        // The clutter atlas has 32 layers; the gate must not mistake it for a plant atlas.
+        assert_ne!(PLANT_LAYER0 + PLANT_CARDS, 32);
+        let start = SHADER.find("#ifdef GRASS_PLANTS\n// GRASS-PLANTS (default on").unwrap();
+        let end = SHADER[start..].find("\n#endif\n").unwrap() + start;
+        assert!(SHADER[start..end].contains("fn vs_grass_plant("));
+        assert_eq!(SHADER.matches("fn vs_grass_plant(").count(), 1);
+    }
+}
+
+/// GRASS-RING-SKIP (diagnostic, polled per frame so `POSEIDON_SHOT_SETENV` can flip it between shots):
+/// `WGR_GRASS_RING_SKIP` is a bit mask of rings whose draws are skipped -- 1 near (+ its plants and
+/// cascade shadow), 2 mid (+ the compute raster), 4 far. Placement still runs. Unset or 0 = nothing
+/// changes. Used to price each ring as a whole-frame delta (GRASS-POM step 0).
+pub(crate) const RING_SKIP_NEAR: u32 = 1;
+pub(crate) const RING_SKIP_MID: u32 = 2;
+pub(crate) const RING_SKIP_FAR: u32 = 4;
+pub(crate) fn ring_skip() -> u32 {
+    std::env::var("WGR_GRASS_RING_SKIP").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0)
 }

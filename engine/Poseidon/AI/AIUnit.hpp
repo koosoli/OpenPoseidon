@@ -269,6 +269,8 @@ public:
 	bool IsPinnedDown() const;
 	//! Raise suppression without passing it on to the squad
 	void AddSuppressionDirect(float amount);
+	//! Script: set the level outright (0..1), starting its recovery from now (setSuppression)
+	void SetSuppressionLevel(float level);
 
 	bool IsAway() const {return _isAway;}
 	void SetAway( bool val=true ) {/*_isAway=val;*/}
@@ -475,6 +477,13 @@ protected:
 		Vector3Val from, Vector3Val pos,
 		const IPaths *fromBuilding = nullptr,
 		const IPaths *toBuilding = nullptr
+	);
+	// MrDudeX-Ai-Path (AIUnitHouseLink.cpp): a way through buildings whose path points meet, or out of / into a
+	// building whose exits all lie under the terrain. False = nothing special applies, use the old search.
+	bool CreateLinkedHousePath
+	(
+		Vector3Val from, Vector3Val pos,
+		const IPaths *fromBuilding, const IPaths *toBuilding
 	);
 
 	// think subtasks

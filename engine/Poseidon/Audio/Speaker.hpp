@@ -132,6 +132,7 @@ class RadioChannel : public RemoveLinks, public SerializeClass
 
 	float _pauseAfter;
 	float _pauseAfterMessage;
+	float _sayingSince = 0; // Glob.time when _saying started (stuck-wave watchdog)
 	Ref<RadioMessage> _actualMsg;
 	RefArray<RadioMessage> _messageQueue;
 
@@ -169,6 +170,8 @@ class RadioChannel : public RemoveLinks, public SerializeClass
 	RadioMessage *GetNextMessage(int& index) const; // first for index < 0
 	RadioMessage *GetPrevMessage(int& index) const; // last for index >= NMessages
 	RadioMessage *GetActualMessage() const {return _actualMsg;}
+	//! one line on what the channel waits for (OP_A3_WPDIAG); diagnosis only
+	RString DiagState() const;
 };
 
 

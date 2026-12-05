@@ -1,0 +1,30 @@
+# Standard fuer jeden Auftrag (request.txt-Zeilen ueberschreiben diese Werte).
+MODE=messung
+DEPLOY=0
+ZIP=OpenPoseidon-Windows-MrDudeX-wgpu-forest-vox-*.zip
+ZIPDIRS=incoming;H:\Downloads II
+EXE=bin
+GRAPHICS=spieler
+RES=1920x1080,2560x1080,5120x1440
+REPS=2
+SECONDS=40
+POSES=nah,rand,luft
+ARMS=aus,an,an_baeume
+REFONLY=an_ohneMaterial,an_baeume,an_baeume_ohneMaterial,an_baeume_mitMaterial,orig,orig_an,orig_an_baeume,an_hart,karten,karten_1s,karten_hart
+SEAM=1
+# LOD-Regler fuer vergleichbare Arme festhalten (POSEIDON_LOD_FIX); leer = wie im Spiel
+LODFIX=0.05
+# Wald-Paket (CI forest-pack-windows.yml) nach packs\@OP_ForestUpgrade, wenn PACK=1
+PACK=0
+PACKZIP=OpenPoseidon-ForestUpgrade-MrDudeX-wgpu-forest-vox-*.zip
+# Sichtpruefung (Bildserien) fuer diese Arme; leer = keine
+SMOKE=
+SMOKEPOSES=baum_nah,baum_dicht
+# ab so viel Prozent 3D-Last gilt ein anderer Prozess als fremder GPU-Nutzer (nvidia-smi wird je Lauf mitgeschrieben)
+GPUBUSY=15
+# Sekunden, die auf ein noch nicht heruntergeladenes ZIP gewartet wird (0 = sofort "NO ZIP")
+WAITZIP=0
+WAIT=7200
+QUIET=60
+# request.running/auftrag.running anderer Waechter, die aelter sind, gelten als liegen geblieben
+STALE=8

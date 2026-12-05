@@ -180,6 +180,18 @@ pub struct Temporal {
     cloud_camera_radius: f32,
     // 0 = auto (~8 x (out/render)^2). Live-tunable (dev panel).
     pub jitter_phase_override: u64,
+    // The engine's own TAAU consumes the temporal path this frame, so the jitter must cycle at native
+    // scale too (a frozen offset gives TAA nothing to resolve). Set by the renderer each frame.
+    pub taa_native: bool,
+    // (OP, AA-JITTER-GATE) Whether anything ACCUMULATES the jitter this frame: DLSS/DLAA running,
+    // the engine's TAAU, or the WGR_TEMPORAL_DEBUG=2 resolve. FSR 1, bilinear and native are
+    // spatial: they see one jittered frame at a time, so a jitter fed to them is never averaged
+    // out. Cycling it made every edge crawl (owner, 2026-11-04: stairs on the horizon with
+    // FSR 1 + MSAA 4x, temporal on, DLSS not in the build) and even the frozen native-scale
+    // offset shifted the image by a sixth of a pixel for nothing. Set by the renderer each
+    // frame; `true` in from_env so the unit tests and a renderer that never sets it keep the
+    // old behaviour.
+    pub jitter_consumer: bool,
     // REN-TEMP-001H: ABSOLUTE world matrices of identified rigid draws, this frame and
     // last. Absolute on purpose — WgrDraw3D.world is camera-relative, which changes for
     // every object whenever the CAMERA moves; storing it directly would flag the whole
@@ -249,6 +261,8 @@ impl Temporal {
             cloud_step: [0.0, 0.0],
             cloud_shell_radius: 0.0,
             cloud_camera_radius: 0.0,
+            taa_native: false,
+            jitter_consumer: true,
             jitter_phase_override: std::env::var("WGR_JITTER_PHASES")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -329,7 +343,8 @@ impl Temporal {
         });
         self.frame_index += 1;
         self.prev_jitter_px = self.jitter_px;
-        self.jitter_px = if self.enabled {
+        let accumulated = self.jitter_consumer || self.debug_view == 2;
+        self.jitter_px = if self.enabled && accumulated {
             // Auto means: frozen offset at native scale (ratio <= 1, nothing to
             // reconstruct, cycling would only shimmer), cycling ~8 x ratio^2 when
             // upscaling so DLSS/FSR receive distinct samples to reconstruct detail
@@ -342,7 +357,7 @@ impl Temporal {
                 let (rw, _) = self.render_size;
                 let out_w = self.output_width_hint.max(rw).max(1);
                 if out_w <= rw.max(1) {
-                    1
+                    if self.taa_native { 8 } else { 1 }
                 } else {
                     let ratio = out_w as f32 / rw.max(1) as f32;
                     ((8.0 * ratio * ratio).ceil() as u64).clamp(8, 64)
@@ -779,6 +794,11 @@ impl Temporal {
                 source: wgpu::ShaderSource::Wgsl(include_str!("temporal.wgsl").into()),
             })
         })
+    }
+
+    /// MOTION-BLUR: this frame's main-camera projection (for its depth mapping).
+    pub fn cur_proj(&self) -> Option<[f32; 16]> {
+        self.cur.as_ref().map(|c| c.proj)
     }
 
     pub fn velocity_view(&self) -> Option<&wgpu::TextureView> {
@@ -1554,6 +1574,31 @@ mod tests {
             }
             seen.push(j);
         }
+    }
+
+    #[test]
+    fn jitter_is_zero_without_a_temporal_consumer() {
+        // AA-JITTER-GATE: temporal on, but only a spatial upscaler (FSR 1) takes the frame.
+        let cam = crate::ffi::WgrCamera::zeroed();
+        let mut t = Temporal::from_env();
+        t.enabled = true;
+        t.debug_view = 0;
+        t.set_output_width(2560);
+        t.jitter_consumer = false;
+        for _ in 0..20 {
+            t.begin_frame(&cam, (1715, 724));
+            assert_eq!(t.jitter_px, [0.0, 0.0], "spatial upscaler got a jitter it cannot average");
+        }
+        // The same setup with DLSS/TAAU consuming it cycles through distinct offsets.
+        t.jitter_consumer = true;
+        let mut distinct = Vec::<[f32; 2]>::new();
+        for _ in 0..20 {
+            t.begin_frame(&cam, (1715, 724));
+            if !distinct.contains(&t.jitter_px) {
+                distinct.push(t.jitter_px);
+            }
+        }
+        assert!(distinct.len() > 8, "upscaling with a consumer must cycle the jitter");
     }
 
     #[test]

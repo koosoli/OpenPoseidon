@@ -50,6 +50,8 @@ mod caustics;
 pub(crate) mod textures;
 mod wake;
 mod rotor_wash;
+mod lab;
+mod lab_trail;
 
 /// What a region's stations were traced from: centre, terrain generation, sea level in 0.1 m steps.
 type StationKey = ([f32; 2], u64, i32);
@@ -64,6 +66,106 @@ use crate::ffi::{WgrCamera, WgrWaterParams};
 /// (OP) The Earth sea is drawn up to this camera height (m); tw_water.wgsl's EARTH_SEA_CEILING and WaterWgpu::DrawEarthWater's
 /// EarthSeaCeiling are the same. It was 8 km, and the imagery's sea from there drew rings round the camera.
 pub(crate) const EARTH_SEA_CEILING: f32 = 40000.0;
+
+/// TW-FOAM2 (WGR_TW_FOAM2=1): two-stage whitecaps -- the FFT keeps an active-breaking field
+/// (~0.4 s) beside the persistent foam, and the water draws the caps' solid cores from it, the
+/// lace from the persistent foam. Off by default until the owner picks it from A/B captures.
+pub fn foam2_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WGR_TW_FOAM2").as_deref() == Ok("1"))
+}
+
+/// ULTRA-WATER (2026-11-03): two ideas from Humpalumps/Ultra-Water (three.js/WebGL2 ocean, MIT;
+/// reimplemented for this material, no code copied), off by default until the owner picks them
+/// from A/B captures. `WGR_WATER_ULTRA=1` turns on both, or a comma list picks parts:
+/// * `planar` -- the renderer's planar reflection (the pass Current OP water uses) is rendered
+///   for the Tidewater sea too and sampled UNDER the screen-space reflection, along the
+///   wave-tilted mirror ray. SSR alone has nothing to reflect off screen: looking down at the
+///   water, or anything above the top of the frame, fell back to the sky panorama.
+/// * `f90` -- the reflection's grazing Fresnel is capped by the roughness (F90 = 1 - 0.7 sqrt(a),
+///   Lagarde & de Rousiers 2014), so the rough far field stops going sky-white at the horizon.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UltraWater {
+    pub planar: bool,
+    pub f90: bool,
+}
+
+/// The Water tab's "TW Ultra-Water reflections" switch (WgrWaterParams::water_backend_pad[0] bits 3-4,
+/// stored by `Tidewater::set_params`): bit 0 shore reflection (heightfield since 2026-11-04), bit 1 f90. On by default since 2026-11-04.
+static ULTRA_RUNTIME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// What WGR_WATER_ULTRA forces: parts on (`1`/`all`, `planar`, `f90`) or off (`0`/`off`, `-planar`,
+/// `-f90`). Off wins over the Water tab's switch, so the parts can be measured and left out on a slow
+/// GPU without the dev panel (PERF, 2026-11-07).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UltraEnv {
+    on: UltraWater,
+    off: UltraWater,
+}
+
+/// What is on this frame: the Water tab's switch, or WGR_WATER_ULTRA forcing parts on or off. Both paths
+/// are compiled into the water shader and chosen by a uniform lane, so the switch takes effect at once.
+pub fn ultra_water() -> UltraWater {
+    static ENV: std::sync::OnceLock<UltraEnv> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| {
+        let u = parse_ultra_water(std::env::var("WGR_WATER_ULTRA").ok().as_deref());
+        if u != UltraEnv::default() {
+            eprintln!(
+                "[wgr] ULTRA-WATER (WGR_WATER_ULTRA): forced on planar={} f90={}, forced off planar={} f90={}",
+                u.on.planar, u.on.f90, u.off.planar, u.off.f90
+            );
+        }
+        u
+    });
+    ultra_combine(
+        env,
+        ULTRA_RUNTIME.load(std::sync::atomic::Ordering::Relaxed),
+        crate::sky::env_prefilter::level(),
+    )
+}
+
+/// The switch's bits out of WgrWaterParams::water_backend_pad[0] (bit 3 planar, bit 4 f90).
+fn ultra_bits(pad0: u32) -> u8 {
+    ((pad0 >> 3) & 3) as u8
+}
+
+/// PERF (2026-11-07): the shore reflection follows the Graphics "Reflections" row too. At Off or Low
+/// (`reflect_level` <= 1; the Low preset has Low) the Water tab's switch does not turn it on, which
+/// saves ~8 of 41 ms of water on an Intel Iris Xe in a sea view. WGR_WATER_ULTRA=planar still forces
+/// it. f90 costs nothing measurable and stays with the switch.
+fn ultra_combine(env: UltraEnv, bits: u8, reflect_level: u32) -> UltraWater {
+    let tab_planar = bits & 1 != 0 && reflect_level >= 2;
+    UltraWater {
+        planar: (env.on.planar || tab_planar) && !env.off.planar,
+        f90: (env.on.f90 || bits & 2 != 0) && !env.off.f90,
+    }
+}
+
+fn parse_ultra_water(v: Option<&str>) -> UltraEnv {
+    let mut u = UltraEnv::default();
+    for part in v.unwrap_or("").split(',').map(str::trim) {
+        match part {
+            "1" | "all" => u.on = UltraWater { planar: true, f90: true },
+            "planar" => u.on.planar = true,
+            "f90" => u.on.f90 = true,
+            "0" | "off" | "none" => u.off = UltraWater { planar: true, f90: true },
+            "-planar" => u.off.planar = true,
+            "-f90" => u.off.f90 = true,
+            _ => {}
+        }
+    }
+    // a part named both on and off is off
+    u.on.planar &= !u.off.planar;
+    u.on.f90 &= !u.off.f90;
+    u
+}
+
+/// ULTRA-WATER planar: how far the roughness blurs the planar reflection (the lobe's width in target
+/// rows per unit of roughness). `WGR_TW_PLANAR_BLUR` overrides it for tuning.
+fn planar_blur() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WGR_TW_PLANAR_BLUR").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.05).max(0.0))
+}
 
 pub(crate) const TW_WATER_WGSL: &str = concat!(
     include_str!("tw_water.wgsl"),
@@ -89,6 +191,9 @@ pub(crate) const TW_WATER_WGSL: &str = concat!(
     include_str!("tw_impact.wgsl"),
     "\n",
     include_str!("tw_probe.wgsl"),
+    "
+",
+    include_str!("tw_lab.wgsl"),
 );
 
 /// W6: the wake simulation kernels (tw_wake_kernel.wgsl) with the shared declarations.
@@ -267,6 +372,250 @@ const TEMPERATE_SCATTERING: [f32; 3] = [0.04, 0.05, 0.045];
 /// real sea is still a deep blue.
 const OPEN_OCEAN_ABSORPTION: [f32; 3] = [0.36, 0.07, 0.025];
 const OPEN_OCEAN_SCATTERING: [f32; 3] = [0.02, 0.025, 0.03];
+/// The sea's material pipeline (fs_tidewater). `debug_views`: PERF-WATER-DEBUG -- the dev panel's
+/// debug views (material1.z) are compiled in only for the variant drawn while one is selected; their
+/// values otherwise stay live to the end of the shader (2.6 ms of 32 ms on the Iris Xe, air view).
+#[allow(clippy::too_many_arguments)]
+fn tw_water_pipeline(
+    device: &wgpu::Device,
+    pipeline_layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    label: &str,
+    surface_format: wgpu::TextureFormat,
+    sample_count: u32,
+    linear: f64,
+    debug_views: bool,
+    ssr: bool,
+) -> wgpu::RenderPipeline {
+    let grid_attrs = wgpu::vertex_attr_array![0 => Float32x2];
+    let node_attrs = wgpu::vertex_attr_array![1 => Float32x4];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_tidewater"),
+                compilation_options: Default::default(),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: 8,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &grid_attrs,
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: 16,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &node_attrs,
+                    }),
+                ],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                // WaterMaterial side: 'double' (the surface is seen from below as well)
+                cull_mode: None,
+                ..Default::default()
+            },
+            // (OP) The water pass attaches a depth buffer of its own (water_zbuf.rs), initialised
+            // from the scene depth: the sea tests the coast AND itself, as Tidewater's does, so the
+            // nearest wave wins. Read-only (WGR_TW_WATER_ZBUF=0, the scene depth), the draw order
+            // decided between overlapping water, and the CDLOD nodes go front to back: the far sea
+            // painted over the near (slivers above the water, the sky through the surface below).
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: crate::gfx3d::depth_format(device),
+                depth_write_enabled: Some(crate::water_zbuf::enabled()),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_tidewater"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[
+                        ("linear", linear),
+                        ("tw_cost_skip", tw_cost_skip()),
+                        ("debug_views", if debug_views { 1.0 } else { 0.0 }),
+                        ("ssr_compiled", if ssr { 1.0 } else { 0.0 }),
+                    ],
+                    ..Default::default()
+                },
+                // WaterMaterial: blending 'none' — the material composites the scene itself.
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: crate::pipeline_cache::get(device),
+        })
+}
+
+/// PERF-WATER-HIDE: the surface's vertex stage with a write-masked colour target and no depth
+/// write -- drawn instead of the surface while no water sample is visible, so the occlusion query
+/// around the water pass keeps measuring exactly what the surface would cover (`draw_probe`).
+fn tw_water_probe_pipeline(
+    device: &wgpu::Device,
+    pipeline_layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    surface_format: wgpu::TextureFormat,
+    sample_count: u32,
+) -> wgpu::RenderPipeline {
+    let grid_attrs = wgpu::vertex_attr_array![0 => Float32x2];
+    let node_attrs = wgpu::vertex_attr_array![1 => Float32x4];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("tw_water_probe_pipeline"),
+        layout: Some(pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_tidewater"),
+            compilation_options: Default::default(),
+            buffers: &[
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: 8,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &grid_attrs,
+                }),
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: 16,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &node_attrs,
+                }),
+            ],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: crate::gfx3d::depth_format(device),
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_tw_hide_probe"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: surface_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::empty(),
+            })],
+        }),
+        multiview_mask: None,
+        cache: crate::pipeline_cache::get(device),
+    })
+}
+
+/// PERF-OCEAN-HIDDEN: `WGR_OCEAN_HIDDEN_FFT=1` runs the FFT and caustics even while the surface is hidden.
+fn ocean_hidden_fft() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WGR_OCEAN_HIDDEN_FFT").map(|v| v.trim() == "1").unwrap_or(false))
+}
+
+/// PERF-TERRAIN-DEEP-SEA (2026-11-07): the depth (m below the sea level) from which on the sea floor
+/// is hidden by the water above it, so terrain.wgsl skips shading it. What tw_water.wgsl lets through
+/// of the floor is its colour times two legs of extinction, each at least the depth d: the light's way
+/// down to the floor (`bedAtt`, exp(-sigT d / mu) with mu <= 1, or the ambient's d * 1.2) and the
+/// view's way back up (`Tview`, exp(-sigT path) with path >= d). Both together are at most
+/// exp(-2 sigT d) in the clearest channel. The cut keeps that below 1e-5 -- a floor ten times
+/// brighter than white, focused by caustics, still adds under 1e-4 to a pixel the water's own glow
+/// already fills -- plus 10 m for wave troughs. Temperate coast water (OFP's islands): ~51 m; open
+/// ocean and tropical water, the clearest: ~115 m and ~108 m. Off the map the terrain sinks to the
+/// sea level - 200 m (offmap_bed), all of it below the cut. None for water that would need no cut.
+fn deep_sea_cut(absorption: [f32; 3], scattering: [f32; 3]) -> Option<f32> {
+    let sigma_t = (0..3).map(|i| absorption[i] + scattering[i]).fold(f32::INFINITY, f32::min);
+    if !sigma_t.is_finite() || sigma_t <= 0.0 {
+        return None;
+    }
+    Some(1.0e5f32.ln() / (2.0 * sigma_t) + DEEP_SEA_TROUGH_MARGIN)
+}
+const DEEP_SEA_TROUGH_MARGIN: f32 = 10.0;
+
+/// UW-SICHT (MrDudeX, 2026-11-29; owner: "under water you can hardly see anything once it gets a
+/// little deeper -- too dark, too foggy, RAY only a silhouette"; target 40-60 m sight, realistic
+/// tint, never black; for every unit and vehicle, not one add-on). The underwater composite
+/// (tw_underwater.wgsl) used the surface's coefficients unscaled: the temperate island water
+/// (sigma_t ~0.14/m in green) leaves 6 % of a scene at 20 m and 0.4 % at 40 m, and its light leg
+/// leaves ~1.5 % of daylight 30 m down -- a 20 m mech seen from its chase camera is a black shape.
+///
+/// The Water tab's underwater Density (default 0.3 since this change, 1.0 = the old look) now
+/// scales absorption and scattering for the view from inside only: the view leg, the in-scatter
+/// and the light leg of the composite. The surface seen from above, the sea-floor cut
+/// (`deep_sea_cut`, above-water cameras only) and the colour balance (all channels scale alike)
+/// are untouched. At 0.3 the island water reads ~45-60 m (green 19 % at 40 m, 8 % at 60 m) and
+/// keeps ~28 % of daylight at 30 m. A non-finite or negative density means 1.0 (the old look).
+fn underwater_view_coefficients(absorption: [f32; 3], scattering: [f32; 3], density: f32) -> ([f32; 3], [f32; 3]) {
+    let k = if density.is_finite() && density >= 0.0 { density } else { 1.0 };
+    (absorption.map(|v| v * k), scattering.map(|v| v * k))
+}
+
+#[cfg(test)]
+mod underwater_view_tests {
+    use super::*;
+
+    #[test]
+    fn density_one_is_the_old_look() {
+        let (a, s) = underwater_view_coefficients(TEMPERATE_ABSORPTION, TEMPERATE_SCATTERING, 1.0);
+        assert_eq!(a, TEMPERATE_ABSORPTION);
+        assert_eq!(s, TEMPERATE_SCATTERING);
+        let (a, s) = underwater_view_coefficients(TEMPERATE_ABSORPTION, TEMPERATE_SCATTERING, f32::NAN);
+        assert_eq!((a, s), (TEMPERATE_ABSORPTION, TEMPERATE_SCATTERING));
+    }
+
+    #[test]
+    fn default_density_gives_forty_to_sixty_metres_of_sight_and_no_black_depth() {
+        // MrDudeX's clear-water setting (Water tab Density 0.3; the C++ default went back to 1.0 on 2026-11-30).
+        let density = 0.3_f32;
+        let (a, s) = underwater_view_coefficients(TEMPERATE_ABSORPTION, TEMPERATE_SCATTERING, density);
+        let green = a[1] + s[1];
+        // a 20 m mech 40 m away still carries a readable image, 60 m away a visible one
+        assert!((-green * 40.0).exp() > 0.15);
+        assert!((-green * 60.0).exp() > 0.05);
+        // and the water still closes down: not air
+        assert!((-green * 150.0).exp() < 0.01);
+        // islands' light leg (sigA + sigS): daylight 30 m down is not black
+        assert!((-green * 30.0).exp() > 0.2);
+        // red still goes first: the tint stays water's
+        assert!(a[0] + s[0] > 2.0 * green);
+    }
+}
+
+/// WGR_TERRAIN_DEEP_SEA=0 shades the whole sea floor again (A/B).
+fn deep_sea_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WGR_TERRAIN_DEEP_SEA").map(|v| v.trim() != "0").unwrap_or(true))
+}
+
+/// PERF-WATER-SSR (2026-11-08, owner: Niedrig may drop it): the sea's screen-space reflections
+/// follow the Graphics row "Reflections" like the objects' march (env_prefilter: Low = no
+/// screen-space march) and the shore reflection (ultra_combine): on from Medium, off at Off/Low
+/// (the Low preset). The sea then mirrors the prefiltered sky only. 8 of 32 ms of water on the Iris
+/// Xe, air view. `ssr_on` is the dev panel's switch (material1.y).
+fn water_ssr(ssr_on: f32, reflection_level: u32) -> f32 {
+    if ssr_on > 0.5 && reflection_level >= 2 { 1.0 } else { 0.0 }
+}
+
+/// SHORE-LEE (owner, 2026-11-17: waves near the shore ran out to sea): on a coast that lies upwind
+/// of the open sea's waves (the spectrum has one direction for the whole world), the long cascades
+/// (swell) and the short ones (wind sea) are faded toward the beach over a fetch-like depth band
+/// wherever they travel seaward (tw_water.wgsl `twLee`). On by default; `WGR_TW_LEE_CALM=0` off.
+fn lee_calm() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WGR_TW_LEE_CALM").map(|v| v.trim() != "0").unwrap_or(true))
+}
+
+/// PERF-WATER-COST: `WGR_TW_COST_SKIP=<mask>` (tw_water.wgsl `tw_cost_skip`), for measurements only.
+fn tw_cost_skip() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WGR_TW_COST_SKIP").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0) as f64)
+}
+
 fn water_optics(earth: bool) -> ([f32; 3], [f32; 3]) {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let tropical = *V.get_or_init(|| std::env::var("WGR_TW_WATER_OPTICS").map(|v| v.trim().eq_ignore_ascii_case("tropical")).unwrap_or(false));
@@ -310,9 +659,38 @@ struct TwSurface {
     hulls: [[f32; 4]; wake::SLOTS * 4],
     // (OP) blood in the water: per stain x, z, age, amount (impacts.rs blood_lanes, tw_impact.wgsl)
     blood: [[f32; 4]; impacts::BLOOD_SLOTS],
+    // (OP) x: sun glitter on (SEA-GLINTS; the Water tab's switch rides in WgrWaterParams::water_backend_pad[0],
+    // bit 0 = off, so a zero-filled producer keeps the default), y: SEA-HYDRO (bit 1 = off), z: SEA-SMEAR (bit 2 = off),
+    // w: SHORE-LEE on (`lee_calm`)
+    look: [f32; 4],
+    // (OP, WATER-LAB) rogue wave group (2 lanes), bioluminescence, long-lived wake (lab.rs,
+    // lab_trail.rs, tw_lab.wgsl)
+    lab: [[f32; 4]; 4],
+    // (OP, WASSER-ZONEN) the dry zones near the camera, 2 lanes each: centre xyz + half height;
+    // half x, half z, cos, sin of the yaw (zone_lanes; tw_water.wgsl `insideZone`)
+    zones: [[f32; 4]; crate::ffi::WGR_WATER_MAX_ZONES * 2],
 }
 
-const _: () = assert!(std::mem::size_of::<TwSurface>() == 16 * (20 + cdlod::LEVELS + wake::SLOTS * 4 + impacts::SURFACE_SLOTS * 2 + rotor_wash::SOURCES + wake::SLOTS * 4 + impacts::BLOOD_SLOTS));
+const _: () = assert!(std::mem::size_of::<TwSurface>() == 16 * (25 + cdlod::LEVELS + wake::SLOTS * 4 + impacts::SURFACE_SLOTS * 2 + rotor_wash::SOURCES + wake::SLOTS * 4 + impacts::BLOOD_SLOTS + crate::ffi::WGR_WATER_MAX_ZONES * 2));
+
+/// (WASSER-ZONEN) The dry zones the producer sent (`WgrWaterParams::water_zones`): no sea surface is drawn
+/// inside these boxes (tw_water.wgsl `insideZone`). A slot with a non-finite value or without volume is
+/// dropped whole (half x = 0 marks an unused slot), so a bad producer can only fail towards "sea as before".
+pub(crate) fn zone_lanes(p: &WgrWaterParams) -> [[f32; 4]; crate::ffi::WGR_WATER_MAX_ZONES * 2] {
+    let mut out = [[0.0f32; 4]; crate::ffi::WGR_WATER_MAX_ZONES * 2];
+    for i in 0..crate::ffi::WGR_WATER_MAX_ZONES {
+        let (l0, l1) = (p.water_zones[i * 2], p.water_zones[i * 2 + 1]);
+        if !l0.iter().chain(l1.iter()).all(|v| v.is_finite()) {
+            continue;
+        }
+        if !(l0[3] > 0.0 && l1[0] > 0.0 && l1[1] > 0.0) {
+            continue;
+        }
+        out[i * 2] = l0;
+        out[i * 2 + 1] = l1;
+    }
+    out
+}
 
 /// The water mask of the wake boats whose producer flagged one (`tidewater_wake` flags bit 2): no sea
 /// surface is drawn inside these hulls (tw_water.wgsl `insideHull`). Lanes per boat as `TwSurface::hulls`.
@@ -429,6 +807,8 @@ struct FrameInputs<'a> {
     probe: [f32; 4],
     cam_surface: Option<f32>,
     rotor: rotor_wash::RotorWash,
+    // (OP, WATER-LAB) lab.rs, lab_trail.rs
+    lab: [[f32; 4]; 4],
 }
 
 fn earth_preview(p: &WgrWaterParams) -> bool { p.flow_direction_speed[3] < -0.5 }
@@ -463,7 +843,7 @@ fn surface_block(p: &WgrWaterParams, f: &FrameInputs<'_>) -> TwSurface {
         // backscatter, sss, foam intensity, reflection strength
         material0: [tw[2][3], tw[2][2], tw[1][1], tw[1][3]],
         // roughness, ssr on, debug view, water glow (W3j; tidewater_fx.z)
-        material1: [tw[2][1], tw[1][2], debug_view_override().unwrap_or(tw[3][3]), glow_override().unwrap_or(p.tidewater_fx[2]).clamp(0.0, 2.0)],
+        material1: [tw[2][1], water_ssr(tw[1][2], crate::sky::env_prefilter::level()), debug_view_override().unwrap_or(tw[3][3]), glow_override().unwrap_or(p.tidewater_fx[2]).clamp(0.0, 2.0)],
         absorption: [optics.0[0], optics.0[1], optics.0[2], whitecap_patch()[0]],
         scattering: [optics.1[0], optics.1[1], optics.1[2], whitecap_patch()[1]],
         detail: [tw[3][0], tw[3][1], tw[3][2], if earth_preview(p) { 1.0 } else { 0.0 }],
@@ -484,7 +864,15 @@ fn surface_block(p: &WgrWaterParams, f: &FrameInputs<'_>) -> TwSurface {
         rotor_control: f.rotor.control,
         rotor_sources: f.rotor.sources,
         hulls: hull_mask_lanes(p),
+        zones: zone_lanes(p),
         blood: f.blood,
+        look: [
+            if p.water_backend_pad[0] & 1 != 0 { 0.0 } else { 1.0 },
+            if p.water_backend_pad[0] & 2 != 0 { 0.0 } else { 1.0 },
+            if p.water_backend_pad[0] & 4 != 0 { 0.0 } else { 1.0 },
+            if lee_calm() { 1.0 } else { 0.0 },
+        ],
+        lab: f.lab,
     }
 }
 
@@ -574,12 +962,37 @@ pub struct Tidewater {
     far_floor_view: wgpu::TextureView,
     far_floor_ubo: wgpu::Buffer,
     far_floor_gen: u64,
+    // ULTRA-WATER planar: the renderer's planar reflection target (a 1x1 placeholder until one is
+    // lent), its (reflected view-projection, (fade, plane height, 0, 0)) and a mip-filtering clamp
+    // sampler. Bound always; only the TW_PLANAR shader reads them.
+    planar_view: wgpu::TextureView,
+    planar_depth_view: wgpu::TextureView,
+    planar_gen: u64,
+    planar_ubo: wgpu::Buffer,
+    smp_planar: wgpu::Sampler,
     layout: wgpu::BindGroupLayout,
     bind: wgpu::BindGroup,
     bind_dirty: bool,
     // PERF-TW-CAUSTICS-GATE: this frame's caustics are not needed (set_caustics_skip).
     caustics_skip: bool,
+    // PERF-OCEAN-HIDDEN: the renderer's visible-water gate (PERF-WATER-HIDE) has replaced the
+    // surface by its probe. Nothing on screen shows the waves or the caustics then, so the FFT and
+    // the caustic splats are skipped; the probe draws with the last computed displacement, which
+    // is what it measured before. WGR_OCEAN_HIDDEN_FFT=1 keeps them running.
+    surface_hidden: bool,
     pipeline: wgpu::RenderPipeline,
+    /// PERF-WATER-HIDE: see `draw_probe`.
+    probe_pipeline: wgpu::RenderPipeline,
+    /// SEA-RAIN variant, drawn while `raining` (None: WGR_SEA_RAIN=0).
+    pipeline_rain: Option<wgpu::RenderPipeline>,
+    /// PERF-WATER-DEBUG: plain and rain variants with the debug views (tw_water_pipeline).
+    pipeline_debug: crate::pso_parallel::Deferred<(wgpu::RenderPipeline, Option<wgpu::RenderPipeline>)>,
+    /// PERF-WATER-SSR: plain and rain variants without the screen-space march (tw_water_pipeline).
+    pipeline_no_ssr: crate::pso_parallel::Deferred<(wgpu::RenderPipeline, Option<wgpu::RenderPipeline>)>,
+    raining: bool,
+    /// (OP, WATER-LAB) rogue wave groups and bioluminescence (lab.rs)
+    lab: lab::Lab,
+    trail: lab_trail::Trail,
     grid_vbuf: wgpu::Buffer,
     grid_ibuf: wgpu::Buffer,
     grid_index_count: u32,
@@ -663,6 +1076,18 @@ impl Tidewater {
         sample_count: u32,
     ) -> Self {
         use wgpu::util::DeviceExt;
+        // KALTSTART-001: the pipelines below do not depend on each other. With an empty pipeline
+        // cache an Intel Iris Xe spent ~48 s in here one after another (docs/verification/
+        // wgpu-intel-igpu-20261105.md); in parallel they compile at the same time.
+        // WGR_WATER_PARALLEL_PSO=0 (or WGR_PARALLEL_PSO=0) builds them in the old order.
+        let parallel = crate::pso_parallel::enabled("WATER");
+        // The shore simulation needs nothing built here, so it starts first.
+        let sim_init = {
+            let (device, queue) = (device.clone(), queue.clone());
+            crate::pso_parallel::spawn_detached(parallel, "wgr-tw-shore-sim", move || {
+                shore_sim::ShoreSim::new(&device, &queue, TW_SIM_KERNEL_WGSL)
+            })
+        };
         let fft = fft::OceanFft::new(device);
         let cdlod = cdlod::Cdlod::default();
         let surface_ubo = device.create_buffer(&wgpu::BufferDescriptor {
@@ -726,12 +1151,27 @@ impl Tidewater {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        let planar_ubo = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tw_planar"),
+            size: 96,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&planar_ubo, 0, bytemuck::bytes_of(&[0.0f32; 24]));
+        let smp_planar = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("tw_planar"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let planar_view = dummy_view(device, "tw_dummy_planar", wgpu::TextureFormat::Rgba16Float);
+        let planar_depth_view = dummy_view(device, "tw_dummy_planar_depth", wgpu::TextureFormat::Depth32Float);
         let scene_view = dummy_view(device, "tw_dummy_scene", wgpu::TextureFormat::Rgba16Float);
         let depth_view = dummy_view(device, "tw_dummy_depth", wgpu::TextureFormat::Depth32Float);
         let env_view = dummy_view(device, "tw_dummy_env", wgpu::TextureFormat::Rgba16Float);
         let heightmap_view = dummy_view(device, "tw_dummy_heightmap", wgpu::TextureFormat::R32Float);
         let (shore_t_view, shore_dir_view) = placeholder_shore_views(device, queue);
-        let sim = shore_sim::ShoreSim::new(device, queue, TW_SIM_KERNEL_WGSL);
 
         let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
         let uniform = |binding| wgpu::BindGroupLayoutEntry {
@@ -814,6 +1254,24 @@ impl Tidewater {
                 // (OP) Whole World: the sea floor beyond the heightmap's window, and its placement
                 tex(28, D::D2, S::Float { filterable: false }),
                 uniform(29),
+                // TW-FOAM2: the FFT foam buffer (persistent, then active breaking)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 30,
+                    visibility: vf,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                // ULTRA-WATER planar: the reflection target, its matrix + fade, its sampler
+                tex(31, D::D2, flt),
+                uniform(32),
+                smp(33),
+                tex(34, D::D2, S::Depth),
+                // (OP, WATER-LAB) the long-lived wake (lab_trail.rs)
+                tex(35, D::D2, S::Float { filterable: false }),
             ],
         });
 
@@ -831,82 +1289,129 @@ impl Tidewater {
             bind_group_layouts: &[Some(camera_layout), Some(&layout)],
             immediate_size: 0,
         });
-        let grid_attrs = wgpu::vertex_attr_array![0 => Float32x2];
-        let node_attrs = wgpu::vertex_attr_array![1 => Float32x4];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("tw_water_pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_tidewater"),
-                compilation_options: Default::default(),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: 8,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &grid_attrs,
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: 16,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &node_attrs,
-                    }),
-                ],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                // WaterMaterial side: 'double' (the surface is seen from below as well)
-                cull_mode: None,
-                ..Default::default()
-            },
-            // (OP) The water pass attaches a depth buffer of its own (water_zbuf.rs), initialised
-            // from the scene depth: the sea tests the coast AND itself, as Tidewater's does, so the
-            // nearest wave wins. Read-only (WGR_TW_WATER_ZBUF=0, the scene depth), the draw order
-            // decided between overlapping water, and the CDLOD nodes go front to back: the far sea
-            // painted over the near (slivers above the water, the sky through the surface below).
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: crate::gfx3d::depth_format(device),
-                depth_write_enabled: Some(crate::water_zbuf::enabled()),
-                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState { count: sample_count, ..Default::default() },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_tidewater"),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &[("linear", linear)],
-                    ..Default::default()
-                },
-                // WaterMaterial: blending 'none' — the material composites the scene itself.
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::get(&device),
+        let make_pipeline = |shader: &wgpu::ShaderModule, label: &str| {
+            tw_water_pipeline(device, &pipeline_layout, shader, label, surface_format, sample_count, linear, false, true)
+        };
+        // PERF-WATER-DEBUG: the same two with the debug views, built the first time one is
+        // selected (dev panel / WGR_TW_DEBUG); never for a player.
+        let pipeline_debug = {
+            let (device, pipeline_layout, shader) = (device.clone(), pipeline_layout.clone(), shader.clone());
+            let sea_rain = std::env::var("WGR_SEA_RAIN").as_deref() != Ok("0");
+            crate::pso_parallel::Deferred::later(move || {
+                let plain = tw_water_pipeline(
+                    &device, &pipeline_layout, &shader, "tw_water_pipeline_debug", surface_format, sample_count, linear, true,
+                    true,
+                );
+                let rain = sea_rain.then(|| {
+                    let mut composer = crate::shaders::build_composer();
+                    let rain_shader = crate::shaders::make_module_with_defs(
+                        &device,
+                        &mut composer,
+                        "tw_water_shader_rain_debug",
+                        TW_WATER_WGSL,
+                        "water_tw/tw_water.wgsl",
+                        &["SEA_RAIN"],
+                    );
+                    tw_water_pipeline(
+                        &device, &pipeline_layout, &rain_shader, "tw_water_pipeline_rain_debug", surface_format,
+                        sample_count, linear, true, true,
+                    )
+                });
+                (plain, rain)
+            })
+        };
+        // PERF-WATER-SSR: the same two without the screen-space march, for reflections Off/Low. Built
+        // on a thread the first time a frame draws the sea with SSR off; until then the variant with
+        // the march draws it (it skips the march at run time).
+        let pipeline_no_ssr = {
+            let (device, pipeline_layout, shader) = (device.clone(), pipeline_layout.clone(), shader.clone());
+            let sea_rain = std::env::var("WGR_SEA_RAIN").as_deref() != Ok("0");
+            crate::pso_parallel::Deferred::later(move || {
+                let plain = tw_water_pipeline(
+                    &device, &pipeline_layout, &shader, "tw_water_pipeline_no_ssr", surface_format, sample_count, linear,
+                    false, false,
+                );
+                let rain = sea_rain.then(|| {
+                    let mut composer = crate::shaders::build_composer();
+                    let rain_shader = crate::shaders::make_module_with_defs(
+                        &device,
+                        &mut composer,
+                        "tw_water_shader_rain_no_ssr",
+                        TW_WATER_WGSL,
+                        "water_tw/tw_water.wgsl",
+                        &["SEA_RAIN"],
+                    );
+                    tw_water_pipeline(
+                        &device, &pipeline_layout, &rain_shader, "tw_water_pipeline_rain_no_ssr", surface_format,
+                        sample_count, linear, false, false,
+                    )
+                });
+                (plain, rain)
+            })
+        };
+        // SEA-RAIN: the same material with rain drop rings and rain roughness (tw_water.wgsl SEA_RAIN),
+        // drawn only while it rains; dry weather keeps the plain shader, so the rain code costs no
+        // registers or occupancy there. WGR_SEA_RAIN=0 = never.
+        let sea_rain = std::env::var("WGR_SEA_RAIN").as_deref() != Ok("0");
+        // The rain variant composes its own module (on its thread, with its own composer: the
+        // composer is not shared between threads) and then compiles like the plain one.
+        let build_rain = || {
+            let mut composer = crate::shaders::build_composer();
+            let rain_shader = crate::shaders::make_module_with_defs(
+                device,
+                &mut composer,
+                "tw_water_shader_rain",
+                TW_WATER_WGSL,
+                "water_tw/tw_water.wgsl",
+                &["SEA_RAIN"],
+            );
+            make_pipeline(&rain_shader, "tw_water_pipeline_rain")
+        };
+        // PERF-WATER-HIDE: see `draw_probe`.
+        let probe_pipeline = tw_water_probe_pipeline(device, &pipeline_layout, &shader, surface_format, sample_count);
+        let (shader, layout) = (&shader, &layout);
+        let make_pipeline = &make_pipeline;
+        let (pipeline, pipeline_rain, brk, spray, uw, probe, swash, query, caustics, wake) =
+            std::thread::scope(|s| {
+                use crate::pso_parallel::pso_build;
+                let pipeline = pso_build!(s, parallel, make_pipeline, shader, "tw_water_pipeline");
+                let pipeline_rain = sea_rain.then(|| pso_build!(s, parallel, build_rain));
+                let brk = pso_build!(s, parallel, || breakers::BreakersGpu::new(
+                    device,
+                    TW_BRK_KERNEL_WGSL,
+                    camera_layout,
+                    layout,
+                    shader,
+                    surface_format,
+                    sample_count,
+                    linear,
+                ));
+                let spray = pso_build!(s, parallel, || spray::SprayGpu::new(
+                    device, queue, camera_layout, layout, shader, surface_format, sample_count, linear,
+                ));
+                let uw = pso_build!(s, parallel, || underwater::TwUnderwater::new(device, surface_format));
+                let probe = pso_build!(s, parallel, || probe::Probe::new(device, layout, shader));
+                let swash = pso_build!(s, parallel, || swash::Swash::new(device, layout, shader));
+                let query = pso_build!(s, parallel, || query::Query::new(device, layout, shader));
+                let caustics = pso_build!(s, parallel, || caustics::Caustics::new(device));
+                let wake = pso_build!(s, parallel, || wake::WakeGpu::new(device, TW_WAKE_KERNEL_WGSL));
+                (
+                    pipeline.get(),
+                    pipeline_rain.map(|p| p.get()),
+                    brk.get(),
+                    spray.get(),
+                    uw.get(),
+                    probe.get(),
+                    swash.get(),
+                    query.get(),
+                    caustics.get(),
+                    wake.get(),
+                )
+            });
+        let layout = layout.clone();
+        let sim = crate::pso_parallel::join_or(sim_init, || {
+            shore_sim::ShoreSim::new(device, queue, TW_SIM_KERNEL_WGSL)
         });
-
-        let brk = breakers::BreakersGpu::new(
-            device,
-            TW_BRK_KERNEL_WGSL,
-            camera_layout,
-            &layout,
-            &shader,
-            surface_format,
-            sample_count,
-            linear,
-        );
-        let spray = spray::SprayGpu::new(device, queue, camera_layout, &layout, &shader, surface_format, sample_count, linear);
-        let uw = underwater::TwUnderwater::new(device, surface_format);
-        let probe = probe::Probe::new(device, &layout, &shader);
-        let swash = swash::Swash::new(device, &layout, &shader);
-        let query = query::Query::new(device, &layout, &shader);
-        let caustics = caustics::Caustics::new(device);
-        let wake = wake::WakeGpu::new(device, TW_WAKE_KERNEL_WGSL);
 
         let (verts, indices) = cdlod::grid_mesh();
         let grid_vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -953,10 +1458,23 @@ impl Tidewater {
             far_floor_view,
             far_floor_ubo,
             far_floor_gen: 0,
+            planar_view,
+            planar_depth_view,
+            planar_gen: u64::MAX,
+            planar_ubo,
+            smp_planar,
             layout,
             bind_dirty: true,
             caustics_skip: false,
+            surface_hidden: false,
+            probe_pipeline,
             pipeline,
+            pipeline_rain,
+            pipeline_debug,
+            pipeline_no_ssr,
+            raining: false,
+            lab: lab::Lab::default(),
+            trail: lab_trail::Trail::new(device),
             grid_vbuf,
             grid_ibuf,
             grid_index_count: indices.len() as u32,
@@ -1040,6 +1558,12 @@ impl Tidewater {
                 wgpu::BindGroupEntry { binding: 27, resource: R::TextureView(self.wake.aer_view()) },
                 wgpu::BindGroupEntry { binding: 28, resource: R::TextureView(&self.far_floor_view) },
                 wgpu::BindGroupEntry { binding: 29, resource: self.far_floor_ubo.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 30, resource: self.fft.foam_buffer().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 31, resource: R::TextureView(&self.planar_view) },
+                wgpu::BindGroupEntry { binding: 32, resource: self.planar_ubo.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 33, resource: R::Sampler(&self.smp_planar) },
+                wgpu::BindGroupEntry { binding: 34, resource: R::TextureView(&self.planar_depth_view) },
+                wgpu::BindGroupEntry { binding: 35, resource: R::TextureView(self.trail.view()) },
             ],
         });
         self.wake.rebuild_bind(device, &self.heightmap_view, &self.conform_ubo);
@@ -1068,7 +1592,12 @@ impl Tidewater {
         self.bind_dirty = false;
     }
 
-    pub fn set_params(&mut self, _queue: &wgpu::Queue, params: WgrWaterParams) {
+    pub fn set_params(&mut self, queue: &wgpu::Queue, params: WgrWaterParams) {
+        ULTRA_RUNTIME.store(ultra_bits(params.water_backend_pad[0]), std::sync::atomic::Ordering::Relaxed);
+        // the shader's ULTRA-WATER lanes (TwPlanar.ultra): planar on, f90 on
+        let u = ultra_water();
+        let lanes = [if u.planar { 1.0f32 } else { 0.0 }, if u.f90 { 1.0 } else { 0.0 }, 0.0, 0.0];
+        queue.write_buffer(&self.planar_ubo, 80, bytemuck::cast_slice(&lanes));
         self.last_params = Some(params);
     }
 
@@ -1141,6 +1670,31 @@ impl Tidewater {
                                            bytemuck::cast_slice(&heights[..(n * n) as usize]));
         queue.write_buffer(&self.far_floor_ubo, 0, bytemuck::bytes_of(&[origin[0], origin[1], cell, n as f32]));
         self.rebuild_bind(device);
+    }
+
+    /// ULTRA-WATER planar: the renderer's planar reflection for this frame (see `Water::set_planar_view`,
+    /// the same contract): the reflected camera's absolute-world view-projection and a 0..1 fade.
+    pub fn set_planar_view(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, planar: &wgpu::TextureView,
+                           planar_depth: &wgpu::TextureView, view_gen: u64, full_vp: [f32; 16], fade: f32) {
+        let mut params = [0.0f32; 20];
+        params[..16].copy_from_slice(&full_vp);
+        params[16] = fade.clamp(0.0, 1.0);
+        // the plane the reflected camera was mirrored about (lib.rs takes it from underwater_params)
+        params[17] = self.surface_params().map_or(0.0, |p| p.0);
+        params[18] = planar_blur();
+        params[19] = std::env::var("WGR_TW_PLANAR_REACH").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(1.0);
+        queue.write_buffer(&self.planar_ubo, 0, bytemuck::cast_slice(&params));
+        if self.planar_gen != view_gen {
+            self.planar_view = planar.clone();
+            self.planar_depth_view = planar_depth.clone();
+            self.planar_gen = view_gen;
+            self.rebuild_bind(device);
+        }
+    }
+
+    /// The planar pass did not run this frame: stop weighting the stale target.
+    pub fn set_planar_fade(&self, queue: &wgpu::Queue, fade: f32) {
+        queue.write_buffer(&self.planar_ubo, 64, bytemuck::bytes_of(&fade.clamp(0.0, 1.0)));
     }
 
     /// The CPU heightmap for the shore field (see `WaterBackend::set_terrain_heights`).
@@ -1337,7 +1891,25 @@ impl Tidewater {
             probe: probe::Probe::lanes(cp),
             cam_surface: self.probe.camera_height(),
             rotor: self.rotor,
+            lab: [[0.0; 4]; 4],
         };
+        // (OP, WATER-LAB) the rogue group and the night glow
+        {
+            let (fetch_km, hs) = match self.fft.spectrum() {
+                Some(spec) => {
+                    let (var_h, _) = fft::sea_stats(spec.sizes, spec.local, spec.swell, spec.depth);
+                    (spec.local.fetch_km, 4.0 * var_h.max(0.0).sqrt() * p.tidewater[0][0].max(0.0))
+                }
+                None => (120.0, 0.0),
+            };
+            let b = surface_block(&p, &inputs);
+            let sea = lab::SeaNow { time: p.time, wind: b.sea[2], wind_dir: [b.wind[0], b.wind[1]], fetch_km, hs };
+            let fwd = [cam.shadow.cam_fwd[0], cam.shadow.cam_fwd[1], cam.shadow.cam_fwd[2]];
+            let l = self.lab.lanes(sea, cp, fwd);
+            // the long-lived wake: the wake boats stamp their tracks (lab_trail.rs)
+            self.trail.update(queue, wake::WakeBoat::from_params(&p), p.time);
+            inputs.lab = [l[0], l[1], l[2], self.trail.lane(p.time)];
+        }
         let block0 = surface_block(&p, &inputs);
         self.detail_offset[0] += block0.wind[0] * block0.sea[2] * 0.7 * dt;
         self.detail_offset[1] += block0.wind[1] * block0.sea[2] * 0.7 * dt;
@@ -1378,6 +1950,16 @@ impl Tidewater {
                 uwp.probe = [0.0; 4];
                 uwp.torch_shape[2] = 0.0;
             }
+            // UW-SICHT (MrDudeX, 2026-11-29): the view from INSIDE the water follows the Water tab's
+            // underwater Density (WaterSettings::underwaterDensity, underwater_params.y), as the
+            // legacy compositor always did. See `underwater_view_coefficients`.
+            let (a, s) = underwater_view_coefficients(
+                [uwp.absorption[0], uwp.absorption[1], uwp.absorption[2]],
+                [uwp.scattering[0], uwp.scattering[1], uwp.scattering[2]],
+                p.underwater_params[1],
+            );
+            uwp.absorption[..3].copy_from_slice(&a);
+            uwp.scattering[..3].copy_from_slice(&s);
             self.probe_lanes = probe::Probe::lanes(cp);
             self.probe.set_camera(cp);
             self.query.prepare(queue);
@@ -1410,7 +1992,11 @@ impl Tidewater {
     pub fn update(&mut self, encoder: &mut wgpu::CommandEncoder, timers: &crate::gpu_timers::GpuTimers) {
         if self.last_params.is_some() {
             if self.last_params.as_ref().is_some_and(earth_preview) && self.instance_count == 0 { return; }
-            self.fft.dispatch(encoder, timers);
+            // PERF-OCEAN-HIDDEN: no visible water -> no FFT and no caustics this frame
+            let hidden_skip = self.surface_hidden && !ocean_hidden_fft();
+            if !hidden_skip {
+                self.fft.dispatch(encoder, timers);
+            }
             // WGR_TW_EARTH_FULL=0: the whole world's sea stops after the FFT, as before 2026-10-24 (A/B).
             static EARTH_FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if !*EARTH_FULL.get_or_init(|| std::env::var("WGR_TW_EARTH_FULL").map(|v| v.trim() != "0").unwrap_or(true))
@@ -1420,7 +2006,7 @@ impl Tidewater {
             // underwater gate had no measured surface (owner, 2026-10-24). Its shore simulation stays
             // off (no shore data there: any_active is false).
             // W5b: the caustics follow this frame's FFT (W7h: timed)
-            if !self.bind_dirty && !self.caustics_skip {
+            if !self.bind_dirty && !self.caustics_skip && !hidden_skip {
                 timers.begin(encoder, crate::gpu_timers::Region::TwCaustics);
                 self.caustics.dispatch(encoder);
                 timers.end(encoder, crate::gpu_timers::Region::TwCaustics);
@@ -1454,6 +2040,11 @@ impl Tidewater {
                 self.query.record(encoder, &self.bind);
             }
         }
+    }
+
+    /// PERF-OCEAN-HIDDEN: whether the surface is replaced by its probe this frame.
+    pub fn set_surface_hidden(&mut self, hidden: bool) {
+        self.surface_hidden = hidden;
     }
 
     /// PERF-TW-CAUSTICS-GATE: skip the caustic splats this frame (see lib.rs, where it is decided).
@@ -1646,12 +2237,25 @@ impl Tidewater {
             }
             _ => String::new(),
         };
-        format!("{s} | coast blocks {n}: {}{sea}", samples.join(" "))
+        // (OP, WATER-LAB) the rogue group under way: height (m), metres past its aim point
+        let lab = self.lab.diag.map_or(String::new(), |(h, away)| format!(" | (WATER-LAB) rogue {h:.1} m at {away:.0} m"));
+        format!("{s} | coast blocks {n}: {}{sea}{lab}", samples.join(" "))
     }
 
     /// Spray diagnostics for the log: on this frame, stations, and the latest readback.
     pub fn spray_stats(&self) -> (bool, u32, Option<spray::SprayStats>) {
         (self.spray.on, self.brk.ns, self.spray.stats)
+    }
+
+    /// PERF-TERRAIN-DEEP-SEA: (depth below the sea level, sea level) beyond which the sea floor is
+    /// hidden by this sea's water, or None (off, or no water parameters yet). See `deep_sea_cut`.
+    pub fn deep_sea_cut(&self) -> Option<(f32, f32)> {
+        if !deep_sea_enabled() {
+            return None;
+        }
+        let p = self.last_params?;
+        let (absorption, scattering) = water_optics(earth_preview(&p));
+        Some((deep_sea_cut(absorption, scattering)?, p.sea_level))
     }
 
     /// What OP's terrain needs for Tidewater's wet sand (None: keep OP's own coast wet band).
@@ -1669,11 +2273,62 @@ impl Tidewater {
         })
     }
 
+    /// SEA-RAIN: the effective liquid rain this frame (the shared ground-weather lane); any rain
+    /// selects the sea's rain variant.
+    pub fn set_rain(&mut self, rain: f32) {
+        self.raining = rain > 0.0;
+    }
+
+    /// (OP, WATER-LAB) the sky's night factor (0 day .. 1 night), for the bioluminescence.
+    pub fn set_night(&mut self, night: f32) {
+        self.lab.set_night(night);
+    }
+
+    /// PERF-WATER-DEBUG / PERF-WATER-SSR: build the debug-view and no-SSR variants now (tests).
+    #[cfg(test)]
+    pub(crate) fn build_debug_pipelines(&self) {
+        let _ = self.pipeline_debug.get();
+        let _ = self.pipeline_no_ssr.get();
+    }
+
+    /// PERF-WATER-SSR: the sea's SSR is on this frame (the value surface_block puts into material1.y).
+    fn ssr_wanted(&self) -> bool {
+        self.last_params
+            .as_ref()
+            .is_none_or(|p| water_ssr(p.tidewater[1][2], crate::sky::env_prefilter::level()) > 0.5)
+    }
+
+    /// PERF-WATER-DEBUG: a debug view is selected (dev panel tidewater[3][3] or WGR_TW_DEBUG), the
+    /// value surface_block puts into material1.z.
+    fn debug_view_selected(&self) -> bool {
+        self.last_params.as_ref().is_some_and(|p| debug_view_override().unwrap_or(p.tidewater[3][3]) >= 0.5)
+    }
+
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: &wgpu::BindGroup, offset: u32) {
         if self.instance_count == 0 || self.bind_dirty {
             return;
         }
-        pass.set_pipeline(&self.pipeline);
+        fn pick(set: &(wgpu::RenderPipeline, Option<wgpu::RenderPipeline>), raining: bool) -> &wgpu::RenderPipeline {
+            match &set.1 {
+                Some(rain) if raining => rain,
+                _ => &set.0,
+            }
+        }
+        let no_ssr = !self.debug_view_selected() && !self.ssr_wanted();
+        if no_ssr {
+            self.pipeline_no_ssr.start("tw-water-no-ssr");
+        }
+        let pipeline = if self.debug_view_selected() {
+            pick(self.pipeline_debug.get(), self.raining)
+        } else if no_ssr && self.pipeline_no_ssr.is_ready() {
+            pick(self.pipeline_no_ssr.get(), self.raining)
+        } else {
+            match &self.pipeline_rain {
+                Some(rain) if self.raining => rain,
+                _ => &self.pipeline,
+            }
+        };
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, camera, &[offset]);
         pass.set_bind_group(1, &self.bind, &[]);
         pass.set_vertex_buffer(0, self.grid_vbuf.slice(..));
@@ -1683,6 +2338,28 @@ impl Tidewater {
         // the breaker lips over the surface (Tidewater: the transparent pass after the water)
         self.brk.draw(pass, camera, offset, &self.bind);
         // (the spray over both -- Tidewater: renderOrder 20, after the lips -- is `draw_spray`)
+        if spray_early() {
+            self.spray.draw(pass, camera, offset, &self.bind);
+        }
+    }
+
+    /// PERF-WATER-HIDE: the surface's footprint only -- same nodes, same vertex stage, depth-tested
+    /// like the surface, colour write-masked off. Drawn instead of `draw` while the occlusion query
+    /// around the water pass has counted (almost) no visible sample for a while: on an inland view
+    /// the CDLOD sea under the land cost ~5 ms of fragment work for nothing. The query keeps
+    /// measuring this probe, so the first result with visible samples brings the real surface back.
+    /// Spray is drawn here when WGR_TW_SPRAY_EARLY=1, as in `draw`.
+    pub fn draw_probe(&self, pass: &mut wgpu::RenderPass<'_>, camera: &wgpu::BindGroup, offset: u32) {
+        if self.instance_count == 0 || self.bind_dirty {
+            return;
+        }
+        pass.set_pipeline(&self.probe_pipeline);
+        pass.set_bind_group(0, camera, &[offset]);
+        pass.set_bind_group(1, &self.bind, &[]);
+        pass.set_vertex_buffer(0, self.grid_vbuf.slice(..));
+        pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+        pass.set_index_buffer(self.grid_ibuf.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.grid_index_count, 0, 0..self.instance_count);
         if spray_early() {
             self.spray.draw(pass, camera, offset, &self.bind);
         }
@@ -1805,6 +2482,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn water_ssr_follows_the_reflections_row() {
+        for level in 0..=4u32 {
+            assert_eq!(water_ssr(1.0, level), if level >= 2 { 1.0 } else { 0.0 }, "level {level}");
+            assert_eq!(water_ssr(0.0, level), 0.0, "dev panel off, level {level}");
+        }
+    }
+
+    #[test]
+    fn deep_sea_cut_hides_only_what_the_clearest_channel_cannot_show() {
+        for (name, (a, s)) in [("temperate", water_optics(false)), ("open ocean", water_optics(true)),
+                               ("tropical", (TROPICAL_ABSORPTION, TROPICAL_SCATTERING))] {
+            let cut = deep_sea_cut(a, s).unwrap();
+            let sigma_min = (0..3).map(|i| a[i] + s[i]).fold(f32::INFINITY, f32::min);
+            // both extinction legs at the cut depth less the trough margin: at most 1e-5 gets through
+            let through = (-2.0 * sigma_min * (cut - DEEP_SEA_TROUGH_MARGIN)).exp();
+            assert!(through <= 1.0001e-5, "{name}: {through}");
+            // and every channel is attenuated at least that much
+            for i in 0..3 {
+                assert!((-2.0 * (a[i] + s[i]) * (cut - DEEP_SEA_TROUGH_MARGIN)).exp() <= 1.0001e-5, "{name} {i}");
+            }
+            // the off-map sea floor (sea level - 200 m) is always below the cut
+            assert!(cut < 200.0, "{name}: {cut}");
+        }
+        let temperate = deep_sea_cut(TEMPERATE_ABSORPTION, TEMPERATE_SCATTERING).unwrap();
+        assert!((temperate - 51.1).abs() < 0.5, "{temperate}");
+        let ocean = deep_sea_cut(OPEN_OCEAN_ABSORPTION, OPEN_OCEAN_SCATTERING).unwrap();
+        assert!((ocean - 114.7).abs() < 0.5, "{ocean}");
+        assert_eq!(deep_sea_cut([0.0; 3], [0.0; 3]), None);
+        assert_eq!(deep_sea_cut([f32::NAN; 3], [0.0; 3]), None);
+    }
+
+    #[test]
     fn earth_marker_does_not_change_native_water() {
         let mut p = <WgrWaterParams as bytemuck::Zeroable>::zeroed();
         assert!(!earth_preview(&p));
@@ -1830,7 +2539,28 @@ mod tests {
         assert_eq!(std::mem::offset_of!(TwSurface, rotor_sources), 832);
         assert_eq!(std::mem::offset_of!(TwSurface, hulls), 960);
         assert_eq!(std::mem::offset_of!(TwSurface, blood), 1088);
-        assert_eq!(std::mem::size_of::<TwSurface>(), 1344);
+        assert_eq!(std::mem::offset_of!(TwSurface, look), 1344);
+        // WASSER-ZONEN: the dry zones last, after the lab lanes
+        assert_eq!(std::mem::offset_of!(TwSurface, zones), 1424);
+        assert_eq!(std::mem::size_of::<TwSurface>(), 1680);
+    }
+
+    #[test]
+    fn dry_zone_lanes_pass_whole_valid_boxes_only() {
+        let mut p = <WgrWaterParams as bytemuck::Zeroable>::zeroed();
+        // nothing sent: nothing masked
+        assert!(zone_lanes(&p).iter().flatten().all(|v| *v == 0.0));
+        // slot 0: a box; slot 1: no volume; slot 2: a NaN
+        p.water_zones[0] = [100.0, -3.0, 200.0, 5.0];
+        p.water_zones[1] = [10.0, 15.0, 1.0, 0.0];
+        p.water_zones[2] = [0.0, 0.0, 0.0, 5.0];
+        p.water_zones[3] = [0.0, 15.0, 1.0, 0.0];
+        p.water_zones[4] = [f32::NAN, 0.0, 0.0, 5.0];
+        p.water_zones[5] = [10.0, 15.0, 1.0, 0.0];
+        let z = zone_lanes(&p);
+        assert_eq!(z[0], [100.0, -3.0, 200.0, 5.0]);
+        assert_eq!(z[1], [10.0, 15.0, 1.0, 0.0]);
+        assert!(z[2..].iter().flatten().all(|v| *v == 0.0));
     }
 
     #[test]
@@ -1897,6 +2627,139 @@ mod tests {
         }) {
             panic!("{}", e.emit_to_string(&composer));
         }
+    }
+
+    /// SEA-RAIN (WGR_SEA_RAIN=1): the rain variant composes and validates, with and without
+    /// WHOLE_WORLD; the test above covers the default (off) variant.
+    #[test]
+    fn tidewater_water_shader_composes_with_sea_rain() {
+        for whole_world in [false, true] {
+            let mut composer = crate::shaders::build_composer();
+            let mut defs = std::collections::HashMap::new();
+            defs.insert("SEA_RAIN".to_string(), naga_oil::compose::ShaderDefValue::Bool(true));
+            if whole_world {
+                defs.insert("WHOLE_WORLD".to_string(), naga_oil::compose::ShaderDefValue::Bool(true));
+            }
+            let module = composer
+                .make_naga_module(naga_oil::compose::NagaModuleDescriptor {
+                    source: TW_WATER_WGSL,
+                    file_path: "water_tw/tw_water.wgsl",
+                    shader_defs: defs,
+                    ..Default::default()
+                })
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&composer)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("tw_water.wgsl with SEA_RAIN (whole world {whole_world}): {e:?}"));
+            let src = format!("{module:?}");
+            assert!(src.contains("rain_water_impact"), "SEA_RAIN did not pull in the rain impact rings");
+        }
+        // off (the default): the A/B baseline carries none of it
+        let mut composer = crate::shaders::build_composer();
+        let module = composer
+            .make_naga_module(naga_oil::compose::NagaModuleDescriptor {
+                source: TW_WATER_WGSL,
+                file_path: "water_tw/tw_water.wgsl",
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&composer)));
+        assert!(!format!("{module:?}").contains("rain_water_impact"), "the sea without SEA_RAIN carries the rain rings");
+    }
+
+    /// Look pack (SEA_GLINTS sparkles, TW_FOAM2 two-stage whitecaps) with and without the sea rain
+    /// variant and WHOLE_WORLD: every combination composes and validates.
+    #[test]
+    fn tidewater_water_shader_composes_with_look_pack() {
+        for mask in 0u32..128 {
+            let mut defs = std::collections::HashMap::new();
+            for (bit, def) in ["SEA_GLINTS", "TW_FOAM2", "SEA_RAIN", "WHOLE_WORLD", "SEA_SPECAA", "SEA_HYDRO", "SEA_SMEAR"].iter().enumerate() {
+                if mask & (1 << bit) != 0 {
+                    defs.insert(def.to_string(), naga_oil::compose::ShaderDefValue::Bool(true));
+                }
+            }
+            let mut composer = crate::shaders::build_composer();
+            let module = composer
+                .make_naga_module(naga_oil::compose::NagaModuleDescriptor {
+                    source: TW_WATER_WGSL,
+                    file_path: "water_tw/tw_water.wgsl",
+                    shader_defs: defs,
+                    ..Default::default()
+                })
+                .unwrap_or_else(|e| panic!("mask {mask}: {}", e.emit_to_string(&composer)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("tw_water.wgsl, look pack mask {mask}: {e:?}"));
+        }
+    }
+
+    /// ULTRA-WATER: the planar reflection and the roughness-aware F90, alone and on top of the
+    /// shipped look pack, compose and validate.
+    #[test]
+    fn tidewater_water_shader_composes_with_ultra_water() {
+        let shipped = ["SEA_GLINTS", "SEA_SPECAA", "SEA_HYDRO", "SEA_SMEAR", "WHOLE_WORLD"];
+        // Both ULTRA-WATER paths are always compiled (the Water tab flips them through TwPlanar.ultra).
+        for mask in 0u32..2 {
+            let mut defs = std::collections::HashMap::new();
+            if mask & 1 != 0 {
+                for d in shipped { defs.insert(d.to_string(), naga_oil::compose::ShaderDefValue::Bool(true)); }
+            }
+            let mut composer = crate::shaders::build_composer();
+            let module = composer
+                .make_naga_module(naga_oil::compose::NagaModuleDescriptor {
+                    source: TW_WATER_WGSL,
+                    file_path: "water_tw/tw_water.wgsl",
+                    shader_defs: defs,
+                    ..Default::default()
+                })
+                .unwrap_or_else(|e| panic!("ultra mask {mask}: {}", e.emit_to_string(&composer)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("tw_water.wgsl, ultra mask {mask}: {e:?}"));
+            let planar_read = format!("{module:?}").contains("twPlanarReflection");
+            assert!(planar_read, "ultra mask {mask}: the planar lookup is always compiled");
+        }
+        // gated by the uniform lanes, not by defines
+        assert!(TW_WATER_WGSL.contains("if (twPlanar.ultra.x > 0.5) {"));
+        assert!(TW_WATER_WGSL.contains("if (twPlanar.ultra.y > 0.5) {"));
+        assert!(!TW_WATER_WGSL.contains("#ifdef TW_PLANAR") && !TW_WATER_WGSL.contains("#ifdef SEA_F90"));
+    }
+
+    #[test]
+    fn ultra_water_follows_the_water_tab_switch() {
+        // bits 3-4 of water_backend_pad[0] (WaterWgpu.cpp); the low bits are the other look switches
+        let none = UltraEnv::default();
+        for (pad, planar, f90) in [(0u32, false, false), (7, false, false), (8 | 16, true, true), (8 | 1, true, false), (16, false, true)] {
+            assert_eq!(ultra_combine(none, ultra_bits(pad), 4), UltraWater { planar, f90 }, "pad {pad}");
+        }
+        // WGR_WATER_ULTRA forces parts on whatever the switch says
+        assert_eq!(ultra_combine(parse_ultra_water(Some("planar")), 0, 4), UltraWater { planar: true, f90: false });
+        // ... and off, whatever the switch says
+        assert_eq!(ultra_combine(parse_ultra_water(Some("0")), 3, 4), UltraWater::default());
+        assert_eq!(ultra_combine(parse_ultra_water(Some("-planar")), 3, 4), UltraWater { planar: false, f90: true });
+        assert_eq!(ultra_combine(parse_ultra_water(Some("-f90")), 3, 4), UltraWater { planar: true, f90: false });
+        // Reflections Off/Low: the tab's switch no longer turns the shore reflection on (f90 stays);
+        // Medium and up as before; the env can still force it.
+        for (level, planar) in [(0u32, false), (1, false), (2, true), (3, true), (4, true)] {
+            assert_eq!(ultra_combine(none, 3, level), UltraWater { planar, f90: true }, "level {level}");
+        }
+        assert_eq!(ultra_combine(parse_ultra_water(Some("planar")), 0, 1), UltraWater { planar: true, f90: false });
+    }
+
+    #[test]
+    fn ultra_water_switch_parses() {
+        let on = |planar, f90| UltraEnv { on: UltraWater { planar, f90 }, off: UltraWater::default() };
+        let off = |planar, f90| UltraEnv { on: UltraWater::default(), off: UltraWater { planar, f90 } };
+        assert_eq!(parse_ultra_water(None), UltraEnv::default());
+        assert_eq!(parse_ultra_water(Some("1")), on(true, true));
+        assert_eq!(parse_ultra_water(Some("planar")), on(true, false));
+        assert_eq!(parse_ultra_water(Some(" f90 ")), on(false, true));
+        assert_eq!(parse_ultra_water(Some("planar,f90")), on(true, true));
+        assert_eq!(parse_ultra_water(Some("0")), off(true, true));
+        assert_eq!(parse_ultra_water(Some("off")), off(true, true));
+        assert_eq!(parse_ultra_water(Some("-planar")), off(true, false));
+        assert_eq!(parse_ultra_water(Some("-f90")), off(false, true));
+        // named both ways: off
+        assert_eq!(parse_ultra_water(Some("1,-f90")), UltraEnv { on: UltraWater { planar: true, f90: false }, off: UltraWater { planar: false, f90: true } });
     }
 
     #[test]

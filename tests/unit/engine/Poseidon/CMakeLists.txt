@@ -10,6 +10,7 @@ if(NOT OFPR_CATCH_TEST_SPEC STREQUAL "")
 endif()
 
 set(POSEIDON_CORE_TEST_SOURCES
+    ${CMAKE_SOURCE_DIR}/tests/unit/engine/Poseidon/Game/test_script_events.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/engine/Poseidon/Graphics/test_retail_page_instance_observation.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/engine/Poseidon/IO/Streams/test_compressed_model_source_birth.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/engine/Poseidon/IO/Streams/test_retail_rigid_asset_profile.cpp
@@ -19,6 +20,7 @@ set(POSEIDON_CORE_TEST_SOURCES
     ${CMAKE_SOURCE_DIR}/tests/unit/engine/Poseidon/Graphics/test_geometry_page_rigid_final_surface_certificate.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/engine/Poseidon/Support/test_stubs.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/engine/Poseidon/Game/Compat/test_arma3_eden.cpp
+    ${CMAKE_SOURCE_DIR}/tests/unit/engine/Poseidon/Game/Compat/test_arma_world_config.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/engine/Poseidon/Asset/Addon/test_config_replace.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/engine/Poseidon/Asset/Formats/Common/test_format_detector.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/engine/Poseidon/UI/Locale/Stringtable/test_stringtable.cpp
@@ -27,6 +29,7 @@ set(POSEIDON_CORE_TEST_SOURCES
     ${CMAKE_SOURCE_DIR}/tests/unit/engine/Poseidon/UI/Locale/Stringtable/test_stringtable_switch.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/engine/Poseidon/UI/Locale/Stringtable/test_localized_date.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/engine/Poseidon/UI/Locale/test_mission_template_catalog.cpp
+    ${CMAKE_SOURCE_DIR}/tests/unit/engine/Poseidon/UI/test_op_arsenal_catalog.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/engine/Poseidon/Foundation/Time/test_clock_timeofday.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/engine/Poseidon/IO/PreprocC/test_preprocC.cpp
     ${CMAKE_SOURCE_DIR}/tests/unit/engine/Poseidon/IO/Streams/test_bank_mount_prefix.cpp
@@ -118,19 +121,31 @@ set_target_properties(PoseidonCoreTests PROPERTIES
 )
 
 set(FIXTURES_ROOT ${CMAKE_SOURCE_DIR}/tests/fixtures)
+# A fixture folder that is absent (the public source release omits binary fixtures) is skipped, not a build error.
+function(poseidon_copy_test_fixtures target)
+    set(_cmds)
+    foreach(_entry IN LISTS ARGN)
+        string(REPLACE "|" ";" _pair "${_entry}")
+        list(GET _pair 0 _src)
+        list(GET _pair 1 _dst)
+        if(EXISTS ${FIXTURES_ROOT}/${_src})
+            list(APPEND _cmds COMMAND ${CMAKE_COMMAND} -E copy_directory ${FIXTURES_ROOT}/${_src} $<TARGET_FILE_DIR:${target}>/${_dst})
+        endif()
+    endforeach()
+    add_custom_command(TARGET ${target} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:${target}>/fixtures
+        ${_cmds}
+        COMMENT "Copying ${target} test fixtures")
+endfunction()
+
 add_custom_command(TARGET PoseidonCoreTests POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:PoseidonCoreTests>/fixtures/pbo
     COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:PoseidonCoreTests>/fixtures/qstream
     COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:PoseidonCoreTests>/fixtures/config-replace
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${FIXTURES_ROOT}/config-replace $<TARGET_FILE_DIR:PoseidonCoreTests>/fixtures/config-replace
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${FIXTURES_ROOT}/config      $<TARGET_FILE_DIR:PoseidonCoreTests>/fixtures
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${FIXTURES_ROOT}/xml         $<TARGET_FILE_DIR:PoseidonCoreTests>/fixtures
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${FIXTURES_ROOT}/stringtable $<TARGET_FILE_DIR:PoseidonCoreTests>/fixtures
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${FIXTURES_ROOT}/pbo         $<TARGET_FILE_DIR:PoseidonCoreTests>/fixtures/pbo
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${FIXTURES_ROOT}/qstream     $<TARGET_FILE_DIR:PoseidonCoreTests>/fixtures/qstream
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${FIXTURES_ROOT}/evaluator   $<TARGET_FILE_DIR:PoseidonCoreTests>/fixtures
-    COMMENT "Copying PoseidonCore test fixtures"
 )
+poseidon_copy_test_fixtures(PoseidonCoreTests
+    "config-replace|fixtures/config-replace" "config|fixtures" "xml|fixtures" "stringtable|fixtures"
+    "pbo|fixtures/pbo" "qstream|fixtures/qstream" "evaluator|fixtures")
 
 include(${CMAKE_SOURCE_DIR}/cmake/CatchWindowsSafe.cmake)
 ofpr_catch_discover_tests(PoseidonCoreTests
@@ -149,7 +164,19 @@ set(POSEIDON_TEST_SOURCES
     Foundation/Memory/test_jimbo_allocator.cpp
     
     # Graphics tests
+    Graphics/test_earth_tile_fetch_signals.cpp
+    Graphics/test_earth_fetch_queue.cpp
+    Graphics/test_earth_ocean.cpp
+    Graphics/test_earth_si_refresh.cpp
+    Graphics/test_earth_water_gates.cpp
+    Graphics/test_earth_tile_stages.cpp
+    Graphics/test_terrain_ground_fallback.cpp
+    Graphics/test_earth_bc_cache.cpp
+    Graphics/test_forest_vox_cache.cpp
+    Graphics/test_earth_dem.cpp
+    Graphics/test_material_override_merge.cpp
     Graphics/test_geometry_owner_ledger.cpp
+    Graphics/test_cluster_lod_cache.cpp
     Graphics/test_geometry_source_revisions.cpp
     Graphics/test_parked_geometry_report.cpp
     Graphics/test_shared_retained_mesh_lifetime.cpp
@@ -217,6 +244,7 @@ set(POSEIDON_TEST_SOURCES
     Graphics/test_fan_decompose.cpp
     Graphics/test_grass_wind.cpp
     Graphics/test_zbias_math.cpp
+    Graphics/test_local_shadow_slots.cpp
     Graphics/test_mipmap_layout.cpp
     Graphics/test_texture_dummy_size.cpp
     Graphics/test_gl_state_cache_audit.cpp
@@ -302,7 +330,11 @@ list(APPEND POSEIDON_TEST_SOURCES
     World/test_loose_objects.cpp
     World/Weapons/test_friendly_fire.cpp
     World/Weapons/test_grenade_fuse.cpp
+    World/Weapons/test_artillery_solution.cpp
+    World/Weapons/test_fire_cadence.cpp
+    World/Weapons/test_countermeasures.cpp
     World/Weapons/test_penetration.cpp
+    World/Weapons/test_armor_maths.cpp
     World/test_physics_world.cpp
     World/test_box3d_mass_update.cpp
     World/test_collider_flags.cpp
@@ -349,6 +381,9 @@ list(APPEND POSEIDON_TEST_SOURCES
     # P3D format tests
     Asset/Formats/P3D/test_mlod_loader.cpp
     Asset/Formats/P3D/test_mlod_writer.cpp
+    Asset/Formats/Procedural/test_tree_generator.cpp
+    Asset/Formats/Procedural/test_forest_block.cpp
+    Asset/Formats/Procedural/test_grove_pack.cpp
     Asset/Formats/P3D/MLOD/test_mlod_lod_dispatch.cpp
     Asset/Formats/P3D/MLOD/test_odol_revision.cpp
     Asset/Formats/P3D/test_odol_named_selections.cpp
@@ -357,6 +392,7 @@ list(APPEND POSEIDON_TEST_SOURCES
     Asset/Formats/P3D/test_model_proxy_bounds.cpp
     Asset/Formats/P3D/test_p3d_model_load.cpp
     Asset/Addon/test_virtual_path.cpp
+    Asset/Addon/test_own_feature_pack.cpp
     Graphics/Textures/test_paa_taggs.cpp
     Graphics/Textures/test_prepared_textures.cpp
     Graphics/Textures/test_edds_reader.cpp
@@ -411,6 +447,7 @@ list(APPEND POSEIDON_TEST_SOURCES
     # Rendering tests (batch-06)
     Graphics/Rendering/test_shape.cpp
     Graphics/Rendering/test_odol_v7_wire_format.cpp
+    Graphics/Rendering/test_odol_v7_roundtrip.cpp
     Graphics/Rendering/test_shape_section_inheritance.cpp
     Graphics/Rendering/test_shape_logical_residency.cpp
     Graphics/Rendering/test_render_flags.cpp
@@ -438,9 +475,11 @@ list(APPEND POSEIDON_TEST_SOURCES
     Graphics/Rendering/test_colors_materials.cpp
 
     # World tests (batch-08)
+    World/test_road_ways.cpp
     World/test_terrain.cpp
     World/Terrain/test_water_surface_query.cpp
     World/Terrain/test_water_bodies.cpp
+    World/Terrain/test_water_zones.cpp
     World/Terrain/test_crater_field.cpp
     World/Terrain/test_terrain_surface_catalog.cpp
     World/test_terrain_gpu_interp.cpp
@@ -450,13 +489,22 @@ list(APPEND POSEIDON_TEST_SOURCES
     World/test_object_animated_bounds.cpp
     World/test_face_rig.cpp
     World/test_landscape_object_ids.cpp
+    World/test_world_switch_residue.cpp
     World/test_occlusion_contour.cpp
     World/test_occlusion_sphere_edge.cpp
     World/test_landscape_layout.cpp
     World/test_landscape_layout_no_pch.cpp
     World/Weather/test_wind_model.cpp
+    World/Weather/test_lightning.cpp
+    World/Weather/test_season_foliage.cpp
+    World/Weather/test_precipitation_phase.cpp
     World/Weather/test_airflow_field.cpp
+    World/Weather/test_force_weather.cpp
     World/Effects/test_building_interior.cpp
+    World/Effects/test_impact_debris.cpp
+    World/Effects/test_jet_fx.cpp
+    World/Effects/test_pillar_fracture.cpp
+    World/Effects/test_structure_material.cpp
 
     # Audio tests (batch-09)
     Audio/test_pcm_cache.cpp
@@ -514,6 +562,7 @@ list(APPEND POSEIDON_TEST_SOURCES
 
     # NPC chat: reply contract, order whitelist, provider wire formats, key hygiene
     Dev/NpcChat/test_npc_chat.cpp
+    Dev/NpcChat/test_paradee_g2p.cpp
 
     # Mission introspection
     Game/Mission/test_mission_info.cpp
@@ -582,13 +631,22 @@ list(APPEND POSEIDON_TEST_SOURCES
 
     # Game tests
     Game/test_game_state_ext.cpp
+    Game/Compat/test_arma3_script_commands.cpp
+    Game/Compat/test_menu_switch_paths.cpp
+    ${CMAKE_SOURCE_DIR}/tests/unit/engine/Evaluator/test_script_dialect.cpp
+    Game/test_tunnel_look_commands.cpp
     Game/test_oper_map.cpp
     Game/test_editor.cpp
     Game/test_titeffects_split.cpp
     Game/test_tri_generic_asserts.cpp
     Game/test_tri_value_getters.cpp
+    Game/Conquest/test_conquest_rules.cpp
+    Game/Conquest/test_conquest_llm.cpp
+    Game/Conquest/test_conquest_voice.cpp
     Dev/Debug/test_dev_mode_gates.cpp
     Dev/Debug/test_dev_panel_search.cpp
+    Dev/Debug/test_zeus_air_spawn.cpp
+    Dev/Debug/test_freefly_pose_string.cpp
 
     # Network tests
     Network/test_network.cpp
@@ -639,6 +697,7 @@ list(APPEND POSEIDON_TEST_SOURCES
     World/Scene/test_render_interp_camera.cpp
     World/Scene/test_scene.cpp
     World/Scene/test_scene_preloader.cpp
+    World/Scene/test_tree_fall_math.cpp
     World/Scene/test_surface_draw_order.cpp
     World/Scene/test_alpha_sort_order.cpp
 
@@ -652,28 +711,35 @@ list(APPEND POSEIDON_TEST_SOURCES
 
     # Infantry tests
     World/Entities/Infantry/test_soldierOld.cpp
+    World/Entities/Infantry/test_man_anim_sets.cpp
 
     # AI tests
     AI/test_ai.cpp
     AI/test_danger_list.cpp
     AI/test_path_planner.cpp
+    AI/test_soldier_path_cost.cpp
     AI/test_simple_path_admission.cpp
     AI/test_entity_event_handlers.cpp
     AI/test_vehicle_ai.cpp
+    AI/test_vision_modes.cpp
     AI/test_entity_displayname_lang_switch.cpp
     AI/test_ai_subgroup.cpp
     AI/test_unit_number_list.cpp
     AI/test_stable_ordering.cpp
     AI/test_ai_group_scan_determinism.cpp
+    AI/test_ai_sight.cpp
+    AI/test_ai_design_range.cpp
 
     # UI tests
     UI/Map/test_uiMap.cpp
     UI/Map/test_map_legend_localized.cpp
     UI/Map/test_equipment_localization.cpp
+    UI/Map/test_editor_ops.cpp
     UI/Controls/test_uiControls.cpp
     UI/Controls/test_progress_bar_widget.cpp
     UI/Controls/test_control_object_rotate_devmode.cpp
     UI/Controls/test_html_table_row.cpp
+    UI/Controls/test_focus_navigation.cpp
     UI/test_button_modal_page.cpp
     UI/test_capture_page.cpp
     UI/test_confirm_page.cpp
@@ -683,6 +749,7 @@ list(APPEND POSEIDON_TEST_SOURCES
     UI/test_audio_page.cpp
     UI/test_flat_menu_page.cpp
     UI/test_game_page.cpp
+    UI/test_editor_style.cpp
     UI/test_font_renderer.cpp
     UI/test_gamepad_page.cpp
     UI/test_gamepad_tuning_page.cpp
@@ -701,6 +768,7 @@ list(APPEND POSEIDON_TEST_SOURCES
     UI/test_local_maps_catalog.cpp
     UI/test_local_vehicles_catalog.cpp
     UI/test_addon_content.cpp
+    UI/test_whole_world_jet_start.cpp
     UI/test_profile_squad_audit.cpp
     UI/test_press_button_page.cpp
     UI/test_press_key_page.cpp
@@ -709,6 +777,7 @@ list(APPEND POSEIDON_TEST_SOURCES
     UI/test_viewer_cursor_overlay.cpp
     UI/test_game_cursor_overlay.cpp
     UI/InGame/test_inGameUI.cpp
+    UI/InGame/test_interact_prompt.cpp
     # Vehicles tests
     World/Entities/Vehicles/test_transport.cpp
     # World tests
@@ -763,6 +832,25 @@ set_source_files_properties(World/test_landscape_layout_no_pch.cpp PROPERTIES
 add_executable(PoseidonTests ${POSEIDON_TEST_SOURCES} ${POSEIDON_TEST_HEADERS})
 include("${CMAKE_SOURCE_DIR}/cmake/MeshoptimizerClod.cmake")
 target_link_libraries(PoseidonTests PRIVATE OpenPoseidon::MeshoptimizerClod)
+# EARTH-BC-CACHE (test_earth_bc_cache.cpp): the tile pyramid's BC1 slot encoder and its disk cache, compiled in
+# directly like the cluster LOD builder below (it needs only stb_dxt, which Poseidon implements).
+target_sources(PoseidonTests PRIVATE ${CMAKE_SOURCE_DIR}/engine/WgpuRenderer/EarthBcCache.cpp ${CMAKE_SOURCE_DIR}/engine/WgpuRenderer/ForestVoxCache.cpp)
+# EARTH-FETCH-QUEUE (test_earth_fetch_queue.cpp): the imagery tiles' download queue, against a file:// source.
+find_package(CURL CONFIG REQUIRED)
+target_sources(PoseidonTests PRIVATE ${CMAKE_SOURCE_DIR}/engine/WgpuRenderer/EarthImageryTiles.cpp)
+# EARTH-COAST (test_earth_ocean.cpp): the ocean grid's parse, flood fill and distance transform (no network).
+target_sources(PoseidonTests PRIVATE ${CMAKE_SOURCE_DIR}/engine/WgpuRenderer/EarthOceanGrid.cpp)
+target_link_libraries(PoseidonTests PRIVATE CURL::libcurl)
+# EARTH-DEM (test_earth_dem.cpp): the GLO-30 / ETOPO compact block codec and COG reader, compiled in directly.
+target_sources(PoseidonTests PRIVATE ${CMAKE_SOURCE_DIR}/engine/WgpuRenderer/EarthDemFormat.cpp)
+find_package(ZLIB REQUIRED)
+target_link_libraries(PoseidonTests PRIVATE ZLIB::ZLIB)
+# CLUSTER-LOD-CACHE (test_cluster_lod_cache.cpp): the renderer's DAG builder and its disk cache,
+# compiled in directly -- the WgpuRenderer library itself is not linked into the tests.
+if(TARGET OpenPoseidon::MeshletLod)
+    target_sources(PoseidonTests PRIVATE ${CMAKE_SOURCE_DIR}/engine/WgpuRenderer/ClusterLodBuild.cpp)
+    target_link_libraries(PoseidonTests PRIVATE OpenPoseidon::MeshletLod)
+endif()
 
 # Link against Poseidon (which now also owns the former Base and support payloads) and Catch2
 target_link_libraries(PoseidonTests PRIVATE
@@ -838,21 +926,10 @@ target_include_directories(PoseidonTests PRIVATE
 
 # Copy shared test fixtures to output directory
 set(FIXTURES_ROOT ${CMAKE_SOURCE_DIR}/tests/fixtures)
-add_custom_command(TARGET PoseidonTests POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${FIXTURES_ROOT}/audio       $<TARGET_FILE_DIR:PoseidonTests>/fixtures/audio
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${FIXTURES_ROOT}/cfg         $<TARGET_FILE_DIR:PoseidonTests>/fixtures/cfg
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${FIXTURES_ROOT}/font        $<TARGET_FILE_DIR:PoseidonTests>/fixtures/font
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${FIXTURES_ROOT}/mlod        $<TARGET_FILE_DIR:PoseidonTests>/fixtures/mlod
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${FIXTURES_ROOT}/p3d         $<TARGET_FILE_DIR:PoseidonTests>/fixtures/p3d
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${FIXTURES_ROOT}/paa         $<TARGET_FILE_DIR:PoseidonTests>/fixtures/texture/paa
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${FIXTURES_ROOT}/pac         $<TARGET_FILE_DIR:PoseidonTests>/fixtures/texture/pac
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${FIXTURES_ROOT}/jpg         $<TARGET_FILE_DIR:PoseidonTests>/fixtures/jpg
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${FIXTURES_ROOT}/pbo         $<TARGET_FILE_DIR:PoseidonTests>/fixtures/pbo
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${FIXTURES_ROOT}/rtm         $<TARGET_FILE_DIR:PoseidonTests>/fixtures/rtm
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${FIXTURES_ROOT}/wrp         $<TARGET_FILE_DIR:PoseidonTests>/fixtures/wrp
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${FIXTURES_ROOT}/xml         $<TARGET_FILE_DIR:PoseidonTests>/fixtures
-    COMMENT "Copying test fixtures to output directory"
-)
+poseidon_copy_test_fixtures(PoseidonTests
+    "audio|fixtures/audio" "cfg|fixtures/cfg" "font|fixtures/font" "mlod|fixtures/mlod" "p3d|fixtures/p3d"
+    "paa|fixtures/texture/paa" "pac|fixtures/texture/pac" "jpg|fixtures/jpg" "pbo|fixtures/pbo" "rtm|fixtures/rtm"
+    "wrp|fixtures/wrp" "xml|fixtures")
 
 # Copy TcPbo WCX plugin DLL next to test executable
 if(WIN32)

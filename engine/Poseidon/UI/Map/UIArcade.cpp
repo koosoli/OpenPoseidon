@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
 #include <cmath>
 #include <string>
 #include <Poseidon/Foundation/Common/FltOpts.hpp>
@@ -36,6 +37,7 @@ namespace Poseidon
 #include <Poseidon/World/Entities/Vehicles/House.hpp>
 
 #include <Poseidon/UI/Locale/StringtableExt.hpp>
+#include <Poseidon/UI/Locale/Stringtable/Stringtable.hpp>
 namespace Poseidon
 {
 
@@ -1140,6 +1142,90 @@ bool DisplayArcadeUnit::CanDestroy()
     return true;
 }
 
+// ids of the MP description row (code-built, see AddDescriptionField)
+static constexpr int IDC_ARCUNIT_DESC_PANEL = 63130;
+static constexpr int IDC_ARCUNIT_DESC_LABEL = 63131;
+// the unit window (UnitWindow.cpp) takes the keys first: its fields, Tab, Ctrl+C / Ctrl+V...
+bool DisplayArcadeUnit::OnKeyDown(unsigned nChar, unsigned nRepCnt, unsigned nFlags)
+{
+    if (_window && UnitWindow::OnKeyDown(_window, nChar))
+        return true;
+    return Display::OnKeyDown(nChar, nRepCnt, nFlags);
+}
+bool DisplayArcadeUnit::OnKeyUp(unsigned nChar, unsigned nRepCnt, unsigned nFlags)
+{
+    if (_window && UnitWindow::OnKeyUp(_window, nChar))
+        return true;
+    return Display::OnKeyUp(nChar, nRepCnt, nFlags);
+}
+bool DisplayArcadeUnit::OnChar(unsigned nChar, unsigned nRepCnt, unsigned nFlags)
+{
+    if (_window && UnitWindow::OnChar(_window, nChar))
+        return true;
+    return Display::OnChar(nChar, nRepCnt, nFlags);
+}
+
+static constexpr int IDC_ARCUNIT_DESC = 63132;
+
+void DisplayArcadeUnit::AddDescriptionField()
+{
+    // the row goes under the dialog, as wide as it, its field where the unit's name field is
+    float x0 = 1, x1 = 0, bottom = 0;
+    float fx = -1, fw = 0, fh = 0.04f;
+    auto scan = [&](RefArray<Control>& list) {
+        for (int i = 0; i < list.Size(); i++)
+        {
+            Control* c = list[i];
+            if (!c || c->W() <= 0 || c->H() <= 0 || c->W() > 0.99f)
+                continue;
+            x0 = std::min(x0, c->X());
+            x1 = std::max(x1, c->X() + c->W());
+            bottom = std::max(bottom, c->Y() + c->H());
+            if (c->IDC() == IDC_ARCUNIT_TEXT)
+                fx = c->X(), fw = c->W(), fh = c->H();
+        }
+    };
+    scan(_controlsBackground);
+    scan(_controlsForeground);
+    if (x1 <= x0 || bottom <= 0 || bottom > 0.93f)
+        return;
+    if (fx < 0)
+        fx = x0 + (x1 - x0) * 0.35f, fw = (x1 - x0) * 0.6f;
+    const float rowH = std::max(fh, 0.035f) + 0.016f;
+
+    auto add = [&](const char* base, const char* name, int id, const char* text, float x, float y, float w, float h) {
+        const ParamEntry* inherited = Res.FindEntry(base);
+        if (!inherited || !inherited->IsClass())
+            return;
+        ParamClass* cls = _descResources.AddClass(name);
+        cls->Add("idc", id);
+        cls->Add("text", RString(text));
+        cls->Add("x", x);
+        cls->Add("y", y);
+        cls->Add("w", w);
+        cls->Add("h", h);
+        cls->Add("sizeEx", 0.026f);
+        auto color = [&](const char* key, float r, float g, float b, float a) {
+            ParamEntry* values = cls->AddArray(key);
+            for (float value : {r, g, b, a})
+                values->AddValue(value);
+        };
+        const bool edit = id == IDC_ARCUNIT_DESC;
+        color("colorText", 0.94f, 0.95f, 0.97f, 1.0f);
+        color("colorSelect", 1.0f, 1.0f, 1.0f, 1.0f);
+        color("colorBackground", 0.04f, 0.05f, 0.065f, id == IDC_ARCUNIT_DESC_PANEL ? 0.94f : (edit ? 1.0f : 0.0f));
+        cls->SetBase(inherited->GetClassInterface());
+        LoadControl(*cls);
+    };
+    add("RscText", "DescPanel", IDC_ARCUNIT_DESC_PANEL, "", x0, bottom + 0.004f, x1 - x0, rowH);
+    add("RscText", "DescLabel", IDC_ARCUNIT_DESC_LABEL,
+        LocalizeStringWithFallback("STR_OP_EDN_UNIT_DESC", "MP description:"), x0 + 0.01f, bottom + 0.012f,
+        std::max(fx - x0 - 0.02f, 0.1f), rowH - 0.016f);
+    add("RscEdit", "Desc", IDC_ARCUNIT_DESC, "", fx, bottom + 0.012f, fw, rowH - 0.016f);
+    if (auto* edit = dynamic_cast<CEdit*>(GetCtrl(IDC_ARCUNIT_DESC)))
+        edit->SetText(_unit.description);
+}
+
 void DisplayArcadeUnit::Destroy()
 {
     Display::Destroy();
@@ -1147,6 +1233,11 @@ void DisplayArcadeUnit::Destroy()
     if (_exit != IDC_OK)
     {
         return;
+    }
+
+    if (auto* desc = dynamic_cast<CEdit*>(GetCtrl(IDC_ARCUNIT_DESC)))
+    {
+        _unit.description = desc->GetText();
     }
 
     CCombo* combo = dynamic_cast<CCombo*>(GetCtrl(IDC_ARCUNIT_SIDE));
@@ -1261,6 +1352,10 @@ DisplayArcadeGroup::DisplayArcadeGroup(ControlsContainer* parent, Vector3Par pos
     _azimut = azimut;
 
     Load("RscDisplayArcadeGroup");
+    // the editor's window over the stock dialog (EditorWindows.cpp)
+    if (EditorWindows::Enabled(EditorWindows::KGroup))
+        if (Control* w = EditorWindows::Create(this, EditorWindows::KGroup))
+            _controlsForeground.Add(w);
 
     UpdateTypes();
     UpdateNames();

@@ -1,0 +1,36 @@
+EVT_global = 0
+EVT_target = 0
+EVT_wrong = 0
+EVT_ready = []
+EVT_reports = []
+EVT_bad = 0
+["TEST_broadcast", {EVT_global = EVT_global + 1; textLog format ["EVT_GLOBAL payload=%1 count=%2", _this, EVT_global]}] call OP_fnc_addEventHandler
+? !isServer : goto "client"
+["TEST_ready", {EVT_ready = EVT_ready + [_this select 0]; textLog format ["EVT_READY players=%1", EVT_ready]}] call OP_fnc_addEventHandler
+["TEST_report", {EVT_reports = EVT_reports + [_this select 0]; if (((_this select 1) != 1) || ((_this select 2) != 1) || ((_this select 3) != 0)) then {EVT_bad = EVT_bad + 1}; textLog format ["EVT_REPORT %1", _this]}] call OP_fnc_addEventHandler
+#ready
+~0.1
+? count EVT_ready != 2 : goto "ready"
+["TEST_broadcast", [123]] call OP_fnc_globalEvent
+["TEST_target", [EVT_ready select 0, 731], EVT_ready select 0] call OP_fnc_targetEvent
+["TEST_target", [EVT_ready select 1, 732], EVT_ready select 1] call OP_fnc_targetEvent
+#reports
+~0.1
+? count EVT_reports != 2 : goto "reports"
+? EVT_bad != 0 : goto "failed"
+? EVT_global != 1 : goto "failed"
+? (EVT_reports select 0) == (EVT_reports select 1) : goto "failed"
+textLog "SCRIPT_EVENTS_TWO_CLIENTS_PASS: both global=1 targeted=1 wrongRecipient=0; server global=1"
+exit
+#failed
+textLog "SCRIPT_EVENTS_TWO_CLIENTS_FAIL"
+exit
+#client
+["TEST_target", {EVT_target = EVT_target + 1; if ((_this select 0) != player) then {EVT_wrong = EVT_wrong + 1}; textLog format ["EVT_TARGET payload=%1 count=%2 wrongRecipient=%3", _this, EVT_target, EVT_wrong]}] call OP_fnc_addEventHandler
+~3
+textLog format ["EVT_CLIENT_READY player=%1", player]
+["TEST_ready", [player]] call OP_fnc_serverEvent
+~10
+textLog format ["EVT_CLIENT_RESULT player=%1 global=%2 targeted=%3 wrongRecipient=%4", player, EVT_global, EVT_target, EVT_wrong]
+["TEST_report", [player, EVT_global, EVT_target, EVT_wrong]] call OP_fnc_serverEvent
+exit

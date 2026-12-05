@@ -1,3 +1,5 @@
+#include <Poseidon/Network/NetworkScriptEventDispatch.hpp>
+#include <Poseidon/Game/Commands/GameStateExtEvents.hpp>
 #include <Poseidon/Core/Application.hpp>
 
 using namespace Poseidon;
@@ -105,15 +107,23 @@ static RString GetRelUploadPath(RString path, int player)
 
 static NetworkObject* ResolveServerNetworkObject(void* context, const NetworkId& id)
 {
-    NetworkServer* server = static_cast<NetworkServer*>(context);
     NetworkId mutableId = id;
-    return server ? server->GetObject(mutableId) : nullptr;
+    // The server tracks ownership/replication metadata; its GetObject is a stub.
+    // The local simulation client owns the live object registry, also on a
+    // dedicated server. Resolve script payload references through that registry.
+    return context ? GetNetworkManager().GetObject(mutableId) : nullptr;
 }
 
 static void ExecuteNamedRemoteExec(GameState* gstate, RString name, GameValuePar params)
 {
     if (!gstate || !WireBounds::ValidIdentifier(name, 256))
     {
+        return;
+    }
+
+    if (Poseidon::IsScriptEventMessage(name))
+    {
+        Poseidon::ReceiveScriptEvent(gstate, name, params);
         return;
     }
 
@@ -541,6 +551,7 @@ void NetworkServer::OnMessage(int from, NetworkMessage* msg, NetworkMessageType 
         case NMTDetectorActivation:
         case NMTCopyUnitInfo:
         case NMTVehicleDamaged:
+        case NMTArmorHit: // armour: a round's verdict against armour
         case NMTIncomingMissile:
             // send to all except from (state Play expected)
             for (int i = 0; i < _players.Size(); i++)
@@ -652,6 +663,32 @@ void NetworkServer::OnMessage(int from, NetworkMessage* msg, NetworkMessageType 
                 targetSelector.kind != RemoteExecTargetKind::Scalar || target == 0 || target == -2 || target != 2;
             bool canRunByPolicy = RemoteExecClientAuthorized(
                 from, _gameMaster, _botClient, AI_PLAYER, _remoteExecPolicyMode, _remoteExecAllowedNames, params._name);
+            if (Poseidon::IsScriptEventMessage(params._name))
+            {
+                // A named event is data, not executable code. Reuse the per-name
+                // remote-exec policy, but never persist/replay event packets.
+                if (!canRunByPolicy || params._jip || params._params.Size() > 65536)
+                    break;
+                GameValue payload = Poseidon::DecodeScriptValue(params._params, ResolveServerNetworkObject, this);
+                if (payload.GetNil())
+                    break;
+                Poseidon::DispatchScriptEventTargets(
+                    targetSelector, _players.Size(), _botClient, [this](int i) { return _players[i].dpid; },
+                    [this](int i) { return _players[i].state; }, NGSLoadIsland,
+                    [&](int dpid) { NetworkComponent::SendMsg(dpid, msg, type, NMFGuaranteed); },
+                    [&]()
+                    {
+                        if (GWorld)
+                            Poseidon::ReceiveScriptEvent(GWorld->GetGameState(), params._name, payload);
+                    },
+                    [this](const NetworkId& id)
+                    {
+                        NetworkId mutableId = id;
+                        NetworkObjectInfo* info = GetObjectInfo(mutableId);
+                        return info ? info->owner : 0;
+                    });
+                break;
+            }
             bool canRunServer = !(executeOnServer || selectorMayResolveServer) ||
                                 (RemoteExecCanRunServer(from, _gameMaster) || canRunByPolicy);
             bool canRunClients = !sendToClients || canRunByPolicy;
@@ -1914,6 +1951,9 @@ void NetworkServer::OnAskForMessage(int from, NetworkMessage* msg, NetworkMessag
             {
                 if (id.creator == STATIC_OBJECT)
                 {
+                    // FOREST-DESTRUCT: guaranteed -- a lost static damage message left a tree standing (and
+                    // colliding) on one machine and felled on the others; and kept for late joiners
+                    const bool damage = type == NMTAskForDammage || type == NMTAskForSetDammage;
                     for (int i = 0; i < _players.Size(); i++)
                     {
                         NetworkPlayerInfo& info = _players[i];
@@ -1921,7 +1961,12 @@ void NetworkServer::OnAskForMessage(int from, NetworkMessage* msg, NetworkMessag
                         {
                             continue;
                         }
-                        NetworkComponent::SendMsg(info.dpid, msg, type, NMFNone);
+                        NetworkComponent::SendMsg(info.dpid, msg, type, damage ? NMFGuaranteed : NMFNone);
+                    }
+                    if (damage)
+                    {
+                        static constexpr int MaxStaticDammage = 30000; // ~60 B each
+                        Poseidon::AddOrReplaceJIPMessage(_jipStaticDammage, type, msg, RString(), MaxStaticDammage);
                     }
                 }
                 else

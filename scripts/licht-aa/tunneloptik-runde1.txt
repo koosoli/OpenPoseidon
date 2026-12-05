@@ -1,0 +1,21 @@
+# Runde 1 (Build A, 11.11.): erst klaeren, ob Hoehlen-Look oder Dunst das Bild schwarz macht (9ae94c8: 97 % schwarz,
+# mit WGR_CAVE_LOOK=0 und WGR_TUNNEL_HAZE=0 wie der alte Build), dann Fuell-Licht, AO, SSGI, Belichtung.
+baseline
+look-aus          WGR_CAVE_LOOK=0
+dunst-aus         WGR_TUNNEL_HAZE=0
+beides-aus        WGR_CAVE_LOOK=0 WGR_TUNNEL_HAZE=0
+key-0.18          WGR_CAVE_EXPOSURE_KEY=0.18
+key-0.18-dunst0   WGR_CAVE_EXPOSURE_KEY=0.18 WGR_TUNNEL_HAZE=0
+# Fuell-Licht je Lampe (auf "beides-aus", damit es sicher sichtbar ist)
+fill-0.5          WGR_CAVE_LOOK=0 WGR_TUNNEL_HAZE=0 WGR_CAVE_FILL=0.5
+fill-1            WGR_CAVE_LOOK=0 WGR_TUNNEL_HAZE=0 WGR_CAVE_FILL=1
+fill-2            WGR_CAVE_LOOK=0 WGR_TUNNEL_HAZE=0 WGR_CAVE_FILL=2
+fill-1-r2         WGR_CAVE_LOOK=0 WGR_TUNNEL_HAZE=0 WGR_CAVE_FILL=1 WGR_CAVE_FILL_RADIUS=2
+fill-1-ao         WGR_CAVE_LOOK=0 WGR_TUNNEL_HAZE=0 WGR_CAVE_FILL=1 WGR_CAVE_LOCAL_AO=1
+fill-1-ao-ssgi    WGR_CAVE_LOOK=0 WGR_TUNNEL_HAZE=0 WGR_CAVE_FILL=1 WGR_CAVE_LOCAL_AO=1 WGR_CAVE_SSGI=1
+amb-0.3           WGR_CAVE_LOOK=0 WGR_TUNNEL_HAZE=0 LAMP_AMB=0.3
+# die Unreal-Lampen (eigene Reichweite, Unreal-Abfall) mit Fuell-Licht
+neu-fill-1        LIGHTS=lichter-neu.sqf WGR_CAVE_LOOK=0 WGR_TUNNEL_HAZE=0 WGR_CAVE_FILL=1
+neu-fill-2        LIGHTS=lichter-neu.sqf WGR_CAVE_LOOK=0 WGR_TUNNEL_HAZE=0 WGR_CAVE_FILL=2
+neu-fill-2-r2-ao  LIGHTS=lichter-neu.sqf WGR_CAVE_LOOK=0 WGR_TUNNEL_HAZE=0 WGR_CAVE_FILL=2 WGR_CAVE_FILL_RADIUS=2 WGR_CAVE_LOCAL_AO=1
+neu-amb-0.3       LIGHTS=lichter-neu.sqf WGR_CAVE_LOOK=0 WGR_TUNNEL_HAZE=0 LAMP_AMB=0.3

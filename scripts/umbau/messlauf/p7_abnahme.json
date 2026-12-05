@@ -1,0 +1,60 @@
+{
+ "name": "p7_abnahme",
+ "build": "bin_70299cc",
+ "expectCommit": "70299cc",
+ "reps": 2,
+ "resolutions": [
+  "1920x1080",
+  "2560x1080"
+ ],
+ "scenes": [
+  {
+   "id": "gm",
+   "mission": "EveronGefechtMess.eden",
+   "timeout": 220
+  },
+  {
+   "id": "ef",
+   "mission": "EveronFlug.eden",
+   "timeout": 220
+  },
+  {
+   "id": "bs",
+   "mission": "BigShellFlug.Intro",
+   "timeout": 260,
+   "mod": "@MGS2_BigShell_Original"
+  },
+  {
+   "id": "p21",
+   "mission": "P406Test_OP.Intro",
+   "timeout": 90,
+   "mod": "@Peugeot406;@Peugeot406_OP",
+   "shots": "40s,60s,80s"
+  }
+ ],
+ "commonEnv": {
+  "POSEIDON_FPS_CAP": "0",
+  "POSEIDON_VSYNC": "0",
+  "WGR_FRAME_STATS": "1"
+ },
+ "arms": [
+  {
+   "id": "neu_taau_m0",
+   "cfg": {
+    "msaaSamples": 0
+   }
+  },
+  {
+   "id": "alt_taau_m8",
+   "cfg": {
+    "msaaSamples": 8
+   }
+  }
+ ],
+ "calib": {
+  "build": "bin_ee4b0dd",
+  "expectCommit": "ee4b0dd",
+  "scene": "gm",
+  "res": "1920x1080"
+ }
+}

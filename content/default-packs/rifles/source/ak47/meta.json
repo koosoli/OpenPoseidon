@@ -1,0 +1,88 @@
+{
+ "rifle": "ak47",
+ "scale": 0.7317565100231255,
+ "tilt": 0.0,
+ "textures": [
+  {
+   "name": "ak47_0",
+   "material": "kheashab",
+   "size": [
+    1024,
+    1024
+   ],
+   "normal": true
+  },
+  {
+   "name": "ak47_1",
+   "material": "wood",
+   "size": [
+    1024,
+    1024
+   ],
+   "normal": true
+  },
+  {
+   "name": "ak47_2",
+   "material": "pipe",
+   "size": [
+    1024,
+    1024
+   ],
+   "normal": true
+  },
+  {
+   "name": "ak47_3",
+   "material": "magasak",
+   "size": [
+    1024,
+    1024
+   ],
+   "normal": true
+  },
+  {
+   "name": "ak47_4",
+   "material": "pich",
+   "size": [
+    1024,
+    1024
+   ],
+   "normal": true
+  },
+  {
+   "name": "ak47_5",
+   "material": "body",
+   "size": [
+    1024,
+    1024
+   ],
+   "normal": true
+  }
+ ],
+ "memory": {
+  "usti hlavne": [
+   -0.398,
+   0.075,
+   -0.0
+  ],
+  "konec hlavne": [
+   -0.214,
+   0.0744412955465587,
+   -0.0
+  ],
+  "nabojnicestart": [
+   0.07235947900584272,
+   0.08963513020046252,
+   0.025611477850809396
+  ],
+  "nabojniceend": [
+   0.09431217430653638,
+   0.10427026040092502,
+   0.08781078120277505
+  ],
+  "eye": [
+   0.13089999980769274,
+   0.1205964562697161,
+   -0.0
+  ]
+ }
+}

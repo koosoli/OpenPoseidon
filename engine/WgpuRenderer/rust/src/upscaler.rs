@@ -25,6 +25,7 @@ pub const ID_NATIVE: u32 = 0;
 pub const ID_DLSS: u32 = 1;
 pub const ID_FSR1: u32 = 2;
 pub const ID_BILINEAR: u32 = 3;
+pub const ID_TAAU: u32 = 4;
 
 // REN-UPS-001 — the explicit capability description the roadmap asks for
 // (POST-DLSS-MODERNISATION-ROADMAP §1.1: "Add an explicit capability description so a
@@ -270,6 +271,12 @@ impl FsrUpscaler {
 }
 
 // FsrEasuCon (ffx_fsr1.h), viewport == full input texture in our use.
+/// WGR_RCAS_DENOISE=0 turns AMD's RCAS noise term off (for an A/B). On by default (AA-FLICKER, fsr1.wgsl).
+fn rcas_denoise() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WGR_RCAS_DENOISE").map(|v| v.trim() != "0").unwrap_or(true))
+}
+
 fn easu_constants(render: (u32, u32), output: (u32, u32)) -> [f32; 16] {
     let (iw, ih) = (render.0 as f32, render.1 as f32);
     let (ow, oh) = (output.0 as f32, output.1 as f32);
@@ -349,6 +356,7 @@ impl TemporalUpscaler for FsrUpscaler {
         let mut data = [0f32; 20];
         data[..16].copy_from_slice(&easu_constants(ctx.render, ctx.output));
         data[16] = (-ctx.settings.fsr_sharpness.clamp(0.0, 2.0)).exp2();
+        data[17] = if rcas_denoise() { 1.0 } else { 0.0 };
         self.ensure_kit(device);
         let kit = self.kit.as_ref().expect("ensured above");
         ctx.queue
@@ -562,6 +570,7 @@ impl RcasSharpener {
         let (pipeline, layout, params, sampler) = self.pipeline.as_ref().expect("built above");
         let mut data = [0f32; 20];
         data[16] = (-sharpness_stops.clamp(0.0, 2.0)).exp2();
+        data[17] = if rcas_denoise() { 1.0 } else { 0.0 };
         queue.write_buffer(params, 0, bytemuck::cast_slice(&data));
         let (scratch_tex, scratch_view) = self.scratch.as_ref().expect("ensured above");
         encoder.copy_texture_to_texture(
@@ -838,7 +847,7 @@ impl TemporalUpscaler for DlssUpscaler {
                     label: Some("wgr_frame_post_dlss"),
                 }),
         );
-        ctx.queue.submit([scene_encoder.finish()]);
+        ctx.queue.submit(crate::with_early_command_buffers(scene_encoder.finish())); // UMBAU-B2
         let mut dlss_encoder = ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -924,7 +933,7 @@ mod tests {
     }
 
     // The ids cross the C ABI as `TemporalInfo::activeUpscaler`; the engine indexes a
-    // 4-entry name table with them (DebugOverlay.cpp `kUpscalerNames`). Renumbering
+    // 5-entry name table with them (DebugOverlay.cpp `kUpscalerNames`). Renumbering
     // here silently relabels the dev panel, so pin the values.
     #[test]
     fn info_ids_match_the_engine_abi() {
@@ -932,6 +941,7 @@ mod tests {
         assert_eq!(ID_DLSS, 1);
         assert_eq!(ID_FSR1, 2);
         assert_eq!(ID_BILINEAR, 3);
+        assert_eq!(ID_TAAU, 4);
     }
 
     // Two backends reporting the same id would make the panel lie about which one ran,

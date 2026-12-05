@@ -1,0 +1,89 @@
+; VBS1R-RUTS (scripts/Capture-Vbs1rRuts.ps1): a truck and a tank drive three laps over dry and then wet ground, in ONE run.
+; Everon, noon, 21 June. Arm 0 = before: dust ruts and dust coat OFF (POSEIDON_DUST_RUTS 0, POSEIDON_DUST_COAT_RATE 0).
+; Arm 1 = after: both ON, same lane, same camera poses (the "before" arm leaves no ruts, so the lane is as fresh).
+; Arm 2 = wet field control: soil forced soaked (POSEIDON_MUD_WETNESS 1), the existing mud ruts and mud coat, fresh vehicles.
+; All arms run on the cultivated field at 6225 5925, z 5880..5958: dry lanes x 6238 truck / 6226 tank, wet lanes x 6212 / 6200
+; (POSEIDON_MUD_ANY_SOIL=1 from the script). Freefly camera, TUNE_MARKs bound the GPU windows.
+player setPos [6200, 5860, 0]
+~8
+_arm = 0
+#arm
+_lx1 = 6238
+_lx2 = 6226
+_z0 = 5880
+_z1 = 5958
+_t1 = truck1
+_t2 = tank1
+? _arm == 2 : _lx1 = 6212
+? _arm == 2 : _lx2 = 6200
+? _arm == 2 : _t1 = truck2
+? _arm == 2 : _t2 = tank2
+_on = 0
+? _arm == 1 : _on = 1
+_wet = 0
+? _arm == 2 : _wet = 1
+_r = triRenderTune ["POSEIDON_DUST_RUTS", _on]
+_r = triRenderTune ["POSEIDON_DUST_COAT_RATE", 3 * _on]
+_r = triRenderTune ["POSEIDON_MUD_WETNESS", _wet]
+~1
+_t1 setPos [_lx1, _z0, 0]
+_t1 setDir 0
+_t1 setVelocity [0, 0, 0]
+_t2 setPos [_lx2, _z0, 0]
+_t2 setDir 0
+_t2 setVelocity [0, 0, 0]
+~3
+; three laps: north, south, north
+_lap = 0
+#lap
+_tz = _z1
+? (_lap % 2) == 1 : _tz = _z0 + 6
+_t1 doMove [_lx1, _tz]
+_t2 doMove [_lx2, _tz]
+_t = 0
+#drive
+~0.5
+_t = _t + 1
+_d1 = abs (((getPos _t1) select 1) - _tz)
+_d2 = abs (((getPos _t2) select 1) - _tz)
+? (_d1 > 12 || _d2 > 12) && _t < 50 : goto "drive"
+_lap = _lap + 1
+? _lap < 3 : goto "lap"
+_t1 doMove [_lx1, _z1]
+_t2 doMove [_lx2, _z1]
+~2
+triLog format ["RUTS arm %1 truck %2 tank %3", _arm, getPos _t1, getPos _t2]
+; ---- shots: ruts along (also the GPU window), ruts low, vehicles from the side, vehicles from behind
+_cx = (_lx1 + _lx2) / 2
+_gy = triTerrainHeight [_cx, _z0 + 14]
+_c = triFreeFlyPose format ["[%1,%2,%3] az 0 el -13", _cx, _z0 + 14, _gy + 3.2]
+~0.5
+_r = triRenderTune [format ["mark_%1", _arm], 1]
+~0.5
+triScreenshot format ["arm%1_ruts_along", _arm]
+~3
+_gy = triTerrainHeight [_cx, _z0 + 30]
+_c = triFreeFlyPose format ["[%1,%2,%3] az 0 el -18", _cx, _z0 + 30, _gy + 1.6]
+~0.8
+triScreenshot format ["arm%1_ruts_low", _arm]
+~0.6
+_ex = _lx1 + 14
+_pz = (getPos _t2) select 1
+_gy = triTerrainHeight [_ex, _pz - 14]
+_c = triFreeFlyPose format ["[%1,%2,%3] az 310 el -3", _ex, _pz - 14, _gy + 2.4]
+~0.8
+triScreenshot format ["arm%1_vehicles_side", _arm]
+~0.6
+_gy = triTerrainHeight [_cx, _pz - 22]
+_c = triFreeFlyPose format ["[%1,%2,%3] az 0 el -2", _cx, _pz - 22, _gy + 2.2]
+~0.8
+triScreenshot format ["arm%1_vehicles_rear", _arm]
+~0.6
+_arm = _arm + 1
+? _arm < 3 : goto "arm"
+_r = triRenderTune ["POSEIDON_DUST_RUTS"]
+_r = triRenderTune ["POSEIDON_DUST_COAT_RATE"]
+_r = triRenderTune ["POSEIDON_MUD_WETNESS"]
+_r = triRenderTune ["mark_end", 1]
+~2
+triEndTest

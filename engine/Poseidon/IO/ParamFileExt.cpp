@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
 #include <Poseidon/IO/ParamFileExt.hpp>
@@ -299,7 +300,8 @@ bool WorldInstalled(RString worldClass)
 {
     if (IsLocalMapWorldIdentifier(worldClass.Data()))
     {
-        const std::string& active = Foundation::AppConfig::Instance().GetLocalMapWorldId();
+        const char* harness = std::getenv("POSEIDON_LOCAL_MAP_WORLD"); // see LandSave.cpp
+        const std::string& active = harness && *harness ? std::string(harness) : Foundation::AppConfig::Instance().GetLocalMapWorldId();
         return !active.empty() && FindLocalMapWorld(active) == FindLocalMapWorld(worldClass.Data()) &&
                IsLocalMapWorldAvailable(worldClass.Data());
     }

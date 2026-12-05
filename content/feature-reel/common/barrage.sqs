@@ -1,0 +1,20 @@
+; A barrage (owner, 2026-11-01: "barrage of bombs where we see the camera shake", "also show a barrage at night"): shells
+; walking along a line, one every so often, each a little off the line. A blast within ~150 m of the camera shakes the
+; view (BOOM-SHAKE, World/Effects/CameraShake.hpp).
+; [[x, y] from, [x, y] to, shells, seconds between, spread m, ammo] exec "barrage.sqs"
+_a = _this select 0
+_b = _this select 1
+_n = _this select 2
+_dt = _this select 3
+_r = _this select 4
+_ammo = _this select 5
+_i = 0
+#shell
+? _i >= _n : exit
+_f = _i / ((_n - 1) max 1)
+_x = (_a select 0) + ((_b select 0) - (_a select 0)) * _f + (random (2 * _r)) - _r
+_y = (_a select 1) + ((_b select 1) - (_a select 1)) * _f + (random (2 * _r)) - _r
+_s = _ammo camCreate [_x, _y, 0.3]
+_i = _i + 1
+~_dt
+goto "shell"

@@ -1,0 +1,31 @@
+{
+  "api": 1,
+  "metresPerTile": 1,
+  "fracture": {
+    "concrete": "fracture_concrete",
+    "brick": "fracture_brick",
+    "brick_plastered": "fracture_brick_plastered",
+    "plaster": "fracture_plaster",
+    "wood": "fracture_wood",
+    "sheet_metal": "fracture_sheet_metal",
+    "stone": "fracture_stone",
+    "roof_tile": "fracture_roof_tile"
+  },
+  "interiors": {
+    "masonry_farmhouse": {
+      "floor": "interior_floor_wood",
+      "wall": "interior_wall_plaster",
+      "ceiling": "interior_ceiling_plaster"
+    },
+    "masonry_townhouse": {
+      "floor": "interior_floor_tile",
+      "wall": "interior_wall_plaster",
+      "ceiling": "interior_ceiling_plaster"
+    },
+    "timber_outbuilding": {
+      "floor": "interior_floor_concrete",
+      "wall": "interior_wall_wood",
+      "ceiling": "interior_ceiling_wood"
+    }
+  }
+}

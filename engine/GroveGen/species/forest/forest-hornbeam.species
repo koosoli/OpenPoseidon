@@ -1,0 +1,12 @@
+# FOREST-MIX (2026-11-17): forest-grown hornbeam (Carpinus betulus), the second storey of Central-European
+# oak-hornbeam stands: 18 m, a dense rounded crown from ~35 % of the height, smooth grey bole. Round-8 forest
+# proportions (level-1 length x0.87 of the stand-drawn length, leaf clumps as forest-lime). Base: solstice-cwa-habr.
+height 18
+trunk radius=0.27 flare=0.4 gnarl=0.06
+crown round
+bark beech_bark
+level per_metre=2.6 span=0.35..0.97 angle=58..34 length=0.26 taper=0.3 radius=0.5 upturn=0.1 droop=0 gnarl=0.3 whorl=0
+level per_metre=2.8 span=0.2..0.97 angle=45..45 length=0.40 taper=0.3 radius=0.6 upturn=0 droop=0 gnarl=0.35 whorl=0
+level per_metre=7 span=0.2..1 angle=38..38 length=0.35 taper=0.3 radius=0.6 upturn=0 droop=0.2 gnarl=0.5 whorl=0
+terminal on
+leaves broadleaf_leaves per_metre=42 length=0.07..0.11 width=0.55 variants=0.5,0.3,0.15,0.05 normals=0.5 clump=0.60 clump_size=2 clump_vertical=8 clump_keep=0.4

@@ -33,6 +33,13 @@ void BuildOrigVertices(const Shape& src, SVertex* out);
 void BuildIndices(const Shape& src, VertexIndex* out);
 
 void BuildSections(const Shape& src, AutoArray<MeshSection>& out);
+
+// VCACHE-ORDER: reorders the triangles inside each section's index range of `indices` (as built by
+// BuildIndices + BuildSections) for the post-transform vertex cache (Forsyth's linear-speed algorithm, 32
+// entries). The same triangles and the same section ranges; only their order changes, so a depth-tested
+// opaque or cutout section draws the same image with fewer vertex shader invocations. Never for blended
+// sections (their order is their look). Deterministic. Returns the triangles moved.
+size_t OptimizeSectionVertexCache(VertexIndex* indices, const AutoArray<MeshSection>& sections);
 // True only if every actual referenced corner in this nonempty section came
 // from an authored tangent frame. Unreferenced invalid vertices are irrelevant.
 bool HasAuthoredSectionTangentFrame(const Shape& src, int section);

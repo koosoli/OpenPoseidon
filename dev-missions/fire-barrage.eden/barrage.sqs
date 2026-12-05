@@ -1,0 +1,35 @@
+; FIRE-FROXEL harness: two salvos of six 120 mm shells into one 35 m patch of Everon's field at
+; 5092,3995, so the fire boxes overlap one another and the 2001 puffs. Fixed offsets (no random):
+; every arm of an A/B sees the same blasts. scripts/Capture-FireBarrage.ps1 runs it.
+; freefly grounds the player under the camera: keep him well away from the blasts
+player setPos [5300, 4300, 0]
+~8
+triScreenshot "pre"
+_o = [[0,0],[12,6],[-10,8],[6,-12],[-14,-6],[18,-2],[-4,14],[9,-4],[-18,2],[3,9],[14,12],[-8,-14]]
+_i = 0
+#salvoA
+_s = "Shell120" camCreate [5092 + ((_o select _i) select 0), 3995 + ((_o select _i) select 1), 60]
+_s setVelocity [0, 0, -300]
+~0.5
+_i = _i + 1
+? _i < 6 : goto "salvoA"
+~1.5
+triScreenshot "a2s"
+~3
+triScreenshot "a5s"
+#salvoB
+_s = "Shell120" camCreate [5092 + ((_o select _i) select 0), 3995 + ((_o select _i) select 1), 60]
+_s setVelocity [0, 0, -300]
+~0.5
+_i = _i + 1
+? _i < 12 : goto "salvoB"
+~1.5
+triScreenshot "b2s"
+~6
+triScreenshot "b8s"
+~15
+triScreenshot "b23s"
+~15
+triScreenshot "b38s"
+~3
+triEndTest

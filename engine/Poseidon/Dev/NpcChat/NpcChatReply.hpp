@@ -45,6 +45,13 @@ enum class OrderKind
     GetIn,      // board vehicle (target "V1")
     GetOut,     // dismount
     LineUp,     // "line up", "stand in a line": a real line of soldiers, not the formation (where: optional centre)
+    Priority,   // Conquest: HQ puts the weight of the war on an objective (value: its name); no squad member moves
+    Barrage,    // Conquest: HQ fires the mortars on an objective (value: its name)
+    AirStrike,  // Conquest: HQ sends the attack plane on an objective (value: its name)
+    Paradrop,   // Conquest: HQ drops a rifle squad by parachute on an objective (value: its name)
+    NavalGuns,  // Conquest: the warship shells an objective, sailing into reach first (value: its name)
+    Boat,       // Conquest: an empty boat for the player's squad in the water nearest him (value: optional)
+    Lift,       // Conquest: a helicopter takes the player's squad to an objective (value: optional, its name)
     Invalid
 };
 

@@ -2,7 +2,10 @@
 #include <Poseidon/Graphics/Rendering/Primitives/Poly.hpp>
 #include <Poseidon/Graphics/Rendering/Shape/Shape.hpp>
 
+#include <algorithm>
 #include <climits>
+#include <cmath>
+#include <vector>
 
 namespace Poseidon::render::mesh
 {
@@ -160,6 +163,145 @@ void BuildSections(const Shape& src, AutoArray<MeshSection>& out)
         out[i].endVertex = maxV + 1;
         start += size;
     }
+}
+
+namespace
+{
+// Forsyth, "Linear-Speed Vertex Cache Optimisation" (2006), the reference constants.
+constexpr int kCacheSize = 32;
+float VertexScore(int cachePos, int remaining)
+{
+    if (remaining == 0)
+        return -1.0f;
+    float score = 0.0f;
+    if (cachePos >= 0)
+    {
+        if (cachePos < 3)
+            score = 0.75f;
+        else
+            score = std::pow(1.0f - float(cachePos - 3) / float(kCacheSize - 3), 1.5f);
+    }
+    return score + 2.0f * std::pow(float(remaining), -0.5f);
+}
+
+// One section: `tri` triangles of local vertex ids 0..nv-1 (in place).
+void ForsythOrder(std::vector<int>& tri, int nv)
+{
+    const int nt = int(tri.size() / 3);
+    if (nt < 2)
+        return;
+    std::vector<int> remaining(nv, 0), offset(nv + 1, 0), cachePos(nv, -1);
+    for (int v : tri)
+        remaining[v]++;
+    for (int v = 0; v < nv; v++)
+        offset[v + 1] = offset[v] + remaining[v];
+    std::vector<int> vertTris(offset[nv]), fill(offset.begin(), offset.end() - 1);
+    for (int t = 0; t < nt; t++)
+        for (int k = 0; k < 3; k++)
+            vertTris[fill[tri[3 * t + k]]++] = t;
+    std::vector<float> vscore(nv), tscore(nt);
+    for (int v = 0; v < nv; v++)
+        vscore[v] = VertexScore(-1, remaining[v]);
+    for (int t = 0; t < nt; t++)
+        tscore[t] = vscore[tri[3 * t]] + vscore[tri[3 * t + 1]] + vscore[tri[3 * t + 2]];
+    std::vector<char> done(nt, 0);
+    std::vector<int> out;
+    out.reserve(tri.size());
+    std::vector<int> cache, next;
+    cache.reserve(kCacheSize + 3);
+    int scan = 0; // lowest triangle not yet emitted, for the fallback search
+    int best = -1;
+    for (int emitted = 0; emitted < nt; emitted++)
+    {
+        if (best < 0)
+            best = scan; // nothing left at the cached vertices (a leaf done): the next one in input order, O(n)
+        done[best] = 1;
+        while (scan < nt && done[scan])
+            scan++;
+        const int* v = &tri[3 * best];
+        for (int k = 0; k < 3; k++)
+        {
+            out.push_back(v[k]);
+            // drop `best` from the vertex's open triangle list
+            int* b = &vertTris[offset[v[k]]];
+            int n = remaining[v[k]];
+            for (int i = 0; i < n; i++)
+                if (b[i] == best)
+                {
+                    b[i] = b[n - 1];
+                    break;
+                }
+            remaining[v[k]]--;
+        }
+        // new cache: this triangle's vertices first, then the old entries
+        next.assign(v, v + 3);
+        for (int c : cache)
+            if (c != v[0] && c != v[1] && c != v[2])
+                next.push_back(c);
+        for (size_t i = kCacheSize; i < next.size(); i++)
+            cachePos[next[i]] = -1;
+        if (next.size() > size_t(kCacheSize))
+        {
+            // the evicted ones change score too
+            for (size_t i = kCacheSize; i < next.size(); i++)
+            {
+                const int u = next[i];
+                vscore[u] = VertexScore(-1, remaining[u]);
+                for (int j = 0; j < remaining[u]; j++)
+                {
+                    const int t = vertTris[offset[u] + j];
+                    tscore[t] = vscore[tri[3 * t]] + vscore[tri[3 * t + 1]] + vscore[tri[3 * t + 2]];
+                }
+            }
+            next.resize(kCacheSize);
+        }
+        cache.swap(next);
+        for (int i = 0; i < int(cache.size()); i++)
+        {
+            cachePos[cache[i]] = i;
+            vscore[cache[i]] = VertexScore(i, remaining[cache[i]]);
+        }
+        best = -1;
+        float bs = -1e30f;
+        for (int u : cache)
+            for (int j = 0; j < remaining[u]; j++)
+            {
+                const int t = vertTris[offset[u] + j];
+                const float sc = vscore[tri[3 * t]] + vscore[tri[3 * t + 1]] + vscore[tri[3 * t + 2]];
+                tscore[t] = sc;
+                if (sc > bs || (sc == bs && t < best))
+                {
+                    bs = sc;
+                    best = t;
+                }
+            }
+    }
+    tri.swap(out);
+}
+} // namespace
+
+size_t OptimizeSectionVertexCache(VertexIndex* indices, const AutoArray<MeshSection>& sections)
+{
+    size_t moved = 0;
+    std::vector<int> tri;
+    for (int s = 0; s < sections.Size(); s++)
+    {
+        const MeshSection& sec = sections[s];
+        const int n = sec.end - sec.beg;
+        if (n < 6 || sec.endVertex <= sec.begVertex)
+            continue;
+        tri.resize(size_t(n));
+        for (int i = 0; i < n; i++)
+            tri[i] = int(indices[sec.beg + i]) - sec.begVertex;
+        ForsythOrder(tri, sec.endVertex - sec.begVertex);
+        for (int i = 0; i < n; i++)
+        {
+            const VertexIndex v = VertexIndex(tri[i] + sec.begVertex);
+            moved += indices[sec.beg + i] != v;
+            indices[sec.beg + i] = v;
+        }
+    }
+    return moved / 3;
 }
 
 } // namespace Poseidon::render::mesh

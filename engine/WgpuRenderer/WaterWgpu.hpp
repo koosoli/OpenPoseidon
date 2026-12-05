@@ -75,6 +75,10 @@ class WaterWgpu : public IWaterRenderer
     WgrWaterParams _params{};
     WgrWaterParams _earthParams{};
     bool _earthParamsSet = false;
+    // EARTH-BAYS: the fetch and the swell's exposure, where they were last measured
+    bool _bayValid = false;
+    double _bayLatitude = 0, _bayLongitude = 0;
+    float _bayFetchKm = 120.0f, _bayExposure = 1.0f;
     WgrWaterInteractionParams _interaction{};
     float _lastInteractionTime = 0.0f;
     // PERF-022: the cascade preset push is per frame by design (it carries the live seed

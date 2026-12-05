@@ -246,7 +246,7 @@ void UpdateUnderwater(Vector3Par listener)
 {
     static float wasUnder = 0;
     static Ref<IWave>* const bed = new Ref<IWave>; // (never destroyed, see the surf beds)
-    const float water = SwimWaterSurfaceY(listener.X(), listener.Z());
+    const float water = SwimWaterSurfaceY(listener); // (his height: a dry zone below the sea is not under water)
     const float depth = std::max(water - listener.Y(), 0.0f);
     const float under = std::clamp((water - listener.Y()) / 0.15f, 0.0f, 1.0f);
     if (GSoundsys)

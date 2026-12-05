@@ -1,0 +1,51 @@
+// SSILVB-001 look (one launch, three poses): the farmhouse of gi_house270 (Dum09 at 7050 / 6500),
+// then the forest stand at 5060 / 6040 and the forest edge north of 5025 / 4000. init.sqs flies a
+// scripted camera between them; WGR_SSILVB_TOGGLE_S switches the AO arm on the wall clock.
+version=11;
+class Mission
+{
+	addOns[]={"bis_resistance"};
+	addOnsAuto[]={"bis_resistance"};
+	randomSeed=1234;
+	class Intel { year=1985; month=6; day=21; hour=12; minute=0; };
+	class Groups
+	{
+		items=1;
+		class Item0
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={7050.0,0.0,6500.0};
+					azimut=270.0;
+					id=0;
+					side="WEST";
+					vehicle="SoldierWB";
+					player="PLAYER COMMANDER";
+					leader=1;
+					skill=1.0;
+				};
+			};
+		};
+	};
+	class Vehicles
+	{
+		items=1;
+		class Item0
+		{
+			position[]={7050.0,0.0,6500.0};
+			azimut=0.0;
+			id=1;
+			side="EMPTY";
+			vehicle="Dum09";
+			skill=1.0;
+		};
+	};
+	class Markers { items=0; };
+};
+class Intro { class Groups { items=0; }; class Markers { items=0; }; };
+class OutroWin { class Groups { items=0; }; class Markers { items=0; }; };
+class OutroLoose { class Groups { items=0; }; class Markers { items=0; }; };

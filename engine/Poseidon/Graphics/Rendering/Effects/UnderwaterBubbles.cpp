@@ -9,6 +9,7 @@
 #include <Poseidon/Graphics/Textures/PAADecoder.hpp>
 #include <Poseidon/Graphics/Textures/TextureBank.hpp>
 #include <Poseidon/World/Entities/Infantry/SwimView.hpp>
+#include <Poseidon/World/Terrain/WaterZones.hpp>
 #include <Poseidon/World/Scene/Camera/Camera.hpp>
 #include <Poseidon/World/Scene/Object.hpp>
 #include <Poseidon/World/Scene/Scene.hpp>
@@ -187,7 +188,10 @@ void DrawUnderwaterBubbles()
     // bubbles in the sky.
     float surface = SwimWaterSurfaceY(eye.X(), eye.Z());
     float drawnSurface = 0.0f;
-    if (DrawnWaterHeightAt(eye.X(), eye.Z(), drawnSurface)) surface = drawnSurface;
+    // WASSER-ZONEN: inside a sealed dry zone the water is the zone's (flat), not the sea drawn above the room
+    float zoneLevel;
+    if (ZoneWaterAt(eye.X(), eye.Y(), eye.Z(), zoneLevel)) surface = zoneLevel;
+    else if (DrawnWaterHeightAt(eye.X(), eye.Z(), drawnSurface)) surface = drawnSurface;
     if (!(eye.Y() < surface - 0.05f)) return;
     Texture* bubbleTexture = BubbleTexture();
     Texture* softTexture = SoftTexture();

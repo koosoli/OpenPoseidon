@@ -1,5 +1,7 @@
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/Graphics/Dummy/TextureDummy.hpp>
+#include <Poseidon/Graphics/Dummy/TextBankDummy.hpp>
+#include <string>
 #include <cstring>
 #include <Poseidon/Foundation/Framework/AppFrame.hpp>
 #include <Poseidon/Foundation/Framework/Log.hpp>
@@ -52,13 +54,16 @@ int TextureDummy::Init()
 
     PacFormat format = BasicFormat(Name());
 
-    ITextureSourceFactory* factory = SelectTextureSourceFactory(Name());
-    if (!factory || !factory->Check(Name()))
+    // The file may lie elsewhere than its logical name says (TextBankDummy::SetSourceResolver).
+    const std::string resolved = TextBankDummy::ResolveSource(Name());
+    const char* source = resolved.empty() ? static_cast<const char*>(Name()) : resolved.c_str();
+    ITextureSourceFactory* factory = SelectTextureSourceFactory(source);
+    if (!factory || !factory->Check(source))
     {
         _nMipmaps = 0;
         return -1;
     }
-    _src = factory->Create(Name(), _mipmaps, MAX_MIPMAPS);
+    _src = factory->Create(source, _mipmaps, MAX_MIPMAPS);
 
     if (_src)
     {

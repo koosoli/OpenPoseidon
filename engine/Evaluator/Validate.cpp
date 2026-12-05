@@ -18,6 +18,20 @@
 #include <dirent.h>
 #endif
 
+// How much of the native stack of the current thread (or fiber: SwitchToFiber swaps the limits)
+// is left; SIZE_MAX where that is not known. express.cpp refuses SQF calls when it runs low.
+size_t NativeStackLeft()
+{
+#ifdef _WIN32
+    ULONG_PTR low = 0, high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    const ULONG_PTR here = reinterpret_cast<ULONG_PTR>(&low);
+    return here > low ? static_cast<size_t>(here - low) : 0;
+#else
+    return static_cast<size_t>(-1);
+#endif
+}
+
 static std::vector<std::string> listFiles(const std::string& dir, const std::string& ext)
 {
     std::vector<std::string> files;

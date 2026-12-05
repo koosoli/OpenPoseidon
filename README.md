@@ -51,6 +51,27 @@ installed; their files are loaded in place from their own folders.
 
 The screenshots below are development captures using locally installed game content; imported maps and assets are not included with the engine.
 
+**Highlights at a glance**
+
+- **New Conquest mode:** command a whole war on Everon from a strategy camera, or drop
+  into any of your soldiers and fight it yourself.
+- **AI that no longer sees through cover:** trees, bushes, tall grass and snow now hide a
+  soldier from the AI the way they hide him from a player.
+- **Forests of high-detail Grove trees** (about 400,000 triangles per tree), carried by
+  Nanite-like clustered level of detail and GPU-driven culling. Trees break and fall
+  when hit.
+- **Parallax mapping on the ground:** every ground texture, road and forest floor has
+  real relief, and boot prints press into it.
+- **Real vehicle tracks:** wheels and tracks leave ruts and dust trails in dry soil and
+  ruts in mud.
+- **Depth of field** for optics, menus and cinematic views.
+- **A new mission editor** in the style of VBS1 Remastered, with undo/redo, compositions
+  and a mission check; the classic editor is still there.
+- **Ray-traced shadows and lighting** on GPUs that support it, volumetric clouds and fog,
+  a Tidewater ocean, and the Earth as a whole world you can fly around.
+- **Arma 1, 2, 3, Reforger and DayZ content** loads from the original game folders,
+  including Arma 3 gear, ammunition, sounds and an arsenal.
+
 ### Worlds and content
 
 > **No conversion, no copying.** Arma 1, 2, 3, DayZ and Reforger content loads
@@ -76,7 +97,37 @@ The screenshots below are development captures using locally installed game cont
   shadows across the ground, the sea is drawn out to the horizon, valleys fill
   with fog and snowlines follow the season. A real-time Moon has its own relief and
   craters, and the Earth hangs in its sky. A scripted ICBM can be flown across the
-  globe with a follow camera.
+  globe with a follow camera. The near ground is Creative Commons material scans picked
+  by land cover (with parallax relief), elevation comes from 30 m GLO-30 data, coastlines,
+  roads with car traffic, building facades, ground snow and the prevailing wind follow
+  real data, and jets leave contrails.
+  Arma 3 content adds its own gear (uniforms, vests, backpacks, goggles, night vision and
+  head items are worn and drawn), per-container inventory, hit points from the weapon
+  and vehicle configs, face animation and lip sync on Arma 3 heads, and the optic on a
+  weapon's top slot. Arma 2 and 3 weapons recoil on their own curves and fire with their
+  own per-round shot sounds; Arma 1 crews look through their own optics. Arma 3 rounds
+  carry Arma 3's own damage, flight, fire modes, rate of fire and muzzle velocity, with
+  every layer of the shot sound, reloads, dry clicks, hits and fly-by cracks; hits reach
+  a soldier's hit zones and can leave him unconscious, and ropes and sling loading work
+  from script.
+- **Open Poseidon Arsenal:** a Virtual Arsenal screen for building a loadout from the
+  installed Arma 1, 2 and 3 equipment, with weapons and magazines, uniforms, vests,
+  backpacks, headgear and the Face and Voice tabs, shown on a live soldier.
+- **Conquest mode (new, default content pack):** a full war on Everon that mixes a
+  real-time strategy commander with the first-person soldier, started from the main
+  menu. Two sides fight over the island's villages with base building, production
+  queues, supply lines, and Resistance and civilians caught in between.
+  - *Command from above or fight on the ground:* a strategy camera with squad cards and
+    an assets list, orders by map or push-to-talk radio, and at any moment you can drop
+    into any of your soldiers and play him yourself; when you leave him he rejoins his
+    squad under the AI.
+  - *Support:* air strikes, close air support that holds a point low with its gun,
+    paradrops and helicopter pickups, and the guns of a walkable battleship (USS New
+    Jersey for BLUFOR, Kirov for OPFOR) whose helm you can take.
+  - *Commanders:* the built-in AI plans for both sides; an optional language-model
+    commander reviews that plan, keeps or changes it, and speaks its radio traffic in
+    its own words (the standard plan stands if it does not answer in time).
+  - Saved games carry the whole war, and the mode runs in multiplayer.
 - **Arma 1, 2, 3, Reforger and DayZ terrains:** locally installed worlds load
   with their own buildings, vegetation, roads, materials and far-distance trees.
   Reforger worlds stream natively. Imported terrain opens in the native OFP mission
@@ -116,6 +167,25 @@ The screenshots below are development captures using locally installed game cont
   light scattering supports night lights and the player's torch.
 - **GPU-driven trees:** dense forests, including Arma 3 and DayZ vegetation, are
   culled and drawn on the GPU.
+- **Grove trees and forests:** every Operation Flashpoint tree and bush is replaced by a
+  procedurally grown tree from the bundled Grove generator, with mixed stands by
+  region, seasonal leaves (autumn litter, bare winter crowns), wind-driven leaf flutter
+  and falling leaves, a baked crown shadow, and far forests drawn as voxel and
+  impostor layers. Each tree carries about 400,000 triangles, and the renderer was
+  reworked to carry whole forests of them with Nanite-like techniques (clustered
+  geometry with per-cluster level of detail and GPU-driven culling). A forest floor of
+  real material scans with parallax relief, undergrowth and mossy rocks sits under them.
+
+  <img src="screenshots/grove-forest.jpg" alt="Looking up through a dense Grove forest, light falling between tall trunks over undergrowth" width="70%">
+
+- **Ground and surface materials:** photo-based ground for the classic islands with
+  parallax relief on every ground type, boot prints and vehicle ruts that press into
+  it, parallax road surfaces with wear and patches, and scanned building, rock and
+  wall textures with normals. Rain wets streets, vehicles and windows.
+- **Ray-traced sun shadows, diffuse GI and volume reflections:** on GPUs that support
+  ray queries the sun shadow near the camera and indirect light are traced; reflections
+  fall back to the voxel GI scene instead of the sky. Other GPUs use the screen-space
+  and cascade paths unchanged.
 - **Upscaling:** AMD FSR 1 and an optional local NVIDIA DLSS integration.
   The proprietary NGX SDK/runtime is not bundled; distributable builds disable
   DLSS. Its availability depends on build configuration and compatible hardware.
@@ -138,6 +208,9 @@ The screenshots below are development captures using locally installed game cont
   response, self-shadowing and scene shadows, and room/portal-aware containment
   against walls, floors and ceilings, with flow through doorways. Containment
   depends on the building geometry/topology available to the engine.
+- **Explosions:** fireballs that break into fingers of fire, soot-grey smoke and
+  dust ropes, shock waves that bend the picture, push parachutes and light objects,
+  and screen shake. Falling pillars and walls shed splinters, sparks and dust.
 - **Volumetric impact craters:** explosions dig real craters into the terrain,
   with thrown-out earth around the rim.
 - **Holes in walls:** bullets and explosions break physical holes into walls.
@@ -147,6 +220,11 @@ The screenshots below are development captures using locally installed game cont
   voxel-world simulation.
 - **Combat effects:** muzzle flashes that light the shooter and the surroundings,
   ground explosions, snow bullet tracks and helicopter ground downwash particles.
+- **Trees fall:** a tree hit by a vehicle or a blast breaks and falls, taking its crown
+  and shadow with it (ported from VBS1 Remastered).
+- **Vehicles:** dust ruts in dry soil and a dust film on vehicles, smoke launchers and
+  infrared decoy flares, thermal imaging with a material heat model, snow melt
+  and meltwater, and missiles that stay visible at speed.
 
 <p align="center">
   <img src="screenshots/destrucableterrain.jpg" alt="Deep terrain deformation near a village road" width="70%">
@@ -164,12 +242,16 @@ The screenshots below are development captures using locally installed game cont
   spray, underwater rendering and caustics; projectile/explosion and helicopter
   interactions. Boats are rigid bodies that float at a real draft on the drawn
   waves and leave ripples.
+- **Water zones:** rooms and shafts can be dry, sealed or flooded with their own water
+  level (script commands such as `addWaterZone`, `setWaterZoneLevel`): no sea in dry
+  rooms, correct swimming and an underwater view inside.
 - **Procedurally generated wildlife and coastline:** schools of fish gather around
   you under water. The sea floor has real depth, rocks and corals, and beaches
   get rippled sand, stones and driftwood. Surf, gulls, terns and whales are heard
   around the coast.
 - **Procedural grass:** travelling gust fronts, spatial wind variation,
-  configurable coverage and player/vehicle/explosion/downwash interactions.
+  meadow plants and flowers in the near ring, configurable coverage and
+  player/vehicle/explosion/downwash interactions.
 - **Weather and puddles:** rain collects in puddles with ripples and drains away
   again, with wet ground and clothing, surface snow and terrain contact depressions.
 - **Snow depth and deformation:** compressed foot/vehicle tracks and projectile
@@ -205,6 +287,9 @@ The screenshots below are development captures using locally installed game cont
   squad mate was hit and run from live grenades. Optional gradual spotting and
   cover/flank/search behavior. Behavior switches are configuration-dependent;
   this is not a universal new navigation system or complete replacement AI.
+- **AI senses:** soldiers see through a field-of-view model that counts grass, snow,
+  foliage and bushes between them and a target, and stock missions keep the 2001 view
+  distance. A field-of-view fan tool in the developer panel shows what an AI sees.
 - **Physical inventory (single player):** open with **Tab ↹** on foot (**O** in vehicle control seats) for vicinity cargo,
   drag/drop, equipped slots and weight/volume budgets; **K** opens inventory
   settings, including optional bearing callouts, a bearing readout and
@@ -238,6 +323,12 @@ The screenshots below are development captures using locally installed game cont
 - **Multithreading:** enkiTS worker jobs for selected terrain/cache, texture
   conversion and audio work, plus asynchronous streaming and pipeline builds.
   This does not imply that every simulation/rendering operation runs on its own thread.
+- **Mission editor:** the VBS1 Remastered style mission editor (undo/redo, composition
+  templates, mission check, NATO tactical symbols and trigger zones) is the default;
+  the classic editor stays selectable.
+- **Load times and streaming:** the world's models are parsed and converted on worker
+  threads, shader pipelines are cached on disk and warmed behind the loading screen,
+  and the far-forest atlases are block-compressed with a disk cache.
 
 ## Current limitations
 
@@ -253,6 +344,24 @@ commands or content, and they need your own Arma installations. Whole-world
 rendering streams public elevation and imagery data and needs an internet
 connection. NPC chat needs a language-model provider or a local model server of
 your choice.
+
+## Project lineage
+
+Open Poseidon Engine is a fork of [paavohuhtala/CWR-CE](https://github.com/paavohuhtala/CWR-CE),
+which is itself a fork of [ofpisnotdead-com/CWR-CE](https://github.com/ofpisnotdead-com/CWR-CE).
+That community project continues Bohemia Interactive's official source release of
+the original Poseidon engine. This fork builds on the work of all of those
+projects and the Operation Flashpoint / Arma community that has kept the game
+alive for more than two decades.
+
+Ideas, algorithms and some code were adapted, with credit, from other open projects:
+the VBS1 Remastered fork of the Poseidon engine (editor, thermal imaging, snow melt,
+dust ruts, job system and render techniques), SmartImposter and SmartImposter-WebGPU
+(Whole World ground, cities, roads, impostors, canopy shading, lawn), Tidewater
+(ocean, whale and sea sounds), Grove Studio and Solstice (procedural trees), and the
+Jendersie and d'Eon cloud phase function. Models and textures from Poly Haven and
+Sketchfab authors are credited in [CREDITS.md](CREDITS.md) and
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Content and building
 

@@ -1,0 +1,71 @@
+; VBS1R render ports, every A/B in one run (scripts/Capture-Vbs1rRender.ps1). Everon, 18:35 on 21 June
+; (low sun in the west-north-west). Each arm: a TUNE_MARK, 4 s of GPU trace, then a screenshot.
+;  horizon: WGR_HORIZON_SHADOW (terrain sun-shadow mask) from 300 m over the island, looking east
+;  fog:     WGR_FOG_SHADOW_LANE (grass sun through the fog; the run compiles it in) on a field in fog 0.6
+;  lod:     WGR_LOD_DITHER (latched, timed LOD cross-fade) down Everon's cafe street
+;  heli:    grass from 100 / 108 / 116 m straight down over the same field (no grid change with height)
+; ~0.5 after each triScreenshot: the frame is grabbed on a later frame.
+player setPos [4700, 3700, 0]
+~8
+_h = (triTerrainHeight [6400, 6400]) + 300
+_c = triFreeFlyPose format ["[6400,6400,%1] az 105 el -12", _h]
+~6
+_r = triRenderTune ["mark_horizon_on", 1]
+~4
+triScreenshot "horizon_on"
+~0.5
+_r = triRenderTune ["WGR_HORIZON_SHADOW", 0]
+~2
+_r = triRenderTune ["mark_horizon_off", 1]
+~4
+triScreenshot "horizon_off"
+~0.5
+_r = triRenderTune ["WGR_HORIZON_SHADOW"]
+0 setFog 0.6
+_h = (triTerrainHeight [3500, 4000]) + 6
+_c = triFreeFlyPose format ["[3500,4000,%1] az 172 el -10", _h]
+~6
+_r = triRenderTune ["mark_fog_on", 1]
+~4
+triScreenshot "fog_grass_on"
+~0.5
+_r = triRenderTune ["WGR_FOG_SHADOW_LANE", 0]
+~1
+_r = triRenderTune ["mark_fog_off", 1]
+~4
+triScreenshot "fog_grass_off"
+~0.5
+_r = triRenderTune ["WGR_FOG_SHADOW_LANE"]
+0 setFog 0
+_h = (triTerrainHeight [5101, 3986]) + 25
+_c = triFreeFlyPose format ["[5101,3986,%1] az 205 el -7", _h]
+~6
+_r = triRenderTune ["mark_lod_on", 1]
+~4
+triScreenshot "lod_dither_on"
+~0.5
+_r = triRenderTune ["WGR_LOD_DITHER", 0]
+~1
+_r = triRenderTune ["mark_lod_off", 1]
+~4
+triScreenshot "lod_dither_off"
+~0.5
+_r = triRenderTune ["WGR_LOD_DITHER"]
+_g = triTerrainHeight [3500, 4000]
+_c = triFreeFlyPose format ["[3500,4000,%1] az 82 el -60", _g + 100]
+~6
+_r = triRenderTune ["mark_heli", 1]
+~4
+triScreenshot "heli_100m"
+~0.5
+_c = triFreeFlyPose format ["[3500,4000,%1] az 82 el -60", _g + 108]
+~2
+triScreenshot "heli_108m"
+~0.5
+_c = triFreeFlyPose format ["[3500,4000,%1] az 82 el -60", _g + 116]
+~2
+triScreenshot "heli_116m"
+~0.5
+_r = triRenderTune ["mark_end", 1]
+~2
+triEndTest

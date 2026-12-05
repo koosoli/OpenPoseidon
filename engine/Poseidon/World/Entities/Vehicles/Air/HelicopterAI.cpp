@@ -1,4 +1,5 @@
 #include <Poseidon/Core/Global.hpp>
+#include <cstdlib>
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/World/Entities/Weapons/Ballistics.hpp>
 
@@ -1230,6 +1231,29 @@ void HelicopterAuto::FindStopPosition()
 
     Vector3 bestPos = Position();
 
+    // a place another helicopter has already chosen to stop at is taken: two Arma 3 transports
+    // landing side by side (Showcase_Combined_Arms' insertion, LZs 40 m apart) both chose the
+    // nearer helipad before either stood on it, met over it and crashed with both squads
+    // aboard (2026-11-24). OP_A3_HELI_RESERVE=0: the old choice.
+    static const bool reserve = [] {
+        const char* v = std::getenv("OP_A3_HELI_RESERVE");
+        return !(v && v[0] == '0');
+    }();
+    const auto takenByOther = [this](Vector3Par pos)
+    {
+        if (!reserve)
+            return false;
+        for (int i = 0; i < GWorld->NVehicles(); i++)
+        {
+            HelicopterAuto* other = dyn_cast<HelicopterAuto>(GWorld->GetVehicle(i));
+            if (!other || other == this || other->_stopMode == SMNone || !other->DriverBrain())
+                continue;
+            if (other->_stopPosition.DistanceXZ2(pos) < Square(20))
+                return true;
+        }
+        return false;
+    };
+
     // preferred position lies in front of us
     Vector3 preferredPos = Position() + Speed() * 6;
     {
@@ -1258,7 +1282,7 @@ void HelicopterAuto::FindStopPosition()
                 continue;
             }
             // check if H is free
-            if (!unit->CheckEmpty(veh->Position()))
+            if (!unit->CheckEmpty(veh->Position()) || takenByOther(veh->Position()))
             {
                 continue;
             }
@@ -1337,7 +1361,7 @@ void HelicopterAuto::FindStopPosition()
                     if (bestCost > cost)
                     {
                         // AIUnit *unit=DriverBrain();
-                        if (!AIUnit::FindFreePosition(pos, normal, false, this))
+                        if (!AIUnit::FindFreePosition(pos, normal, false, this) || takenByOther(pos))
                         {
                             continue;
                         }
@@ -1423,6 +1447,25 @@ void HelicopterAuto::AIPilot(AIUnit* unit, float deltaT)
     _forceBank = 1;
 
     UpdateStopMode(unit);
+
+    // OP_A3_HELIDIAG=1: once a second per AI helicopter, why it does (not) fly -- an Arma 3 transport helicopter
+    // parked at Stratis airbase never started its engine for a scripted MOVE waypoint (Showcase_Combined_Arms,
+    // 2026-11-23). Diagnosis only; behaviour unchanged.
+    static const bool heliDiag = [] {
+        const char* v = std::getenv("OP_A3_HELIDIAG");
+        return v && v[0] == '1';
+    }();
+    if (heliDiag && Glob.time - _heliDiagLast >= 1.0f)
+    {
+        _heliDiagLast = Glob.time;
+        float surfY = GLOB_LAND->RoadSurfaceYAboveWater(Position().X(), Position().Z());
+        LOG_INFO(AI,
+                 "A3 heli {}: unitState={} stopMode={} leader={} path={} engine={} rotor={:.2f} land={} object={} "
+                 "aboveRoad={:.2f} strat=({:.0f},{:.0f}) landing={}",
+                 (const char*)GetDebugName(), (int)unit->GetState(), (int)_stopMode, unit->IsSubgroupLeader(),
+                 unit->GetPath().Size(), EngineIsOn(), _rotorSpeed, _landContact, _objectContact,
+                 Position().Y() - surfY, _stratGoToPos.X(), _stratGoToPos.Z(), (int)_landing);
+    }
 
     bool autopilot = false;
     if (unit->GetState() == AIUnit::Stopping || unit->GetState() == AIUnit::Stopped)
@@ -1629,7 +1672,9 @@ void HelicopterAuto::AIPilot(AIUnit* unit, float deltaT)
     }
     else
     {
-        speedWanted = _limitSpeed;
+        speedWanted = _limitSpeed * Type()->_aiSpeedCoef;
+        if (Type()->_aiCruiseSpeed > 0)
+            saturateMin(speedWanted, Type()->_aiCruiseSpeed);
 
 #if DIAG_SPEED
         if (this == GWorld->CameraOn())
@@ -2192,10 +2237,18 @@ TMError HelicopterAuto::TransferMsg(NetworkMessageContext& ctx)
                     static_cast<const IndicesUpdatePositionHelicopter*>(ctx.GetIndices());
 
             Matrix3 oldTrans = Orientation();
+            // MP: a copy's first update places it (it was made facing north): no stabilisation
+            // over that jump; the hull's real movement is stabilised BEFORE the owner's turret
+            // angles, which are relative to the new hull (VBS1 Remastered 4e4ca8c)
+            const bool legacyTurret = NetLegacyTurrets();
+            const bool placement = !ctx.IsSending() && NetAwaitingPlacement() && !legacyTurret;
             TMCHECK(base::TransferMsg(ctx))
+            if (!legacyTurret && !ctx.IsSending() && !placement)
+                _turret.Stabilize(this, Type()->_turret, oldTrans, Orientation());
             if (ctx.IsSending() || !(GunnerUnit() && GunnerUnit()->GetPerson()->IsLocal()))
                 TMCHECK(ctx.IdxTransferObject(indices->turret, _turret))
-            _turret.Stabilize(this, Type()->_turret, oldTrans, Orientation());
+            if (legacyTurret)
+                _turret.Stabilize(this, Type()->_turret, oldTrans, Orientation());
             ITRANSF(backRotorWanted)
             ITRANSF(mainRotorWanted)
             ITRANSF(cyclicForwardWanted)

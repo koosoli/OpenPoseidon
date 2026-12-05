@@ -1,5 +1,6 @@
 #pragma once
 
+#include <vector>
 #include <Poseidon/World/Entities/Vehicles/Transport.hpp>
 #include <Poseidon/World/Scene/Indicator.hpp>
 #include <Poseidon/World/Entities/Weapons/Shots.hpp>
@@ -43,7 +44,37 @@ class AirplaneType: public TransportType
 	enum {MaxA1GearParts=32};
 	AnimationWithCenter _a1Gear[MaxA1GearParts];
 	bool _a1GearFront[MaxA1GearParts];
+	// A model stored with its gear RETRACTED (the AV-8B): each part swings down by its leg's
+	// angle as the gear comes down, instead of up as it retracts. 0 for the usual model.
+	float _a1GearDownAngle[MaxA1GearParts] = {};
+	// an Arma 1 wheel ("wheel_*") spins about its own centre as the plane rolls
+	bool _a1GearWheel[MaxA1GearParts] = {};
+	Vector3 _a1GearWheelCentre[MaxA1GearParts];
+	bool _a1GearRestUp = false;
 	int _nA1Gear = 0;
+	// Arma 1 gear doors ("gear_N_hatch_M" about "gear_N_hatch_M_axis" in the memory LOD): open
+	// at rest with the gear down, they close as it retracts. The closing angle is not in the
+	// data we read (model.cfg is binarized away), so it is the turn that lifts the door
+	// highest and brings it towards its leg -- flush under the well.
+	enum {MaxA1Hatches=16};
+	AnimationRotation _a1Hatch[MaxA1Hatches];
+	float _a1HatchAngle[MaxA1Hatches] = {};
+	int _nA1Hatch = 0;
+	// An Arma 1 plane whose binarised model.cfg drives its gear (source "gear"): every part of
+	// the gear moves 1:1 by its own angle about its own axis, carried by its parent bone (leg ->
+	// piston, damper, wheel; doors on their own). Replaces the estimated legs and doors above.
+	struct A1CfgGearPart
+	{
+		Animation sel;                  // the bone's selection (may be absent: a pass-through bone)
+		int parent = -1;                // index in _a1CfgGear, -1: the airframe
+		bool animated = false;
+		Vector3 centre = VZero, axis = VAside; // a point on the axis, its unit direction (our coordinates)
+		float angle0 = 0, angle1 = 0;   // radians, signed for our axis direction
+		float value0 = 0, value1 = 1;   // the gear phase over which it turns
+		bool wheel = false;             // "wheel_*": also spins as the plane rolls
+		Vector3 wheelCentre = VZero;
+	};
+	std::vector<A1CfgGearPart> _a1CfgGear;
 
 	Indicator _altRadarIndicator;
 	Indicator _altRadarIndicator2;
@@ -66,6 +97,26 @@ class AirplaneType: public TransportType
 	float _takeOffSpeed;
 	float _stallSpeed;
 	float _aileronSensitivity;
+	// (OP) config opAerobatic: on the keyboard a held roll or pitch key flies the ailerons and elevator directly --
+	// rolls, loops, split-S -- instead of steering to a bank of at most 64 degrees (AirplaneAuto::KeyboardPilot)
+	bool _aerobatic = false;
+	// (OP) config opTaxiReverse: on the ground A/D steer the nose wheel too (the rudder keys X/C did alone), and the
+	// brake key held at a standstill rolls the plane slowly back (AirplaneAuto::KeyboardPilot, Airplane::Simulate)
+	bool _taxiReverse = false;
+	// (OP) config opGearFrontAngle: how far the nose leg ("predni kolo") folds about its axis, in half turns (0.58 the
+	// retail planes'; negative folds it the other way -- the Sketchfab A-10's long leg, hinged near the nose, folded
+	// forward stuck out ahead of it, so it folds back into the fuselage)
+	float _gearFrontAngle = 0.58f;
+	// (OP) config opGearMainAngle, opGearMainShift[]: how far the main legs ("levy kolo", "pravy kolo") fold about their
+	// axes, in half turns (0.45 the retail planes'), and how far (model space, m) they move once folded -- the Sketchfab
+	// A-10's wheels, folded forward alone, hung under the front of their pods (owner, 2026-11-02: "the rear wheels of
+	// the a10 are still not inside of the body"); folded and slid back and up, they sit in them
+	float _gearMainAngle = 0.45f;
+	Vector3 _gearMainShift = VZero;
+	// (OP) config opGearHideUp: the legs and wheels gone once fully up -- collapsed onto their hinges, inside the
+	// airframe. The Sketchfab A-10's 0.9 m main wheels are deeper than its pods: no fold keeps them in (owner,
+	// 2026-11-02: "fix the tire for good, it is still a little in the wing")
+	bool _gearHideUp = false;
 	float _elevatorSensitivity;
 	float _wheelSteeringSensitivity;
 	float _noseDownCoef;
@@ -76,6 +127,8 @@ class AirplaneType: public TransportType
 	AirplaneType( const ParamEntry *param );
 	void Load(const ParamEntry &par) override;
 	void InitShape() override;
+	//! _a1CfgGear from the model's binarised model.cfg (ModelBoneParents.hpp), if it drives the gear
+	void BuildA1CfgGear();
 };
 
 class Airplane: public Transport
@@ -103,6 +156,14 @@ class Airplane: public Transport
 
 	float _rpm; // on/off
 	float _thrust,_thrustWanted; // turning motor on/off
+	float _reverse = 0; // (OP) AirplaneType::_taxiReverse: 1 while backing on the ground
+	// (OP) planeRoll: a script's barrel roll, flown on full aileron like the aerobatic keys (the physics turn the
+	// plane, nothing sets its orientation): until when, which way (+1 right, -1 left); after it, it rolls on to upright
+	float _scriptRollUntil = -1.0f;
+	float _scriptRollDir = 0.0f;
+	int _gearLogCode = -1; // (OP) POSEIDON_PLANE_GEAR_LOG: the last state logged
+	bool _crashFireball = false; // (OP) the crash's fireball has gone up (CrashFireball)
+	void CrashFireball();
 	float _rotorSpeed;
 	float _rotorPosition;
 	float _elevator,_elevatorWanted;
@@ -111,6 +172,7 @@ class Airplane: public Transport
 
 	float _flaps; // actual flap position
 	float _gearsUp; // actual gear position
+	float _a1WheelPhase = 0; // Arma 1 wheels: rolled angle, radians
 	float _brake;
 
 	DustSource _leftDust,_rightDust;
@@ -132,7 +194,11 @@ class Airplane: public Transport
 	public:
 	Airplane( VehicleType *name, Person *pilot );
 	~Airplane() override;
-	
+	// (OP) planeRoll: barrel rolls, so many turns (negative: to the left), flown by the plane itself; false on the ground
+	bool ScriptRoll(float turns);
+	// (OP) the AI's state is flying about, not landing or taxiing (AirplaneAuto); the gear stays up then (Simulate)
+	virtual bool CruisingFlight() const {return false;}
+
 	const AirplaneType *Type() const
 	{
 		return static_cast<const AirplaneType *>(GetType());
@@ -195,6 +261,10 @@ class Airplane: public Transport
 
 	void RepairGear() { _gearDammage = false; }
 
+	// (OP) JET-FX: the throttle 0..1 and the type's top speed in m/s (World/Effects/JetFx.cpp)
+	float JetFxThrust() const {return _thrust;}
+	float JetFxMaxSpeed() const {return GetType()->GetMaxSpeedMs();}
+
 	// its own class id: without one dyn_cast<Airplane> answers yes for every object of its base
 	USE_CASTING(base)
 };
@@ -220,6 +290,13 @@ class AirplaneAuto: public Airplane
 	float _pilotAvoidHighHeight;
 	Foundation::Time _pilotAvoidLow;
 	float _pilotAvoidLowHeight;
+	// (OP) planeCeiling: the AI pilot flies no higher than this over the ground (0: as it likes) -- its attack runs
+	// climb to 500 m between passes; Conquest's air cover holds it low (owner, 2026-11-02: "it should also fly
+	// relativly low"). Terrain avoidance still lifts it over.
+	float _heightCeiling = 0;
+	// diagnostic (OP_PLANE_DIAG=1): time to the next pilot-helper log line, and whether the type was logged
+	float _planeDiagT = 0;
+	bool _planeDiagHead = false;
 
 	float _pilotDive;
 	float _pilotBank;
@@ -233,6 +310,10 @@ class AirplaneAuto: public Airplane
 
 	bool _pilotHeadingSet;
 	bool _pilotDiveSet;
+	// (OP) AirplaneType::_aerobatic: 0 flown by the helper; else the keys fly the controls directly, or (released
+	// upside down) the roll goes on in this direction (+1 / -1) until the plane is upright
+	float _aerobaticRoll = 0;
+	bool _aerobaticKeys = false;
 
 	bool _pressedForward,_pressedBack;
 	bool _targetOutOfAim;
@@ -263,6 +344,7 @@ class AirplaneAuto: public Airplane
 	void Land() override;
 	void CancelLand() override;
 	void SetFlyingHeight(float val) override;
+	bool CruisingFlight() const override {return _planeState == Flight || _planeState == Marshall || _planeState == WaveOff;}
 
 	bool IsAway( float factor=1 ) override;
 
@@ -312,6 +394,10 @@ class AirplaneAuto: public Airplane
 	bool CalculateAimWeapon( int weapon, Vector3 &dir, Target *target ) override;
 	bool AimWeapon( int weapon, Vector3Par direction ) override;
 	bool AimWeapon( int weapon, Target *target ) override;
+	// (OP) a scripted `fire` goes off along the nose: the base aims the weapon up first, which a plane's fixed gun never
+	// does, so `plane fire "..."` never fired (Z-a10-recoil, 2026-11-02: OP_FORCEFIRE_LOG "aimed 0" every half second)
+	bool AimWeaponForceFire(int weapon) override { return true; }
+	void SetHeightCeiling(float metres) { _heightCeiling = metres; }
 	Matrix4 GunTransform() const;
 	Vector3 GetWeaponDirection( int weapon ) const override;
 	void LimitCursor( CameraType camType, Vector3 &dir ) const override;

@@ -1,9 +1,11 @@
 #include <Poseidon/Game/Compat/ArmaOriginalUi.hpp>
+#include <Poseidon/Game/Scripting/MissionDialect.hpp>
 #include <Poseidon/UI/ArmaContentMenu.hpp>
 #include <Poseidon/UI/Arma3Menu.hpp>
 #include <Poseidon/UI/LocalMapsDisplay.hpp>
 #include <Poseidon/UI/WholeWorldDisplay.hpp>
 #include <Poseidon/UI/LocalMapEditor.hpp>
+#include <Poseidon/UI/OPArsenal/OPArsenalDisplay.hpp>
 
 #include <Poseidon/Foundation/Platform/InitBridge.hpp> // IsMenuOverriddenByMod (custom-menu hijack)
 #include <Poseidon/Foundation/Strings/Mbcs.hpp>
@@ -179,6 +181,8 @@ static constexpr int kLangRotationCount = sizeof(kLangRotation) / sizeof(kLangRo
 DisplayMain::DisplayMain(ControlsContainer* parent) : Display(parent)
 {
     _version = GetAppVersion();
+    // Menu switch P1-5: menu scripts run under the game of the menu shown (OP_SCRIPT_DIALECT=1)
+    ::Poseidon::MissionDialect::OnMainMenu(::Poseidon::MissionDialect::ProgramGame());
 
     // Viewer mode: skip menu control load entirely. The Display still
     // exists as the topmost UI container (so the world's per-frame
@@ -383,6 +387,10 @@ DisplayMain::DisplayMain(ControlsContainer* parent) : Display(parent)
     static ParamFile mapButtonResource, worldButtonResource;
     injectEntry(mapButtonResource, "LocalMapsButton", LocalMapsMenuId, "ARMA CONTENT");
     injectEntry(worldButtonResource, "WholeWorldButton", WholeWorldMenuId, "WHOLE WORLD");
+    static ParamFile conquestButtonResource;
+    injectEntry(conquestButtonResource, "ConquestButton", ConquestMenuId, "CONQUEST");
+    static ParamFile arsenalButtonResource; // Open Poseidon's own arsenal (UI/OPArsenal)
+    injectEntry(arsenalButtonResource, "OPArsenalButton", OPArsenal::kMenuId, "ARSENAL");
 #ifdef _WIN32
     static ParamFile islandEditorButtonResource;
     injectEntry(islandEditorButtonResource, "IslandEditorButton", IslandEditorMenuId, "ISLAND EDITOR");
@@ -632,6 +640,34 @@ void DisplayMain::OnChildDestroyed(int idd, int exit)
 {
     switch (idd)
     {
+        case ConquestIslandIdd: // CONQUEST's island chooser: the single-mission launch of that island's war
+        {
+            const std::string chosen = exit == IDC_OK ? ConquestIslandChoice() : std::string();
+            Display::OnChildDestroyed(idd, exit);
+            if (chosen.empty())
+                break;
+            const RString mission(chosen.c_str());
+        const RString dir = ResolveSPMissionSubdir("OpenPoseidon\\", mission);
+        if (!std::filesystem::exists(std::string((const char*)(dir + mission + RString("\\mission.sqm")))))
+        {
+            CreateMsgBox(MB_BUTTON_OK, RString("Conquest is not installed: its content pack (assets\\Mods\\@OP_Conquest) "
+                                               "is missing or disabled."));
+            break;
+        }
+        CurrentTemplate.Clear();
+        if (GWorld->UI())
+            GWorld->UI()->Init();
+        CurrentCampaign = "";
+        CurrentBattle = "";
+        CurrentMission = "";
+        SetCampaign("");
+        if (!ProcessTemplateName(mission, dir))
+            break;
+        GStats.ClearAll();
+        ApplyCurrentMissionViewDistance();
+        CreateChild(new DisplayIntro(this));
+        break;
+        }
         case ArmaContentIdd: // the mounted Arma game's campaign or mission (ArmaContentMenu)
         {
             bool campaign = false;
@@ -2427,8 +2463,34 @@ void DisplayModDownload::OnSimulate(EntityAI* vehicle)
 
 void DisplayMain::OnButtonClicked(int idc)
 {
+    LOG_INFO(UI, "Main menu: button {} clicked", idc);
     if (idc == LocalMapsMenuId) { CreateChild(CreateLocalMapsDisplay(this)); return; }
     if (idc == WholeWorldMenuId) { CreateChild(CreateWholeWorldDisplay(this)); return; }
+    if (idc == OPArsenal::kMenuId) // the arsenal's own empty scene; its init opens the arsenal on the player
+    {
+        CurrentTemplate.Clear();
+        if (GWorld->UI())
+            GWorld->UI()->Init();
+        CurrentCampaign = "";
+        CurrentBattle = "";
+        CurrentMission = "";
+        SetCampaign("");
+        const std::string arsenalFile = OPArsenal::MissionFile(); // game folder or beside the build
+        if (!std::filesystem::exists(arsenalFile) || !ProcessFullName(RString(arsenalFile.c_str())))
+        {
+            CreateMsgBox(MB_BUTTON_OK, RString("The arsenal scene is missing: assets\\arsenal was not installed with the game."));
+            return;
+        }
+        GStats.ClearAll();
+        ApplyCurrentMissionViewDistance();
+        CreateChild(new DisplayIntro(this));
+        return;
+    }
+    if (idc == ConquestMenuId)
+    {
+        CreateChild(CreateConquestIslandDisplay(this)); // the island first; OnChildDestroyed starts its war
+        return;
+    }
     if (_arma3)
     {
         const char* message = nullptr;
@@ -2450,6 +2512,29 @@ void DisplayMain::OnButtonClicked(int idc)
             case Arma3Menu::Action::Tutorials:
                 CreateChild(CreateArmaContentDisplay(this, ArmaContentKind::Tutorials));
                 return;
+            case Arma3Menu::Action::Arsenal:
+            {
+                // Arma 3's Arsenal scenario, started like a mission chosen from its scenario list; its
+                // init.sqf opens the Arsenal (BIS_fnc_arsenal -> Arma3Menu::CreateArsenalDisplay)
+                const std::string mission = Arma3Menu::ArsenalMission();
+                CurrentTemplate.Clear();
+                if (GWorld->UI())
+                    GWorld->UI()->Init();
+                CurrentBattle = "";
+                CurrentMission = "";
+                CurrentCampaign = "";
+                SetCampaign("");
+                LOG_INFO(UI, "Arma 3 menu: Virtual Arsenal, mission {}", mission);
+                if (!ProcessFullName(RString(mission.c_str())))
+                {
+                    CreateMsgBox(MB_BUTTON_OK, RString(("This mission could not be loaded: " + mission).c_str()));
+                    return;
+                }
+                GStats.ClearAll();
+                ApplyCurrentMissionViewDistance();
+                CreateChild(new DisplayIntro(this));
+                return;
+            }
             case Arma3Menu::Action::Options:
                 idc = IDC_MAIN_OPTIONS;
                 break;

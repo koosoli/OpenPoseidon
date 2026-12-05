@@ -1,3 +1,4 @@
+#include <Poseidon/Game/Commands/GameStateExtEvents.hpp>
 #include <Poseidon/Foundation/Platform/AppConfig.hpp>
 
 using namespace Poseidon;
@@ -35,6 +36,7 @@ using namespace Poseidon;
 #include <Poseidon/World/Entities/Vehicles/SeaGull.hpp>
 #include <Poseidon/World/Detection/Detector.hpp>
 #include <Poseidon/World/Entities/Weapons/Shots.hpp>
+#include <Poseidon/World/Entities/Vehicles/Armor/VehicleArmor.hpp> // armour
 
 #include <Poseidon/Dev/Debug/DebugTrap.hpp>
 
@@ -78,6 +80,7 @@ using namespace Poseidon;
 #include <Poseidon/Foundation/Types/LLinks.hpp>
 #include <Poseidon/Foundation/Types/Memtype.h>
 #include <Poseidon/Foundation/Types/Pointers.hpp>
+#include <Poseidon/World/Entities/Vehicles/Ground/VehicleSmoke.hpp>
 #include <Poseidon/Foundation/Types/RemoveLinks.hpp>
 #include <Poseidon/Foundation/platform.hpp>
 #ifdef _WIN32
@@ -227,6 +230,12 @@ static void ExecuteNamedRemoteExec(GameState* gstate, RString name, GameValuePar
 {
     if (!gstate || !WireBounds::ValidIdentifier(name, 256))
     {
+        return;
+    }
+
+    if (Poseidon::IsScriptEventMessage(name))
+    {
+        Poseidon::ReceiveScriptEvent(gstate, name, params);
         return;
     }
 
@@ -1314,7 +1323,12 @@ void NetworkClient::OnMessage(int from, NetworkMessage* msg, NetworkMessageType 
             FireWeaponMessage fire;
             fire.TransferMsg(ctx);
             EntityAI* veh = fire.vehicle;
-            if (veh)
+            if (veh && Countermeasures::IsNetCountermeasure(fire.weapon))
+            {
+                // WP4: a smoke salvo / a flare program of a vehicle (reserved weapon indices, no magazine of its own)
+                VehicleSmokeNetMessage(veh, fire.weapon);
+            }
+            else if (veh)
             {
                 const Magazine* magazine = veh->FindMagazine(fire.magazineCreator, fire.magazineId);
                 veh->FireWeaponEffects(fire.weapon, magazine, fire.target);
@@ -1482,6 +1496,7 @@ void NetworkClient::OnMessage(int from, NetworkMessage* msg, NetworkMessageType 
             info.TransferMsg(ctx);
             if (info._target)
             {
+                NotifyIncomingMissileNamed(info._target, info._ammo); // WP4: the AI's flares / smoke
                 info._target->OnEvent(EEIncomingMissile, info._ammo, info._owner);
             }
         }
@@ -1736,6 +1751,15 @@ void NetworkClient::OnMessage(int from, NetworkMessage* msg, NetworkMessageType 
             }
             LOG_INFO(Network, "JIP: applied clock/weather: tod {:.4f} year {} overcast {:.2f} fog {:.2f} rain {:.2f}",
                      weather._timeOfDay, weather._year, weather._overcast, weather._fog, weather._rain);
+        }
+        break;
+        case NMTArmorHit: // armour: a round's verdict against a vehicle's armour from another machine
+        {
+            ArmorHitMessage ev;
+            ev.TransferMsg(ctx);
+            if (_state >= NGSLoadIsland && GWorld && GLandscape)
+                VehicleArmor::OnNet(ev._target.GetLink(), ev._shot.GetLink(), ev._shooter.GetLink(), ev._ammo, ev._info,
+                                    ev._pos, ev._vel, ev._out, ev._eff, ev._pen);
         }
         break;
         case NMTGroupSynchronization:

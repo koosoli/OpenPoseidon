@@ -100,6 +100,18 @@ struct LightDescription // D3D-like light description
 	// saw lamps vanish as he backed away. They are separate properties and this separates
 	// them. 10 is the historical value, so a light that says nothing behaves as before.
 	float endAttenScale = 10.0f;
+	// TUNNEL-LIGHT: Unreal-style falloff. Inverse square windowed by (1-(d/reach)^4)^2 over the
+	// WHOLE reach, instead of the engine's window that only bites in the last 15 %. Unreal's lamp
+	// pools fade from about half their attenuation radius; ours stayed bright to 0.85 of a reach
+	// that was 10x the core, which is why imported Unreal lamps lit whole tunnels instead of
+	// islands. Off for every light that does not ask for it.
+	bool ueFalloff = false;
+	// LAMP-CORE: radius of the emitter in metres -- the flat part of the falloff. 0 (or anything
+	// not below startAtten) keeps today's light, whose flat core IS startAtten. Below it, the
+	// intensity stays startAtten^2 (irradiance startAtten^2/d^2 outside the source) and only the
+	// flat cap shrinks to sourceRadius, so a lamp makes a bright pool with a dark gap between
+	// lamps instead of a wide grey plateau. Script lights: setLightSourceRadius.
+	float sourceRadius = 0.0f;
 };
 
 class Light: public RefCountWithLinks, virtual public Poseidon::Frame
@@ -305,6 +317,8 @@ class LightPoint: public LightPositionedColored
 	protected:
 	float _startAtten;
 	float _endAttenScale = 10.0f; //!< LGT-014, see LightDescription::endAttenScale
+	bool _ueFalloff = false;      //!< TUNNEL-LIGHT, see LightDescription::ueFalloff
+	float _sourceRadius = 0.0f;   //!< LAMP-CORE, see LightDescription::sourceRadius
 
 	public:
 	LightPoint();
@@ -313,6 +327,9 @@ class LightPoint: public LightPositionedColored
 	//! Reach, as a multiple of startAtten. Raise it when the core is deliberately small.
 	void SetEndAttenScale( float scale ){_endAttenScale=scale;}
 	float GetEndAttenScale() const {return _endAttenScale;}
+	void SetUeFalloff( bool on ){_ueFalloff=on;}
+	//! LAMP-CORE: emitter radius in metres (the flat part of the falloff); 0 = startAtten, today's.
+	void SetSourceRadius( float metres ){_sourceRadius=metres>0.0f?metres:0.0f;}
 	float Brightness() const override;
 	float SortBrightness() const override;
 	Color GetObjectColor() const override;
@@ -369,6 +386,9 @@ class LightReflector: public LightPositionedColored
 	float _startAtten;
 	float _flareRange = 0;
 	float _size;
+	float _endAttenScale = 10.0f; //!< TUNNEL-LIGHT: reach as a multiple of the range, as LightPoint's
+	bool _ueFalloff = false;      //!< TUNNEL-LIGHT, see LightDescription::ueFalloff
+	float _sourceRadius = 0.0f;   //!< LAMP-CORE, see LightDescription::sourceRadius
 	//! LGT-017: a reflector CARRIED BY THE VIEWER draws no bulb. The glow billboard sits right
 	//! in front of the eye there, so it reads as a grey blob in the middle of the screen
 	//! rather than as a lamp seen from outside. Vehicles keep theirs -- that IS the "the
@@ -383,6 +403,11 @@ class LightReflector: public LightPositionedColored
 	//! 350 m across a village instead of making it brighter. Intensity belongs in the colour.
 	void SetRange( float metres ){_startAtten=metres>0.01f?metres:0.01f;}
 	float GetRange() const {return _startAtten;}
+	//! TUNNEL-LIGHT: a spot's reach as a multiple of its range (default 10, the historical value).
+	void SetEndAttenScale( float scale ){_endAttenScale=scale>1.0f?scale:1.0f;}
+	void SetUeFalloff( bool on ){_ueFalloff=on;}
+	//! LAMP-CORE: emitter radius in metres (the flat part of the falloff); 0 = the range, today's.
+	void SetSourceRadius( float metres ){_sourceRadius=metres>0.0f?metres:0.0f;}
 	//! LGT-REFL-001: how far the BULB stays visible (its flare), when that should be further than
 	//! the light it casts. A tail lamp lights a metre or two of road but is seen from far away;
 	//! with one number for both, shortening the red pool also made the lamp vanish at 20 m.

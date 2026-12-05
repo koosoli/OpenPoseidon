@@ -1,4 +1,5 @@
 #include <Poseidon/World/Entities/Infantry/SoldierOldCommon.hpp>
+#include <Poseidon/World/Entities/Infantry/ManAnimSets.hpp>
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/Input/InputSubsystem.hpp>
 #include <Poseidon/World/Physics/PhysicsBackend.hpp>
@@ -989,8 +990,8 @@ bool Man::UseCorpsePose() const
             if (Transform()(row,col) != _corpseArticulation->object(row,col)) retainedTransform = false;
     if (!skeleton || _corpsePoseWeights.GetRef() != &Type()->GetWeights() ||
         !leaseMatches || !retainedTransform ||
-        (_corpsePosePrimary.Valid() && Type()->GetAnimation(_primaryMove.id) != _corpsePosePrimaryAnimation.GetRef()) ||
-        (_corpsePoseSecondary.Valid() && Type()->GetAnimation(_secondaryMove.id) != _corpsePoseSecondaryAnimation.GetRef()))
+        (_corpsePosePrimary.Valid() && MoveAnimation(_primaryMove.id) != _corpsePosePrimaryAnimation.GetRef()) ||
+        (_corpsePoseSecondary.Valid() && MoveAnimation(_secondaryMove.id) != _corpsePoseSecondaryAnimation.GetRef()))
     {
         ClearCorpsePose();
         return false;
@@ -1011,14 +1012,14 @@ bool Man::CaptureCorpsePose(RString& refusal)
     if (_primaryFactor > 0.01f)
     {
         refusal = "primary-phase-admission";
-        primaryAnim = Type()->GetAnimation(_primaryMove.id);
+        primaryAnim = MoveAnimation(_primaryMove.id);
         if (!primaryAnim || primaryAnim->GetSkeleton() != skeleton || !primaryAnim->CapturePhasePose(primary, _primaryTime))
             return false;
     }
     if (_primaryFactor < 0.99f)
     {
         refusal = "secondary-phase-admission";
-        secondaryAnim = Type()->GetAnimation(_secondaryMove.id);
+        secondaryAnim = MoveAnimation(_secondaryMove.id);
         if (!secondaryAnim || secondaryAnim->GetSkeleton() != skeleton || !secondaryAnim->CapturePhasePose(secondary, _secondaryTime))
             return false;
     }
@@ -1070,7 +1071,7 @@ void Man::PrepareBasePose(Matrix4Array& matrices) const
     const bool held = UseCorpsePose();
     if (_primaryFactor > 0.01f)
     {
-        AnimationRT* anim = Type()->GetAnimation(_primaryMove.id);
+        AnimationRT* anim = MoveAnimation(_primaryMove.id);
         if (anim)
         {
             if (held) _corpsePosePrimary.PrepareMatrices(matrices, _primaryFactor);
@@ -1079,7 +1080,7 @@ void Man::PrepareBasePose(Matrix4Array& matrices) const
     }
     if (_primaryFactor < 0.99f)
     {
-        AnimationRT* anim = Type()->GetAnimation(_secondaryMove.id);
+        AnimationRT* anim = MoveAnimation(_secondaryMove.id);
         if (anim)
         {
             if (held) _corpsePoseSecondary.PrepareMatrices(matrices, 1 - _primaryFactor);
@@ -1861,8 +1862,8 @@ bool Man::CaptureCorrectedCorpsePose(RString& refusal)
     Skeleton* skeleton = Type()->GetWeights().GetName().skeleton.GetTypeRef();
     if (!StockCorpseCapability(_shape, skeleton, refusal)) return false;
     AffinePhasePose primary, secondary;
-    AnimationRT* pri = Type()->GetAnimation(_primaryMove.id);
-    AnimationRT* sec = Type()->GetAnimation(_secondaryMove.id);
+    AnimationRT* pri = MoveAnimation(_primaryMove.id);
+    AnimationRT* sec = MoveAnimation(_secondaryMove.id);
     if (!std::isfinite(_primaryFactor) || _primaryFactor < 0 || _primaryFactor > 1)
     { refusal="finite-live-animation-factor-required"; return false; }
     if (_primaryFactor > .01f && (!pri || !pri->CapturePhasePose(primary,_primaryTime)))
@@ -2844,7 +2845,7 @@ void Man::AnimateMatrix(Matrix4& mat, const AnimationRTWeight& wgt) const
     if (_primaryFactor > 0.01f)
     {
         res = mat;
-        AnimationRT* anim = type->GetAnimation(_primaryMove.id);
+        AnimationRT* anim = MoveAnimation(_primaryMove.id);
         if (anim)
         {
             if (held) _corpsePosePrimary.Matrix(res, wgt);
@@ -2854,7 +2855,7 @@ void Man::AnimateMatrix(Matrix4& mat, const AnimationRTWeight& wgt) const
     }
     if (_primaryFactor < 0.99f)
     {
-        AnimationRT* anim = type->GetAnimation(_secondaryMove.id);
+        AnimationRT* anim = MoveAnimation(_secondaryMove.id);
         Matrix4 temp = mat;
         if (anim)
         {
@@ -2974,7 +2975,7 @@ Vector3 Man::AnimatePoint(int level, int index) const
     };
     if (_primaryFactor > 0.01f)
     {
-        AnimationRT* anim = type->GetAnimation(_primaryMove.id);
+        AnimationRT* anim = MoveAnimation(_primaryMove.id);
         if (anim)
         {
             res = point(_corpsePosePrimary, anim, _primaryTime) * _primaryFactor;
@@ -2982,7 +2983,7 @@ Vector3 Man::AnimatePoint(int level, int index) const
     }
     if (_primaryFactor < 0.99f)
     {
-        AnimationRT* anim = type->GetAnimation(_secondaryMove.id);
+        AnimationRT* anim = MoveAnimation(_secondaryMove.id);
         if (anim)
         {
             res += point(_corpsePoseSecondary, anim, _secondaryTime) * (1 - _primaryFactor);
@@ -3236,6 +3237,120 @@ AnimationRT* MovesType::GetAnimation(MoveId move) const
         return nullptr;
     }
     return _moves[move];
+}
+
+AnimationRT* MovesType::GetAnimation(MoveId move, RStringB animSet) const
+{
+    if (move == MoveIdNone)
+    {
+        return nullptr;
+    }
+    AnimationRT* base = _moves[move];
+    if (!base || animSet.GetLength() == 0)
+    {
+        return base;
+    }
+    std::string key = ManAnimSets::NormalizeAnimPath(animSet);
+    int si = -1;
+    for (size_t i = 0; i < _animSets.size(); i++)
+    {
+        if (_animSets[i].name == key)
+        {
+            si = static_cast<int>(i);
+            break;
+        }
+    }
+    if (si < 0)
+    {
+        si = BuildAnimSet(animSet);
+    }
+    const std::vector<Ref<AnimationRT>>& anims = _animSets[si].anims;
+    AnimationRT* alt = move >= 0 && static_cast<size_t>(move) < anims.size() ? anims[move].GetRef() : nullptr;
+    return alt ? alt : base;
+}
+
+// CfgVBS1RAnimSets >> animSet >> replace[] = {stock file, new file, ...}: every move that plays a listed stock file
+// gets the new file instead, loaded once for this moves type and kept resident (no load hitch on a weapon swap).
+// A move the set does not list, or a file that does not load, stays stock.
+int MovesType::BuildAnimSet(RStringB animSet) const
+{
+    AnimSetCache c;
+    c.name = ManAnimSets::NormalizeAnimPath(animSet);
+    c.anims.resize(_moves.Size());
+    std::vector<std::string> flat;
+    if (const ParamEntry* sets = Pars.FindEntry("CfgVBS1RAnimSets"))
+    {
+        const ParamEntry* set = sets->FindEntry(animSet);
+        const ParamEntry* list = set ? set->FindEntry("replace") : nullptr;
+        if (list && list->IsArray())
+        {
+            for (int k = 0; k < list->GetSize(); k++)
+            {
+                flat.push_back(static_cast<const char*>((RStringB)(*list)[k]));
+            }
+        }
+    }
+    const std::vector<ManAnimSets::Replacement> replacements = ManAnimSets::ParseReplacements(flat);
+    int found = 0;
+    for (int i = 0; i < _moves.Size() && !replacements.empty(); i++)
+    {
+        AnimationRT* base = _moves[i];
+        if (!base)
+        {
+            continue;
+        }
+        const ManAnimSets::Replacement* r = ManAnimSets::FindReplacement(replacements, base->Name());
+        if (!r)
+        {
+            continue;
+        }
+        AnimationRTName name;
+        name.name = GetAnimationName(RString(r->to.c_str()));
+        name.skeleton = base->GetName().skeleton;
+        Ref<AnimationRT> alt = AnimationRTBank.New(name);
+        if (!alt)
+        {
+            continue;
+        }
+        alt->SetLooped(base->GetLooped());
+        alt->AddPreloadCount();
+        c.anims[i] = alt;
+        found++;
+    }
+    LOG_INFO(Physics, "animation set {}: {} of {} replacements, {} moves replaced", (const char*)animSet,
+             replacements.size(), flat.size() / 2, found);
+    _animSets.push_back(std::move(c));
+    return static_cast<int>(_animSets.size()) - 1;
+}
+
+// the animation set of the soldier's primary weapon ("" = stock)
+RStringB Man::CurrentAnimSet() const
+{
+    if (!WeaponType::s_anyAnimSet)
+    {
+        return RStringB();
+    }
+    const int index = FindWeaponType(MaskSlotPrimary);
+    const WeaponType* weapon = index >= 0 ? GetWeaponSystem(index) : nullptr;
+    return weapon ? weapon->_vbs1rAnimSet : RStringB();
+}
+
+AnimationRT* Man::MoveAnimation(MoveId move) const
+{
+    if (!WeaponType::s_anyAnimSet)
+    {
+        return Type()->GetAnimation(move);
+    }
+    // VBS1R_STOCK_ANIMS=1: the stock animations whatever the weapon says
+    static const bool stock = [] {
+        const char* e = std::getenv("VBS1R_STOCK_ANIMS");
+        return e && *e && *e != '0';
+    }();
+    if (stock)
+    {
+        return Type()->GetAnimation(move);
+    }
+    return Type()->GetAnimation(move, CurrentAnimSet());
 }
 
 ActionMap* MovesType::GetActionMap(MoveId move) const
@@ -3494,7 +3609,17 @@ bool Man::SetMoveQueue(MotionPathItem item, bool enableVariants)
                     return true;
                 }
             }
-            return true;
+            // Same target as before -- but only trust that if a path to it is still queued or he
+            // is already there. With the queue run dry short of it (something else moved him in
+            // between: the Arma 1 put-down sends him from the inventory pose through a non-looped
+            // get-up transition), skipping here left him frozen at the end of that transition
+            // until the variant timer ran out -- the "stuck after dropping the weapon" of
+            // 2026-10-27. Path again instead.
+            const MoveId equivPrimary = Type()->_moveType->GetEquivalent(_primaryMove.id);
+            if (_queueMove.Size() > 0 || equivPrimary == equivItemId || _primaryMove.id == MoveIdNone)
+            {
+                return true;
+            }
         }
     }
     return ChangeMoveQueue(item);

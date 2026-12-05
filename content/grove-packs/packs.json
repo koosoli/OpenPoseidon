@@ -1,0 +1,30 @@
+{
+  "comment": "The Grove Studio tree packs are generated outside this repository and are too large for git (GitHub refuses files over 100 MB). Each accepted pack is attached to a GitHub release of this repository; scripts/Get-GrovePack.ps1 downloads it (gh CLI, sha256-checked) when the generating machine's local copy is absent. To ship a new pack: upload its .pbo and mod.json to a new release, then update the entry here (release, assets, sha256, local).",
+  "repository": "koosoli/OpenPoseidon",
+  "packs": {
+    "GroveTrees": {
+      "folder": "@OP_GroveTrees",
+      "archive": "op_grove_trees.pbo",
+      "version": "g7r",
+      "description": "Forest blocks as per-tree Grove Studio trees: look round 7 (no bare sticks above the canopy, narrower forest-grown crowns, sun reaches the floor), leaf flutter, Geometry LOD mass kept.",
+      "release": "grove-packs-20261115",
+      "pboAsset": "op_grove_trees-g7r.pbo",
+      "pboSha256": "2ec4a08741a9c0c5d9456869a530aedd16a101fa30bafce3f2fafb97b4dca98a",
+      "modAsset": "op_grove_trees-g7r.mod.json",
+      "modSha256": "b5a80297dfae5bb4edd8ee7b526759d197c51091988937f31d9bbd504c945591",
+      "local": "D:\\OPBuild\\grove-look7\\packs\\g7r\\@OP_GroveTrees"
+    },
+    "GroveSingles": {
+      "folder": "@OP_GroveSingles",
+      "archive": "op_grove_singles.pbo",
+      "version": "s8",
+      "description": "Every single OFP tree, bush, hedge and snag incl. Nogova as Grove Studio trees, stock geometry/view/fire LODs and mass kept (GROVE-SINGLES s8: full dwarf spruces on Solstice fir, denser hazels; generator claude/grove-all 8d45ba8).",
+      "release": "grove-packs-20261115",
+      "pboAsset": "op_grove_singles-s8.pbo",
+      "pboSha256": "92291d4d793f94f543bf971a03d253e7db709b7f8b51681b4c3d127784dc2892",
+      "modAsset": "op_grove_singles-s8.mod.json",
+      "modSha256": "e42021e54ff4079fcd887b5ae3493909336f6c0810cee875eca5e593011ee035",
+      "local": "D:\\OPBuild\\grove-all\\packs\\s8\\@OP_GroveSingles"
+    }
+  }
+}

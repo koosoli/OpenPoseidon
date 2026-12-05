@@ -71,7 +71,8 @@ struct GrassParams {
     height_bounds: vec4<f32>, // PERF-GRASS-VIEW-PREFILTER (grass.wgsl); unused here
     track_bounds: vec4<f32>, // PERF-GRASS-TRACK-BOUNDS (grass.wgsl); unused here
     // WGPU-036 (grass/mod.rs mid_lod_lanes): procedural mid-ring screen-density LOD. .x = d0 (m)
-    // past which clumps thin as d0/d (0 = off), .y = survivors' widening exponent, .zw spare.
+    // past which clumps thin as d0/d (0 = off), .y = survivors' widening exponent, .z = WGPU-039
+    // segment collapse distance (0 = off), .w spare.
     mid_lod: vec4<f32>,
 };
 // Must mirror grass.wgsl's 32-byte layout exactly: both shaders bind the same
@@ -95,6 +96,11 @@ struct GrassInstance {
 // Fragment census (WGR_GRASS_COUNT_FRAGMENTS); see frag_counts in grass.wgsl.
 @group(2) @binding(6) var<storage, read_write> frag_counts: array<atomic<u32>>;
 
+// GRASS-TRACKS: the instance stores its crush halved (grass.wgsl pack_flatten / unpack_crush).
+fn unpack_crush(packed_y: u32) -> vec2<f32> {
+    let c = unpack2x16unorm(packed_y);
+    return vec2<f32>(c.x * 2.0, c.y);
+}
 fn hash11(p: vec2<f32>) -> f32 { return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453123); }
 fn hash_u32(x_in: u32) -> u32 {
     var x = x_in;
@@ -304,6 +310,21 @@ fn look_shape(look: u32) -> vec2<f32> {
     }
 }
 
+// STEPPE look (WGR_GRASS_LOOK=steppe, card_skip.w bit 0; bits 8-15 = carpet width in percent, WGR_GRASS_STEPPE_WIDTH): a dry-meadow variant of the OFP near ring --
+// narrower blades, and ~5% of blades become tall thin stems standing over the carpet. (height, width)
+// multipliers, EXACTLY (1, 1) when off, so the stock image is untouched. Faded out over 16..36 m so the
+// mid ring (which keeps its stock blades) takes over without a pop. Mirrored literally by
+// grass_shadow.wgsl (a test compares the two).
+fn steppe_mods(inst: vec4<f32>, blade: u32, dist: f32) -> vec2<f32> {
+    if ((grass.card_skip.w & 1u) == 0u || grass.native.x > 0.0) { return vec2<f32>(1.0); }
+    let fade = 1.0 - smoothstep(16.0, 36.0, dist);
+    let h = hash11(inst.xz + vec2<f32>(f32(blade) * 37.0 + 9.0, 53.0));
+    let stem = h < 0.05;
+    let carpet = mix(0.8, 1.2, fract(h * 17.0));
+    let tall = 1.9 * mix(0.85, 1.2, fract(h * 53.0));
+    return vec2<f32>(mix(1.0, select(carpet, tall, stem), fade), mix(1.0, select(1.0, 0.9, stem) * f32((grass.card_skip.w >> 8u) & 255u) * 0.01, fade));
+}
+
 @vertex
 fn vs_grass_shadow(@builtin(vertex_index) vertex_index: u32, @builtin(instance_index) instance_index: u32) -> @builtin(position) vec4<f32> {
     let inst = instances[instance_index].pos_seed;
@@ -334,13 +355,13 @@ fn vs_grass_shadow(@builtin(vertex_index) vertex_index: u32, @builtin(instance_i
     // standing shadow.
     let inst_packed = instances[instance_index].packed;
     let crush_dir = unpack2x16snorm(inst_packed.x);
-    let crush_data = unpack2x16unorm(inst_packed.y);
+    let crush_data = unpack_crush(inst_packed.y);
     let crush = crush_data.x;
     let cached_wash = crush_data.y;
     var rotor_wash = cached_wash;
     if (grass.interactor_strength > 1.001 && grass.interactor_radius > 0.01) {
         let delta = inst.xz - vec2<f32>(grass.interactor_x, grass.interactor_z);
-        let live_wash = (1.0 - smoothstep(grass.interactor_radius * 0.18, grass.interactor_radius, length(delta))) * crush;
+        let live_wash = (1.0 - smoothstep(grass.interactor_radius * 0.18, grass.interactor_radius, length(delta))) * min(crush, 1.0);
         rotor_wash = max(cached_wash, live_wash);
     }
     // Indexed, mirroring grass.wgsl: `vertex_index` is an index value, and a five-segment
@@ -380,7 +401,8 @@ fn vs_grass_shadow(@builtin(vertex_index) vertex_index: u32, @builtin(instance_i
     let radial = vec3<f32>(cos(base_angle), 0.0, sin(base_angle));
     let axis = vec3<f32>(-sin(base_angle), 0.0, cos(base_angle));
     let base_offset = radial * (clump_spread * mix(0.18, 1.0, blade_seed));
-    let height = mix(0.32, 0.81, hash11(inst.xz + vec2<f32>(f32(blade) * 7.0, f32(blade) * 13.0))) * grass.blade_height * shape.y * clump_height * lod_height_scale(inst_packed.z) * native_blade_height_scale();
+    let steppe = steppe_mods(inst, blade, length(inst.xz - shadow.cam_pos.xz));
+    let height = mix(0.32, 0.81, hash11(inst.xz + vec2<f32>(f32(blade) * 7.0, f32(blade) * 13.0))) * grass.blade_height * shape.y * clump_height * lod_height_scale(inst_packed.z) * native_blade_height_scale() * steppe.x;
     let bend_jitter = 1.0 + (hash11(inst.xz + vec2<f32>(f32(blade) * 23.0, 57.0)) * 2.0 - 1.0) * clamp(grass.shape_mix.z, 0.0, 1.0);
     let static_bend = radial * mix(0.10, 0.34, hash11(inst.xz + vec2<f32>(f32(blade) * 19.0, 31.0))) * bend_jitter * max(grass.cards.w, 0.0) * height * clump_bend;
     let depth = clamp(grass.photo_mix.w, 0.0, 0.95);
@@ -400,7 +422,7 @@ fn vs_grass_shadow(@builtin(vertex_index) vertex_index: u32, @builtin(instance_i
     let taper_jitter = 1.0 + (hash11(inst.xz + vec2<f32>(f32(blade) * 13.0, 71.0)) * 2.0 - 1.0) * clamp(grass.shape_mix.y, 0.0, 1.0);
     // `* f32(stride)`: the survivors stand in for the blades the stride skipped.
     let width = mix(0.016, 0.043, blade_seed) * shape.x *
-        max(grass.species_mix.z, 0.05) * card_widen * f32(stride) *
+        max(grass.species_mix.z, 0.05) * card_widen * f32(stride) * steppe.y *
         pow(max(1.0 - t, 0.0), max(shape.z * taper_jitter, 0.05));
     let lateral = select(axis * width, -axis * width, left);
     let world = inst.xyz + base_offset + lateral + vec3<f32>(0.0, crushed_height * t, 0.0) + bend * (t * t);
@@ -459,19 +481,25 @@ fn vs_grass_tuft_shadow(@builtin(vertex_index) vertex_index: u32, @builtin(insta
         height = plant_size * lod_height_scale(inst_packed.z);
         half_width = height * 0.5;
     }
+    // Mirrors grass.wgsl NATIVE-NO-MEADOW: no meadow-clump fallback (layer 0) on a native world.
+    if (grass.native2.w > 0.5 && layer == 0u && grass.photo_mix.x < -0.5) {
+        height = 0.0;
+        half_width = 0.0;
+    }
     let crush_dir = unpack2x16snorm(inst_packed.x);
-    let crush_data = unpack2x16unorm(inst_packed.y);
+    let crush_data = unpack_crush(inst_packed.y);
     let crush = crush_data.x;
     let cached_wash = crush_data.y;
     var rotor_wash = cached_wash;
     if (grass.interactor_strength > 1.001 && grass.interactor_radius > 0.01) {
         let delta = inst.xz - vec2<f32>(grass.interactor_x, grass.interactor_z);
-        let live_wash = (1.0 - smoothstep(grass.interactor_radius * 0.18, grass.interactor_radius, length(delta))) * crush;
+        let live_wash = (1.0 - smoothstep(grass.interactor_radius * 0.18, grass.interactor_radius, length(delta))) * min(crush, 1.0);
         rotor_wash = max(cached_wash, live_wash);
     }
     let card_depth = min(0.95, clamp(grass.photo_mix.w, 0.0, 0.95) * 1.45);
-    let crushed_height = height * (1.0 - card_depth * crush);
-    let crush_bend = vec3<f32>(crush_dir.x, 0.0, crush_dir.y) * height * (card_depth * 1.35 * crush);
+    let card_crush = min(crush, 0.95 / max(card_depth, 0.05)); // GRASS-TRACKS: a vehicle presses past 1
+    let crushed_height = height * (1.0 - card_depth * card_crush);
+    let crush_bend = vec3<f32>(crush_dir.x, 0.0, crush_dir.y) * height * (card_depth * 1.35 * card_crush);
     let wind = sample_wind_field(inst.xz, vh, seed);
     // Mirrors vs_grass_mid_tuft: gust sway plus card_tone.z of the turbulence
     // (renderer default 0). The shadow must lean exactly as the card it belongs
@@ -481,7 +509,7 @@ fn vs_grass_tuft_shadow(@builtin(vertex_index) vertex_index: u32, @builtin(insta
         (0.030 + 0.18 * wind.z + wind.w * card_flutter);
     let flutter_dir = rotor_flutter_direction(inst.xz, seed);
     let crush_flutter = vec3<f32>(flutter_dir.x, 0.0, flutter_dir.y) * height * (0.95 * rotor_wash);
-    let lean = (wind_bend * (1.0 - card_depth * crush) + crush_bend + crush_flutter) * (vh * vh);
+    let lean = (wind_bend * (1.0 - card_depth * card_crush) + crush_bend + crush_flutter) * (vh * vh);
     let lateral = axis * (u - 0.5) * 2.0 * half_width;
     let world = inst.xyz + lateral + vec3<f32>(0.0, crushed_height * vh, 0.0) + lean;
     let mirror = hash11(inst.xz + 5.0) < 0.5;
@@ -569,7 +597,7 @@ fn vs_grass_native_tuft_shadow(@builtin(vertex_index) vertex_index: u32,
         (1.0 + jitter * 2.0 * clamp(p1.x, 0.0, 1.0)) * native_lod_height_scale(inst_packed.z);
     let widen = native_tuft_widen(length(inst.xz - shadow.cam_pos.xz));
     let crush_dir = unpack2x16snorm(inst_packed.x);
-    let crush = unpack2x16unorm(inst_packed.y).x;
+    let crush = unpack_crush(inst_packed.y).x;
     let depth = clamp(grass.photo_mix.w, 0.0, 0.95);
     let crushed_height = height * (1.0 - depth * crush);
     let crush_bend = vec3<f32>(crush_dir.x, 0.0, crush_dir.y) * height * (depth * crush);

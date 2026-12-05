@@ -111,6 +111,7 @@ public:
 	int leader;
 	int roleLocked;
 	int player;
+	int description;
 
 	IndicesPlayerRole();
 	NetworkMessageIndices *Clone() const override {return new IndicesPlayerRole;}

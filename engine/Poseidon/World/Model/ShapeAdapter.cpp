@@ -163,6 +163,17 @@ ProxyModelName normalizeProxyModelName(const std::string& selectionName)
     return {modelName, id};
 }
 
+// Offset is a plain int in release builds and a checked class under _DEBUG (StreamArray.hpp); the
+// sanitizer presets build _DEBUG, where static_cast<int>(Offset) does not compile.
+static int OffsetValue(Offset o)
+{
+#ifdef _DEBUG
+    return o.GetOffset();
+#else
+    return o;
+#endif
+}
+
 static int convertFaceFlagsToSpecial(FaceFlags flags)
 {
     int spec = 0;
@@ -581,8 +592,14 @@ void BuildAdapterBankTables(const Poseidon::Model::Model& model, AdapterBankTabl
     tables.mlodSurfMats.clear();
     tables.mlodSurfMats.resize(lodCount);
     tables.cfgSections.clear();
+    double cfgMs = 0;
     if (!isODOL)
+    {
+        const auto cfgStarted = trace ? Dev::Perf::Now() : Dev::Perf::Point{};
         tables.cfgSections = ResolveCfgModelSections(model.sourcePath);
+        if (trace)
+            cfgMs = Dev::Perf::ElapsedMs(cfgStarted);
+    }
     for (int i = 0; i < lodCount; ++i)
     {
         const Mesh& mesh = model.lodLevels[i].mesh;
@@ -641,12 +658,17 @@ void BuildAdapterBankTables(const Poseidon::Model::Model& model, AdapterBankTabl
                 matRow[s] = GTexMaterialBank.New(mesh.materials[sec.materialIndex].materialPath.c_str());
             else
                 matRow[s] = GTexMaterialBank.TextureToMaterial(tex);
+            // An OFP ODOL (v7) has no material slot; the MLOD it was compiled from got its section's
+            // RVMAT through MAT-LEGACY-RVMAT (FindSections -> TextureToRvMaterial), which needs no
+            // CfgMaterials class. Same answer here, so the compiled model is not the only one without it.
+            if (matRow[s].IsNull() && isODOL && model.sourceVersion == 7)
+                matRow[s] = GTexMaterialBank.TextureToRvMaterial(tex);
             if (trace) { materialMs += Dev::Perf::ElapsedMs(started); ++materialCalls; }
         }
     }
-    if (trace && loadMs + headerMs + materialMs >= 1.0)
-        LOG_INFO(Graphics, "Adapter bank split: format={} lods={} textures={} sections={} load={:.3f} headers={:.3f} materials={:.3f} ms",
-                 model.sourceFormat, lodCount, textureCalls, materialCalls, loadMs, headerMs, materialMs);
+    if (trace && loadMs + headerMs + materialMs + cfgMs >= 1.0)
+        LOG_INFO(Graphics, "Adapter bank split: format={} lods={} textures={} sections={} load={:.3f} headers={:.3f} materials={:.3f} cfgModels={:.3f} ms",
+                 model.sourceFormat, lodCount, textureCalls, materialCalls, loadMs, headerMs, materialMs, cfgMs);
 }
 
 // A CWA crew proxy (CfgNonAIVehicles class, simulation ProxyCrew) for an Arma 1 crew
@@ -1053,6 +1075,20 @@ void FinishOdolAdapterTail(LODShapeWithShadow* shape, const Poseidon::Model::Mod
             shape->_viewDensity = std::log(transparency) * 4.0f;
         else
             shape->_viewDensity = -10;
+
+        // Arma 2+ binarised models carry their own view density (ODOL header). eye/jetocc (SP_EyeForEye):
+        // with every tree resident, ours still saw a UAZ through the t_picea2s that blocks 1.64's line;
+        // the alpha rule above leaves such a tree see-through when its colour alpha is 0. Measured
+        // switch: OP_A2_VIEWDENSITY=file uses the file's value for ODOL v40+; =log only logs both.
+        static const char* vdMode = POSEIDON_GETENV_ONCE("OP_A2_VIEWDENSITY");
+        if (vdMode && *vdMode && model.sourceFormat == "ODOL" && model.sourceVersion >= 40)
+        {
+            const bool useFile = std::strcmp(vdMode, "file") == 0;
+            LOG_INFO(Graphics, "View density: {} odol v{} alpha {:.3f} rule {:.3f} file {:.3f}{}", model.sourcePath,
+                     model.sourceVersion, alpha, shape->_viewDensity, model.viewDensity, useFile ? " (file used)" : "");
+            if (useFile)
+                shape->_viewDensity = model.viewDensity;
+        }
     }
 
     if (reversed)
@@ -1613,6 +1649,9 @@ LODShapeWithShadow* ConvertWithContext(const Poseidon::Model::Model& model, bool
                     shapeSections[s].surfMat = GTexMaterialBank.New(mesh.materials[sec.materialIndex].materialPath.c_str());
                 else
                     shapeSections[s].surfMat = GTexMaterialBank.TextureToMaterial(tex);
+                // v7 twin of the fallback in BuildAdapterBankTables (main thread only: no tables).
+                if (!tables && shapeSections[s].surfMat.IsNull() && isODOL && model.sourceVersion == 7)
+                    shapeSections[s].surfMat = GTexMaterialBank.TextureToRvMaterial(tex);
                 matMs += ::Poseidon::Dev::Perf::ElapsedMs(matT0);
                 for (int f = 0; f < facesPerSection[s]; ++f)
                     faceStream.Next(nativePos);
@@ -2060,7 +2099,7 @@ LODShapeWithShadow* ConvertWithContext(const Poseidon::Model::Model& model, bool
                 const ::NamedSelection& sel = lod->NamedSel(si);
                 if (strncmp(sel.Name(), "proxy:", 6) != 0) continue;
                 for (int fi = 0; fi < sel.Faces().Size(); ++fi)
-                    proxyFaces.insert(static_cast<int>(lod->Faces().Find(sel.Faces()[fi])));
+                    proxyFaces.insert(OffsetValue(lod->Faces().Find(sel.Faces()[fi])));
             }
             if (proxyFaces.empty()) continue;
             for (int si = 0; si < lod->NSections(); ++si)
@@ -2069,7 +2108,7 @@ LODShapeWithShadow* ConvertWithContext(const Poseidon::Model::Model& model, bool
                 if (sec.beg >= sec.end) continue;
                 bool allProxy = true;
                 for (Offset face = sec.beg; face < sec.end; lod->NextFace(face))
-                    if (proxyFaces.count(static_cast<int>(face)) == 0)
+                    if (proxyFaces.count(OffsetValue(face)) == 0)
                     {
                         allProxy = false;
                         break;

@@ -79,6 +79,11 @@ class HelicopterType: public TransportType
 	float _maxBackRotorDive;
 	float _neutralMainRotorDive;
 	float _neutralBackRotorDive;
+	// opAISpeedCoef: the share of the speed mode's limit the AI pilot flies at (1 = CWA's)
+	float _aiSpeedCoef = 1.0f;
+	// (OP) config opAICruiseSpeed (km/h, optional): the AI pilot's wanted speed is capped there
+	// (HelicopterAI); 0, no cap. Written for Arma 2 helicopters by VehicleHandlingText.
+	float _aiCruiseSpeed = 0.0f;
 
 	public:
 	HelicopterType( const ParamEntry *param );
@@ -204,6 +209,12 @@ class Helicopter: public Transport
 	bool HasHUD() const override {return true;}
 
 	LSError Serialize(ParamArchive &ar) override;
+
+	// its own class id: without one Helicopter shared Transport's, so dyn_cast<Helicopter> answered yes for every
+	// car, tank and boat -- and EngineWgpu::BeginMeshTL took each one's draw for a helicopter's CPU pose, opening
+	// the producer window (a wait for the render worker) on every one: ~55 waits of ~12 ms a second on a scene
+	// with two parked boats (2026-10-28)
+	USE_CASTING(base)
 };
 
 class HelicopterAuto: public Helicopter
@@ -251,6 +262,7 @@ class HelicopterAuto: public Helicopter
 	enum SweepState {SweepDisengage,SweepTurn,SweepEngage,SweepFire};
 	SweepState _sweepState;
 	Foundation::Time _sweepDelay;
+	Foundation::Time _heliDiagLast = Foundation::Time(0); // OP_A3_HELIDIAG log throttle
 	LinkTarget _sweepTarget;
 	Vector3 _sweepDir;
 	

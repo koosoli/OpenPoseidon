@@ -1,0 +1,47 @@
+; VFX-VIDEO test bench (VFX project, 2026-11-27): rocket-single.eden as a VIDEO. The same ONE OP_VFX_Rocket into
+; open ground (rocket-ground's first rocket, law0), 25 s of quiet, then the same ONE Shell120 on the other spot --
+; but instead of seven stills each, every frame is saved with triCaptureFrames, which steps the game AND the
+; renderer's own effects (fire solver, debris, mud, ghost smoke) exactly 1/30 game second per frame, however long
+; the read-back takes. Rocket: from ~0.3 s before the impact to 6 s after (190 frames, video_r_0000..0189);
+; shell: from 0.3 s before to 8 s after (250 frames, video_s_0000..0249). 30 frames = 1 game second.
+; Then scripts/vfx/frames_to_mp4.py <TRI_OUTPUT_DIR> makes video_r.mp4 / video_s.mp4 (30 fps = real speed).
+; Needs a build with triCaptureFrames (VFX-VIDEO) and the pack in assets\Mods\@OP_VFXWeapons.
+; Format/size from the environment (the script passes only prefix and count): TRI_CAPTURE_FORMAT=png|jpg|bmp
+; (default png), TRI_CAPTURE_DOWNSCALE=2 (half size), TRI_CAPTURE_QUALITY=90 (jpg). TRI_OUTPUT_DIR = the folder.
+; Ground: the open ground west of the Morton cafe on Everon (breakable-pillar.eden's spot).
+; CAMERA (run with POSEIDON_FREEFLY_AGL=1, so the camera height is above the ground):
+;   5064.7 3980.6 2.5 80 -3      -- NEW: 14 m short of the rocket's impact, looking straight at it (east, turned
+;                                  27 deg right of rocket-single's 53); the impact sits in the middle, ~7 deg below
+;                                  the centre so the plume has room; the shell's spot is ~9 deg right of it, 21 m out.
+;   (rocket-single's 5073.5 3975.5 2.5 53 -3 had the rocket's impact ~19 deg left of the centre.)
+; Spots as in rocket-single: f metres in front of the spot (5075.1 3976.7) along (0.7986/0.6018), s metres to the
+; right (0.6018/-0.7986). Rocket impact f 6.5, s -3 = (5078.5 3983.0), from 20 m short at 30 m, 56 deg down.
+; Shell: started at f 8, s +3, 2.5 m up, 300 m/s down 40 deg -> hits about f 11, s +3 = (5085.7 3980.9).
+player setPos [5240, 4260, 0]
+_cx = 5075.1
+_cy = 3976.7
+_dx = 0.7986
+_dy = 0.6018
+~8
+_tx = _cx + _dx * 6.5 + _dy * -3
+_ty = _cy + _dy * 6.5 - _dx * -3
+_r = "OP_VFX_Rocket" camCreate [_tx - _dx * 20, _ty - _dy * 20, 30]
+; the line to the spot: (20 along the view, 30 down) / 36.06; up is perpendicular to it in the same vertical plane
+_r setVectorDirAndUp [[_dx * 0.5547, _dy * 0.5547, -0.8321], [_dx * 0.8321, _dy * 0.8321, 0.5547]]
+_r setVelocity [_dx * 19.41, _dy * 19.41, -29.12]
+_t = _time
+; start ~0.3 s before the impact: when the height above ground is less than 0.3 s of the fall speed
+; (or at once if it has already burst, or after 5 s whatever happened)
+@ (isNull _r) || ((getPos _r select 2) < (0 - ((velocity _r) select 2)) * 0.3) || (_time > _t + 5)
+_c = triCaptureFrames ["video_r", 190]
+@ !triCaptureBusy
+; 25 s of quiet before the shell
+~25
+; the capture starts on the next frame; the shell is fired 0.3 game seconds (9 frames) into it and lands ~0.03 s later
+_c = triCaptureFrames ["video_s", 250]
+~0.3
+_s = "Shell120" camCreate [_cx + _dx * 8 + _dy * 3, _cy + _dy * 8 - _dx * 3, 2.5]
+_s setVelocity [_dx * 230.4, _dy * 230.4, -192.0]
+@ !triCaptureBusy
+~1
+triEndTest

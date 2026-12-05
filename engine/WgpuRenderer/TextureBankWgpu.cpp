@@ -1,6 +1,8 @@
 #include <Poseidon/Foundation/Platform/EnvOnce.hpp>
+#include "RendererOwnerCheck.hpp" // thread-role check on direct wgr_* calls
 #include <Poseidon/World/Scene/Scene.hpp>
 #include "TextureBankWgpu.hpp"
+#include "MaterialOverrideMerge.hpp"
 #include "EngineWgpu.hpp" // AcquireProducerWindow / LastMemoryStats (REN-THR-013)
 
 #include <algorithm>
@@ -88,6 +90,8 @@ namespace
 {
 bool IsTerrainOwnedTexture(const TextureWgpu* texture)
 {
+    if (texture && texture->TerrainBound()) // GROUND-WHITE: any image the ground bind samples
+        return true;
     const char* name = texture ? texture->Name() : nullptr;
     if (!name)
         return false;
@@ -168,7 +172,7 @@ bool TextureBankWgpu::ReportMipFeedback()
     else if (!EngineWgpu::TryAcquireProducerWindow())
         return false;
     const uint32_t slots =
-        wgr_get_mip_feedback(_renderer, &fb, _mipDesired.data(), _mipAge.data(),
+        wgr_get_mip_feedback(WGR_OWNED(_renderer), &fb, _mipDesired.data(), _mipAge.data(),
                              static_cast<uint32_t>(_mipDesired.size()));
     if (slots == 0)
         return true;
@@ -268,7 +272,7 @@ void TextureBankWgpu::UpdateAdaptiveTextureDetail()
     else if (!EngineWgpu::TryAcquireProducerWindow())
         return; // optional work must not serialize render overlap
     WgrMipFeedbackStats feedback{};
-    const uint32_t slots = wgr_get_mip_feedback(_renderer, &feedback, _mipDesired.data(), _mipAge.data(), 65536);
+    const uint32_t slots = wgr_get_mip_feedback(WGR_OWNED(_renderer), &feedback, _mipDesired.data(), _mipAge.data(), 65536);
     if (!slots) return;
     const size_t count = static_cast<size_t>(_texture.Size());
     // PERF-RFG-213: under budget pressure, a camera move no longer forces full detail (fresh
@@ -451,7 +455,7 @@ void TextureBankWgpu::TrimResidency()
         EngineWgpu::AcquireProducerWindow("texture residency trim");
     else if (!EngineWgpu::TryAcquireProducerWindow())
         return;
-    if (!wgr_get_memory_stats(_renderer, &stats) || stats.object_texture_bytes <= textureBudget)
+    if (!wgr_get_memory_stats(WGR_OWNED(_renderer), &stats) || stats.object_texture_bytes <= textureBudget)
         return;
     std::sort(candidates.begin(), candidates.end(), [](const TextureWgpu* a, const TextureWgpu* b)
               { return a->LastUsedFrame() < b->LastUsedFrame(); });
@@ -470,15 +474,15 @@ void TextureBankWgpu::TrimResidency()
         ++evicted;
         // Amortise the FFI query while still stopping close to the target.
         // Measured on the same quantity the gate used, so the loop can actually reach it.
-        if ((evicted & 15u) == 0 && wgr_get_memory_stats(_renderer, &stats) &&
+        if ((evicted & 15u) == 0 && wgr_get_memory_stats(WGR_OWNED(_renderer), &stats) &&
             stats.object_texture_bytes <= target)
             break;
     }
     // PERF-TRIM-BACKOFF: still over after evicting everything it was allowed to -- back off.
-    if (wgr_get_memory_stats(_renderer, &stats) && stats.object_texture_bytes > textureBudget &&
+    if (wgr_get_memory_stats(WGR_OWNED(_renderer), &stats) && stats.object_texture_bytes > textureBudget &&
         stats.tracked_bytes <= stats.budget_bytes)
         _trimBackoffUntil = _residencyFrame + trimBackoff;
-    if (evicted && wgr_get_memory_stats(_renderer, &stats))
+    if (evicted && wgr_get_memory_stats(WGR_OWNED(_renderer), &stats))
         LOG_INFO(Graphics,
                  "Wgpu texture LRU: evicted={} (pinned={}) textureBytes={} textureBudget={} tracked={} budget={} "
                  "candidates={} liveness={}",
@@ -531,6 +535,174 @@ bool SafeMaterialPath(const std::string& path)
 }
 }
 
+namespace
+{
+// Parse one materials.json / materials-extra.json text (schema api 1) into `out`, entry order preserved.
+// False when the catalogue is not api 1 (nothing added). Env-switched entries are dropped here, as before.
+bool ParseMaterialManifest(cJSON* root, std::vector<std::pair<std::string, Poseidon::MaterialOverride::Material>>& out)
+{
+    using LegacyMaterial = Poseidon::MaterialOverride::Material;
+    const cJSON* api = cJSON_GetObjectItemCaseSensitive(root, "api");
+    const cJSON* entries = cJSON_GetObjectItemCaseSensitive(root, "materials");
+    if (!(cJSON_IsNumber(api) && api->valuedouble == 1 && cJSON_IsArray(entries)))
+        return false;
+    const cJSON* entry;
+    cJSON_ArrayForEach(entry, entries)
+    {
+        const auto field = [&](const char* key)
+        {
+            const cJSON* value = cJSON_GetObjectItemCaseSensitive(entry, key);
+            return MaterialPathKey(cJSON_IsString(value) ? value->valuestring : "");
+        };
+        const std::string source = field("source");
+        // TEX-UPGRADE (2026-11-21): an object-texture replacement behind its own switch, default ON;
+        // <upgradeSwitch>=0 drops the entry, so the retail texture loads exactly as before;
+        // WGR_TEX_UPGRADE=0 drops every such entry at once.
+        // WALL-ANTITILE (2026-11-25): upgradeSwitch may also be a list -- the entry is dropped when ANY of them is 0
+        // (an anti-tiled wall: its pack's switch and WGR_WALL_ANTITILE).
+        if (const cJSON* sw = cJSON_GetObjectItemCaseSensitive(entry, "upgradeSwitch"); cJSON_IsString(sw) || cJSON_IsArray(sw))
+        {
+            const char* all = std::getenv("WGR_TEX_UPGRADE");
+            bool off = all != nullptr && all[0] == '0';
+            const auto check = [&off](const cJSON* name)
+            {
+                if (!cJSON_IsString(name))
+                    return;
+                const char* on = std::getenv(name->valuestring);
+                off = off || (on != nullptr && on[0] == '0');
+            };
+            if (cJSON_IsArray(sw))
+            {
+                const cJSON* item = nullptr;
+                cJSON_ArrayForEach(item, sw) check(item);
+            }
+            else
+                check(sw);
+            if (off)
+                continue;
+        }
+        LegacyMaterial material{field("albedo"), field("normal"), field("sourceArchive")};
+        // OFP-MATERIALS: the entry's own PBR map. `arh` (ground-pbr layout) or `orm` (glTF); each replacement
+        // pair below may carry its own (photoArh, asphalt2Arh, fabArh / ...Orm).
+        const auto pbrOf = [&](const char* prefix)
+        {
+            const std::string p(prefix);
+            const std::string arh = field((p.empty() ? std::string("arh") : p + "Arh").c_str());
+            const std::string orm = field((p.empty() ? std::string("orm") : p + "Orm").c_str());
+            if (!orm.empty() && SafeMaterialPath(orm) && orm.ends_with(".paa"))
+            {
+                material.pbr = orm;
+                material.pbrOrm = true;
+            }
+            else if (!arh.empty() && SafeMaterialPath(arh) && arh.ends_with(".paa"))
+            {
+                material.pbr = arh;
+                material.pbrOrm = false;
+            }
+            else if (!p.empty())
+                material.pbr.clear(); // a replacement pair without its own map must not keep the base one
+        };
+        pbrOf("");
+        if (const cJSON* v = cJSON_GetObjectItemCaseSensitive(entry, "aoInAlbedo"); cJSON_IsBool(v))
+            material.aoInAlbedo = cJSON_IsTrue(v);
+        if (const cJSON* v = cJSON_GetObjectItemCaseSensitive(entry, "family"); cJSON_IsString(v))
+            material.family = v->valuestring;
+        for (auto [key, out] : {std::pair{"roughness", &material.roughness}, std::pair{"metal", &material.metal},
+                                std::pair{"reflectance", &material.reflectance}})
+            if (const cJSON* v = cJSON_GetObjectItemCaseSensitive(entry, key); cJSON_IsNumber(v))
+                *out = std::clamp(static_cast<float>(v->valuedouble), 0.0f, 1.0f);
+        // GROUND-PBR-ALL (roads): an entry may carry a photographed replacement behind an env switch
+        // (default off): photoSwitch names it (WGR_ROAD_PBR=1), photoAlbedo / photoNormal replace the pair
+        if (const cJSON* sw = cJSON_GetObjectItemCaseSensitive(entry, "photoSwitch"); cJSON_IsString(sw))
+        {
+            const char* on = std::getenv(sw->valuestring);
+            if (on == nullptr)
+                on = "1"; // default ON since 2026-11-08 (owner): the CC0 photo set; =0 keeps the retail texture
+            // =2: the Megascans pair in @OP_FabGround (fabAlbedo / fabNormal), when the entry names one
+            if (on != nullptr && on[0] == '2' && !field("fabAlbedo").empty() && !field("fabNormal").empty())
+            {
+                material.albedo = field("fabAlbedo");
+                material.normal = field("fabNormal");
+                pbrOf("fab");
+            }
+            else if (on != nullptr && (on[0] == '1' || on[0] == '2') && !field("photoAlbedo").empty() &&
+                     !field("photoNormal").empty())
+            {
+                material.albedo = field("photoAlbedo");
+                material.normal = field("photoNormal");
+                pbrOf("photo");
+            }
+        }
+        // ROAD-ASPHALT2: a second replacement behind its own switch, ahead of the first (asphalt2Switch names
+        // it, default ON: WGR_ROAD_ASPHALT2; =0 = the entry as before). An entry with "asphalt2Only" exists
+        // for that switch alone: off, it is dropped and the retail texture stays.
+        if (const cJSON* sw2 = cJSON_GetObjectItemCaseSensitive(entry, "asphalt2Switch"); cJSON_IsString(sw2))
+        {
+            const char* on = std::getenv(sw2->valuestring);
+            const bool enabled = on == nullptr || on[0] == '\0' || on[0] != '0';
+            if (enabled && !field("asphalt2Albedo").empty() && !field("asphalt2Normal").empty())
+            {
+                material.albedo = field("asphalt2Albedo");
+                material.normal = field("asphalt2Normal");
+                pbrOf("asphalt2");
+            }
+            else if (!enabled && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(entry, "asphalt2Only")))
+                continue;
+        }
+        material.pom = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(entry, "pom"));
+        material.alignDownslope = field("align") == "downslope";
+        if (const cJSON* v = cJSON_GetObjectItemCaseSensitive(entry, "alignRows"); cJSON_IsNumber(v))
+            material.alignRows = static_cast<float>(v->valuedouble);
+        if (const cJSON* v = cJSON_GetObjectItemCaseSensitive(entry, "alignMetres"); cJSON_IsNumber(v))
+            material.alignMetres = static_cast<float>(v->valuedouble);
+        const cJSON* detailMetres = cJSON_GetObjectItemCaseSensitive(entry, "detailNormalMetres");
+        material.detailNormal = field("detailNormal");
+        if (!material.detailNormal.empty())
+        {
+            if (!SafeMaterialPath(material.detailNormal) || !material.detailNormal.ends_with("_nohq.paa") ||
+                !cJSON_IsNumber(detailMetres) || !(detailMetres->valuedouble >= 0.1 && detailMetres->valuedouble <= 100.0))
+            {
+                LOG_WARN(Graphics, "Default material: invalid terrain detail ignored for {}", source);
+                material.detailNormal.clear();
+            }
+            else
+                material.detailNormalMetres = static_cast<float>(detailMetres->valuedouble);
+        }
+        if (!SafeMaterialPath(source) || !SafeMaterialPath(material.albedo) ||
+            !SafeMaterialPath(material.normal) || !SafeMaterialPath(material.sourceArchive) ||
+            !(source.ends_with(".paa") || source.ends_with(".pac")) ||
+            !material.albedo.ends_with(".paa") || !material.normal.ends_with("_nohq.paa") ||
+            !material.sourceArchive.ends_with(".pbo"))
+        {
+            LOG_WARN(Graphics, "Default material: rejected invalid entry {}", source);
+            continue;
+        }
+        out.emplace_back(source, std::move(material));
+    }
+    return true;
+}
+
+// Every mounted bank other than the base catalogue's that ships <prefix>\materials-extra.json, in a fixed order.
+std::vector<std::string> ExtraManifestNames()
+{
+    std::vector<std::string> names;
+    for (int i = 0; i < GFileBanks.Size(); i++)
+    {
+        QFBank& bank = GFileBanks[i];
+        const std::string prefix = (const char*)bank.GetPrefix();
+        if (prefix.empty())
+            continue;
+        // Mount prefixes END with the separator (QBStream.cpp: SetPrefix(prefix + NATIVE_DIR_STR)) and the names
+        // inside a bank have no leading one, so the member is the bare file name and the full path is prefix + name.
+        const std::string rest = Poseidon::MaterialOverride::kExtraManifestName;
+        if (bank.FileExists(rest.c_str()))
+            names.push_back(prefix + rest);
+    }
+    Poseidon::MaterialOverride::SortPrefixes(names);
+    return names;
+}
+}
+
 const TextureBankWgpu::LegacyMaterial* TextureBankWgpu::ResolveLegacyMaterial(const char* name)
 {
     constexpr const char* manifest = "op_ground_materials\\materials.json";
@@ -550,49 +722,47 @@ const TextureBankWgpu::LegacyMaterial* TextureBankWgpu::ResolveLegacyMaterial(co
         cJSON* root = cJSON_Parse(text.c_str());
         if (!root)
             return nullptr;
-        const cJSON* api = cJSON_GetObjectItemCaseSensitive(root, "api");
-        const cJSON* entries = cJSON_GetObjectItemCaseSensitive(root, "materials");
-        if (cJSON_IsNumber(api) && api->valuedouble == 1 && cJSON_IsArray(entries))
+        std::vector<std::pair<std::string, LegacyMaterial>> parsed;
+        if (ParseMaterialManifest(root, parsed))
         {
-            const cJSON* entry;
-            cJSON_ArrayForEach(entry, entries)
-            {
-                const auto field = [&](const char* key)
-                {
-                    const cJSON* value = cJSON_GetObjectItemCaseSensitive(entry, key);
-                    return MaterialPathKey(cJSON_IsString(value) ? value->valuestring : "");
-                };
-                const std::string source = field("source");
-                LegacyMaterial material{field("albedo"), field("normal"), field("sourceArchive")};
-                const cJSON* detailMetres = cJSON_GetObjectItemCaseSensitive(entry, "detailNormalMetres");
-                material.detailNormal = field("detailNormal");
-                if (!material.detailNormal.empty())
-                {
-                    if (!SafeMaterialPath(material.detailNormal) || !material.detailNormal.ends_with("_nohq.paa") ||
-                        !cJSON_IsNumber(detailMetres) || !(detailMetres->valuedouble >= 0.1 && detailMetres->valuedouble <= 100.0))
-                    {
-                        LOG_WARN(Graphics, "Default material: invalid terrain detail ignored for {}", source);
-                        material.detailNormal.clear();
-                    }
-                    else
-                        material.detailNormalMetres = static_cast<float>(detailMetres->valuedouble);
-                }
-                if (!SafeMaterialPath(source) || !SafeMaterialPath(material.albedo) ||
-                    !SafeMaterialPath(material.normal) || !SafeMaterialPath(material.sourceArchive) ||
-                    !(source.ends_with(".paa") || source.ends_with(".pac")) ||
-                    !material.albedo.ends_with(".paa") || !material.normal.ends_with("_nohq.paa") ||
-                    !material.sourceArchive.ends_with(".pbo"))
-                {
-                    LOG_WARN(Graphics, "Default material: rejected invalid entry {}", source);
-                    continue;
-                }
+            for (auto& [source, material] : parsed)
                 if (!_legacyMaterials.emplace(source, std::move(material)).second)
                     LOG_WARN(Graphics, "Default material: duplicate source {} ignored", source);
-            }
         }
         else
             LOG_WARN(Graphics, "Default material: incompatible catalog; original materials retained");
         cJSON_Delete(root);
+        // PACK-MATERIAL-EXTRAS: other packs add or replace entries on top of the base list. None present: nothing
+        // below runs and the catalogue is exactly what it was.
+        for (const std::string& extraName : ExtraManifestNames())
+        {
+            if (extraName == manifest)
+                continue;
+            QIFStreamB extra;
+            extra.AutoOpen(extraName.c_str());
+            const int extraLength = extra.rest();
+            if (extraLength <= 0 || extraLength > 65536)
+                continue;
+            std::string extraText(static_cast<size_t>(extraLength), '\0');
+            extra.read(extraText.data(), extraLength);
+            cJSON* extraRoot = cJSON_Parse(extraText.c_str());
+            if (!extraRoot)
+            {
+                LOG_WARN(Graphics, "Material extras: {} is not valid JSON, ignored", extraName);
+                continue;
+            }
+            std::vector<std::pair<std::string, LegacyMaterial>> extraEntries;
+            if (ParseMaterialManifest(extraRoot, extraEntries))
+            {
+                const size_t count = extraEntries.size();
+                const size_t replaced = Poseidon::MaterialOverride::MergeExtra(_legacyMaterials, std::move(extraEntries));
+                LOG_INFO(Graphics, "Material extras: {} loaded, {} entries ({} replace base entries)", extraName, count,
+                         replaced);
+            }
+            else
+                LOG_WARN(Graphics, "Material extras: {} is not an api 1 catalogue, ignored", extraName);
+            cJSON_Delete(extraRoot);
+        }
     }
     const auto found = _legacyMaterials.find(MaterialPathKey(name));
     if (found == _legacyMaterials.end())
@@ -611,7 +781,17 @@ const TextureBankWgpu::LegacyMaterial* TextureBankWgpu::ResolveLegacyMaterial(co
     std::replace(expectedPath.begin(), expectedPath.end(), '\\', '/');
     const auto expected = std::filesystem::weakly_canonical(expectedPath, ec);
     if (ec || MaterialPathKey(actual.generic_string().c_str()) != MaterialPathKey(expected.generic_string().c_str()))
+    {
+        // Say once why a catalogue entry did not bind: it is otherwise silent (OFP-BUILDINGS-V2 lost a run to it).
+        static std::unordered_map<std::string, bool> reported;
+        if (!reported[found->first])
+        {
+            reported[found->first] = true;
+            LOG_INFO(Graphics, "Default material: {} comes from {}, not the catalogue's {}; retail texture kept",
+                     found->first, actual.generic_string(), expected.generic_string());
+        }
         return nullptr;
+    }
     return &material;
 }
 
@@ -623,6 +803,54 @@ std::string TextureBankWgpu::LegacyNormalPath(const char* name)
     if (const auto* material = ResolveLegacyMaterial(name))
         return material->normal;
     return {};
+}
+
+bool TextureBankWgpu::LegacyMaterialAlignsDownslope(const char* name, float* rows, float* metres)
+{
+    if (LegacyNormalPath(name).empty())
+        return false;
+    const auto* material = ResolveLegacyMaterial(name);
+    if (material == nullptr || !material->alignDownslope)
+        return false;
+    if (rows)
+        *rows = material->alignRows;
+    if (metres)
+        *metres = material->alignMetres;
+    return true;
+}
+
+bool TextureBankWgpu::LegacyMaterialHasPom(const char* name)
+{
+    if (LegacyNormalPath(name).empty())
+        return false; // no replacement active (switched off, or its albedo failed): the retail texture has no height
+    const auto* material = ResolveLegacyMaterial(name);
+    return material != nullptr && material->pom;
+}
+
+const TextureBankWgpu::LegacyMaterial* TextureBankWgpu::LegacyPbr(const char* name)
+{
+    const int loaded = Find(name);
+    if (loaded >= 0 && !_texture[loaded]->_sourceName.GetLength())
+        return nullptr; // Failed albedo replacement must not leave half a material active.
+    const LegacyMaterial* resolved = ResolveLegacyMaterial(name);
+    if (!resolved || resolved->pbrProbed)
+        return resolved;
+    // An entry that names no PBR map still gets the one shipped beside its normal by convention
+    // (`x_nohq.paa` -> `x_arh.paa`: the bakers write it), so a replacement pipeline plugs into the lane
+    // without a JSON field.
+    auto& material = const_cast<LegacyMaterial&>(*resolved);
+    material.pbrProbed = true;
+    if (material.pbr.empty() && material.normal.ends_with("_nohq.paa"))
+    {
+        const std::string candidate = material.normal.substr(0, material.normal.size() - 9) + "_arh.paa";
+        QFBank* bank = QIFStreamB::AutoBank(candidate.c_str());
+        if (bank && bank->FileExists(candidate.c_str() + bank->GetPrefix().GetLength()))
+        {
+            material.pbr = candidate;
+            material.pbrOrm = false;
+        }
+    }
+    return resolved;
 }
 
 Ref<Texture> TextureBankWgpu::LoadLegacyEnhancementNormal(const char* name)

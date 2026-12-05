@@ -1,0 +1,28 @@
+textLog format ["EVT_INIT server=%1", isServer]
+EVT_ack = 0
+EVT_reply = 0
+EVT_playerMatch = false
+? !isServer : goto "client"
+["TEST_request", {textLog format ["EVT_REQUEST_RECEIVED payload=%1", _this]; EVT_sent = ["TEST_reply", [731, _this select 0], _this select 0] call OP_fnc_targetEvent; textLog format ["EVT_REPLY_QUEUED=%1", EVT_sent]}] call OP_fnc_addEventHandler
+["TEST_ack", {textLog "EVT_ACK_RECEIVED"; EVT_ack = _this select 0}] call OP_fnc_addEventHandler
+#serverWait
+~0.1
+? EVT_ack != 731 : goto "serverWait"
+textLog "SCRIPT_EVENTS_MP_PASS: client to server, targeted reply, client acknowledgement"
+~2
+triEndGame
+exit
+#client
+["TEST_reply", {textLog format ["EVT_CLIENT_REPLY payload=%1", _this]; EVT_reply = _this select 0; EVT_playerMatch = (_this select 1) == player; textLog format ["EVT_CLIENT_PLAYER_MATCH=%1", EVT_playerMatch]}] call OP_fnc_addEventHandler
+~3
+textLog format ["EVT_CLIENT_SEND player=%1 null=%2", player, isNull player]
+["TEST_request", [player]] call OP_fnc_serverEvent
+#clientWait
+~0.1
+? EVT_reply != 731 : goto "clientWait"
+? !EVT_playerMatch : goto "clientWait"
+textLog format ["EVT_CLIENT_ACK value=%1", EVT_reply]
+["TEST_ack", [EVT_reply]] call OP_fnc_serverEvent
+~1
+triEndGame
+exit

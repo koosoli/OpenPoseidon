@@ -1,4 +1,8 @@
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
+#include <Poseidon/Game/Scripting/ScriptGame.hpp>
+#include <cstring>
+#include <cstdlib>
+#include <algorithm>
 #include <Poseidon/Core/Application.hpp>
 
 #include <Poseidon/Core/Config/EngineConfig.hpp>
@@ -19,6 +23,7 @@
 #include <Poseidon/AI/AI.hpp>
 #include <Poseidon/AI/AIRadio.hpp>
 #include <Poseidon/UI/Map/UIMap.hpp>
+#include <Poseidon/UI/UIActiveDisplay.hpp>
 #include <Poseidon/World/Entities/Infantry/SoldierOld.hpp>
 #include <Poseidon/World/Entities/Vehicles/Ground/Car.hpp>
 #include <Poseidon/World/Entities/Vehicles/Ground/Tank.hpp>
@@ -47,6 +52,7 @@
 #include <cctype>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <Poseidon/Foundation/Math/Math3D.hpp>
 #include <Poseidon/Foundation/Math/Math3DP.hpp>
 #include <Poseidon/Foundation/Math/MathDefs.hpp>
@@ -229,6 +235,18 @@ GameValue ObjSetUnitPos(const GameState* state, GameValuePar oper1, GameValuePar
         }
     }
     return NOTHING;
+}
+
+// unitPos unit (Arma 2+): what setUnitPos left, as "Up", "Down" or "Auto"
+GameValue ObjGetUnitPos(const GameState*, GameValuePar oper1)
+{
+    Person* veh = dyn_cast<Person>(GetObject(oper1));
+    AIUnit* unit = veh ? veh->Brain() : nullptr;
+    if (!unit)
+        return GameValue(RString("Auto"));
+    const UnitPosition pos = unit->GetUnitPosition();
+    const RStringB name = GetEnumName(GetEnumNames(pos), pos);
+    return GameValue(RString(name.GetLength() > 0 ? (const char*)name : "Auto"));
 }
 
 GameValue GrpSetCombatMode(const GameState* state, GameValuePar oper1, GameValuePar oper2)
@@ -552,20 +570,47 @@ GameValue ListCountUnknown(const GameState* state, GameValuePar oper1, GameValue
 
 // The engine's class name of an object; vehicles imported from an Arma 1/2 config carry
 // the generated "A1x_" prefix here.
+// A streamed Arma world builds a map object from its model alone (an ObjectPlain when the class
+// was not imported yet), so it has no type. Arma names a terrain object's class after its model,
+// Land_<model>: that is the class typeOf, isKindOf and nearestObjects see. "" when there is none.
+RString ArmaMapObjectClass(const Object* obj)
+{
+    if (!obj || !Poseidon::Arma1Compat::Active())
+        return RString();
+    const LODShapeWithShadow* shape = obj->GetShape();
+    if (!shape)
+        return RString();
+    static std::unordered_map<std::string, RString> byModel;
+    const std::string model = static_cast<const char*>(shape->Name());
+    if (const auto known = byModel.find(model); known != byModel.end())
+        return known->second;
+    const size_t slash = model.find_last_of("\\/");
+    std::string base = model.substr(slash == std::string::npos ? 0 : slash + 1);
+    if (base.size() > 4 && stricmp(base.c_str() + base.size() - 4, ".p3d") == 0)
+        base.resize(base.size() - 4);
+    RString cls;
+    if (!base.empty())
+    {
+        const std::string name = "Land_" + base;
+        if (const ParamEntry* c = Poseidon::Arma1Compat::FindConfigClass("CfgVehicles", name.c_str()))
+            cls = RString("A1x_") + RString(c->GetName()); // the config's own spelling
+    }
+    byModel.emplace(model, cls);
+    return cls;
+}
+
+// an object's raw class: its entity type, else the class its model names (above)
+RString ObjTypeName(const Object* obj)
+{
+    if (const Entity* ent = dyn_cast<Entity>(const_cast<Object*>(obj)))
+        if (const EntityType* etype = ent->GetNonAIType())
+            return etype->GetName();
+    return ArmaMapObjectClass(obj);
+}
+
 RString ObjGetTypeRaw(GameValuePar oper1)
 {
-    Object* obj = GetObject(oper1);
-    Entity* ent = dyn_cast<Entity>(obj);
-    RString type = "";
-    if (ent)
-    {
-        const EntityType* etype = ent->GetNonAIType();
-        if (etype)
-        {
-            type = etype->GetName();
-        }
-    }
-    return type;
+    return ObjTypeName(GetObject(oper1));
 }
 
 GameValue ObjGetType(const GameState* state, GameValuePar oper1)
@@ -790,7 +835,7 @@ void ProcessJoinGroups(OLinkArray<AIUnit>& units, AIGroup* group)
     }
 
     AICenter* center = grp->GetCenter();
-    if (!grp->Leader())
+    if (!grp->HasLeader())
     {
         center->SelectLeader(grp);
     }
@@ -802,7 +847,7 @@ void ProcessJoinGroups(OLinkArray<AIUnit>& units, AIGroup* group)
     }
 
     // special case - formation leader inside vehicle
-    if (!grp->MainSubgroup()->Leader() || !grp->MainSubgroup()->Leader()->IsUnit())
+    if (!grp->MainSubgroup()->HasLeader() || !grp->MainSubgroup()->Leader()->IsUnit())
     {
         grp->MainSubgroup()->SelectLeader();
     }
@@ -1007,6 +1052,12 @@ GameValue GrpSetIdentity(const GameState* state, GameValuePar oper1, GameValuePa
     RString picture;
 
     const GameArrayType& array = oper2;
+    // Arma 2/3: setGroupId [format, param, ...] -- "%GroupCompany %GroupPlatoon" and the classes
+    // of CfgWorlds' group names, often more than three; accepted like the free name below
+    // (Orange_AirDrop: 4 elements, a script error and the rest of its init not run).
+    if (ScriptDialectGame() >= 2 && array.Size() >= 1 && array[0].GetType() == GameString &&
+        (array.Size() > 3 || std::strchr(static_cast<const char*>(RString(array[0])), '%')))
+        return NOTHING;
     switch (array.Size())
     {
         case 3:
@@ -1046,6 +1097,31 @@ GameValue GrpSetIdentity(const GameState* state, GameValuePar oper1, GameValuePa
     return NOTHING;
 }
 
+// Arma 2: the knowsAbout number a script reads. ka (Utes, 1.64 against ours): an AI Su-25 passing a
+// crewed BMP2 at 405/605/805/1104/1405 m read 3.84/1.40/0.70/0.35/0.18 in the original and
+// 0.87/0.36/0.19/0.084/0.042 here -- the same curve over distance, 3.7-4.4 times higher (geometric
+// mean 4.1), capped near 4. Only the number scripts see is scaled; the AI's own side
+// identification is untouched. OP_A2_KNOWS_SCALE=<f> overrides, 1 = as CWA.
+float A2KnowsAboutScale()
+{
+    static const float scale = [] {
+        const char* e = std::getenv("OP_A2_KNOWS_SCALE");
+        const float v = e && *e ? static_cast<float>(std::atof(e)) : 4.0f;
+        return v > 0 ? v : 1.0f;
+    }();
+    return ScriptDialectGame() >= 2 ? scale : 1.0f;
+}
+
+float A2ScaledKnowsAbout(float accuracy)
+{
+    const float scale = A2KnowsAboutScale();
+    if (scale == 1.0f)
+    {
+        return accuracy;
+    }
+    return std::min(accuracy * scale, 4.0f);
+}
+
 GameValue GrpKnowsAbout(const GameState* state, GameValuePar oper1, GameValuePar oper2)
 {
     AIGroup* grp = GetGroup(oper1);
@@ -1066,8 +1142,10 @@ GameValue GrpKnowsAbout(const GameState* state, GameValuePar oper1, GameValuePar
     {
         return 0.0f;
     }
-
-    return target->FadingSideAccuracy();
+    // No fallback to the side's knowledge: in 1.64 too a group reads 0 once it has dropped the
+    // target (orb/orb4: the pilot's group 0 from t = 40-50 s while `west` held 0.37-0.65).
+    const float accuracy = target->FadingSideAccuracy();
+    return A2ScaledKnowsAbout(accuracy);
 }
 
 AIUnit* GetUnit(const GameState* state, GameValuePar oper1)
@@ -1398,7 +1476,7 @@ static UIActionType ResolveActionName(const char* name)
 {
     UIActionType type = GetEnumValue<UIActionType>(name);
     // an unknown name comes back as -1 (f3eb88c2's log), not as INT_MIN
-    if (static_cast<int>(type) >= 0 || Poseidon::Arma1Compat::Generation() < 1 || !name)
+    if (static_cast<int>(type) >= 0 || ScriptDialectGame() < 1 || !name)
         return type;
     const auto squash = [](const char* text) {
         std::string out;
@@ -1453,6 +1531,21 @@ GameValue VehProcessAction(const GameState* state, GameValuePar oper1, GameValue
         case 1:
         {
             GameStringType type = array[0];
+            // Arma 2/3 open their gear screen with action ["Gear", crate] (also "Inventory", Arma 3's "OpenBag"):
+            // for the player it opens this engine's inventory, which shows the crates and bags around him (05.12.:
+            // it did nothing, tests_a3chk_f092144).
+            if (Poseidon::Arma1Compat::Generation() >= 2 &&
+                (!stricmp(type, "Gear") || !stricmp(type, "Inventory") || !stricmp(type, "OpenBag")))
+            {
+                const bool player = veh == GWorld->PlayerOn() || veh == GWorld->GetRealPlayer();
+                auto* mission = dynamic_cast<DisplayMission*>(UIActiveDisplay::FindTopmost(GWorld));
+                if (player && mission)
+                    mission->OpenInventory();
+                else
+                    LOG_INFO(Script, "action [\"{}\"]: no inventory opened (player {}, mission display on top {})",
+                             (const char*)type, player, mission != nullptr);
+                return NOTHING;
+            }
             action.type = ResolveActionName((const char*)type);
             if (action.type == INT_MIN || static_cast<int>(action.type) < 0)
             {
@@ -1479,7 +1572,7 @@ GameValue VehAddUserAction(const GameState* state, GameValuePar oper1, GameValue
 
     const GameArrayType& array = oper2;
     // Arma 2: [title, script, arguments, priority, showWindow, hideOnUse, shortcut, condition]
-    const bool arma2 = Poseidon::Arma1Compat::Generation() >= 2;
+    const bool arma2 = ScriptDialectGame() >= 2;
     if (array.Size() != 2 && !(arma2 && array.Size() > 2))
     {
         state->SetError(EvalDim, array.Size(), 2);

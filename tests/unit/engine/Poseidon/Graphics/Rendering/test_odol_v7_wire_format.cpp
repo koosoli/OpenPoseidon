@@ -22,7 +22,10 @@
 
 #include "../../test_fixtures.hpp"
 
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <iterator>
 #include <memory>
 #include <vector>
 
@@ -86,4 +89,29 @@ TEST_CASE("ODOL v7: vertex indices are 16-bit on the wire whatever VertexIndex i
     {
         REQUIRE(sel[i] == i);
     }
+}
+
+TEST_CASE("ODOL v7: a face table's raw size is an allocation, not a length left in the stream", "[Shape][odol][wire]")
+{
+    // The face table's second int is the WRITER's in-memory face storage size. With 32-bit
+    // VertexIndex that exceeds the 2-byte-per-index wire, so in the LAST level of a file the
+    // engine wrote itself (PoseidonTools model convert: the compiled forest-ground pack) it can
+    // be larger than every byte left in the stream. The reader rejected that as malformed: the
+    // last level lost its faces and every resolution after it was read from the wrong bytes.
+    std::vector<char> bytes = ReadWholeFile(GET_FIXTURE("p3d/animated_morph_odol.p3d"));
+    // count 1, raw size 0, then the face: special 0, texture -1, 4 vertices
+    const char table[] = {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, '\xff', '\xff', 4};
+    const auto at = std::search(bytes.begin(), bytes.end(), std::begin(table), std::end(table));
+    REQUIRE(at != bytes.end());
+    const size_t sizeField = static_cast<size_t>(at - bytes.begin()) + 4;
+    const int rest = static_cast<int>(bytes.size() - sizeField);
+    const int raw = rest + 512; // more than the stream holds, well within an allocation's bound
+    std::memcpy(bytes.data() + sizeField, &raw, sizeof(raw));
+
+    QIStream in(bytes.data(), static_cast<int>(bytes.size()));
+    std::unique_ptr<LODShapeWithShadow> shape(new LODShapeWithShadow());
+    REQUIRE(shape->LoadOptimized(in));
+    REQUIRE(shape->NLevels() == 1);
+    REQUIRE(shape->Level(0)->NFaces() == 1);
+    REQUIRE(shape->Resolution(0) == 1.0f);
 }

@@ -1,5 +1,9 @@
 
 #include <Poseidon/AI/ArcadeTemplate.hpp>
+#include <Poseidon/Game/Scripting/MissionDialect.hpp>
+#include <Evaluator/ScriptDialect.hpp>
+#include <cstring>
+#include <cstdlib>
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
 #include <Poseidon/AI/AI.hpp>
 #include <Poseidon/IO/ParamFile/ParamFile.hpp>
@@ -180,10 +184,10 @@ const EnumName* Foundation::GetEnumNames(ArcadeSensorActivation dummy)
                                                            EnumName(ASAGroup, "GROUP"),
                                                            EnumName(ASALeader, "LEADER"),
                                                            EnumName(ASAMember, "MEMBER"),
-                                                           // Arma 2 "seized by" activations read as presence of that side
-                                                           EnumName(ASAWest, "WEST SEIZED"),
-                                                           EnumName(ASAEast, "EAST SEIZED"),
-                                                           EnumName(ASAGuerrila, "GUER SEIZED"),
+                                                           // Arma 2/3 "seized by": the side holds the area (Detector::Scan)
+                                                           EnumName(ASAWestSeized, "WEST SEIZED"),
+                                                           EnumName(ASAEastSeized, "EAST SEIZED"),
+                                                           EnumName(ASAGuerrilaSeized, "GUER SEIZED"),
                                                            EnumName()};
     return ArcadeSensorActivationNames;
 }
@@ -266,6 +270,7 @@ ArcadeUnitInfo::ArcadeUnitInfo(const ArcadeUnitInfo& src)
     synchronizations = src.synchronizations;
     selected = src.selected;
     init = src.init;
+    description = src.description;
 }
 
 void ArcadeUnitInfo::Init()
@@ -296,12 +301,14 @@ void ArcadeUnitInfo::Init()
     synchronizations.Clear();
     selected = false;
     init = "";
+    description = "";
 }
 
 void ArcadeUnitInfo::AddOffset(Vector3Par offset)
 {
     position += offset;
-    position[1] = GLOB_LAND->RoadSurfaceYAboveWater(position[0], position[2]);
+    if (GLandscape) // no landscape in the unit tests (EditorOps::Place)
+        position[1] = GLandscape->RoadSurfaceYAboveWater(position[0], position[2]);
 }
 
 void ArcadeUnitInfo::Rotate(Vector3Par center, float angle, bool sel)
@@ -319,7 +326,8 @@ void ArcadeUnitInfo::Rotate(Vector3Par center, float angle, bool sel)
     dir = rot * dir;
 
     position = center + dir;
-    position[1] = GLandscape->RoadSurfaceYAboveWater(position[0], position[2]);
+    if (GLandscape) // no landscape in the unit tests (EditorOps::Place)
+        position[1] = GLandscape->RoadSurfaceYAboveWater(position[0], position[2]);
 }
 
 void ArcadeUnitInfo::CalculateCenter(Vector3& sum, int& count, bool sel)
@@ -366,6 +374,40 @@ Break:
     }
 }
 
+namespace
+{
+// SQM-TOLERANT (POSEIDON_SQM_TOLERANT=0 restores the old early return): an unknown enum value in a
+// unit of mission.sqm (rank="LIEUTENANT" - the engine spells it LIEUTNANT -, player="PLAYABLE C",
+// a side or lock name from a later game) made Serialize return half way. The array loader ignores
+// the error, so the unit stayed half loaded: no name / init. Loading now keeps that field's
+// default, says which unit and value, and goes on. Ported from VBS1 Remastered (GPLv3) e367673.
+bool SqmTolerant()
+{
+    static const bool on = []
+    {
+        const char* e = std::getenv("POSEIDON_SQM_TOLERANT");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    return on;
+}
+} // namespace
+
+#define SQM_ENUM(command, field)                                                                                        \
+    {                                                                                                                   \
+        LSError errEnum = command;                                                                                      \
+        if (errEnum != LSOK)                                                                                            \
+        {                                                                                                               \
+            if (!ar.IsLoading() || !SqmTolerant())                                                                      \
+            {                                                                                                           \
+                TraceError(#command);                                                                                   \
+                return errEnum;                                                                                         \
+            }                                                                                                           \
+            ParamArchive::CancelError();                                                                                \
+            LOG_ERROR(AI, "mission.sqm: unit id {} ({}): unknown value of {}, default used", id, (const char*)vehicle,  \
+                      field);                                                                                           \
+        }                                                                                                               \
+    }
+
 LSError ArcadeUnitInfo::Serialize(ParamArchive& ar)
 {
     if (ar.IsLoading() && ar.GetPass() == ParamArchive::PassFirst)
@@ -379,10 +421,10 @@ LSError ArcadeUnitInfo::Serialize(ParamArchive& ar)
     PARAM_CHECK(ar.Serialize("placement", placement, 1, 0))
     PARAM_CHECK(ar.Serialize("azimut", azimut, 1, 0))
 
-    PARAM_CHECK(ar.SerializeEnum("special", special, 1, ASpForm))
-    PARAM_CHECK(ar.SerializeEnum("age", age, 1, AAUnknown))
+    SQM_ENUM(ar.SerializeEnum("special", special, 1, ASpForm), "special")
+    SQM_ENUM(ar.SerializeEnum("age", age, 1, AAUnknown), "age")
     PARAM_CHECK(ar.Serialize("id", id, 1))
-    PARAM_CHECK(ar.SerializeEnum("side", side, 1))
+    SQM_ENUM(ar.SerializeEnum("side", side, 1), "side")
 
     PARAM_CHECK(ar.Serialize("vehicle", vehicle, 1))
     RString arma2Init; // init event handler of an Arma 2 module class (FunctionsManager, ...)
@@ -422,7 +464,7 @@ LSError ArcadeUnitInfo::Serialize(ParamArchive& ar)
             vehicle = standIn;
         }
     }
-    PARAM_CHECK(ar.SerializeEnum("player", player, 1, APNonplayable))
+    SQM_ENUM(ar.SerializeEnum("player", player, 1, APNonplayable), "player")
     PARAM_CHECK(ar.Serialize("leader", leader, 1, 0))
     if (ar.IsSaving() || ar.GetArVersion() >= 11)
     {
@@ -435,7 +477,7 @@ LSError ArcadeUnitInfo::Serialize(ParamArchive& ar)
         }
         else
         {
-            PARAM_CHECK(ar.SerializeEnum("lock", lock, 1, (LockState)LSDefault))
+            SQM_ENUM(ar.SerializeEnum("lock", lock, 1, (LockState)LSDefault), "lock")
         }
     }
     else
@@ -444,7 +486,19 @@ LSError ArcadeUnitInfo::Serialize(ParamArchive& ar)
         PARAM_CHECK(ar.Serialize("locked", locked, 7, false))
         lock = locked ? LSLocked : LSDefault;
     }
-    PARAM_CHECK(ar.SerializeEnum("rank", rank, 1, RankPrivate))
+    {
+        LSError errRank = ar.SerializeEnum("rank", rank, 1, RankPrivate);
+        // the usual spelling "LIEUTENANT" is the engine's LIEUTNANT
+        RString rankStr;
+        if (errRank != LSOK && ar.IsLoading() && SqmTolerant() && ar.Serialize("rank", rankStr, 1) == LSOK &&
+            stricmp(rankStr, "LIEUTENANT") == 0)
+        {
+            ParamArchive::CancelError();
+            rank = RankLieutnant;
+            errRank = LSOK;
+        }
+        SQM_ENUM(errRank, "rank")
+    }
     PARAM_CHECK(ar.Serialize("skill", skill, 1, -1.0))
     PARAM_CHECK(ar.Serialize("health", health, 1, 1.0))
     PARAM_CHECK(ar.Serialize("fuel", fuel, 1, 1.0))
@@ -453,11 +507,29 @@ LSError ArcadeUnitInfo::Serialize(ParamArchive& ar)
     PARAM_CHECK(ar.SerializeArray("markers", markers, 1))
     PARAM_CHECK(ar.Serialize("init", init, 7, ""))
     PARAM_CHECK(ar.SerializeArray("synchronizations", synchronizations, 1))
+    PARAM_CHECK(ar.Serialize("description", description, 1, "")) // optional: not written when empty
     if (ar.IsLoading() && arma2Init.GetLength() > 0)
     {
         // Arma 2 starts a module from its class's init event handler, with _this = [unit],
-        // before the unit's own init field runs.
-        init = RString("[this] call {") + arma2Init + RString("}; ") + init;
+        // before the unit's own init field runs. An Arma 3 import sets the module's arguments
+        // first (Arma3Eden: they end with "_op_m = nil"), as Arma 3 has them set by then.
+        const std::string text = static_cast<const char*>(init);
+        const char* const argsEnd = "_op_m = nil";
+        const size_t at = text.rfind(argsEnd);
+        const std::string call = std::string("[this] call {") + static_cast<const char*>(arma2Init) + "}; ";
+        if (at != std::string::npos)
+        {
+            // the statement may end the line without its semicolon (the import joins with "; ")
+            size_t cut = at + std::strlen(argsEnd);
+            while (cut < text.size() && text[cut] == ' ')
+                cut++;
+            const bool semicolon = cut < text.size() && text[cut] == ';';
+            if (semicolon)
+                cut++;
+            init = RString((text.substr(0, cut) + (semicolon ? " " : "; ") + call + text.substr(cut)).c_str());
+        }
+        else
+            init = RString(call.c_str()) + init;
     }
 
     if (ar.IsLoading() && ar.GetPass() == ParamArchive::PassFirst)
@@ -546,7 +618,8 @@ void ArcadeSensorInfo::Init()
 void ArcadeSensorInfo::AddOffset(Vector3Par offset)
 {
     position += offset;
-    position[1] = GLOB_LAND->RoadSurfaceYAboveWater(position[0], position[2]);
+    if (GLandscape) // no landscape in the unit tests (EditorOps::Place)
+        position[1] = GLandscape->RoadSurfaceYAboveWater(position[0], position[2]);
 }
 
 void ArcadeSensorInfo::Rotate(Vector3Par center, float alpha, bool sel)
@@ -564,7 +637,8 @@ void ArcadeSensorInfo::Rotate(Vector3Par center, float alpha, bool sel)
     dir = rot * dir;
 
     position = center + dir;
-    position[1] = GLandscape->RoadSurfaceYAboveWater(position[0], position[2]);
+    if (GLandscape) // no landscape in the unit tests (EditorOps::Place)
+        position[1] = GLandscape->RoadSurfaceYAboveWater(position[0], position[2]);
 }
 
 void ArcadeSensorInfo::CalculateCenter(Vector3& sum, int& count, bool sel)
@@ -678,7 +752,8 @@ void ArcadeMarkerInfo::Init()
 void ArcadeMarkerInfo::AddOffset(Vector3Par offset)
 {
     position += offset;
-    position[1] = GLOB_LAND->RoadSurfaceYAboveWater(position[0], position[2]);
+    if (GLandscape) // no landscape in the unit tests (EditorOps::Place)
+        position[1] = GLandscape->RoadSurfaceYAboveWater(position[0], position[2]);
 }
 
 void ArcadeMarkerInfo::Rotate(Vector3Par center, float alpha, bool sel)
@@ -696,7 +771,8 @@ void ArcadeMarkerInfo::Rotate(Vector3Par center, float alpha, bool sel)
     dir = rot * dir;
 
     position = center + dir;
-    position[1] = GLandscape->RoadSurfaceYAboveWater(position[0], position[2]);
+    if (GLandscape) // no landscape in the unit tests (EditorOps::Place)
+        position[1] = GLandscape->RoadSurfaceYAboveWater(position[0], position[2]);
 }
 
 void ArcadeMarkerInfo::CalculateCenter(Vector3& sum, int& count, bool sel)
@@ -1166,7 +1242,8 @@ void ArcadeWaypointInfo::Init()
 void ArcadeWaypointInfo::AddOffset(Vector3Par offset)
 {
     position += offset;
-    position[1] = GLOB_LAND->RoadSurfaceYAboveWater(position[0], position[2]);
+    if (GLandscape) // no landscape in the unit tests (EditorOps::Place)
+        position[1] = GLandscape->RoadSurfaceYAboveWater(position[0], position[2]);
 }
 
 void ArcadeWaypointInfo::Rotate(Vector3Par center, float angle, bool sel)
@@ -1183,7 +1260,8 @@ void ArcadeWaypointInfo::Rotate(Vector3Par center, float angle, bool sel)
     dir = rot * dir;
 
     position = center + dir;
-    position[1] = GLandscape->RoadSurfaceYAboveWater(position[0], position[2]);
+    if (GLandscape) // no landscape in the unit tests (EditorOps::Place)
+        position[1] = GLandscape->RoadSurfaceYAboveWater(position[0], position[2]);
 }
 
 void ArcadeWaypointInfo::CalculateCenter(Vector3& sum, int& count, bool sel)
@@ -1599,6 +1677,7 @@ void ArcadeIntel::Init()
     day = 10;
     hour = 7;
     minute = 30;
+    winterSnow = true;
 
     briefingName = "";
     briefingDescription = "";
@@ -1644,6 +1723,8 @@ LSError ArcadeIntel::Serialize(ParamArchive& ar)
     // Arma 3's editor leaves minute out when it is 0 (Old Man: hour = 18, which OFP's default of 30
     // turned into a sunset start); OFP's own missions keep OFP's default.
     PARAM_CHECK(ar.Serialize("minute", minute, 1, Arma1Compat::Generation() == 3 ? 0 : 30))
+    // Owner, 2026-11-02: snow in December by default, with an editor switch to turn it off.
+    PARAM_CHECK(ar.Serialize("winterSnow", winterSnow, 1, true))
 
     return LSOK;
 }
@@ -2214,6 +2295,105 @@ void ArcadeTemplate::ScanRequiredAddons()
     }
 }
 
+// SQM-TOLERANT: CheckSynchro / Compact index tables by vehicle and synchronization ids without a
+// range check. A unit whose class did not load, or whose ItemN is missing (it keeps id 0), gave
+// duplicate ids; a waypoint or sensor could link to a vehicle id past the counter; a negative
+// synchronization indexes before the table. Make every id fit before they run, and say what was
+// wrong. Ported from VBS1 Remastered (GPLv3) e367673 (RepairTemplateIds).
+static int RepairTemplateIds(ArcadeTemplate& t)
+{
+    if (!SqmTolerant())
+    {
+        return 0;
+    }
+    int repairs = 0;
+    if (t.nextVehId < 0)
+    {
+        t.nextVehId = 0;
+    }
+    AutoArray<bool> seen;
+    auto unitId = [&](ArcadeUnitInfo& u, int group)
+    {
+        if (u.id >= t.nextVehId)
+        {
+            t.nextVehId = u.id + 1;
+        }
+        while (seen.Size() < t.nextVehId)
+        {
+            seen.Add(false);
+        }
+        if (u.id < 0 || seen[u.id])
+        {
+            LOG_ERROR(AI, "mission.sqm: unit {} (group {}) has a {} id {} - given id {}", (const char*)u.vehicle, group,
+                      u.id < 0 ? "negative" : "duplicate", u.id, t.nextVehId);
+            u.id = t.nextVehId++;
+            seen.Add(false);
+            repairs++;
+        }
+        seen[u.id] = true;
+    };
+    for (int i = 0; i < t.emptyVehicles.Size(); i++)
+    {
+        unitId(t.emptyVehicles[i], -1);
+    }
+    for (int g = 0; g < t.groups.Size(); g++)
+    {
+        for (int j = 0; j < t.groups[g].units.Size(); j++)
+        {
+            unitId(t.groups[g].units[j], g);
+        }
+    }
+    auto vehLink = [&](int& id, const char* what)
+    {
+        if (id >= t.nextVehId)
+        {
+            LOG_ERROR(AI, "mission.sqm: {} linked to vehicle id {} (next {}) - unlinked", what, id, t.nextVehId);
+            id = -1;
+            repairs++;
+        }
+    };
+    auto syncs = [&](AutoArray<int>& list, const char* what)
+    {
+        for (int k = 0; k < list.Size();)
+        {
+            if (list[k] < 0)
+            {
+                LOG_ERROR(AI, "mission.sqm: {} has synchronization {} - dropped", what, list[k]);
+                list.Delete(k);
+                repairs++;
+            }
+            else
+            {
+                k++;
+            }
+        }
+    };
+    for (int i = 0; i < t.sensors.Size(); i++)
+    {
+        vehLink(t.sensors[i].idVehicle, "a sensor");
+        syncs(t.sensors[i].synchronizations, "a sensor");
+    }
+    for (int g = 0; g < t.groups.Size(); g++)
+    {
+        ArcadeGroupInfo& gi = t.groups[g];
+        for (int i = 0; i < gi.sensors.Size(); i++)
+        {
+            vehLink(gi.sensors[i].idVehicle, "a group sensor");
+            syncs(gi.sensors[i].synchronizations, "a group sensor");
+        }
+        for (int i = 0; i < gi.waypoints.Size(); i++)
+        {
+            vehLink(gi.waypoints[i].id, "a waypoint");
+            syncs(gi.waypoints[i].synchronizations, "a waypoint");
+        }
+    }
+    if (repairs > 0)
+    {
+        LOG_WARN(AI, "mission.sqm: {} id problem(s) repaired on load (POSEIDON_SQM_TOLERANT=0: as before)", repairs);
+    }
+    return repairs;
+}
+
 LSError ArcadeTemplate::Serialize(ParamArchive& ar)
 {
     ATSParams* params = (ATSParams*)ar.GetParams();
@@ -2258,6 +2438,23 @@ LSError ArcadeTemplate::Serialize(ParamArchive& ar)
     PARAM_CHECK(ar.Serialize("showGPS", showGPS, 8, false))
     PARAM_CHECK(ar.Serialize("randomSeed", randomSeed, 1, 1))
 
+    // Menu switch P1-5 (OP_SCRIPT_DIALECT=1): the script dialect saved with the mission (the editor sets
+    // it: the menu's game for a new mission, or what the Intel dialog chose). Written only when it is
+    // not Cold War Assault's, so CWA missions are saved exactly as before.
+    if (ar.IsSaving())
+    {
+        if (scriptDialect.GetLength() > 0 && ::Poseidon::MissionDialect::ParseName(scriptDialect) > 0)
+        {
+            PARAM_CHECK(ar.Serialize("opScriptDialect", scriptDialect, 1, RString()))
+        }
+    }
+    else
+    {
+        PARAM_CHECK(ar.Serialize("opScriptDialect", scriptDialect, 1, RString()))
+        if (ar.GetPass() == ParamArchive::PassFirst && ::Poseidon::MissionDialect::ParseName(scriptDialect) >= 0)
+            ::Poseidon::MissionDialect::Apply(::Poseidon::MissionDialect::ParseName(scriptDialect), "mission.sqm opScriptDialect");
+    }
+
     PARAM_CHECK(ar.Serialize("Intel", intel, 7))
     PARAM_CHECK(ar.Serialize("Groups", groups, 1))
     PARAM_CHECK(ar.Serialize("Vehicles", emptyVehicles, 1))
@@ -2277,6 +2474,7 @@ LSError ArcadeTemplate::Serialize(ParamArchive& ar)
         for (int i = 0; i < groups.Size(); i++)
             for (int j = 0; j < groups[i].units.Size(); j++)
                 saturateMax(nextVehId, groups[i].units[j].id + 1);
+        RepairTemplateIds(*this); // SQM-TOLERANT
         CheckSynchro(); // remove invalid synchronizations
         Compact();
     }

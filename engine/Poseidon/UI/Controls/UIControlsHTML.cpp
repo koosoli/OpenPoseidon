@@ -681,8 +681,16 @@ void C3DHTML::OnMouseMove(float x, float y, bool active)
 
 void C3DHTML::OnDraw(float alpha)
 {
+    // A fully transparent page background draws nothing visible, but under WGPU it still writes depth
+    // across the whole page: the WGPU 2D pipeline has no alpha test, while GL33 discards alpha-0
+    // fragments (IsAlphaFog -> AlphaMode::Test). Text and pictures share the page's plane and depth
+    // bias, so whichever ones land a hair behind it fail the depth test -- the debriefing notebook then
+    // loses whole lines, fields and the objective tick marks. Skip the quad when it cannot be seen.
     PackedColor bgColor = ModAlpha(_bgColor, alpha);
-    GEngine->Draw3D(_position, _down, _right, ClipAll, bgColor, DisableSun, nullptr);
+    if (bgColor.A8() > 0)
+    {
+        GEngine->Draw3D(_position, _down, _right, ClipAll, bgColor, DisableSun, nullptr);
+    }
 
     if (_sections.Size() <= 0)
     {
@@ -690,7 +698,12 @@ void C3DHTML::OnDraw(float alpha)
     }
     HTMLSection& section = _sections[_currentSection];
 
-    Vector3 posTop = _position;
+    // Text and pictures sit a hair in front of the page, like every other 3D control
+    // (C3DStatic, C3DActiveText, ... use the same 0.002 lift). They used to lie exactly in the
+    // page plane, so a page background that writes depth (any alpha > 0) hid whichever runs
+    // landed behind it after pixel snapping.
+    const Vector3 pageOrigin = _position - 0.002f * _down.CrossProduct(_right).Normalized();
+    Vector3 posTop = pageOrigin;
     Vector3 right = _invWidth * _right;
     Vector3 down = _invHeight * _down;
 
@@ -705,7 +718,7 @@ void C3DHTML::OnDraw(float alpha)
         if (!bottom && row.bottom)
         {
             bottom = true;
-            posTop = _position + _down;
+            posTop = pageOrigin + _down;
             for (int rr = r; rr < section.rows.Size(); rr++)
             {
                 posTop -= section.rows[rr].height * down;

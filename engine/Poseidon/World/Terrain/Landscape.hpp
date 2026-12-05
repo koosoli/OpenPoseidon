@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Poseidon/AI/AIDesignRange.hpp>
 #include <Poseidon/World/Terrain/EarthGravity.hpp>
 #include <Poseidon/Graphics/Textures/TextureBank.hpp>
 #include <Poseidon/World/Scene/Object.hpp>
@@ -75,7 +76,9 @@ using Poseidon::TaskPool;
 
 #define LANDDATA_SCALE (0.03f * 1.5f)
 
-#define TACTICAL_VISIBILITY (ENGINE_CONFIG.tacticalZ)
+// The AI's view distance: the rendered one (tacticalZ), capped for stock missions at what the 2001 engine
+// would have used (AI-DESIGN-RANGE, AIDesignRange.hpp). Every AI range is built from it.
+#define TACTICAL_VISIBILITY (AIDesignRange::AIViewDistance(ENGINE_CONFIG.tacticalZ))
 #define RADAR_VISIBILITY (ENGINE_CONFIG.radarZ)
 
 } // namespace Poseidon
@@ -192,6 +195,11 @@ class ObjectListFull : public SmallArray<Ref<Object>>
 };
 
 #if 1
+class ObjectList;
+// PERF-WALK-BLOCKS (ALTIS-PERF): a cell list turned non-empty (+1) or empty (-1); the landscape that owns the cell
+// counts it in its 16x16-cell block (Landscape::ObjectBlockCount), so the draw walk skips empty blocks.
+void NoteObjectCellOccupancy(const ObjectList* cell, int delta);
+
 // pointer to object list serving as object list
 // used in landscape object index - many ObjectLists are be empty
 
@@ -221,10 +229,13 @@ class ObjectList
     // add object
     int Add(const Ref<Object>& object, int x, int z, bool avoidRecalculation = false)
     {
+        const bool wasEmpty = !_list;
         if (!_list)
             _list = new ObjectListFull(x, z);
         const int index = _list->Add(object, avoidRecalculation);
         SyncCull();
+        if (wasEmpty)
+            NoteObjectCellOccupancy(this, +1);
         return index;
     }
     // recalculate what is neccessary
@@ -240,7 +251,10 @@ class ObjectList
         PoseidonAssert(_list);
         _list->Delete(index);
         if (_list->Size() == 0)
+        {
             _list.Free();
+            NoteObjectCellOccupancy(this, -1);
+        }
         SyncCull();
     }
     // compact memory usage
@@ -250,14 +264,21 @@ class ObjectList
         {
             _list->Compact();
             if (_list->Size() == 0)
+            {
                 _list.Free();
+                NoteObjectCellOccupancy(this, -1);
+            }
         }
         SyncCull();
     }
     // release all memory
     void Clear()
     {
-        _list.Free();
+        if (_list)
+        {
+            _list.Free();
+            NoteObjectCellOccupancy(this, -1);
+        }
         SyncCull();
     }
 
@@ -410,6 +431,11 @@ class Weather
     float _skyThrough;
 
     float _rainDensity, _rainDensityWanted, _rainDensitySpeed;
+    // A mission or script set the rain (setRain, or the server's weather on a client): from then on
+    // the rain goes where it was set and stays, whatever the overcast. Without it OFP's rule holds --
+    // above 0.67 overcast the rain wanders at random, at or below it there is none -- so a heavy
+    // overcast need not mean rain and a scripted rain under light cloud is kept (owner, 2026-10-26).
+    bool _rainScripted = false;
 
     Poseidon::Foundation::Time _thunderBoltTime;
     Vector3 _windSpeed;
@@ -428,6 +454,17 @@ class Weather
 
     void SetOvercast(Landscape* land, float overcast);
     void SetRain(float density, float time);
+    float RainDensity() const { return _rainDensity; }
+    float RainDensityWanted() const { return _rainDensityWanted; }
+    // Arma 3 forceWeatherChange: scripted rain is at its wanted density now.
+    void ForceRain()
+    {
+        if (_rainScripted)
+            _rainDensity = _rainDensityWanted;
+    }
+    // A new mission starts with OFP's overcast-driven rain again.
+    void ClearScriptedRain() { _rainScripted = false; }
+    bool IsRainScripted() const { return _rainScripted; }
     // Defined inline alongside GetFog. It was declared here and defined nowhere in the
     // tree, so calling Landscape::GetOvercast() — which forwards to this — was a link
     // error waiting for its first caller; the Zeus weather panel found it in 2026-08.
@@ -488,6 +525,7 @@ struct VisCheckContext;
 struct CheckObjectCollisionContext;
 class EditCursor;
 #include <Random/randomGen.hpp>
+#include <Poseidon/World/Weather/PrecipitationPhase.hpp>
 namespace Poseidon
 {
 
@@ -536,6 +574,10 @@ struct A3TerrainMaterial
     std::array<A3TerrainUv, MaxSurfaces> surfaceUvs;
     // One past the highest slot this material names, so holes below it survive.
     unsigned char surfaceCount = 0;
+    // The generation the family belongs to: 1 = Arma 1 (Terrain1..15, `_nohq` + `_mco`), 2 = Arma 2 / OA and
+    // DayZ (TerrainX), 3 = Arma 3 (TerrainSNX, has the whole-tile normal). 0 = not a terrain family. ARMA-GROUND-POM
+    // keys its own switch and its height source on it (TerrainWgpuArmaRelief).
+    unsigned char generation = 0;
 };
 
 #define USE_SWIZZLED_ARRAYS 0
@@ -546,8 +588,11 @@ struct A3TerrainMaterial
 //! TimeAndWeatherManager prefab; false when none was read. See LandLoadEnfusion.cpp.
 bool GetEnfusionWorldGeo(float& latitudeDeg, float& longitudeDeg);
 
+struct GroundScatterInput; // GroundScatter.hpp
+
 class Landscape : public SerializeClass
 {
+    AutoArray<OLink<Object>> _wideRoadways; // (OP) see AddWideRoadway
     friend class ::EditCursor;
 
     // hide GLandscape
@@ -603,6 +648,9 @@ class Landscape : public SerializeClass
     // surface colours. The legacy renderer still uses _texture's satellite
     // entry; the WGPU path consumes this lossless authored description.
     AutoArray<A3TerrainMaterial> _a3TerrainMaterials;
+    // A3-ROADS: the Terrain Builder road shapefile of an OPRW world (<data>/roads/roads.shp, next to the
+    // <data>/layers/ its terrain materials live in), read by RoadNet::LoadWays. Empty on every other world.
+    std::string _armaRoadsShape;
     // Sinkhole W5: set only by LoadRvmatTerrainMaterials (a raw 4WVR world naming RVMATs -- the converted Forest
     // island). Its land cells are 1.7 m, so the renderer's cell-count page window would reach ~110 m; such a world
     // is small enough to keep every material resident instead. False for every stock, Arma and Enfusion world.
@@ -647,6 +695,10 @@ class Landscape : public SerializeClass
 
     Array2D<short> _tex;
     Array2D<ObjectList> _objects;
+    // PERF-WALK-BLOCKS: non-empty cell lists per 16x16 block of _objects (NoteObjectCellOccupancy keeps it)
+    std::vector<int32_t> _objectBlockCount;
+    int _objectBlocksX = 0;
+    void ResetObjectBlocks();
 
     PackedColor _colorizePalette[256]; // random color. palette
 
@@ -747,6 +799,15 @@ class Landscape : public SerializeClass
     std::unordered_set<int> _modernLogicalOnlyObjects;
     void RegisterModernObjectVisual(Object* object);
     std::vector<ModernObjectPlacement> _modernObjectPlacements;
+    // A3-FLOAT: OPRW (Arma 2/3, DayZ) placements carry the absolute Y they were authored at on the WRP's own
+    // heightfield. Every later heightfield change (subdivision, resample for a coarser Terrain Detail, the
+    // subdivision cache) re-seats them with the resident objects in MakeObjectsTerrainRelative/Absolute, so
+    // an object admitted after the change keeps its height above the ground instead of its old altitude.
+    bool _modernPlacementsFollowTerrain = false;
+    // (OP) Arma 2 (OPRW 24): the placements of the world's road network pieces (world.roadNet's
+    // object ids). InitGeography makes them resident (CPU only, never unloaded) before it builds
+    // the AI's road net, which otherwise finds no road on a streamed world.
+    std::vector<uint32_t> _modernRoadPlacements;
     //! RFG-157: the doors of native Enfusion buildings (EnfusionDoors.hpp).
     EnfusionDoorRegistry _enfusionDoors;
     //! RFG-158: the destructible window panes of native Enfusion buildings (EnfusionGlass.hpp).
@@ -1203,6 +1264,7 @@ public:
 
     // perform one generation of subdivision
     void SubdivideTerrainOneStep();
+    void ApplyTerrainRelief(); // TERRAIN-RELIEF (LandSave.cpp, docs/handover/TERRAIN-HIRES.md)
 
   public:
     void SubdivideTerrain(int subdivStepLog);
@@ -1275,6 +1337,8 @@ public:
 
     // init geography information
     void InitGeography();
+    void StampWayGeography(); // generated road ways: mark their cells as road (no-op without ways)
+    void RefreshWayTerrain(); // generated road ways: follow terrain height changes
     // RFG-101: streamed worlds have no objects in their cells when InitGeography runs, so
     // every cell reads "no hard objects" and clutter grows through church floors. Objects the
     // stream creates afterwards are folded into the geography here with InitGeography's own
@@ -1345,6 +1409,14 @@ public:
     // Owner-thread, potentially synchronous: resolve an authored placement and retain
     // its logical identity. FindObject/GetObject remain read-only residency probes.
     Object* ResolveObject(int id);
+    // The object of authored placement `index` (ModernObjectPlacements()), made resident and kept
+    // as ResolveObject keeps a required identity: for a script asking about the map around a
+    // point (nearestTerrainObjects) where the camera's residency window has not streamed it in.
+    // Null without modern object streaming.
+    Object* ResolvePlacement(size_t index, bool log = true);
+    // The authored placements whose position lies in land cell (x, z), as indices into
+    // ModernObjectPlacements(); empty without modern object streaming or outside the map.
+    const std::vector<uint32_t>& ModernObjectCell(int x, int z) const;
 
     // object ID management
     void ClearIDCache();
@@ -1401,6 +1473,7 @@ public:
     // RFG-107: (ax, az, bx, bz, halfWidth) per centreline segment, world metres; empty on
     // every world the native loader did not build.
     const std::vector<float>& GetEnfusionRoadSegments() const { return _enfusionRoadSegments; }
+    const std::string& ArmaRoadsShape() const { return _armaRoadsShape; } // A3-ROADS, empty unless OPRW
     static bool EnfusionRoadClutterClear() { return s_enfusionRoadClutterClear; }
     static void SetEnfusionRoadClutterClear(bool clear) { s_enfusionRoadClutterClear = clear; }
 
@@ -1411,6 +1484,16 @@ public:
     const float* HeightmapData() const { return static_cast<const RawType*>(_data.RawData()); }
     int GetTexture(int z, int x) const;
     const ObjectList& GetObjects(int z, int x) const { return _objects(x, z); }
+    // PERF-WALK-BLOCKS: how many cells of the 16x16 block holding cell (x, z) have a list; -1 = not tracked
+    static constexpr int ObjectBlockShift = 4;
+    int ObjectBlockCount(int z, int x) const
+    {
+        if (_objectBlocksX <= 0)
+            return -1;
+        const size_t i = static_cast<size_t>(z >> ObjectBlockShift) * _objectBlocksX + (x >> ObjectBlockShift);
+        return i < _objectBlockCount.size() ? _objectBlockCount[i] : -1;
+    }
+    friend void NoteObjectCellOccupancy(const ObjectList* cell, int delta);
     PackedColor GetRandomColor(int x, int z, float& u, float& v) const
     {
         if (!this_InRange(x, z))
@@ -1443,7 +1526,23 @@ public:
 
   private:
     uint64_t _heightRevision = 0;
+    // Generated road ways (.ways sidecar): terrain edits since the last ribbon height refresh.
+    bool _roadWayGeometryDirty = false;
     uint64_t _subdivSourceHash = 0; // hash of the heights a subdivision cache was / will be built from
+    // A3-FLOAT: the terrain grid the subdivision starts from. TERRAIN-RELIEF is for coarse authored grids
+    // (OFP's 50 m); a world that authored its own fine heightfield (Arma 2/3, DayZ: 4-7.5 m) keeps it.
+    float _subdivSourceGrid = 0.0f;
+    bool SubdivSourceIsAuthored() const;
+    bool ReliefForSubdivSource() const;
+    // AUTHORED-FLAT (TerrainSubdivision.hpp): land cells whose ground stays retail -- runways, taxiways, aprons.
+    // Built once from the land textures and the world's ILS taxi paths before the subdivision.
+    std::vector<unsigned char> _authoredFlatCells;
+    void BuildAuthoredFlatCells();
+    bool AuthoredFlatCell(int xg, int zg) const
+    {
+        return !_authoredFlatCells.empty() && xg >= 0 && zg >= 0 && xg < _landRange && zg < _landRange &&
+               _authoredFlatCells[size_t(zg) * _landRange + xg] != 0;
+    }
 
   public:
     void TextureChange(int x, int z, int id);
@@ -1459,6 +1558,12 @@ public:
     // repeats the live config probe in the same operation. This seam does not
     // look up a name, certify coverage, or enable visual registration.
     Object* ObjectCreateModernPlainFromShape(int id, LODShapeWithShadow* shape, const Matrix4& transform);
+    // models.json "scatter" (@OP_ForestGround / @OP_FabForest): rocks, deadwood and undergrowth laid around the
+    // forest squares once a world's objects exist, numbered from `newID` up (GroundScatter.cpp)
+    void PlaceGroundScatter(const GroundScatterInput& input, int& newID);
+    // COAST-ROCKS (@OP_CoastRocks, OP_COAST_ROCKS=1): shore-rock scans along the coast by the terrain's height,
+    // slope and surface, numbered from `newID` up (CoastRocks.cpp)
+    void PlaceCoastRocks(int& newID);
   public:
     void ObjectDestroy(int id);
     void ObjectMove(int id, const Matrix4& transform);
@@ -1526,6 +1631,7 @@ public:
 
     void DrawWater(const LandBegEnd& bigRect, Scene& scene);
     void DrawGround(const LandBegEnd& bigRect, Scene& scene, const GroundLayerInfo& layer);
+    void DrawRoadWays(const LandBegEnd& bigRect, Scene& scene); // generated .ways ribbons
 
     void SurfacePlane(Plane& plane, float x, float z) const;
 
@@ -1545,6 +1651,11 @@ public:
                                  Texture** texture = nullptr) const;
     float RoadSurfaceYAboveWater(Vector3Par pos, float* dX = nullptr, float* dZ = nullptr,
                                  Texture** texture = nullptr) const;
+    // (OP) a roadway object longer than the cell search reaches (ObjRadiusRectangle looks 25 m past a point, and an object
+    // is kept in the one cell its middle stands in): the road queries look at it wherever the point is. The 216 m New
+    // Jersey's men fell through her foredeck, and her helicopter through her helipad. Ships add themselves; a deleted
+    // one drops out of the list.
+    void AddWideRoadway(Object* obj);
 
     float WaterDepth(float x, float z) const;
 
@@ -1598,6 +1709,9 @@ public:
 	// terrainHole6: the height a ground decal (footprint, track, crater, shadow) at x, z is fitted to. refY = the decal's
 	// own height: below the terrain inside a hole it lies on the hole's roadway under refY, otherwise on the terrain
 	float DecalSurfaceY(float x, float z, float refY) const;
+	// TERRAIN-SMOOTH: how far the wgpu terrain DRAWS the ground above SurfaceY here (|offset| < 0.3 m; 0 when off, on
+	// GL33, or hidden). Visual only -- DecalSurfaceY adds it; physics never does. TerrainHoles.cpp.
+	float DrawnGroundOffset(float x, float z) const;
 	// terrainHole6: the ground under p for tracks: the topmost roadway as before, or down in a hole the roadway under p
 	float TrackSurfaceY(Vector3Par p) const;
 	// terrainHole7: p is inside the room a hole-cutting object makes: within a hole outline, between the hole's floor
@@ -1633,6 +1747,11 @@ public:
 
     // control weather
     float GetRainDensity() const { return _weather._rainDensity; }
+    // WINTER-SNOW: the part of the precipitation that falls as WATER (PrecipitationPhase.hpp). Wetness,
+    // puddles, splashes, rain drops and the rain sound read this; `rain`, setRain and the network keep
+    // GetRainDensity, the amount. Equal to GetRainDensity while OP_WINTER_SNOW is off.
+    float GetLiquidRainDensity() const { return PrecipitationPhase::LiquidRain(_weather._rainDensity); }
+    float GetSnowfallDensity() const { return PrecipitationPhase::Snowfall(_weather._rainDensity); }
     float GetOvercast() const { return _weather.GetOvercast(); }
     // Forwarded so a caller holding a Landscape can read fog back the same way it
     // reads overcast. Weather::GetFog() already existed; only the forwarder was
@@ -1641,6 +1760,9 @@ public:
     void SetOvercast(float overcast) { _weather.SetOvercast(this, overcast); }
     void SetFog(float fog) { _weather.SetFog(this, fog); }
     void SetRain(float density, float time) { _weather.SetRain(density, time); }
+    void ForceRain() { _weather.ForceRain(); }
+    void ClearScriptedRain() { _weather.ClearScriptedRain(); }
+    bool IsRainScripted() const { return _weather.IsRainScripted(); }
     void Simulate(float deltaT);
     // No sea on the moon (whole world's moon frame): its ground lies below 0 away from the frame's anchor.
     float GetSeaLevel() const { return EarthStreaming::OnMoon ? -1.0e9f : _seaLevelWave; }

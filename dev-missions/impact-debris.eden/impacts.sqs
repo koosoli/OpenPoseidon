@@ -1,0 +1,79 @@
+; IMPACT-001 harness (VFX project, 2026-11-11, round 2): rounds of every class into the west facade of the
+; Morton cafe on Everon (the WGR_WINDOW_GLASS proof's wall: rounds from 5085.24,3983.07 along 0.94/0.34 hit it
+; about 6.5 m on). Each class at its own spot along the facade (s m to the north-north-west), below the windows,
+; then a sustained burst at one spot (wall wear -> a hole), a hand grenade and a 120 mm shell (breach).
+; Fixed positions, no random. Run with POSEIDON_FREEFLY_AGL=1 and the camera 5082.85 3983.8 1.7 60 -2 (8 m in front of the hits, facing the facade between them)
+; (go.ps1 / scripts/vfx/Capture-ImpactDebris.ps1). Heights in camCreate are above the ground.
+; freefly grounds the player under the camera: keep him well away from the wall
+player setPos [5240, 4260, 0]
+~8
+triScreenshot "pre"
+; one rifle round on its own, and the dust it throws at 0.15, 0.4, 1 and 2.5 s -- the times of the
+; reference's frames (claude/vfx-referenz-analyse.md): 0.35 m across, 0.5 m, a metre, haze
+_b = "BulletSingle" camCreate [5083.2, 3988.71, 0.8]
+_b setVelocity [846.0, 306.0, 0]
+~0.15
+triScreenshot "single015"
+~0.25
+triScreenshot "single040"
+~0.6
+triScreenshot "single100"
+~1.5
+triScreenshot "single250"
+~1.5
+_n = 0
+#rifle
+_b = "BulletSingle" camCreate [5084.56 + -0.34 * 0.06 * _n, 3984.95 + 0.94 * 0.06 * _n, 0.9 + 0.07 * _n]
+_b setVelocity [846.0, 306.0, 0]
+~0.15
+_n = _n + 1
+? _n < 6 : goto "rifle"
+~1.2
+triScreenshot "rifle"
+_n = 0
+#mg
+_b = "Bullet7_6" camCreate [5084.22 + -0.34 * 0.06 * _n, 3985.89 + 0.94 * 0.06 * _n, 0.9 + 0.07 * _n]
+_b setVelocity [780.2, 282.2, 0]
+~0.12
+_n = _n + 1
+? _n < 6 : goto "mg"
+~1.2
+triScreenshot "mg"
+_n = 0
+#hmg
+_b = "Bullet12_7" camCreate [5083.88 + -0.34 * 0.06 * _n, 3986.83 + 0.94 * 0.06 * _n, 0.9 + 0.07 * _n]
+_b setVelocity [827.2, 299.2, 0]
+~0.2
+_n = _n + 1
+? _n < 6 : goto "hmg"
+~1.2
+triScreenshot "hmg"
+_n = 0
+; sustained rifle fire on one patch below the windows (r5: at 1.3 m the wear hole and the 120 mm both
+; landed in a window, where a hole reads as broken glass): plaster wears through after ~15 rounds
+#wear
+_b = "BulletSingle" camCreate [5083.47 + 0.02 * (_n mod 3), 3987.96, 0.5 + 0.02 * (_n mod 2)]
+_b setVelocity [846.0, 306.0, 0]
+~0.1
+_n = _n + 1
+? _n < 24 : goto "wear"
+~1.5
+triScreenshot "wear"
+; a hand grenade against the wall from 4 m: a spalled crater, chips and hot fragments
+_g = "GrenadeHand" camCreate [5086.03, 3988.24, 1.2]
+_g setVelocity [9.4, 3.4, 0]
+~2.5
+triScreenshot "grenade"
+; a 120 mm shell: the breach, chunks and the rubble on both sides
+_s = "Shell120" camCreate [5084.36, 3985.51, 0.6]
+_s setVelocity [282.0, 102.0, 0]
+~0.6
+triScreenshot "blast06"
+~1.5
+triScreenshot "blast2s"
+~8
+triScreenshot "rest10s"
+~25
+triScreenshot "rest35s"
+~3
+triEndTest

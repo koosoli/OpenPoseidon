@@ -13,6 +13,16 @@ use crate::ffi::WgrExposure;
 const LUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const SCALE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 
+/// SUN-EXPO: WGR_EXPOSURE_SUN_MASK=0 rewrites the shader's mask constant to 0.0 (old behaviour).
+pub(crate) fn sun_mask_source(src: &'static str, marker: &str) -> std::borrow::Cow<'static, str> {
+    let off = std::env::var("WGR_EXPOSURE_SUN_MASK").map(|v| v.trim() == "0").unwrap_or(false);
+    if off {
+        std::borrow::Cow::Owned(src.replace(marker, &marker.replace("1.0;", "0.0;")))
+    } else {
+        std::borrow::Cow::Borrowed(src)
+    }
+}
+
 #[test]
 fn exposure_wgsl_validates() {
     let module =
@@ -54,7 +64,7 @@ impl Exposure {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("wgr_exposure_shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("exposure.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(sun_mask_source(include_str!("exposure.wgsl"), "const SUN_MASK: f32 = 1.0;").into()),
         });
 
         let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {

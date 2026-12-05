@@ -1,5 +1,9 @@
 #define_import_path frame
 #import layered_fog_optics::{FogConsumer, fog_camera_matches, fog_legacy_closure, fog_surface_open, fog_ray_far, fog_transport}
+#import veg_sway
+#ifdef FOREST_SHADOW_GO
+#import canopy_go::{go_floor_shade}
+#endif
 
 // Shared group(0): the per-frame camera/environment UBO plus the cascade shadow
 // map + comparison sampler. Every 3D pipeline (lit meshes, terrain) binds this
@@ -101,6 +105,14 @@ struct Frame {
     // than sharing `skyvis` so the two implementations can be toggled independently and A/B'd
     // live — which is the only way to judge which one looks right.
     skyvisc: vec4<f32>,
+    // TUNNEL-OPTIK A3-A5: underground local-light shading, already multiplied by the CAMERA's
+    // underground factor on the CPU (so every lane is exactly 0 above ground and by default).
+    //   x = per-lamp fill gain (WGR_CAVE_FILL), y = fill reach as a multiple of the lamp's reach
+    //   (WGR_CAVE_FILL_RADIUS, not premultiplied), z = GTAO weight on local light
+    //   (WGR_CAVE_LOCAL_AO), w = screen-space GI share kept underground (WGR_CAVE_SSGI).
+    // Sits between skyvisc and gi: the sky block before it is addressed from the front and the
+    // lanes after it from the end of the block, so inserting here moves neither.
+    cave: vec4<f32>,
     // Material Debug (dev panel, Materials tab) for the RETAINED path:
     //   x = view      0 full material, 1 base colour only, 2 decoded normal
     //   y = flags     bit0 disable normal map, bit1 invert normal Y,
@@ -129,7 +141,12 @@ struct Frame {
     // the sun is not carrying it. Appended after wateranim; it is now the LAST lane.
     //   x = cavity exponent   (WGR_NORMAL_CAVITY,  default 2, 0 = off/bit-identical)
     //   y = sky-specular gain (WGR_SKY_SPECULAR,   default 1, 0 = off/bit-identical)
-    //   z, w = unused
+    //   z = SEASON-LEAVES: the share of a generated tree's leaves the season has taken (0 = the
+    //       summer crown, so a zero-filled camera loses none; veg_sway::season_leaf_gone). Also a
+    //       per-camera property every view must agree on, which is why it rides this
+    //       unconditional lane rather than a gated one; the cascades get it in ShadowPassUbo.
+    //   w = SEASON-LEAVES: how far the leaves still on a generated tree have turned (0 = green,
+    //       1 = all yellow/orange/russet/brown; gpu_driven.wgsl fs_gpu, colour only)
     // Its own lane rather than the spare halves of `matdbg`: those are DEBUG switches the dev
     // panel owns and resets, and a lighting term parked in one would be turned off by a UI
     // action that has nothing to do with it. Read by frame::normal_map_cavity /
@@ -199,93 +216,37 @@ fn grad_scale() -> f32 {
 }
 
 // ---------------------------------------------------------------------------
-// VEG-SWAY -- geometric wind on vegetation MODELS.
-//
-// Shared by both object vertex shaders so a tree cannot sway on one path and stand still on
-// the other; that split is exactly the class of bug this codebase keeps paying for (the
-// per-draw and GPU-driven paths already have to agree about conform and canopy normals).
-//
-// The model is deliberately DATA-FREE: it needs no vertex colour, no extra UV set and no bone
-// weights, only the vertex's own MODEL-space Y. OFP, Arma and Enfusion vegetation is all
-// authored with its origin on the ground, so model Y already IS "height above the trunk
-// base". That matters because the .xob reader deliberately skips bones -- anything that
-// needed a skinned sway channel would not have the data to drive it.
-//
-// `height_ref` is the canopy height (m) that `sway_strength` is quoted at, so the same
-// amplitude reads sensibly on a 1 m bush and a 25 m spruce.
-const VEG_SWAY_HEIGHT_REF: f32 = 12.0;
-
-// Native Reforger vegetation can arrive as separate authored objects for the solid stem and
-// the crown. Their origins are not guaranteed to be byte-identical, even though they belong to
-// one tree. Use a small world-space phase anchor for the coherent mode so those parts share the
-// same wind sample without making neighbouring trees move as one patch. Legacy OFP foliage keeps
-// its per-object phase for compatibility.
-const VEG_COHERENT_PHASE_CELL: f32 = 2.0;
-
-// (OP, 2026-10-13) The sway height of a BUSH vertex. OFP bushes are centred on their bounding box
-// (the lower half has negative model Y) and stand 1-3 m tall, so measured against a 12 m canopy
-// they bent by millimetres and the hedges stood still in a gale (owner: "hedge leaves are not yet
-// swaying with the wind"). A bush is taken from ~1 m below its centre and scaled so its top answers
-// like the upper third of a tree; the foot stays planted (y_eff ~ 0 there).
-const VEG_BUSH_FOOT: f32 = 1.0;
-const VEG_BUSH_SCALE: f32 = 3.0;
+// VEG-SWAY -- geometric wind on vegetation MODELS. The maths lives in veg_sway.wgsl, parameterised
+// by the two wind lanes, so the cascade shadow pass (which has no frame group) sways its casters
+// with exactly the same code (VEG-SWAY-SHADOW). These wrappers keep the names every importer of
+// `frame` already uses and feed them frame.foliaged / frame.foliagee.
 fn veg_sway_height(model_y: f32, bush: bool) -> f32 {
-    return select(model_y, (model_y + VEG_BUSH_FOOT) * VEG_BUSH_SCALE, bush);
+    return veg_sway::veg_sway_height(model_y, bush);
 }
-
 fn veg_sway_phase(phase_xz: vec2<f32>, leaf: f32) -> vec2<f32> {
-    if (leaf < 0.0) {
-        let cell = vec2<f32>(VEG_COHERENT_PHASE_CELL, VEG_COHERENT_PHASE_CELL);
-        return floor(phase_xz / cell) * cell + cell * 0.5;
-    }
-    return phase_xz;
+    return veg_sway::veg_sway_phase(phase_xz, leaf);
 }
-
-// `model_y`  : the vertex's UNDEFORMED model-space height (metres above the model origin).
-// `phase_xz` : an ABSOLUTE world XZ used only to decorrelate neighbouring plants. Absolute,
-//              not camera-relative: both shaders work camera-relative, and seeding the phase
-//              from a camera-relative position makes every plant swim as the camera walks.
-// `leaf`     : 1 on cutout (leaf) sections, 0 on the solid trunk -- flutter is leaves-only,
-//              otherwise a trunk visibly buzzes.
-//              -1 selects the native tree's coherent, material-independent shear.
-// Returns a WORLD-space horizontal offset (Y is always 0: this bends, it does not lift).
+fn branch_wind_weight(uv1: vec2<f32>) -> f32 {
+    return veg_sway::branch_wind_weight(uv1);
+}
+fn branch_sway_at(uv1: vec2<f32>, amp: f32, t: f32, dir: vec2<f32>, gust_frac: f32) -> vec3<f32> {
+    return veg_sway::branch_sway_at(uv1, amp, t, dir, gust_frac);
+}
+fn tree_instance_hash(uv1: vec2<f32>, xz: vec2<f32>) -> f32 {
+    return veg_sway::tree_instance_hash(uv1, xz);
+}
+fn branch_sway_offset(uv1: vec2<f32>) -> vec3<f32> {
+    return veg_sway::branch_sway_with(uv1, frame.foliaged, frame.foliagee);
+}
+// LEAF-FLUTTER (veg_sway.wgsl leaf_flutter_at): this frame's lanes.
+fn leaf_flutter_offset(uv1: vec2<f32>, model_y: f32, phase_xz: vec2<f32>, k: f32) -> vec3<f32> {
+    return veg_sway::leaf_flutter_with(uv1, model_y, phase_xz, k, frame.foliaged, frame.foliagee);
+}
 fn veg_sway_offset(model_y: f32, phase_xz: vec2<f32>, leaf: f32) -> vec3<f32> {
-    let amp = frame.foliaged.x;
-    if (amp <= 0.0) {
-        return vec3<f32>(0.0, 0.0, 0.0);
-    }
-    let t = frame.foliagee.x * frame.foliaged.y;
-    let dir = vec2<f32>(frame.foliaged.z, frame.foliaged.w);
-    // Height response. Clamped so a merged forest patch or a mis-scaled import cannot throw a
-    // vertex hundreds of metres -- an unbounded pow() here is a whole-world corruption, not a
-    // cosmetic error.
-    let hn = clamp(max(model_y, 0.0) / VEG_SWAY_HEIGHT_REF, 0.0, 3.0);
-    // Exponent > 1 keeps the lower trunk planted, so the tree bends instead of sliding.
-    // Native trees lack imported branch attachment weights. An affine shear
-    // commutes with mesh interpolation, so a coarse trunk and a fine crown stay
-    // attached. Negative leaf is this mode on EVERY section, not an alpha flag.
-    let coherent_hs = model_y / VEG_SWAY_HEIGHT_REF * (1.6 / max(frame.foliagee.w, 0.25));
-    let hs = select(pow(hn, frame.foliagee.w), coherent_hs, leaf < 0.0);
-    let ph = dot(veg_sway_phase(phase_xz, leaf), vec2<f32>(0.37, 0.29));
-    // Two incommensurate frequencies, so the canopy builds and decays instead of ticking like
-    // a metronome. The gust term rides in from the wind AUTHORITY (WindSample::gustFraction),
-    // the same number the grass field and the cloud deck answer to.
-    let gust = 1.0 + 0.65 * frame.foliagee.y;
-    let s = sin(t * 0.9 + ph) * 0.65 + sin(t * 1.63 + ph * 1.7) * 0.35;
-    var bend = dir * (amp * hs * s * gust);
-    if (leaf > 0.0) {
-        // Leaf flutter: small, fast, and ACROSS the wind as well as along it. Along-wind-only
-        // flutter reads as the whole tree shaking; the cross term is what reads as leaves.
-        let f = frame.foliagee.z * leaf;
-        let perp = vec2<f32>(-dir.y, dir.x);
-        // Cutout sections also contain branch attachments, not just leaf tips.
-        // Keep their extra motion centimetre-sized rather than scaling an entire
-        // crown away from its solid trunk in tall trees / strong wind. Shared
-        // trunk bending above remains unchanged; velocity paths use the same cap.
-        bend = bend + (dir * sin(t * 5.7 + ph * 3.1) + perp * sin(t * 4.3 + ph * 2.3)) *
-                          (min(amp * hs * 0.22 * gust, 0.025) * f);
-    }
-    return vec3<f32>(bend.x, 0.0, bend.y);
+    return veg_sway::veg_sway_with(model_y, phase_xz, leaf, frame.foliaged, frame.foliagee);
+}
+fn season_leaf_gone(uv1: vec2<f32>, tree_h: f32, cutout: bool) -> bool {
+    return veg_sway::season_leaf_gone(uv1, tree_h, cutout, frame.relief.z);
 }
 
 // Material Debug accessors. `flags` is a bitfield carried in a float lane, so it is
@@ -324,6 +285,7 @@ struct Light {
     diffuse: vec4<f32>, // rgb = diffuse * nightEffect
     ambient: vec4<f32>, // rgb = ambient * nightEffect
     dir: vec4<f32>,     // xyz = beam direction (spot), w = isSpot (1) else 0
+                        // LAMP-CORE: fract(abs(w)) = 0.5 * (1 - source/core), lighting::light_flat_ratio
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -419,6 +381,22 @@ struct SkySh {
 @group(0) @binding(14) var gi_probes: texture_3d<f32>;
 // REN-GI-003: the matching per-face distance moments (mean r, mean r^2), point-sampled.
 @group(0) @binding(15) var gi_probe_dist: texture_3d<f32>;
+// REN-GI-012 (gfx3d/ssgi.rs): screen-space GI at half the render resolution, rgb = irradiance/pi,
+// a = the texel's linear view z (0 = none). A 1x1 zero dummy while the feature is off.
+#ifdef GI_SSGI
+@group(0) @binding(25) var ssgi_tex: texture_2d<f32>;
+#endif
+// SSS-BEND-001 (gfx3d/sss_bend.rs): screen-space sun visibility for ground vegetation, full
+// resolution, r = 1 lit .. 0 shadowed. Only while WGR_SSS_BEND=1.
+#ifdef SSS_BEND
+@group(0) @binding(26) var sss_tex: texture_2d<f32>;
+#endif
+// SSR-ALL (gfx3d/ssr_all.rs): stochastic screen-space reflections for non-classified surfaces,
+// full resolution, rgb = reflected radiance x confidence (premultiplied; last frame's image, the sky-ambient knob not divided out),
+// a = confidence. Only while WGR_SSR_ALL=1.
+#ifdef SSR_ALL
+@group(0) @binding(27) var ssr_all_tex: texture_2d<f32>;
+#endif
 
 struct SurfaceRays {
     sun: vec4<f32>,
@@ -579,6 +557,13 @@ const SKY_SPEC_F0: f32 = 0.04;
 // `view_dir` is the surface -> eye direction (camera-relative space puts the camera at 0, so it
 // is normalize(-world_pos)); `n` is the MAPPED shading normal and must be unit.
 fn sky_specular_split(n: vec3<f32>, view_dir: vec3<f32>, gloss: f32, mask: f32) -> vec4<f32> {
+    let mirror = reflect(-view_dir, n);
+    return sky_specular_split_l(n, view_dir, gloss, mask, sky_irradiance(mirror));
+}
+
+// The same split with the reflected radiance supplied by the caller (SSR-ALL); with
+// sky_irradiance(reflect(-view_dir, n)) it is sky_specular_split exactly.
+fn sky_specular_split_l(n: vec3<f32>, view_dir: vec3<f32>, gloss: f32, mask: f32, l: vec3<f32>) -> vec4<f32> {
     let gain = frame.relief.y;
     if (gain <= 0.0) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
@@ -591,8 +576,46 @@ fn sky_specular_split(n: vec3<f32>, view_dir: vec3<f32>, gloss: f32, mask: f32) 
         (SKY_SPEC_F0 + (f_grazing - SKY_SPEC_F0) * (c2 * c2 * c)) * clamp(mask, 0.0, 1.0) * gain,
         0.0,
         1.0);
-    let mirror = reflect(-view_dir, n);
-    return vec4<f32>(sky_irradiance(mirror) * f, 1.0 - f);
+    return vec4<f32>(l * f, 1.0 - f);
+}
+
+// SSR-ALL: the radiance a non-classified surface reflects, to feed sky_specular_split's existing
+// Fresnel split in place of the SH sky (the split's weights are untouched -- only its incoming
+// radiance changes). `sky_l` is what the split would have used (sky_irradiance(mirror)); `gloss`
+// is the split's own roughness lane (1 - roughness), so the material work that drives it
+// (feat/ofp-materials, WGR_GGX_ALL) drives the reflection too. Order: the screen-space hit where
+// the ray found one, weighted by its confidence and faded in with gloss (a rough lobe's SH sky
+// integral is already the right answer); then, where it missed, the probe volume's irradiance in
+// the mirror direction -- the local light around the point, so an interior stops reflecting open
+// sky -- shared by SSR_ALL_PROBE; then the SH sky as before. Main camera only (frame.gtao.x).
+fn ssr_all_radiance(frag_coord: vec2<f32>, world_abs: vec3<f32>, mirror: vec3<f32>, gloss: f32,
+                    sky_l: vec3<f32>) -> vec3<f32> {
+#ifdef SSR_ALL
+    if (frame.gtao.x < 0.5) {
+        return sky_l;
+    }
+    var l = sky_l;
+    let probe_share = f32(#{SSR_ALL_PROBE}) * 0.01;
+    if (probe_share > 0.0) {
+        let g = gi_irradiance(world_abs, mirror);
+        l = mix(l, g.rgb, g.a * probe_share);
+    }
+    let dims = vec2<i32>(textureDimensions(ssr_all_tex));
+    if (dims.x < 2) {
+        return l;
+    }
+    let s = textureLoad(ssr_all_tex, clamp(vec2<i32>(frag_coord), vec2<i32>(0), dims - vec2<i32>(1)), 0);
+    let full_at = f32(#{SSR_ALL_GLOSS}) * 0.01;
+    // s is premultiplied (rgb = radiance x confidence): mix(l, rgb / a, a * g) = l (1 - a g) + rgb g.
+    let g = smoothstep(0.5 * full_at, full_at, gloss);
+    let a = clamp(s.a, 0.0, 1.0);
+    if (a * g > 0.0) {
+        l = l * (1.0 - a * g) + max(s.rgb, vec3<f32>(0.0)) * (g / max(frame.sun_ambient.w, 1e-3));
+    }
+    return l;
+#else
+    return sky_l;
+#endif
 }
 
 // Blinn-Phong exponent -> gloss (1 - roughness), for sky_specular_split's grazing ceiling.
@@ -624,17 +647,39 @@ fn spec_power_to_gloss(spec_power: f32) -> f32 {
 // code itself -- a census reading it cannot drift away from the path it is measuring the way a
 // re-evaluated copy of the condition would.
 var<private> g_atmo_amount: f32 = -1.0;
+#ifdef FAR_FOREST_AERIAL
+const FF_AERIAL: f32 = 4.0;
+// SmartImposter hazeColor() (0.47, 0.58, 0.72) normalised to luminance 1.
+const FF_HAZE_TINT: vec3<f32> = vec3<f32>(0.47, 0.58, 0.72) / 0.5654;
+#endif
 
 // REN-ATM-001: did THIS fragment receive the aerial-perspective term? See `g_atmo_amount`.
 fn atmo_applied() -> bool {
     return g_atmo_amount >= 0.0;
 }
 
-fn apply_fog_receiver(rgb_in: vec3<f32>, world_pos_rel: vec3<f32>, receiver: bool) -> vec3<f32> {
+fn apply_fog_receiver(rgb_lit: vec3<f32>, world_pos_rel: vec3<f32>, receiver: bool) -> vec3<f32> {
     if (frame.params.fog_enabled <= 0.5 || frame.params.fog_inv_range <= 0.0) {
-        return rgb_in;
+        return rgb_lit;
     }
     let dist = length(world_pos_rel);
+#ifdef FAR_FOREST_CANOPY_DEBUG
+    // WGR_FAR_FOREST_CANOPY_DEBUG=1, only while the camera is above 900 m: the canopy grid under each surface.
+    // R = blurred coverage (A), G = depth below the grid's canopy top (G - y) / 30 m, B = 1 where the grid has any
+    // canopy (A > 0.002); magenta = the grid is off.
+    if (frame.cam_pos.y > 900.0) {
+        if (terrain_shadow_map.enabled < 0.5) { return vec3<f32>(1.0, 0.0, 1.0); }
+        let dbg_abs = world_pos_rel + frame.cam_pos.xyz;
+        let dbg_uv = (dbg_abs.xz - terrain_shadow_map.origin) * terrain_shadow_map.inv_span;
+        let dbg_c = textureSampleLevel(terrain_skyvis_mask, terrain_shadow_samp, clamp(dbg_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+        return vec3<f32>(clamp(dbg_c.a, 0.0, 1.0), clamp((dbg_c.g - dbg_abs.y) / 30.0, 0.0, 1.0), select(0.0, 1.0, dbg_c.a > 0.002));
+    }
+#endif
+#ifdef FAR_FOREST_CANOPY_AO
+    let rgb_in = rgb_lit * far_canopy_ao(world_pos_rel + frame.cam_pos.xyz, dist);
+#else
+    let rgb_in = rgb_lit;
+#endif
     // max_dist = fogStart + 1/fogInvRange = the scene fog-max range, which the engine also
     // uses as the camera far plane AND the terrain-grid cull distance — i.e. the real max
     // draw distance. Geometry cannot exist past it, so it's the anchor: at max_dist the fog
@@ -688,7 +733,27 @@ fn apply_fog_receiver(rgb_in: vec3<f32>, world_pos_rel: vec3<f32>, receiver: boo
         let sigma = (code - tens * 10.0) * 1.0e-3;
         let air_scale = select(1.0, tens / 100.0, tens > 0.5);
         let airlight = air_scale * textureSampleLevel(froxel_tex, froxel_samp, vec3<f32>(uv, 1.0), 0.0).rgb;
+#ifdef FAR_FOREST_AERIAL
+        // FAR-FOREST-AERIAL (WGR_FAR_FOREST_AERIAL=1, default off). The haze above is ONE extinction (green
+        // Rayleigh + Mie, x3 on OFP worlds) for all three channels, toward an airlight EngineWgpu halves on OFP
+        // worlds (WGR_OFP_AERIAL_AIR 0.5): every distance turns the same grey, a dark canopy gains blue at
+        // 300-800 m (the teal far forest) and nothing lifts toward the sky by 2-4 km (far-forest-compare:
+        // forest luma ~0.66 at every distance, sky/treeline 0.8-1.0).
+        // Ported from SamG-Coder/SmartImposter (MIT, @34d4cb1, main.rgen "the forest scene's haze"): per-channel
+        // beta = (Rayleigh 5.8, 13.5, 33.1 + aerosol 2.0) x 1e-6 /m x strength, T = exp(-beta t),
+        // col = col T + haze (1 - T), haze = hazeColor() = (0.47, 0.58, 0.72) x 0.95, a blue-GREY. Ours: that
+        // colour at the luminance of the far froxel's full physical airlight (not the air_scale above, which
+        // halves it on OFP worlds). The froxel's own colour is a saturated blue and turned the far canopy blue
+        // (round 1: hue 205). Strength FF_AERIAL (theirs 1 = a clear
+        // day over tens of km; Everon's views end at ~4 km). Inside 100 m the stock haze stays (near unchanged).
+        let ff_beta = (vec3<f32>(5.8e-6, 13.5e-6, 33.1e-6) + vec3<f32>(2.0e-6)) * FF_AERIAL;
+        let ff_t = exp(-ff_beta * dist);
+        let ff_haze = dot(airlight / air_scale, vec3<f32>(0.2126, 0.7152, 0.0722)) * FF_HAZE_TINT;
+        let ff_rgb = rgb * ff_t + ff_haze * (vec3<f32>(1.0) - ff_t);
+        rgb = mix(mix(rgb, airlight, 1.0 - exp(-dist * sigma)), ff_rgb, smoothstep(100.0, 250.0, dist));
+#else
         rgb = mix(rgb, airlight, 1.0 - exp(-dist * sigma));
+#endif
     }
     let background = mix(rgb, inscat, amount);
     if (!fog_camera_matches(layer_fog_packet, frame.view, frame.proj, frame.cam_pos.xyz)) { return background; }
@@ -696,10 +761,45 @@ fn apply_fog_receiver(rgb_in: vec3<f32>, world_pos_rel: vec3<f32>, receiver: boo
     // A surface can block rain while outdoor mist still lies in front of it.
     let surface_open = fog_surface_open(weather_map_coverage(absolute), receiver);
     let ray_far=fog_ray_far(layer_fog_packet.control.y,frame.cam_pos.y,world_pos_rel.y/max(dist,0.00001),layer_fog_packet.camera.w,layer_fog_packet.control.w);
-    let local = textureSampleLevel(layer_fog_tex, froxel_samp,
-        vec3<f32>(uv, sqrt(clamp(dist / ray_far, 0.0, 1.0))), 0.0);
+    // Shelter is asked of the AIR in front of the surface (0.3 m toward the camera), not the surface
+    // point: the underside of a thin roof plank is within the cover map's bias of the roof top and
+    // read as open.
+    let air_in_front = absolute - world_pos_rel * (min(0.3, dist * 0.5) / max(dist, 0.00001));
+    // Sheltered only where the cover map actually covers the point: outside it weather_map_reach is 0 too,
+    // and reading that as a roof gave every surface past the map the unblended slice -- stepped fog bands
+    // that bent over the hills (owner, 2026-11-04).
+    let sheltered = weather_map_coverage(air_in_front) >= 0.5 && weather_map_reach(air_in_front) < 0.5;
+    let local = fog_local_lookup(uv, sqrt(clamp(dist / ray_far, 0.0, 1.0)), sheltered);
     let distant = textureSampleLevel(layer_fog_tex, froxel_samp, vec3<f32>(uv, 1.0), 0.0);
     return fog_legacy_closure(rgb, inscat, amount, local, distant, surface_open);
+}
+// The layered fog volume stores, per depth slice, the fog accumulated to that slice's END, and its
+// slices are metres long near the camera. Blending (and dithering) toward the slice that contains a
+// surface reads fog from BEHIND it: under a roof that is the outdoor air beyond the wall and above
+// the roof, which drew a grainy haze inside barns and houses that streaked as the camera moved
+// (owner, 2026-11-04). A sheltered surface (rain cannot reach it) therefore takes the last whole
+// slice that ends in front of it, unblended; open surfaces keep the blend and the dither.
+fn fog_local_lookup(uv: vec2<f32>, w: f32, sheltered: bool) -> vec4<f32> {
+    if (!sheltered) {
+        return textureSampleLevel(layer_fog_tex, froxel_samp, vec3<f32>(uv, clamp(w + fog_slice_dither(uv), 0.0, 1.0)), 0.0);
+    }
+    let slices = f32(textureDimensions(layer_fog_tex).z);
+    let slice = floor(w * slices - 0.5);
+    if (slice < 0.0) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    return textureSampleLevel(layer_fog_tex, froxel_samp, vec3<f32>(uv, (slice + 0.5) / slices), 0.0);
+}
+// (OP, FOG-DITHER; WGR_FOG_DITHER=1, off until the owner has seen it) the layered fog volume has 32
+// depth slices, and where its density turns sharply (the layer's top) the linear blend between
+// slices kinks at each one: seen from cloud height every slice is a horizontal band across the fog
+// and the clouds behind it (owner's screenshot). Half a slice of per-pixel jitter on the lookup turns
+// the bands into grain the temporal resolve averages away. One hash.
+fn fog_slice_dither(uv: vec2<f32>) -> f32 {
+#ifdef FOG_DITHER
+    let h = fract(sin(dot(floor(uv * vec2<f32>(4096.0, 2304.0)), vec2<f32>(12.9898, 78.233))) * 43758.5453);
+    return (h - 0.5) / 32.0;
+#else
+    return 0.0;
+#endif
 }
 // Whole world: ONLY the layered (ground/valley) fog in front of a surface, without the classic
 // distance ramp -- that ramp is pinned to the island's fog range and would erase terrain 20+ km out.
@@ -711,7 +811,7 @@ fn apply_layered_fog(rgb: vec3<f32>, world_pos_rel: vec3<f32>) -> vec3<f32> {
     let ray_far = fog_ray_far(layer_fog_packet.control.y, frame.cam_pos.y, world_pos_rel.y / max(dist, 0.00001),
                               layer_fog_packet.camera.w, layer_fog_packet.control.w);
     let local = textureSampleLevel(layer_fog_tex, froxel_samp,
-        vec3<f32>(uv, sqrt(clamp(dist / ray_far, 0.0, 1.0))), 0.0);
+        vec3<f32>(uv, clamp(sqrt(clamp(dist / ray_far, 0.0, 1.0)) + fog_slice_dither(uv), 0.0, 1.0)), 0.0);
     return fog_transport(rgb, local);
 }
 fn apply_fog(rgb: vec3<f32>, world_pos_rel: vec3<f32>) -> vec3<f32> {
@@ -820,6 +920,24 @@ const CANOPY_DEPTH_START: f32 = 0.5;
 const CANOPY_DEPTH_FULL: f32 = 6.0;
 const CANOPY_STRENGTH: f32 = 0.85;
 fn canopy_sky_ao(world_abs: vec3<f32>) -> f32 {
+#ifdef GROVE_CANOPY_GI
+    return canopy_sky_ao_w(world_abs, CANOPY_GI_STRENGTH);
+#else
+    return canopy_sky_ao_w(world_abs, 0.0);
+#endif
+}
+// canopy_sky_ao for shade(): leaves take WGR_GROVE_CANOPY_GI_LEAF of the near closed-canopy term, everything
+// else WGR_GROVE_CANOPY_GI. Without GROVE_CANOPY_GI both are canopy_sky_ao exactly.
+fn canopy_sky_ao_receiver(world_abs: vec3<f32>, leaf: bool) -> f32 {
+#ifdef GROVE_CANOPY_GI
+    return canopy_sky_ao_w(world_abs, select(CANOPY_GI_STRENGTH, CANOPY_GI_LEAF_STRENGTH, leaf));
+#else
+    return canopy_sky_ao_w(world_abs, 0.0);
+#endif
+}
+// `dense_w`: strength of the near-camera occlusion under a closed canopy (GROVE_CANOPY_GI below; 0 = the
+// old term exactly). shade() passes a smaller one for leaves (WGR_GROVE_CANOPY_GI_LEAF).
+fn canopy_sky_ao_w(world_abs: vec3<f32>, dense_w: f32) -> f32 {
     if (terrain_shadow_map.enabled < 0.5) {
         return 1.0;
     }
@@ -839,7 +957,89 @@ fn canopy_sky_ao(world_abs: vec3<f32>) -> f32 {
     // a 6.25 m canopy cell there blacked out the shaded side of a bush beside a lone tree with a
     // straight cell edge (OFP Everon 4979/4057). Hand over the same way canopy_sun_shadow does.
     let fade = smoothstep(25.0, 90.0, length(world_abs - frame.cam_pos.xyz));
-    return 1.0 - CANOPY_STRENGTH * occ * fade;
+    // GROVE-LOOK2 round 5 (WGR_GROVE_CANOPY_GI, percent, default on): under a CLOSED canopy the near-camera
+    // half stays too. The fade above exists for the lone tree beside the camera (a 6 m cell drew a hard
+    // square); inside a forest the blurred coverage is high everywhere, so there is no edge to draw, and
+    // without it every trunk, fern and the floor within 25 m took the open sky (and the probe GI, which
+    // shade() now scales by this too). Only where the blurred coverage says "forest", so a lone tree,
+    // a hedge and the open field keep exactly the old term.
+    let dense = smoothstep(CANOPY_GI_DENSE_LO, CANOPY_GI_DENSE_HI, c.a);
+    return 1.0 - occ * max(CANOPY_STRENGTH * fade, dense_w * dense);
+}
+#ifdef FAR_FOREST_CANOPY_AO
+// FAR-FOREST-CANOPY-AO (WGR_FAR_FOREST_CANOPY_AO=1, default off; apply_fog_receiver, so terrain, Grove crowns
+// and the voxel far forest alike): past FF_CAO_NEAR..FF_CAO_FAR m, a surface BELOW the local canopy top loses
+// light by the canopy's blurred coverage and its depth under the top -- the forest floor and the crown gaps go
+// dark, the crown tops do not. SmartImposter (MIT, SamG-Coder) gets that floor from traced sun shadow plus 600 m
+// AO rays (main.rgen); at these ranges our cascades and GTAO are gone, and canopy_sky_ao fades only the sky
+// term. Their R1/R2 canopy p10 is ~0.11 against our 0.18-0.22. Uses the canopy grid (G = top, A = coverage).
+const FF_CAO_NEAR: f32 = 110.0;
+const FF_CAO_FAR: f32 = 170.0;
+const FF_CAO_STRENGTH: f32 = 0.7;
+fn far_canopy_ao(world_abs: vec3<f32>, dist: f32) -> f32 {
+    let w = smoothstep(FF_CAO_NEAR, FF_CAO_FAR, dist);
+    if (w <= 0.0 || terrain_shadow_map.enabled < 0.5) {
+        return 1.0;
+    }
+    let uv = (world_abs.xz - terrain_shadow_map.origin) * terrain_shadow_map.inv_span;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        return 1.0;
+    }
+    let c = textureSampleLevel(terrain_skyvis_mask, terrain_shadow_samp, uv, 0.0);
+    if (c.a <= 0.002) {
+        return 1.0;
+    }
+    let occ = clamp(c.a, 0.0, 1.0) * smoothstep(1.0, 8.0, c.g - world_abs.y);
+    return 1.0 - FF_CAO_STRENGTH * occ * w;
+}
+#endif
+const CANOPY_GI_DENSE_LO: f32 = 0.45;
+const CANOPY_GI_DENSE_HI: f32 = 0.8;
+#ifdef GROVE_CANOPY_GI
+const CANOPY_GI_STRENGTH: f32 = f32(#{GROVE_CANOPY_GI}) * 0.01;
+const CANOPY_GI_LEAF_STRENGTH: f32 = f32(#{GROVE_CANOPY_GI_LEAF}) * 0.01;
+#endif
+
+// GROVE-LOOK2 round 4: the near-camera half of canopy_sky_ao -- the occlusion that canopy_sky_ao fades out
+// inside 25-90 m of the camera (where a 6 m cell beside a lone tree drew a hard square). The product of the
+// two is the full canopy sky occlusion at every distance. Used only for Grove bark (shade() grove_light 3):
+// a trunk under a closed forest canopy took the open-sky ambient from every side and read pale and evenly
+// lit (lighting-only view: trunks as bright as the sunlit crown tops). 1 = open.
+fn canopy_sky_ao_near(world_abs: vec3<f32>) -> f32 {
+    if (terrain_shadow_map.enabled < 0.5) {
+        return 1.0;
+    }
+    let uv = (world_abs.xz - terrain_shadow_map.origin) * terrain_shadow_map.inv_span;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        return 1.0;
+    }
+    let c = textureSampleLevel(terrain_skyvis_mask, terrain_shadow_samp, uv, 0.0);
+    if (c.a <= 0.002) {
+        return 1.0;
+    }
+    let occ = clamp(c.a, 0.0, 1.0) * smoothstep(CANOPY_DEPTH_START, CANOPY_DEPTH_FULL, c.g - world_abs.y);
+    let fade = smoothstep(25.0, 90.0, length(world_abs - frame.cam_pos.xyz));
+    return 1.0 - CANOPY_STRENGTH * occ * (1.0 - fade);
+}
+
+// GROVE-LOOK2: light coming DOWN through the canopy at a world-absolute point [0,1] of the sun it started
+// as: the canopy coverage around the point times exp(-k x the canopy depth above it). A leaf at the crown
+// top keeps most, a trunk 15 m under it a few per cent. 0 where no canopy was drawn (open ground, lone
+// objects outside the map) or the map is off. The callers gate it by terrain and cloud shadow.
+const GROVE_CANOPY_K: f32 = 0.12;
+fn canopy_downwelling(world_abs: vec3<f32>) -> f32 {
+    if (terrain_shadow_map.enabled < 0.5) {
+        return 0.0;
+    }
+    let uv = (world_abs.xz - terrain_shadow_map.origin) * terrain_shadow_map.inv_span;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        return 0.0;
+    }
+    let c = textureSampleLevel(terrain_skyvis_mask, terrain_shadow_samp, uv, 0.0);
+    if (c.a <= 0.002) {
+        return 0.0;
+    }
+    return clamp(c.a, 0.0, 1.0) * exp(-GROVE_CANOPY_K * max(c.g - world_abs.y, 0.0));
 }
 
 // Canopy SUN shadow at a world-absolute point [0,1], 1 = fully shadowed. Marches up the sun ray
@@ -849,6 +1049,68 @@ fn canopy_sky_ao(world_abs: vec3<f32>) -> f32 {
 // takes full sun on every trunk and lower bough. Partial (CANOPY_SUN_OPACITY): foliage transmits
 // some light, and the cascades still draw the sharp near shadow on top through the caller's max().
 const CANOPY_SUN_OPACITY: f32 = 0.7;
+
+// FOREST-SHADOW-BAND (WGR_FOREST_SHADOW_BAND = percent, default 85; 0 = the old term exactly): under a closed
+// canopy the cascades resolve the crowns only in their nearest tier. Every farther tier casts the Grove crowns
+// through a coarser cluster cut (GROVE-CASCADE: 4 px x 3^c of eye-measured error), which thins the leaves to
+// almost nothing, while the trunks keep casting -- so past the first split the forest floor lay in full sun
+// between trunk stripes: a lit "clearing" ahead that receded as the camera flew toward it. Past that split
+// (WGR_FOREST_SHADOW_TIER, default 0) the floor and everything low under a dense canopy take the crowns'
+// average shade instead, faded in over the same 15 % band the cascades blend in, so nothing pops: 1 - (1 -
+// cover)^(1 / sin sun) at most FOREST_SHADOW_OPACITY (the share the crowns shade grows as the sun sinks --
+// WW-CANOPY-SUN's curve and strength, so OFP and Whole World agree). Combined with the cascades by max(),
+// so whatever the far tiers do resolve still shows. 0 inside the tier, 1 past its end. Shadows off -> 0.
+#ifdef FOREST_SHADOW_BAND
+const FOREST_SHADOW_OPACITY: f32 = f32(#{FOREST_SHADOW_BAND}) * 0.01;
+const FOREST_SHADOW_TIER: i32 = i32(#{FOREST_SHADOW_TIER});
+const FOREST_SHADOW_NEAR: f32 = f32(#{FOREST_SHADOW_NEAR});
+#endif
+fn forest_shadow_handover(world_rel: vec3<f32>) -> f32 {
+#ifdef FOREST_SHADOW_BAND
+    let n = i32(frame.shadow.ctl.x);
+    if (n <= 0) {
+        return 0.0;
+    }
+    let t = clamp(FOREST_SHADOW_TIER, 0, n - 1);
+    // the tier's own select metric (shadow.wgsl shadow_strength_lod): omni tiers by 3D distance, the
+    // frustum tiers by eye depth
+    let metric = select(dot(world_rel, frame.shadow.cam_fwd.xyz), length(world_rel), t < i32(frame.shadow.ctl.y));
+    var prev = 0.0;
+    if (t > 0) {
+        prev = frame.shadow.splits[t - 1];
+    }
+    let end = frame.shadow.splits[t];
+    let band = max((end - prev) * 0.15, 0.001);
+    // Measured 2026-12-03 (Everon 2727/4427, hour 12): the first tier itself thins the crowns too -- its cut is
+    // 4 px of EYE-measured error -- and the lit floor began ~25 m out, inside tier 0. So the stand-in also comes
+    // in by distance, over WGR_FOREST_SHADOW_NEAR .. 2x that (default 12..24 m), whichever is nearer.
+    let by_dist = smoothstep(FOREST_SHADOW_NEAR, 2.0 * FOREST_SHADOW_NEAR, length(world_rel));
+    return max(smoothstep(end - band, end, metric), by_dist);
+#else
+    return 0.0;
+#endif
+}
+// The share of the forest floor the crowns shade [0,1] for a canopy cover share `cover` at a sun height given
+// as sin(elevation): 1 - (1 - cover)^(1 / sin e), the WW-CANOPY-SUN curve. CANOPY-GO (WGR_FOREST_SHADOW_GO =
+// crown height over crown width in percent, default off): the same law for crowns that are not balls
+// (canopy_go.wgsl); 100 gives this curve again, 200 shades more of the floor under tall crowns at a low sun.
+fn forest_floor_shade(cover: f32, sun_sin: f32) -> f32 {
+    let c = clamp(cover, 0.0, 0.999);
+#ifdef FOREST_SHADOW_GO
+    return go_floor_shade(c, f32(#{FOREST_SHADOW_GO}) * 0.01, sun_sin);
+#else
+    return 1.0 - pow(1.0 - c, 1.0 / max(sun_sin, 0.15));
+#endif
+}
+// The stand-in's sun occlusion [0,1] for a canopy cover share `cover` (FOREST-SHADOW-BAND; 0 when off).
+fn forest_shadow_standin(cover: f32, sun_sin: f32) -> f32 {
+#ifdef FOREST_SHADOW_BAND
+    return FOREST_SHADOW_OPACITY * forest_floor_shade(cover, sun_sin);
+#else
+    return 0.0;
+#endif
+}
+
 fn canopy_sun_shadow(world_abs: vec3<f32>) -> f32 {
     if (terrain_shadow_map.enabled < 0.5) {
         return 0.0;
@@ -860,8 +1122,24 @@ fn canopy_sun_shadow(world_abs: vec3<f32>) -> f32 {
     // Near the camera the cascades draw the real crown shadow; a 6 m canopy cell drawn there is a
     // hard square on the ground beside a lone tree. Fade in where the cascades stop resolving crowns.
     // (PERF, 2026-10-14) Decided first: inside 60 m the four map taps below were multiplied by 0.
-    let fade = smoothstep(60.0, 160.0, length(world_abs - frame.cam_pos.xyz));
-    if (fade <= 0.0) {
+    let rel = world_abs - frame.cam_pos.xyz;
+    let fade = smoothstep(60.0, 160.0, length(rel));
+    // FOREST-SHADOW-BAND: past the first cascade, under a DENSE canopy (the blurred coverage that also says
+    // "forest" to canopy_sky_ao, so a lone tree, a hedge or the open field keep the term above exactly) and
+    // well below its top (the floor, ferns, bushes, trunks -- not the crowns, whose own shading is the crown AO's).
+    var near_w = 0.0;
+#ifdef FOREST_SHADOW_BAND
+    let hand = forest_shadow_handover(rel);
+    if (hand > 0.0) {
+        let uv0 = (world_abs.xz - terrain_shadow_map.origin) * terrain_shadow_map.inv_span;
+        if (uv0.x >= 0.0 && uv0.x <= 1.0 && uv0.y >= 0.0 && uv0.y <= 1.0) {
+            let c0 = textureSampleLevel(terrain_skyvis_mask, terrain_shadow_samp, uv0, 0.0);
+            near_w = hand * smoothstep(CANOPY_GI_DENSE_LO, CANOPY_GI_DENSE_HI, c0.a)
+                   * smoothstep(4.0, 8.0, c0.g - world_abs.y);
+        }
+    }
+#endif
+    if (fade <= 0.0 && near_w <= 0.0) {
         return 0.0;
     }
     var shade = 0.0;
@@ -876,7 +1154,10 @@ fn canopy_sun_shadow(world_abs: vec3<f32>) -> f32 {
         let c = textureSampleLevel(terrain_skyvis_mask, terrain_shadow_samp, uv, 0.0);
         shade = max(shade, clamp(c.b, 0.0, 1.0) * smoothstep(0.0, 2.0, c.g - p.y));
     }
-    return CANOPY_SUN_OPACITY * shade * fade;
+    let far_s = CANOPY_SUN_OPACITY * shade * fade;
+    // the marched cover says whether the sun ray really passes under the canopy (a forest edge lit from the
+    // open side stays lit); the stand-in turns it into the crowns' mean shade at this sun height
+    return max(far_s, forest_shadow_standin(shade, l.y) * near_w);
 }
 
 // Screen-space AO multiplier at this fragment [0,1], 1 = unoccluded. Returns 1 when the pass did
@@ -884,6 +1165,90 @@ fn canopy_sun_shadow(world_abs: vec3<f32>) -> f32 {
 // ungated read would shade the world with a frozen AO buffer — a failure that looks like a
 // lighting bug rather than a missing pass. Multiply into the AMBIENT term only (plan §6): AO on
 // direct sun is the classic over-darkening artifact, and direct occlusion is the shadow maps' job.
+// SSS-BEND-001: the screen-space sun OCCLUSION at this fragment (0 = lit), for the receivers
+// that opt in (grass, terrain). 0 when the feature is off. Combined with the cascade shadow by
+// max(), like the other binary occluders.
+fn sss_bend_occ(frag_coord: vec2<f32>) -> f32 {
+#ifdef SSS_BEND
+    let dims = vec2<i32>(textureDimensions(sss_tex));
+    let q = clamp(vec2<i32>(frag_coord), vec2<i32>(0), dims - vec2<i32>(1));
+    return 1.0 - clamp(textureLoad(sss_tex, q, 0).r, 0.0, 1.0);
+#else
+    return 0.0;
+#endif
+}
+
+// SSS-ALL (gfx3d/sss_bend.rs): the screen-space sun occlusion for every OTHER surface (walls,
+// vehicles, soldiers, props, trees, leaves), the mask's .g; 0 when WGR_SSS_ALL=0 or the mask is
+// off. `world_pos_rel` is camera-relative. The mask stores the depth it was computed for (.b =
+// sqrt(z / max_z)); a fragment that is not that surface -- glass, an MSAA edge sample, the
+// background of a silhouette pixel -- ignores it (same tolerance as ssgi_irradiance), which is the
+// halo guard on the receiving side. `leaf` (any vegetation) takes the reduced strength (WGR_SSS_ALL_LEAF).
+fn sss_all_occ(frag_coord: vec2<f32>, world_pos_rel: vec3<f32>, leaf: bool) -> f32 {
+#ifdef SSS_ALL
+    // The mask is built off GTAO's depth chain for the GTAO camera only: any other camera (a
+    // reflection, a probe capture) or a frame without the chain reads nothing.
+    if (frame.gtao.x < 0.5) {
+        return 0.0;
+    }
+    let dims = vec2<i32>(textureDimensions(sss_tex));
+    let q = clamp(vec2<i32>(frag_coord), vec2<i32>(0), dims - vec2<i32>(1));
+    let m = textureLoad(sss_tex, q, 0);
+    let vz = abs((frame.view * vec4<f32>(world_pos_rel, 0.0)).z);
+    let mz = m.b * m.b * f32(#{SSS_ALL_MAX_Z});
+    let tol = 0.05 * vz + 0.1;
+    let same = 1.0 - smoothstep(tol, 2.0 * tol, abs(mz - vz));
+    // Vegetation: reduced, and only near (a crown is a depth soup the occluder window reads as solid).
+    let strength = select(1.0, f32(#{SSS_ALL_LEAF}) * 0.01 * (1.0 - smoothstep(6.0, 16.0, vz)), leaf);
+    return (1.0 - clamp(m.g, 0.0, 1.0)) * same * strength;
+#else
+    return 0.0;
+#endif
+}
+
+// HW-RT authoritative sun shadow (gfx3d/rt_shadow.rs, WGR_RT_SHADOW=1 at launch on an RT adapter; the
+// define exists nowhere else, so every other build compiles none of this). The RT pass writes into the
+// SSS mask's .a: high nibble = 15 - authority (0..15), low nibble = the ray-traced visibility incl. the
+// terrain patch and skinned soldiers (0..15); the screen pass writes 1.0 (= authority 0, visible).
+// Within the authority the traced answer REPLACES the cascade term (sharp, no bias, no acne), blending
+// back to the cascade by the RT range's edge.
+#ifdef RT_SHADOW
+fn rt_auth_decode(frag_coord: vec2<f32>) -> vec2<f32> {
+    if (frame.gtao.x < 0.5) {
+        return vec2<f32>(0.0, 1.0);
+    }
+    let dims = vec2<i32>(textureDimensions(sss_tex));
+    let q = clamp(vec2<i32>(frag_coord), vec2<i32>(0), dims - vec2<i32>(1));
+    let a8 = u32(round(clamp(textureLoad(sss_tex, q, 0).a, 0.0, 1.0) * 255.0));
+    return vec2<f32>(f32(15u - (a8 >> 4u)) / 15.0, f32(a8 & 15u) / 15.0);
+}
+
+// Objects: the cascade (+ screen-space contact) occlusion `occ`, replaced by the ray-traced occlusion
+// within the authority. Same receiver-depth guard as sss_all_occ (glass, MSAA edges, silhouettes).
+fn rt_auth_object(frag_coord: vec2<f32>, world_pos_rel: vec3<f32>, occ: f32) -> f32 {
+    let wv = rt_auth_decode(frag_coord);
+    if (wv.x <= 0.0) {
+        return occ;
+    }
+    let dims = vec2<i32>(textureDimensions(sss_tex));
+    let q = clamp(vec2<i32>(frag_coord), vec2<i32>(0), dims - vec2<i32>(1));
+    let m = textureLoad(sss_tex, q, 0);
+    let vz = abs((frame.view * vec4<f32>(world_pos_rel, 0.0)).z);
+    let mz = m.b * m.b * f32(#{SSS_ALL_MAX_Z});
+    let tol = 0.05 * vz + 0.1;
+    let same = 1.0 - smoothstep(tol, 2.0 * tol, abs(mz - vz));
+    // .g = min(screen-space contact, traced): the contact of what the TLAS lacks (weapons, grass) stays.
+    return mix(occ, 1.0 - clamp(m.g, 0.0, 1.0), wv.x * same);
+}
+
+// Terrain: the cascade occlusion replaced by the traced one (the low nibble: objects, soldiers --
+// never the screen march, which shadows the relief itself).
+fn rt_auth_terrain(frag_coord: vec2<f32>, occ: f32) -> f32 {
+    let wv = rt_auth_decode(frag_coord);
+    return mix(occ, 1.0 - wv.y, wv.x);
+}
+#endif
+
 fn gtao_ao(frag_coord: vec2<f32>) -> f32 {
     if (frame.gtao.x < 0.5) {
         return 1.0;
@@ -1337,7 +1702,15 @@ const GI_NY_I: i32 = 8;
 // when the renderer starts, and the game falls back to no renderer at all. A toy fragment
 // shader over this module does NOT reproduce it; only the real object shader does, which is
 // what the `gi_gather_survives_the_object_shader_backend` test builds.
+#ifdef GI_SKY_SHARE
+// GI-SKY-SHARE (gi_probes.wgsl cs_gi_probes_par): the last gi_irradiance call's SKY share, the
+// probes' alpha of radiance slab 0 under the same corner weights. 1 = all sky (the old reading).
+var<private> gi_sky_share: f32 = 1.0;
+#endif
 fn gi_irradiance(world_abs: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
+#ifdef GI_SKY_SHARE
+    gi_sky_share = 1.0;
+#endif
     if (frame.gi.x < 0.5) {
         return vec4<f32>(0.0);
     }
@@ -1368,6 +1741,9 @@ fn gi_irradiance(world_abs: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     let fz = 4 + i32(f32(n.z < 0.0));
     var sum = vec3<f32>(0.0);
     var wsum = 0.0;
+#ifdef GI_SKY_SHARE
+    var share_sum = 0.0;
+#endif
     for (var c = 0; c < 8; c++) {
         let ox = f32(c & 1);
         let oy = f32((c >> 1) & 1);
@@ -1408,7 +1784,11 @@ fn gi_irradiance(world_abs: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
             // with A0/pi = 1, A1/pi = 2/3 and A2/pi = 1/4. Nine loads a corner against the
             // cube's three -- that is what this basis costs, and REN-GI-008 measured that the
             // four-coefficient version is not a cheaper way to get it.
-            let c00 = textureLoad(gi_probes, vec3<i32>(pi.x, pi.y, pi.z), 0).rgb;
+            let c00v = textureLoad(gi_probes, vec3<i32>(pi.x, pi.y, pi.z), 0);
+            let c00 = c00v.rgb;
+#ifdef GI_SKY_SHARE
+            share_sum += c00v.a * wt;
+#endif
             let c1y = textureLoad(gi_probes, vec3<i32>(pi.x, pi.y + iny, pi.z), 0).rgb;
             let c1z = textureLoad(gi_probes, vec3<i32>(pi.x, pi.y + 2 * iny, pi.z), 0).rgb;
             let c1x = textureLoad(gi_probes, vec3<i32>(pi.x, pi.y + 3 * iny, pi.z), 0).rgb;
@@ -1431,7 +1811,11 @@ fn gi_irradiance(world_abs: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
             // A0 = pi and A1 = 2pi/3 -- the two constants below. Unlike the ambient cube this
             // cannot return zero for a normal merely because six faces could not hold the
             // arrival direction, which is what REN-GI-007 measured.
-            let l0 = textureLoad(gi_probes, vec3<i32>(pi.x, pi.y, pi.z), 0).rgb;
+            let l0v = textureLoad(gi_probes, vec3<i32>(pi.x, pi.y, pi.z), 0);
+            let l0 = l0v.rgb;
+#ifdef GI_SKY_SHARE
+            share_sum += l0v.a * wt;
+#endif
             let ly = textureLoad(gi_probes, vec3<i32>(pi.x, pi.y + iny, pi.z), 0).rgb;
             let lz = textureLoad(gi_probes, vec3<i32>(pi.x, pi.y + 2 * iny, pi.z), 0).rgb;
             let lx = textureLoad(gi_probes, vec3<i32>(pi.x, pi.y + 3 * iny, pi.z), 0).rgb;
@@ -1439,6 +1823,9 @@ fn gi_irradiance(world_abs: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
             sum += max(e, vec3<f32>(0.0)) * wt;
         } else {
             let ex = textureLoad(gi_probes, vec3<i32>(pi.x, pi.y + fx * iny, pi.z), 0).rgb;
+#ifdef GI_SKY_SHARE
+            share_sum += textureLoad(gi_probes, vec3<i32>(pi.x, pi.y, pi.z), 0).a * wt;
+#endif
             let ey = textureLoad(gi_probes, vec3<i32>(pi.x, pi.y + fy * iny, pi.z), 0).rgb;
             let ez = textureLoad(gi_probes, vec3<i32>(pi.x, pi.y + fz * iny, pi.z), 0).rgb;
             sum += (ex * n2.x + ey * n2.y + ez * n2.z) * wt;
@@ -1449,7 +1836,57 @@ fn gi_irradiance(world_abs: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
         // Every surrounding probe is occluded from this point: no GI, keep the sky ambient.
         return vec4<f32>(0.0);
     }
-    return vec4<f32>(sum / wsum, w);
+    // BLACK-UG C: the step above was a hard switch. Just past it, sum / wsum renormalises whatever sliver of
+    // one or two probes the visibility test let through to FULL weight -- the light of a probe that is, by its
+    // own test, on the other side of something. Under the terrain (every probe there sits inside the
+    // heightfield or looks at its lid) that sliver changes with every probe update and camera move: black and
+    // bright patches that flicker, then lifted up to 6x by the cave exposure. The GI weight now fades in over
+    // the first 1 % of corner weight, so such a point keeps the sky ambient, as one with none does. A point
+    // with any real probe support (typically 0.3-1) is unchanged.
+#ifdef GI_SKY_SHARE
+    gi_sky_share = clamp(share_sum / wsum, 0.0, 1.0);
+#endif
+    return vec4<f32>(sum / wsum, w * smoothstep(1e-5, GI_MIN_SUPPORT, wsum));
+}
+const GI_MIN_SUPPORT: f32 = 0.01;
+
+// REN-GI-012: the screen-space GI at this fragment (rgb = irradiance/pi, a = weight 0..1), or 0
+// where there is none (feature off, not the main camera, nothing traced there). Half resolution:
+// the four texels around the fragment, each weighted by how well its stored view z matches the
+// fragment's own, so a foreground edge does not take the background's light. Loads are
+// unconditional (see gi_irradiance on why).
+fn ssgi_irradiance(frag_coord: vec2<f32>, world_pos_rel: vec3<f32>) -> vec4<f32> {
+#ifdef GI_SSGI
+    if (frame.gtao.x < 0.5) {
+        return vec4<f32>(0.0);
+    }
+    let dims = vec2<i32>(textureDimensions(ssgi_tex));
+    if (dims.x < 2) {
+        return vec4<f32>(0.0);
+    }
+    let vz = abs((frame.view * vec4<f32>(world_pos_rel, 0.0)).z);
+    let h = frag_coord * 0.5 - vec2<f32>(0.5);
+    let b = vec2<i32>(floor(h));
+    let f = h - floor(h);
+    let hi = dims - vec2<i32>(1);
+    let a00 = textureLoad(ssgi_tex, clamp(b, vec2<i32>(0), hi), 0);
+    let a10 = textureLoad(ssgi_tex, clamp(b + vec2<i32>(1, 0), vec2<i32>(0), hi), 0);
+    let a01 = textureLoad(ssgi_tex, clamp(b + vec2<i32>(0, 1), vec2<i32>(0), hi), 0);
+    let a11 = textureLoad(ssgi_tex, clamp(b + vec2<i32>(1, 1), vec2<i32>(0), hi), 0);
+    let tol = 0.05 * vz + 0.1;
+    let w00 = (1.0 - f.x) * (1.0 - f.y) * max(1.0 - abs(a00.a - vz) / tol, 0.0) * f32(a00.a > 0.0);
+    let w10 = f.x * (1.0 - f.y) * max(1.0 - abs(a10.a - vz) / tol, 0.0) * f32(a10.a > 0.0);
+    let w01 = (1.0 - f.x) * f.y * max(1.0 - abs(a01.a - vz) / tol, 0.0) * f32(a01.a > 0.0);
+    let w11 = f.x * f.y * max(1.0 - abs(a11.a - vz) / tol, 0.0) * f32(a11.a > 0.0);
+    let ws = w00 + w10 + w01 + w11;
+    if (ws < 1e-3) {
+        return vec4<f32>(0.0);
+    }
+    let e = (a00.rgb * w00 + a10.rgb * w10 + a01.rgb * w01 + a11.rgb * w11) / ws;
+    return vec4<f32>(e, clamp(ws * 4.0, 0.0, 1.0));
+#else
+    return vec4<f32>(0.0);
+#endif
 }
 
 // Incoming main-light fog attenuation, never camera-path alpha. Rain shelter
@@ -1474,6 +1911,26 @@ fn fog_sun_reach(world_pos_rel: vec3<f32>) -> f32 {
     if(any(uv<vec2<f32>(0.0)) || any(uv>vec2<f32>(1.0))){return 1.0;}
     let dims=textureDimensions(layer_fog_solar_tex);
     let w=sqrt(max(agl,0.0)/layer_fog_packet.solar_domain.w);
+    let z=(w*f32(dims.z-1u)+0.5)/f32(dims.z);
+    let transmission=textureSampleLevel(layer_fog_solar_tex,froxel_samp,vec3<f32>(uv,z),0.0).r;
+    if ((bitcast<u32>(transmission)&0x7f800000u)==0x7f800000u) { return 1.0; }
+    return clamp(transmission,0.0,1.0);
+}
+
+// VBS1R-FOG-SHADOW (WGR_FOG_SHADOW, after VBS1 Remastered 1627182 "no shadows through fog"): the same
+// sun transmittance as fog_sun_reach for a receiver whose height over the ground is already known --
+// grass, which stands on it. One tap instead of five (no native-height lookup), so the meadow takes
+// the fog's dimming of the sun, and with it the fading of every shadow, exactly as the ground beside
+// it already does (shading.wgsl / terrain.wgsl). Neutral (1) wherever fog_sun_reach is.
+fn fog_sun_reach_agl(world_pos_rel: vec3<f32>, agl: f32) -> f32 {
+    if (!fog_camera_matches(layer_fog_packet,frame.view,frame.proj,frame.cam_pos.xyz)) { return 1.0; }
+    if(layer_fog_packet.native.w<0.5 || layer_fog_packet.native.z<=0.0) {return 1.0;}
+    if(agl < 0.0 || agl>=layer_fog_packet.solar_domain.w){return 1.0;}
+    let absolute=world_pos_rel+frame.cam_pos.xyz;
+    let uv=(absolute.xz-layer_fog_packet.solar_domain.xy)*layer_fog_packet.solar_domain.z;
+    if(any(uv<vec2<f32>(0.0)) || any(uv>vec2<f32>(1.0))){return 1.0;}
+    let dims=textureDimensions(layer_fog_solar_tex);
+    let w=sqrt(agl/layer_fog_packet.solar_domain.w);
     let z=(w*f32(dims.z-1u)+0.5)/f32(dims.z);
     let transmission=textureSampleLevel(layer_fog_solar_tex,froxel_samp,vec3<f32>(uv,z),0.0).r;
     if ((bitcast<u32>(transmission)&0x7f800000u)==0x7f800000u) { return 1.0; }

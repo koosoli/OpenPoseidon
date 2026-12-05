@@ -1,10 +1,15 @@
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
 #include <Poseidon/World/Terrain/EarthStreamingMode.hpp>
+#include <Poseidon/World/Terrain/EarthLiveWeather.hpp>
+#include <Poseidon/World/Terrain/EarthClimateWind.hpp>
 #include <Poseidon/Dev/Debug/DebugOverlay.hpp>
 #include <cstring>
 #include <Poseidon/World/Simulation/StableExtract.hpp>
 #include <cstdlib>
 #include <unordered_map>
+#include <algorithm>
+#include <string>
+#include <vector>
 #include <SDL3/SDL_scancode.h>
 #include "SimVehicleCost.hpp" // PERF-023
 
@@ -389,6 +394,10 @@ void World::GetViewerList(StaticArrayAuto<Vector3>& viewers)
     if (_cameraEffect)
     {
         viewers.Add(_cameraEffect->GetTransform().Position());
+        if (_lookFocusOn) // Conquest's commander camera is a camera effect: what it looks at, too
+        {
+            viewers.Add(_lookFocus);
+        }
         return;
     }
     if (GWorld->GetMode() != GModeNetware)
@@ -436,6 +445,10 @@ void World::GetViewerList(StaticArrayAuto<Vector3>& viewers)
     if (viewers.Size() <= 0)
     {
         viewers.Add(_scene.GetCamera()->Position());
+    }
+    if (_lookFocusOn)
+    {
+        viewers.Add(_lookFocus);
     }
 }
 
@@ -786,6 +799,26 @@ LSError VehicleList::Serialize(ParamArchive& ar)
                 continue;
             }
             mustBeSaved.Add(veh);
+        }
+        // a long list is what made Arma 3 savegames take minutes (Showcase_Combined_Arms, 2026-11-23):
+        // say what it is made of, by model, so a type that piles up can be found
+        if (mustBeSaved.Size() > 2000)
+        {
+            std::unordered_map<std::string, int> byShape;
+            for (int i = 0; i < mustBeSaved.Size(); i++)
+            {
+                Entity* veh = mustBeSaved[i];
+                byShape[veh->GetShape() ? (const char*)veh->GetShape()->GetName() : "-"]++;
+            }
+            std::vector<std::pair<int, std::string>> top;
+            for (auto& kv : byShape)
+                top.emplace_back(kv.second, kv.first);
+            std::sort(top.begin(), top.end(), [](auto& a, auto& b) { return a.first > b.first; });
+            std::string text;
+            for (size_t i = 0; i < top.size() && i < 8; i++)
+                text += " " + top[i].second + "=" + std::to_string(top[i].first);
+            LOG_INFO(World, "Save: {} entities of {} in this vehicle list are saved;{}", mustBeSaved.Size(), Size(),
+                     text.c_str());
         }
         PARAM_CHECK(ar.Serialize("Vehicles", mustBeSaved, 1))
     }
@@ -1376,6 +1409,33 @@ void World::SimulateLandscape(float deltaT)
     static int moonStartFrames = 0;
     if (moonStart && ++moonStartFrames > 90 && Dev::DebugOverlay::SetEarthMoonPose(400.0, 4.0, true))
         moonStart = false;
+    if (EarthStreaming::Enabled() && EarthLiveWeather::Enabled())
+        TickLiveWeather();
+    else if (EarthStreaming::Enabled() && EarthClimateWind::Enabled() && !EarthStreaming::MoonFrameActive())
+    {
+        // EARTH-WIND (EarthClimateWind.hpp): the prevailing wind of the place, again after every 30 km
+        static bool applied = false;
+        static double windLatitude = 0, windLongitude = 0;
+        const auto location = EarthStreaming::GetLocation();
+        if (!applied || EarthLiveWeather::DistanceKm(windLatitude, windLongitude, location.latitude, location.longitude) >
+                            EarthLiveWeather::MoveKilometres)
+        {
+            applied = true;
+            windLatitude = location.latitude;
+            windLongitude = location.longitude;
+            const auto wind = EarthClimateWind::At(location.latitude, location.longitude);
+            WindConditions conditions = GWind.Conditions();
+            const float toward = (wind.fromDegrees + 180.0f) * 3.14159265f / 180.0f;
+            conditions.baseDirectionRad = std::atan2(std::cos(toward), std::sin(toward)); // as TickLiveWeather
+            conditions.veerAmplitudeRad = 0.3f;
+            // the climate's mean at a middling sky; the mission's overcast still makes it windier or calmer
+            conditions.calmSpeed = 0.75f * wind.speed;
+            conditions.overcastSpeed = 0.5f * wind.speed;
+            GWind.SetConditions(conditions);
+            LOG_INFO(World, "Earth climate wind at {:.2f} {:.2f}: {:.1f} m/s from {:.0f} degrees", location.latitude,
+                     location.longitude, wind.speed, wind.fromDegrees);
+        }
+    }
     float scaledTime = timeD * (1 / OneSecond);
     GLOB_LAND->Simulate(scaledTime);
     _scene.MainLightChanged();
@@ -1464,6 +1524,46 @@ void World::SimulateLandscape(float deltaT)
     GAirflow.Update(CameraOn() ? CameraOn()->Position() : VZero);
 }
 
+void World::TickLiveWeather()
+{
+    // Free roam only: a network client takes the server's weather, and the moon has none.
+    if (_liveWeatherYielded || (_mode == GModeNetware && !GetNetworkManager().IsServer()) ||
+        EarthStreaming::MoonFrameActive())
+        return;
+    if (_liveWeatherSerial != 0 && _weatherSerial != _liveWeatherSerial)
+    {
+        _liveWeatherYielded = true;
+        PrecipitationPhase::LiveShareRef().store(-1.0f, std::memory_order_relaxed); // the date decides again
+        LOG_INFO(World, "Earth live weather: the mission set the weather; live weather stands down for this session");
+        return;
+    }
+    const auto location = EarthStreaming::GetLocation();
+    const auto report = EarthLiveWeather::Instance().Poll(location.latitude, location.longitude);
+    if (!report)
+        return;
+    const float ease = EarthLiveWeather::EaseSeconds;
+    SetWeather(report->overcast, FogHeld() ? -1.0f : report->fog, ease);
+    _liveWeatherSerial = _weatherSerial;
+    GLOB_LAND->SetRain(report->rain, ease);
+    PrecipitationPhase::LiveShareRef().store(report->snowShare, std::memory_order_relaxed); // WINTER-SNOW
+    // the mean wind: the report's speed and heading (toward = from + 180 degrees), its gusts as gustiness
+    WindConditions conditions = GWind.Conditions();
+    if (report->windFromDegrees)
+    {
+        // compass bearing (0 north = +z, 90 east = +x) to atan2(z, x) of the heading the air travels toward
+        const float toward = (*report->windFromDegrees + 180.0f) * 3.14159265f / 180.0f;
+        conditions.baseDirectionRad = std::atan2(std::cos(toward), std::sin(toward));
+        conditions.veerAmplitudeRad = 0.15f;
+    }
+    else
+        conditions.veerAmplitudeRad = 1.2f; // variable
+    conditions.calmSpeed = std::clamp(report->windSpeed, 0.0f, 40.0f);
+    conditions.overcastSpeed = 0.0f;
+    conditions.gustiness =
+        report->gustSpeed > report->windSpeed ? std::clamp((report->gustSpeed - report->windSpeed) / 8.0f, 0.1f, 1.0f) : 0.1f;
+    GWind.SetConditions(conditions);
+}
+
 void World::HoldFog(float fog)
 {
     if (fog < 0.0f)
@@ -1477,6 +1577,7 @@ void World::HoldFog(float fog)
 
 void World::SetWeather(float overcast, float fog, float time)
 {
+    ++_weatherSerial;
     if (overcast < 0)
     {
         overcast = _actualOvercast;
@@ -1506,6 +1607,17 @@ void World::SetWeather(float overcast, float fog, float time)
         _nextWeatherChange = _weatherTime + time;
         _speedOvercast = fabs(_wantedOvercast - _actualOvercast) / time;
         _speedFog = fabs(_wantedFog - _actualFog) / time;
+    }
+}
+
+void World::ForceWeatherChange()
+{
+    // The changes set over time (t setOvercast x, t setFog x, t setRain x) take effect now; a held fog
+    // (HoldFog) stays held.
+    SetWeather(_wantedOvercast, FogHeld() ? _heldFog : _wantedFog, 0);
+    if (GLandscape)
+    {
+        GLandscape->ForceRain();
     }
 }
 
@@ -1638,6 +1750,10 @@ int World::TerminateAllScripts()
 }
 
 void Arma2RuntimeSimulate(); // GameStateExtA2.cpp: Arma 2 scripted FSMs (--arma2 only)
+namespace Poseidon::Conquest
+{
+void Simulate(); // Game/Conquest/ConquestReferee.cpp: inert unless the mission declares CfgConquest
+}
 
 void World::SimulateScripts()
 {
@@ -1653,6 +1769,7 @@ void World::SimulateScripts()
         }
     }
     Arma2RuntimeSimulate();
+    Poseidon::Conquest::Simulate();
 }
 
 void World::SetCameraScript(Script* script)

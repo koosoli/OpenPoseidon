@@ -1,0 +1,19 @@
+EVT_done = 0
+EVT_total = 0
+EVT_id = opAddEventHandler ["TEST_sum", {EVT_total = EVT_total + (_this select 0)}]
+opLocalEvent ["TEST_sum", [1]]
+[] execVM "events.sqf"
+#wait
+~0.1
+? EVT_done != 1 : goto "wait"
+? EVT_total != 15 : goto "failed"
+opRemoveEventHandler ["TEST_sum", EVT_id]
+opLocalEvent ["TEST_sum", [100]]
+? EVT_total != 15 : goto "failed"
+textLog "SCRIPT_EVENTS_PASS: SQS caller, SQF execVM, local/server/global/target, removal"
+triEndGame
+exit
+#failed
+textLog format ["SCRIPT_EVENTS_FAIL: expected 15, got %1", EVT_total]
+triEndGame
+exit

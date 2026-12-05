@@ -21,6 +21,7 @@
 
 #include <Poseidon/Foundation/Enums/EnumNames.hpp>
 #include <Poseidon/Foundation/Time/Time.hpp>
+#include <cstdlib>
 #include <float.h>
 #include <limits.h>
 #include <Poseidon/Foundation/Common/FltOpts.hpp>
@@ -41,19 +42,31 @@
 
 namespace Poseidon
 {
-namespace
+// RADIO-FOREIGN (ported from VBS1 Remastered (GPLv3) e367673, "foreign radio commands"): the side's
+// centre channel is shared by all its groups (support requests go there), so commands of several
+// groups meet on it. The checks below used to read every one of them as this group's own: group A
+// saw B's Refuel / Repair / Heal on the centre channel, took it for its own request, and never
+// asked for support itself. A command another group sent is now skipped; one with no sender is
+// kept as before. POSEIDON_RADIO_FOREIGN=1 restores the old reading (every command counts).
+bool SkipForeignRadioCommand(RadioMessageCommand* msgCmd, const AIGroup* self, bool channelCenter)
 {
-// The center channel is shared by every group on a side, so a command from another group is
-// expected there.
-void ReportForeignRadioCommand(bool fromThisGroup, bool channelCenter)
-{
-    if (fromThisGroup || channelCenter)
-        return;
-
-    const char* channel = channelCenter ? "center" : "group";
-    LOG_WARN_ONCE_PER(AI, channel, "Radio command in the {} channel was sent by another group", channel);
+    const AIGroup* from = msgCmd ? msgCmd->GetFrom() : nullptr;
+    if (!from || from == self)
+    {
+        return false;
+    }
+    static const bool legacy = []
+    {
+        const char* e = std::getenv("POSEIDON_RADIO_FOREIGN");
+        return e && *e == '1';
+    }();
+    if (!channelCenter)
+    {
+        // a group's own channel should only ever carry its own commands
+        LOG_WARN_ONCE_PER(AI, "group", "Radio command in the group channel was sent by another group");
+    }
+    return !legacy;
 }
-} // namespace
 
 using namespace Foundation;
 
@@ -88,8 +101,8 @@ bool AIGroup::CommandSent(bool channelCenter)
         AI_ERROR(dynamic_cast<RadioMessageCommand*>(msg));
         RadioMessageCommand* msgCmd = static_cast<RadioMessageCommand*>(msg);
         AI_ERROR(msgCmd);
-        ReportForeignRadioCommand(msgCmd->GetFrom() == this, channelCenter);
-        if (msgCmd->IsToMainSubgroup())
+        if (!SkipForeignRadioCommand(msgCmd, this, channelCenter) &&
+            msgCmd->IsToMainSubgroup())
         {
             return true;
         }
@@ -102,8 +115,8 @@ bool AIGroup::CommandSent(bool channelCenter)
         AI_ERROR(dynamic_cast<RadioMessageCommand*>(msg));
         RadioMessageCommand* msgCmd = static_cast<RadioMessageCommand*>(msg);
         AI_ERROR(msgCmd);
-        ReportForeignRadioCommand(msgCmd->GetFrom() == this, channelCenter);
-        if (msgCmd->IsToMainSubgroup())
+        if (!SkipForeignRadioCommand(msgCmd, this, channelCenter) &&
+            msgCmd->IsToMainSubgroup())
         {
             return true;
         }
@@ -155,8 +168,8 @@ bool AIGroup::CommandSent(Command::Message message, bool channelCenter)
         AI_ERROR(dynamic_cast<RadioMessageCommand*>(msg));
         RadioMessageCommand* msgCmd = static_cast<RadioMessageCommand*>(msg);
         AI_ERROR(msgCmd);
-        ReportForeignRadioCommand(msgCmd->GetFrom() == this, channelCenter);
-        if (msgCmd->GetCmdMessage() == message)
+        if (!SkipForeignRadioCommand(msgCmd, this, channelCenter) &&
+            msgCmd->GetCmdMessage() == message)
         {
             return true;
         }
@@ -168,8 +181,8 @@ bool AIGroup::CommandSent(Command::Message message, bool channelCenter)
         AI_ERROR(dynamic_cast<RadioMessageCommand*>(msg));
         RadioMessageCommand* msgCmd = static_cast<RadioMessageCommand*>(msg);
         AI_ERROR(msgCmd);
-        ReportForeignRadioCommand(msgCmd->GetFrom() == this, channelCenter);
-        if (msgCmd->GetCmdMessage() == message)
+        if (!SkipForeignRadioCommand(msgCmd, this, channelCenter) &&
+            msgCmd->GetCmdMessage() == message)
         {
             return true;
         }
@@ -216,8 +229,8 @@ bool AIGroup::CommandSent(AIUnit* to, Command::Message message, bool channelCent
         AI_ERROR(dynamic_cast<RadioMessageCommand*>(msg));
         RadioMessageCommand* msgCmd = static_cast<RadioMessageCommand*>(msg);
         AI_ERROR(msgCmd);
-        ReportForeignRadioCommand(msgCmd->GetFrom() == this, channelCenter);
-        if (msgCmd->IsTo(to) && msgCmd->GetCmdMessage() == message)
+        if (!SkipForeignRadioCommand(msgCmd, this, channelCenter) &&
+            msgCmd->IsTo(to) && msgCmd->GetCmdMessage() == message)
         {
             return true;
         }
@@ -229,8 +242,8 @@ bool AIGroup::CommandSent(AIUnit* to, Command::Message message, bool channelCent
         AI_ERROR(dynamic_cast<RadioMessageCommand*>(msg));
         RadioMessageCommand* msgCmd = static_cast<RadioMessageCommand*>(msg);
         AI_ERROR(msgCmd);
-        ReportForeignRadioCommand(msgCmd->GetFrom() == this, channelCenter);
-        if (msgCmd->IsTo(to) && msgCmd->GetCmdMessage() == message)
+        if (!SkipForeignRadioCommand(msgCmd, this, channelCenter) &&
+            msgCmd->IsTo(to) && msgCmd->GetCmdMessage() == message)
         {
             return true;
         }
@@ -253,8 +266,8 @@ void AIGroup::ClearGetInCommands(AIUnit* to)
         AI_ERROR(dynamic_cast<RadioMessageCommand*>(msg));
         RadioMessageCommand* msgCmd = static_cast<RadioMessageCommand*>(msg);
         AI_ERROR(msgCmd);
-        AI_ERROR(msgCmd->GetFrom() == this);
-        if (msgCmd->IsTo(to) && msgCmd->GetCmdMessage() == Command::GetIn &&
+        if (!SkipForeignRadioCommand(msgCmd, this, false) && msgCmd->IsTo(to) &&
+            msgCmd->GetCmdMessage() == Command::GetIn &&
             (msgCmd->GetContext() == Command::CtxAuto || msgCmd->GetContext() == Command::CtxAutoSilent))
         {
             _radio.Cancel(msg);
@@ -268,9 +281,8 @@ void AIGroup::ClearGetInCommands(AIUnit* to)
         AI_ERROR(dynamic_cast<RadioMessageCommand*>(msg));
         RadioMessageCommand* msgCmd = static_cast<RadioMessageCommand*>(msg);
         AI_ERROR(msgCmd);
-        AI_ERROR(msgCmd->GetFrom() == this);
-        AI_ERROR(msgCmd->GetFrom() == this);
-        if (msgCmd->IsTo(to) && msgCmd->GetCmdMessage() == Command::GetIn &&
+        if (!SkipForeignRadioCommand(msgCmd, this, false) && msgCmd->IsTo(to) &&
+            msgCmd->GetCmdMessage() == Command::GetIn &&
             (msgCmd->GetContext() == Command::CtxAuto || msgCmd->GetContext() == Command::CtxAutoSilent))
         {
             _radio.Cancel(msg);
@@ -345,6 +357,17 @@ void GetInPairs::Add(EntityAI* veh, AIUnit* unit)
     pair.list.Set(unit->ID() - 1, true);
 }
 
+
+// OP_A2_GETOUTLOG=1: say who sends a unit out of its vehicle, and why (diagnostic only)
+static bool GetOutLog()
+{
+    static const bool on = [] {
+        const char* e = std::getenv("OP_A2_GETOUTLOG");
+        return e && *e == '1';
+    }();
+    return on;
+}
+
 void AIGroup::GetInVehicles()
 {
     if (IsAnyPlayerGroup())
@@ -375,6 +398,11 @@ void AIGroup::GetInVehicles()
         Transport* assigned = unit->VehicleAssigned();
         if (assigned && !assigned->IsAbleToMove())
         {
+            if (GetOutLog())
+            {
+                LOG_INFO(World, "GetOut: {} unassigned from {} -- vehicle not able to move t={:.1f}",
+                         (const char*)unit->GetDebugName(), (const char*)assigned->GetDebugName(), Glob.time.toFloat());
+            }
             unit->UnassignVehicle();
         }
         if (unit->IsGetInAllowed() && unit->IsGetInOrdered() && assigned)
@@ -393,6 +421,12 @@ void AIGroup::GetInVehicles()
                      (assigned->GetCommanderAssigned() == unit) != (assigned->CommanderBrain() == unit) ||
                      (assigned->GetGunnerAssigned() == unit) != (assigned->GunnerBrain() == unit))
             {
+                if (GetOutLog())
+                {
+                    LOG_INFO(World, "GetOut: {} ordered out of {} -- wrong vehicle or seat (assigned {}) t={:.1f}",
+                             (const char*)unit->GetDebugName(), (const char*)unit->GetVehicle()->GetDebugName(),
+                             (const char*)assigned->GetDebugName(), Glob.time.toFloat());
+                }
                 getout.Set(unit->ID() - 1, true);
             }
         }
@@ -401,6 +435,12 @@ void AIGroup::GetInVehicles()
             // must be outside
             if (!unit->IsFreeSoldier())
             {
+                if (GetOutLog())
+                {
+                    LOG_INFO(World, "GetOut: {} ordered out of {} -- allowed {} ordered {} assigned {} t={:.1f}",
+                             (const char*)unit->GetDebugName(), (const char*)unit->GetVehicle()->GetDebugName(),
+                             unit->IsGetInAllowed(), unit->IsGetInOrdered(), assigned != nullptr, Glob.time.toFloat());
+                }
                 getout.Set(unit->ID() - 1, true);
             }
         }

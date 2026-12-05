@@ -1,0 +1,35 @@
+[package]
+name = "grove-gen"
+description = "Grove Studio's tree generator and game export (Solstice growth, game LOD ladder, twig-card bake, P3D writer), headless, for OpenPoseidon's Grove tree packs"
+# GROVE-INGAME-GEN (docs/handover/GROVE-INGAME-GEN.md): the export path of the owner's Grove Studio
+# (https://github.com/koosoli/grove-studio, GPL-3.0-or-later), vendored from local branch claude/grove-all 8d45ba8.
+version = "0.1.8"
+edition = "2021"
+license = "GPL-3.0-or-later"
+rust-version = "1.87"
+publish = false
+
+[lib]
+name = "grove_gen"
+path = "src/lib.rs"
+
+[[bin]]
+name = "grove-gen"
+path = "src/main.rs"
+
+# Exact versions: Grove Studio's Cargo.lock at 8d45ba8, so the output stays byte-identical to its exports.
+[dependencies]
+block_compression = { version = "=0.11.0", default-features = false, features = ["bc15"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "=1.0.154"
+glam = { version = "=0.30.10", features = ["libm"] }
+# GROVE-INGAME-GEN determinism: transcendental float functions from pure-Rust libm (src/detmath.rs), not the C runtime
+libm = "0.2"
+# macroquad 0.4.16's own glam (0.27, scalar-math): Grove Studio's tree code computes with these types; glam 0.30
+# (SIMD Vec4/Quat) moves vertex positions by a few ulps.
+glam027 = { package = "glam", version = "=0.27.0", features = ["scalar-math", "libm"] }
+image = { version = "=0.24.9", default-features = false, features = ["png"] }
+meshopt = "=0.7.0"
+solstice-asset = { path = "vendor/solstice-asset" }
+solstice-builder = { path = "vendor/solstice-builder" }
+solstice-procgen = { path = "vendor/solstice-procgen" }

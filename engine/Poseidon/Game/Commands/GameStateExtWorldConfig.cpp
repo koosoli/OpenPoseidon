@@ -1,6 +1,9 @@
 
 #include <Poseidon/Core/Config/EngineConfig.hpp>
+#include <Poseidon/Game/Scripting/ScriptGame.hpp>
+#include <cctype>
 #include <string>
+#include <unordered_set>
 #include <Poseidon/Core/Config/UserConfig.hpp>
 #include <Poseidon/Core/Version.hpp>
 #include <Poseidon/World/Scene/Object.hpp>
@@ -24,6 +27,7 @@
 #include <Poseidon/World/Entities/Vehicles/Ground/Tank.hpp>
 #include <Poseidon/World/Entities/Vehicles/Air/Airplane.hpp>
 #include <Poseidon/World/Entities/Vehicles/House.hpp>
+#include <Poseidon/World/Entities/Vehicles/Misc/Ship.hpp>
 #include <Poseidon/Audio/DynSound.hpp>
 #include <Poseidon/World/Scene/Camera/CameraHold.hpp>
 #include <Poseidon/Network/Network.hpp>
@@ -758,8 +762,12 @@ GameValue GroupCreate(const GameState* state, GameValuePar oper1)
     GameSideType side = GetSide(oper1);
     AICenter* center = GWorld->GetCenter(side);
     // Arma 3 makes a side's center when its first group is created (createCenter is gone):
-    // Old Man's mission has no civilian or east unit until its areas spawn them
-    if (!center && Poseidon::Arma1Compat::Generation() >= 3 && side < TSideUnknown)
+    // Old Man's mission has no civilian or east unit until its areas spawn them. Arma 2 OA 1.64
+    // does too: in SP_EyeForEye (no west group) `createGroup west` gives "B 1-1-A" and its
+    // createUnit a unit (grp, original's RPT); ours gave grpNull and the unit never existed.
+    // The logic side too: `createGroup sideLogic` in a mission without a logic (VR) gave grpNull, so a module made by
+    // script (ModuleCurator_F for Zeus) never existed (05.12.).
+    if (!center && ScriptDialectGame() >= 2 && (side < TSideUnknown || side == TLogic))
     {
         center = GWorld->CreateCenter(side);
         if (center)
@@ -1220,6 +1228,82 @@ class FilePreprocessor : public Preproc
         }
     }
 };
+// Arma 3's profiling macros (PROFILE_START, PROFILE_INFO, PROFILE_STOP, ...) are empty outside an internal build
+// (Old Man's Systems\defines\profilingDefines.inc: "#else #define PROFILE_START(blockName)" and so on). A few of
+// Old Man's scripts call them without including that file (Misc\fn_OM_generateHash.sqf, the SmartMarkers
+// functions), so they reach the evaluator as "PROFILE_INFO(...)" and the whole function fails to compile. Calls that
+// survived preprocessing are dropped here, as the release definitions would; newlines inside stay for line numbers.
+static void DropUnexpandedProfilingCalls(std::string& text)
+{
+    static const char kPrefix[] = "PROFILE_";
+    std::string out;
+    out.reserve(text.size());
+    size_t i = 0;
+    char quote = 0;
+    while (i < text.size())
+    {
+        const char c = text[i];
+        if (quote)
+        {
+            out.push_back(c);
+            if (c == quote)
+                quote = 0;
+            i++;
+            continue;
+        }
+        if (c == '"' || c == '\'')
+        {
+            quote = c;
+            out.push_back(c);
+            i++;
+            continue;
+        }
+        const bool wordStart = i == 0 || !(std::isalnum(static_cast<unsigned char>(text[i - 1])) || text[i - 1] == '_');
+        if (wordStart && text.compare(i, sizeof(kPrefix) - 1, kPrefix) == 0)
+        {
+            size_t j = i + sizeof(kPrefix) - 1;
+            while (j < text.size() && (std::isupper(static_cast<unsigned char>(text[j])) ||
+                                       std::isdigit(static_cast<unsigned char>(text[j])) || text[j] == '_'))
+                j++;
+            size_t k = j;
+            while (k < text.size() && (text[k] == ' ' || text[k] == '\t'))
+                k++;
+            if (k < text.size() && text[k] == '(')
+            {
+                int depth = 0;
+                char q = 0;
+                size_t e = k;
+                for (; e < text.size(); e++)
+                {
+                    const char d = text[e];
+                    if (q)
+                    {
+                        if (d == q)
+                            q = 0;
+                    }
+                    else if (d == '"' || d == '\'')
+                        q = d;
+                    else if (d == '(')
+                        depth++;
+                    else if (d == ')' && --depth == 0)
+                        break;
+                }
+                if (e < text.size())
+                {
+                    for (size_t m = i; m <= e; m++)
+                        if (text[m] == '\n')
+                            out.push_back('\n');
+                    i = e + 1;
+                    continue;
+                }
+            }
+        }
+        out.push_back(c);
+        i++;
+    }
+    text.swap(out);
+}
+
 // Arma 2 content: preprocesses a script/FSM file (#include, #define, #ifdef) the way
 // preprocessFile does. False when the file cannot be opened or preprocessed.
 bool PreprocessScriptFile(const char* name, std::string& out)
@@ -1265,12 +1349,14 @@ bool PreprocessScriptFile(const char* name, std::string& out)
         pos = end + 1;
     }
     out.swap(kept);
+    if (ScriptDialectGame() >= 3 && out.find("PROFILE_") != std::string::npos)
+        DropUnexpandedProfilingCalls(out);
     return true;
 }
 
 GameValue StringPreprocess(const GameState* state, GameValuePar oper1)
 {
-    if (Poseidon::Arma1Compat::Generation() >= 2)
+    if (ScriptDialectGame() >= 2)
     {
         // Arma 2 names its library scripts by absolute bank path ("\\ca\\modules\\...").
         std::string text;
@@ -1297,6 +1383,9 @@ GameValue PublicExec(const GameState* state, GameValuePar oper1)
 
     return NOTHING;
 }
+
+GameValue Player(const GameState* state);                     // GameStateExtGrp.cpp
+GameValue ObjSide(const GameState* state, GameValuePar oper1); // GameStateExtUi.cpp
 
 namespace
 {
@@ -1378,10 +1467,20 @@ bool ParseRemoteExecDescriptor(const GameState* state, GameValuePar descriptor, 
 }
 
 // Outside a network game this machine is the server and the only client (Arma 3: clientOwner 2):
-// it is targeted by 0 (everyone), 2, a negative number other than -2, and by any object, group,
-// side or string; a list targets it when one of its items does.
+// it is targeted by 0 (everyone), 2, a negative number other than -2, by any object, group or
+// string, and by the player's own side (BIS_fnc_endMissionServer sends "SideLost" to the losing
+// sides and "SideWon" to the winners: every side used to end the mission here, the first one
+// with "SideLost"); a list targets it when one of its items does, an empty one nobody.
 bool TargetsThisMachine(GameValuePar target)
 {
+    if (target.GetType() == GameSide)
+    {
+        const GameState* gs = GWorld ? GWorld->GetGameState() : nullptr;
+        if (!gs)
+            return true;
+        const GameValue player = Player(gs);
+        return GetObject(player) == nullptr || ObjSide(gs, player).IsEqualTo(target);
+    }
     switch (target.GetType())
     {
         case GameScalar:
@@ -1397,11 +1496,33 @@ bool TargetsThisMachine(GameValuePar target)
             for (int i = 0; i < list.Size(); i++)
                 if (TargetsThisMachine(list[i]))
                     return true;
-            return list.Size() == 0;
+            return false;
         }
         default:
             return true;
     }
+}
+
+// Whether `lowerName` is a binary script command (an operator), from the commands registered
+// at start-up; read once, the first time a remoteExec asks.
+static bool IsBinaryCommand(const GameState* gs, const std::string& lowerName)
+{
+    static std::unordered_set<std::string> names;
+    static bool built = false;
+    if (!built)
+    {
+        built = true;
+        AutoArray<RStringS> dic;
+        gs->AppendOperatorList(dic, [](const char*) { return true; });
+        for (int i = 0; i < dic.Size(); i++)
+        {
+            std::string n = (const char*)dic[i];
+            for (char& c : n)
+                c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+            names.insert(n);
+        }
+    }
+    return names.count(lowerName) != 0;
 }
 
 // Arma 3 single player runs remoteExec / remoteExecCall here and now: a function is called (or
@@ -1438,6 +1559,15 @@ GameValue RemoteExecHere(GameValuePar params, GameValuePar descriptor, bool call
     gs->VarSetLocal("_this", params, false, true);
     if (function)
         gs->EvaluateMultiple((std::string("_this ") + (callMode ? "call " : "spawn ") + fn).c_str());
+    else if (params.GetType() == GameArray && static_cast<const GameArrayType&>(params).Size() == 2 &&
+             IsBinaryCommand(gs, lower))
+    {
+        // [left, right] for a binary command ([_unit, _face] remoteExec ["setFace"]): asked as
+        // one first, the unary attempt was a logged script error every time
+        gs->EvaluateMultiple(("(_this select 0) " + fn + " (_this select 1)").c_str());
+        if (gs->GetLastError() != EvalOK)
+            gs->EvaluateMultiple((fn + " _this").c_str());
+    }
     else
     {
         gs->EvaluateMultiple((fn + " _this").c_str());
@@ -1997,4 +2127,60 @@ GameValue GetLaserTarget(const GameState* state, GameValuePar oper1)
     }
 
     return GameValueExt(vehicle->GetLaserTarget());
+}
+
+// (OP) ship shipBarrage [x, y, rounds]: a battleship's barrage on the point from any mission, not only Conquest's
+// (owner, 2026-11-01: "it should be anyways be accessible outside of conquest"): the turrets train round, fire in turn,
+// and the rounds land there (Ship::ScriptBarrage, ShipBattery.cpp). rounds defaults to 9; false without a battery.
+GameValue ObjShipBarrage(const GameState* state, GameValuePar oper1, GameValuePar oper2)
+{
+    Poseidon::Ship* ship = dynamic_cast<Poseidon::Ship*>(GetObject(oper1));
+    const GameArrayType& array = oper2;
+    if (!ship || array.Size() < 2 || !CheckType(state, array[0], GameScalar) || !CheckType(state, array[1], GameScalar))
+    {
+        return GameValue(false);
+    }
+    const float x = array[0], z = array[1];
+    int rounds = 9;
+    if (array.Size() > 2 && array[2].GetType() == GameScalar)
+    {
+        rounds = static_cast<int>(static_cast<float>(array[2]));
+    }
+    const float y = GLandscape ? GLandscape->SurfaceYAboveWater(x, z) : 0.0f;
+    return GameValue(ship->ScriptBarrage(Vector3(x, y, z), rounds));
+}
+
+// (OP) plane planeRoll turns: barrel rolls flown by the plane on its ailerons (negative: to the left); false on the
+// ground or not a plane (Airplane::ScriptRoll; owner, 2026-11-01: "i also want to see planes do barrel rolls")
+GameValue ObjPlaneRoll(const GameState* state, GameValuePar oper1, GameValuePar oper2)
+{
+    Poseidon::Airplane* plane = dynamic_cast<Poseidon::Airplane*>(GetObject(oper1));
+    return GameValue(plane != nullptr && plane->ScriptRoll(static_cast<float>(oper2)));
+}
+
+// (OP) plane planeCeiling metres: its AI pilot flies no higher than that over the ground, attack runs included (0: no
+// ceiling); false if not an AI-flown plane (AirplaneAuto::SetHeightCeiling; Conquest's air cover)
+GameValue ObjPlaneCeiling(const GameState* state, GameValuePar oper1, GameValuePar oper2)
+{
+    Poseidon::AirplaneAuto* plane = dynamic_cast<Poseidon::AirplaneAuto*>(GetObject(oper1));
+    if (plane)
+        plane->SetHeightCeiling(std::max(0.0f, static_cast<float>(oper2)));
+    return GameValue(plane != nullptr);
+}
+
+// (OP) unit setLean value: the corner-peek lean the player's Q/E give (-1 left .. 1 right, 0 upright), for any man;
+// jump unit: his jump, if he can (on his feet, not swimming). For scripted scenes (the feature reel).
+GameValue ObjSetLean(const GameState* state, GameValuePar oper1, GameValuePar oper2)
+{
+    if (Poseidon::Man* man = dynamic_cast<Poseidon::Man*>(GetObject(oper1)))
+    {
+        man->ScriptLean(static_cast<float>(oper2));
+    }
+    return NOTHING;
+}
+
+GameValue ObjJump(const GameState* state, GameValuePar oper1)
+{
+    Poseidon::Man* man = dynamic_cast<Poseidon::Man*>(GetObject(oper1));
+    return GameValue(man != nullptr && man->ScriptJump());
 }

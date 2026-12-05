@@ -1,0 +1,121 @@
+; Showcase: the rifles at golden hour (generate_showcase.py infantry). An M16 squad and an AK-47 squad trading fire along
+; the runway, standing on the asphalt (unhurt: allowDammage false, ammunition topped up). The camera goes from behind a
+; rifleman into his eyes, down his rifle's own 3D iron sights and back out -- the M16 (wr), then the AK-47 (er) -- and
+; the M16 rifleman shows the moves (owner, 2026-11-01: "also show off reloading while walking, and leaning left and
+; right, and maybe jumping"): he reloads as he walks forward, leans out left and right (from behind, then through his
+; own eyes), and jumps.
+; _at: a point in an object's frame [right, ahead] at a height above the ground (the model's centre is 1.5-3 m up)
+_at = {_atp = (_this select 0) modelToWorld [_this select 1, _this select 2, 0]; [_atp select 0, _atp select 1, _this select 3]}
+showCinemaBorder false
+[] exec "noborder.sqs"
+enableRadio false
+camUseNVG false
+setViewDistance 1500
+_cam = "camera" camCreate [4700, 10900, 3]
+_cam cameraEffect ["internal", "back"]
+_cam camSetFov 0.7
+_cam camCommit 0
+titleCut ["", "BLACK IN", 3]
+#shots
+{_x setVehicleAmmo 1} forEach ((units group wr) + (units group er))
+{_s = _x; {_s reveal _x} forEach (units group er)} forEach (units group wr)
+{_s = _x; {_s reveal _x} forEach (units group wr)} forEach (units group er)
+_home = [4774, 10990, 0]
+wr setPos _home
+wr setDir 0
+
+; a crane down from over the M16s' line to behind a rifleman
+_cam camSetPos ([wr, -8, -14, 22] call _at)
+_cam camSetTarget ([wr, 0, 60, 0] call _at)
+_cam camCommit 0
+~0.1
+_cam camSetPos ([wr, 0.9, -3.0, 1.6] call _at)
+_cam camSetTarget ([wr, 0, 30, 1.2] call _at)
+_cam camCommit 6
+~6
+; into his eyes, down the M16's sights, back out
+_cam cameraEffect ["terminate", "back"]
+wr switchCamera "INTERNAL"
+~4
+wr switchCamera "GUNNER"
+~6
+wr switchCamera "EXTERNAL"
+~3
+_cam cameraEffect ["internal", "back"]
+camUseNVG false
+
+; reloading as he walks forward, from beside him
+wr doMove [4774, 11008, 0]
+[_cam, wr, [2.6, 0.8, 1.5], [0, 0.6, 1.2], 7] exec "follow.sqs"
+~0.8
+reload wr
+~6.2
+doStop wr
+
+; leaning out left, then right, from behind him
+[_cam, wr, [0.4, -3.2, 1.7], [0, 10, 1.4], 8] exec "follow.sqs"
+~0.5
+wr setLean -1
+~2.5
+wr setLean 1
+~3
+wr setLean 0
+~2
+; the same through his own eyes
+_cam cameraEffect ["terminate", "back"]
+wr switchCamera "INTERNAL"
+~1
+wr setLean -1
+~2.5
+wr setLean 1
+~2.5
+wr setLean 0
+~1.5
+wr switchCamera "EXTERNAL"
+_cam cameraEffect ["internal", "back"]
+camUseNVG false
+
+; jumping, from the side
+[_cam, wr, [5, 0.5, 1.3], [0, 0.5, 1.1], 7] exec "follow.sqs"
+~1
+_j = jump wr
+~2.5
+_j = jump wr
+~3.5
+
+; round the AK-47 rifleman as he fires
+[_cam, er, [4, 3], [1.6, 1.3], 30, -130, 8, 1.2] exec "orbit.sqs"
+~8
+; over his shoulder
+_cam camSetPos ([er, 0.5, -1.4, 1.7] call _at)
+_cam camSetTarget ([er, 0, 40, 1.2] call _at)
+_cam camCommit 0
+~4
+; into his eyes, down the AK-47's sights, back out
+_cam cameraEffect ["terminate", "back"]
+er switchCamera "INTERNAL"
+~4
+er switchCamera "GUNNER"
+~6
+er switchCamera "EXTERNAL"
+~3
+_cam cameraEffect ["internal", "back"]
+camUseNVG false
+
+; a crane over both lines
+_cam camSetPos [4745, 11080, 3]
+_cam camSetTarget [4785, 11080, 0]
+_cam camCommit 0
+~0.1
+_cam camSetPos [4725, 11080, 40]
+_cam camSetTarget [4787, 11080, 0]
+_cam camCommit 8
+~8
+; down the line of fire, a long lens
+_cam camSetFov 0.22
+_cam camSetPos [4745, 11080, 1.8]
+_cam camSetTarget wr
+_cam camCommit 0
+~5
+_cam camSetFov 0.7
+goto "shots"

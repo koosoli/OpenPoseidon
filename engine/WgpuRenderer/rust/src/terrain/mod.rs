@@ -7,17 +7,26 @@ use crate::gfx3d::{NORMAL_FORMAT, depth_format};
 mod rain_flow;
 mod shore_wet;
 mod skyvis;
+pub(crate) mod smooth;
 #[cfg(test)]
 mod puddle_tests;
 
-pub use shore_wet::TwWetParams;
+pub use shore_wet::{set_ground_gloss, TwWetParams};
+/// The params as the GPU reads them: offset 80 (`_pad3`, the CPU's wet-soil debug enum, which the
+/// WGSL never reads) carries the TERRAIN-SMOOTH runtime weight instead (terrain.wgsl `smooth_w`).
+/// `self.params` keeps the caller's value, so wet_soil_debug_mode is unaffected.
+pub(crate) fn gpu_params(params: WgrTerrainParams) -> WgrTerrainParams {
+    let mut p = params;
+    p._pad3 = smooth::world_weight(p.land_grid, p.terrain_grid);
+    p
+}
 fn wet_soil_debug_mode(mode: f32) -> f32 {
     if mode.is_finite() && (0.0..=4.0).contains(&mode) && mode.fract() == 0.0 { mode }
     else { 0.0 }
 }
 #[test]
 fn wet_soil_debug_padding_refuses_non_enum_values_and_resets_normal() {
-    assert_eq!(std::mem::size_of::<WgrTerrainParams>(),88);
+    assert_eq!(std::mem::size_of::<WgrTerrainParams>(),104);
     assert_eq!(std::mem::offset_of!(WgrTerrainParams,_pad3),80);
     assert_eq!(std::mem::size_of::<TerrainShadowMap>(),64);
     assert_eq!(std::mem::offset_of!(TerrainShadowMap,_pad2),44);
@@ -74,21 +83,34 @@ const GRID_N: u32 = 32;
 /// Sinkhole W1: the terrain hole buffer -- a vec4 header (x = record count) + 64 vec4 records, matching
 /// `TerrainHoles` in terrain.wgsl and grass.wgsl and the 64-edge cap of the GL33 path.
 pub const TERRAIN_HOLES_MAX_EDGES: usize = 64;
-pub const TERRAIN_HOLES_FLOATS: usize = 4 + TERRAIN_HOLES_MAX_EDGES * 4;
+/// (WASSER-ZONEN) After the 64 records: the dry water zones (two vec4 lanes each, as
+/// `WgrWaterParams::water_zones`), read by conform.wgsl `cave_zone_dark` -- a closed room under the sea
+/// sees no sky. terrain.wgsl and grass.wgsl declare only the header and the edges and never read them.
+pub const CAVE_ZONE_LANES: usize = crate::ffi::WGR_WATER_MAX_ZONES * 2;
+pub const TERRAIN_HOLES_ZONES_AT: usize = 4 + TERRAIN_HOLES_MAX_EDGES * 4;
+pub const TERRAIN_HOLES_FLOATS: usize = TERRAIN_HOLES_ZONES_AT + CAVE_ZONE_LANES * 4;
 pub const TERRAIN_HOLES_BYTES: u64 = (TERRAIN_HOLES_FLOATS * 4) as u64;
+
+/// BLACK-UG C: the header's spare lane y carries `1 - WGR_CAVE_GTAO` (the screen-space AO weight below the
+/// drawn ground, 0..1, default 1 = full GTAO as before the knob), read by conform.wgsl `cave_gtao_weight`.
+/// Stored inverted so a zero-filled buffer means the default; terrain.wgsl and grass.wgsl read only lane x.
+pub(crate) fn cave_gtao_lane() -> f32 {
+    let w = crate::tunables::tune_nonneg("WGR_CAVE_GTAO", 1.0);
+    1.0 - if w.is_finite() { w.clamp(0.0, 1.0) } else { 1.0 }
+}
 
 // Capacity of the ground binding_array (and the device binding-array limit we
 // request). Must match WGR_TERRAIN_MAX_GROUND_LAYERS in wgpu_renderer.hpp.
 pub const TERRAIN_MAX_GROUND_LAYERS: u32 = 4096;
 
 // Recompute the terrain sun-shadow mask only once the sun has moved past this
-// angular threshold (cos of ~0.25°), so the amortized sweep skips most frames.
+// angular threshold (cos of ~0.25Â°), so the amortized sweep skips most frames.
 const SUN_MOVE_COS: f32 = 0.99999;
 
 // Mask resolution multiplier over the heightmap grid: the occluder heightfield is
 // coarse (~50 m texels) but the shadow boundary it casts is sharp, so a finer mask
 // keeps that boundary crisp instead of smearing it over a heightmap texel. 2x is
-// the sweet spot (higher shows no further improvement — the heightfield is the real
+// the sweet spot (higher shows no further improvement â€” the heightfield is the real
 // limit). Capped so even large heightmaps stay within a sane VRAM budget.
 const SHADOW_MASK_SCALE: u32 = 2;
 const SHADOW_MASK_DIM_CAP: u32 = 4096;
@@ -167,7 +189,11 @@ pub struct TerrainConformParams {
     pub cdlod_ratio: f32,
     pub cdlod_morph: f32,
     pub cdlod_mode: f32,
-    pub _pad: [u32; 2],
+    // TERRAIN-SMOOTH (former padding, layout unchanged): the runtime weight and the land cell
+    // size, so a conformed road/plant rides the same drawn ground as the terrain (conform.wgsl
+    // ts_conform_offset). Zero = off, which is what every zeroed copy of this struct means.
+    pub smooth_w: f32,
+    pub land_grid: f32,
 }
 
 // (baseMult, lodRatio, morphRegion, rasterConformMode) -- see conform_params().
@@ -244,6 +270,30 @@ pub const SNOW_MARKS_BASE: usize = CRATER_BASE + 4 * (4 + 512 * 512);
 pub const SNOW_MARKS_MAX: usize = 64;
 pub const SNOW_MARK_STRIDE: usize = 12;
 pub const SNOW_MARKS_FLOATS: usize = 4 + SNOW_MARKS_MAX * SNOW_MARK_STRIDE;
+// FOOTPRINT-POM: boot prints and vehicle tracks for the parallax march (terrain.wgsl gd_*), after the
+// snow bullet holes: [count, originX, originZ, binCell] + 40 x 40 bins of [n, i0..i6] + 1024 records of
+// [ax, az, bx, bz, r_a, r_b, depth, phase]. Written whole by TerrainWgpu.cpp (GroundDents::Pack).
+pub const GROUND_DENTS_BASE: usize = SNOW_MARKS_BASE + SNOW_MARKS_FLOATS;
+pub const GROUND_DENT_BINS: usize = 40;
+pub const GROUND_DENT_BIN_FLOATS: usize = 8;
+pub const GROUND_DENTS_MAX: usize = 1024;
+pub const GROUND_DENT_STRIDE: usize = 8;
+pub const GROUND_DENTS_FLOATS: usize =
+    4 + GROUND_DENT_BINS * GROUND_DENT_BINS * GROUND_DENT_BIN_FLOATS + GROUND_DENTS_MAX * GROUND_DENT_STRIDE;
+
+pub fn valid_ground_dents(data: &[f32]) -> bool {
+    if data.len() != GROUND_DENTS_FLOATS || data.iter().any(|v| !v.is_finite()) { return false; }
+    let count = data[0];
+    if !(count >= 0.0 && count.fract() == 0.0 && count as usize <= GROUND_DENTS_MAX) { return false; }
+    if count > 0.0 && data[3] <= 0.0 { return false; }
+    let bins = &data[4..4 + GROUND_DENT_BINS * GROUND_DENT_BINS * GROUND_DENT_BIN_FLOATS];
+    // every bin: n <= 7 integer indices below count (the shader trusts them as offsets)
+    bins.chunks_exact(GROUND_DENT_BIN_FLOATS).all(|b| {
+        let n = b[0];
+        n >= 0.0 && n <= 7.0 && n.fract() == 0.0
+            && b[1..1 + n as usize].iter().all(|i| *i >= 0.0 && i.fract() == 0.0 && *i < count)
+    })
+}
 
 pub fn valid_snow_marks(data: &[f32]) -> bool {
     if data.len() < 4 || data.len() > SNOW_MARKS_FLOATS || data.iter().any(|v| !v.is_finite()) { return false; }
@@ -260,7 +310,52 @@ fn valid_crater_views(data: &[f32], far: bool) -> bool {
     h[2] == cell && m[2] == cell && h[0] == m[0] && h[1] == m[1]
         && (h[3] == 0.0 || h[3] == CRATER_MAX_DEPTH) && m[3] == h[3]
         && h[4..].iter().all(|v| *v >= -CRATER_MAX_DEPTH && *v <= CRATER_MAX_RISE)
-        && m[4..].iter().all(|v| *v >= 0.0 && *v <= 65535.0 && v.fract() == 0.0)
+        // CraterField::PackMaterial: soil + 256 * scorch + 65536 * GRASS-FIRE flames, 0..255 each
+        && m[4..].iter().all(|v| *v >= 0.0 && *v <= 16_777_215.0 && v.fract() == 0.0)
+}
+
+/// CRATER-BOUND (MrDudeX, 2026-11-19): (centre x, centre z, radius) of a circle round every far-view
+/// cell holding a crater or a scorch, or zeros when none does. One crater made every terrain pixel in
+/// the 512 m window read both crater views from then on (r45e: terrain colour 1.09 -> 1.95 ms, prepass
+/// 0.09 -> 0.24 ms after a single shell); outside this circle there is nothing to read.
+fn crater_bound(data: &[f32]) -> [f32; 3] {
+    const S: usize = 4 + 512 * 512;
+    let (h, m) = data.split_at(S);
+    if h[3] <= 0.0 { return [0.0; 3]; }
+    let (mut x0, mut z0, mut x1, mut z1) = (usize::MAX, usize::MAX, 0usize, 0usize);
+    for z in 0..512 {
+        let row = 4 + z * 512;
+        for x in 0..512 {
+            if h[row + x] != 0.0 || m[row + x] != 0.0 {
+                x0 = x0.min(x); x1 = x1.max(x); z0 = z0.min(z); z1 = z1.max(z);
+            }
+        }
+    }
+    if x0 == usize::MAX { return [0.0; 3]; }
+    let cell = h[2];
+    // cell centres are at origin + (i + 0.5) * cell; one cell more each side for the bilinear reach
+    let cx = h[0] + (x0 + x1 + 1) as f32 * 0.5 * cell;
+    let cz = h[1] + (z0 + z1 + 1) as f32 * 0.5 * cell;
+    let half = ((x1 - x0 + 3) as f32).hypot((z1 - z0 + 3) as f32) * 0.5 * cell;
+    [cx, cz, half + 2.0]
+}
+
+#[test]
+fn crater_bound_circles_what_is_there() {
+    const S: usize = 4 + 512 * 512;
+    let mut data = vec![0.0f32; 2 * S];
+    data[..4].copy_from_slice(&[100.0, 200.0, 1.0, CRATER_MAX_DEPTH]);
+    data[S..S + 4].copy_from_slice(&[100.0, 200.0, 1.0, CRATER_MAX_DEPTH]);
+    assert_eq!(crater_bound(&data), [0.0; 3]);
+    data[4 + 300 * 512 + 250] = -0.5; // a bowl at cell (250, 300)
+    data[S + 4 + 302 * 512 + 254] = 256.0 * 40.0; // scorch at (254, 302)
+    let [cx, cz, r] = crater_bound(&data);
+    assert!((cx - (100.0 + 252.5)).abs() < 1e-3 && (cz - (200.0 + 301.5)).abs() < 1e-3);
+    // both cells, and a cell's reach round them, lie inside
+    for (x, z) in [(250.5f32, 300.5f32), (254.5, 302.5)] {
+        assert!(((100.0 + x - cx).powi(2) + (200.0 + z - cz).powi(2)).sqrt() + 1.5 < r);
+    }
+    assert!(r < 10.0);
 }
 
 #[test]
@@ -271,6 +366,9 @@ fn crater_upload_accepts_bowls_and_lips_and_rejects_the_rest() {
     data[4] = -0.42; data[5] = 0.16; data[s + 4] = 255.0 + 256.0 * 90.0;
     assert!(valid_crater_views(&data, false));
     assert!(!valid_crater_views(&data, true));               // wrong cell for the far view
+    data[s + 5] = 65536.0 * 255.0 + 256.0 * 115.0; assert!(valid_crater_views(&data, false)); // a burning cell
+    data[s + 5] = 16_777_216.0; assert!(!valid_crater_views(&data, false)); // past three bytes
+    data[s + 5] = 0.0;
     data[5] = 1.6; assert!(!valid_crater_views(&data, false)); // above MaxRise
     data[5] = 0.0; data[s + 4] = 0.5; assert!(!valid_crater_views(&data, false)); // material not packed
     data[s + 4] = 0.0; data[s + 3] = 0.0; assert!(!valid_crater_views(&data, false)); // headers disagree
@@ -288,6 +386,28 @@ fn snow_marks_upload_checks_count_and_size() {
     // The section ends the buffer; the shader indexes it at SNOW_MARKS_BASE - 4 (header vec4).
     assert_eq!(SNOW_MARKS_BASE - 4, 2097184);
     assert_eq!(SNOW_MARKS_BASE - 4 + SNOW_MARKS_FLOATS, 2097956);
+}
+
+#[test]
+fn ground_dents_layout_matches_the_shader_and_checks_indices() {
+    // terrain.wgsl GD / GD_REC / GD_END (shader index = buffer index - 4, the header vec4)
+    assert_eq!(GROUND_DENTS_BASE - 4, 2097956);
+    assert_eq!(GROUND_DENTS_BASE - 4 + 4 + GROUND_DENT_BINS * GROUND_DENT_BINS * GROUND_DENT_BIN_FLOATS, 2110760);
+    assert_eq!(GROUND_DENTS_BASE - 4 + GROUND_DENTS_FLOATS, 2118952);
+    let src = include_str!("terrain.wgsl");
+    assert!(src.contains("const GD: u32 = 2097956u;"));
+    assert!(src.contains("const GD_REC: u32 = 2110760u;"));
+    assert!(src.contains("const GD_END: u32 = 2118952u;"));
+    let mut data = vec![0.0f32; GROUND_DENTS_FLOATS];
+    assert!(valid_ground_dents(&data)); // empty: the clear
+    data[0] = 1.0; data[3] = 1.0;
+    data[4] = 1.0; data[5] = 0.0;   // bin 0 holds record 0
+    assert!(valid_ground_dents(&data));
+    data[5] = 1.0; assert!(!valid_ground_dents(&data)); // index past the count
+    data[5] = 0.0; data[4] = 8.0; assert!(!valid_ground_dents(&data)); // more than seven per bin
+    data[4] = 1.0; data[3] = 0.0; assert!(!valid_ground_dents(&data)); // records without a bin cell
+    data[3] = 1.0; data[0] = 1025.0; assert!(!valid_ground_dents(&data));
+    assert!(!valid_ground_dents(&data[..GROUND_DENTS_FLOATS - 1]));
 }
 
 fn valid_sand_view(data: &[f32]) -> bool {
@@ -382,7 +502,308 @@ fn object_snow_uses_actual_deposit_and_finite_surface_altitude_params() {
     assert_eq!(snow_surface_params(0.18, 200.0, 50.0, 2.0), [0.18, 200.0, 50.0, 1.0]);
 }
 
+/// OFP-PERF-REGRESS: whether the A3-GROUND-POM march is built live for `authored` (a material table with an
+/// authored surface stack). WGR_A3_POM_LIVE=1 keeps it live always (the old pipelines, the A/B arm).
+fn a3_pom_live_from_env(authored: bool) -> bool {
+    authored || std::env::var("WGR_A3_POM_LIVE").is_ok_and(|v| v.trim() == "1")
+}
+
+/// LAWN-FOLD (2026-11-22): whether the LAWN march is built live. The layer is compiled in by default but drawn only
+/// with WGR_LAWN=1 (lawn::on_now, polled per frame; lawn_p.b.w is 0 otherwise, so no pixel runs the march), and its
+/// march inlined into fs_terrain costs registers either way (shader-occupancy-dominates). Folded out through the
+/// `lawn_live` override while the layer is off; Terrain::set_lawn_live rebuilds the set when it is switched on.
+/// WGR_LAWN_FOLD=0 keeps it live always (the old pipelines, the A/B arm). Polled per frame.
+pub fn lawn_live_from_env(drawing: bool) -> bool {
+    drawing || std::env::var("WGR_LAWN_FOLD").is_ok_and(|v| v.trim() == "0")
+}
+
+/// OFP-PERF-REGRESS: what the colour pipeline set is built from, kept so set_materials can build it
+/// again when the A3-GROUND-POM march must be live (see `a3_pom_live`).
+struct TerrainPipeCfg {
+    pso: std::sync::Arc<TerrainPso>,
+    fs_constants: Vec<(&'static str, f64)>,
+    surface_format: wgpu::TextureFormat,
+    sample_count: u32,
+}
+
+/// The terrain's pipelines (see the Terrain fields of the same names).
+struct TerrainPipes {
+    wet: crate::pso_parallel::Deferred<WetPipelines>,
+    dry_pipelines: Option<(
+        (wgpu::RenderPipeline, wgpu::RenderPipeline),
+        Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    )>,
+    dents_pipelines: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    prepass_pipeline: wgpu::RenderPipeline,
+    planar_pipeline: crate::pso_parallel::Deferred<wgpu::RenderPipeline>,
+}
+
+/// OFP-PERF-REGRESS (2026-11-22): the A3-GROUND-POM march sits inside sample_authored_cell, which the
+/// colour shader inlines at up to six call sites; compiled in, it made Everon's terrain colour pass
+/// ~25-50 % dearer (town 3.2 -> 4.2 ms, meadow 1.5 -> 2.25 ms at 1280x720 MSAA 4) although no OFP
+/// pixel ever runs it. `a3_live` = Some(false) folds it away through the `a3_pom_live` override; the
+/// march can only run where a material carries an authored surface stack (surface_count != 0), which
+/// OFP worlds never upload, so that set draws exactly the same picture there. None = the define (and
+/// so the override) is not compiled in at all.
+fn build_terrain_pipes(cfg: &TerrainPipeCfg, a3_live: Option<bool>, lawn_live: Option<bool>) -> TerrainPipes {
+    let pso = &cfg.pso;
+    let (surface_format, sample_count) = (cfg.surface_format, cfg.sample_count);
+    let mut fs_constants = cfg.fs_constants.clone();
+    if let Some(live) = a3_live {
+        fs_constants.push(("a3_pom_live", if live { 1.0 } else { 0.0 }));
+    }
+    // LAWN-FOLD: the override exists exactly when the LAWN define is compiled in (lawn::compiled)
+    if let Some(live) = lawn_live {
+        fs_constants.push(("lawn_live", if live { 1.0 } else { 0.0 }));
+    }
+    let make_pipeline = |label: &str,
+                         fs_entry: &str,
+                         fs_constants: &[(&str, f64)],
+                         target: wgpu::TextureFormat,
+                         depth_write: bool,
+                         pipeline_samples: u32| {
+        pso.build(label, fs_entry, fs_constants, target, depth_write, pipeline_samples)
+    };
+    // KALTSTART-001 (05.11.2026, Intel Iris Xe): the pipelines below are variants of the same
+    // ~3,100-line fs_terrain. With an empty or rejected pipeline cache the Intel driver needs
+    // 10-16 s per compile; built one after another that was 99-166 s of the 136-203 s
+    // renderer start on the laptop (docs/verification/wgpu-intel-igpu-20261105.md). They do
+    // not depend on each other, so they are built on scoped threads. The pipelines are the
+    // same either way; WGR_TERRAIN_PARALLEL_PSO=0 builds them one after another in the old
+    // order (crate::pso_parallel has the switches and why errors still reach the handler).
+    //
+    // Of the ten, a dry frame draws only the prepass and the dry twins. The full (wet) colour
+    // pipelines are needed only once rain, wet soil or a mud rut wets the ground, and the
+    // planar one only for a planar water reflection; with the dry twins on they build in the
+    // background after start-up (Terrain::start_deferred_pipelines), and a frame that needs
+    // one first waits for it then. WGR_TERRAIN_DEFER=0 builds them here again.
+    let parallel = crate::pso_parallel::enabled("TERRAIN");
+    let far_split = std::env::var("WGR_TERRAIN_FAR_SPLIT").map(|v| v != "0").unwrap_or(true);
+    let dry = dry_variant_enabled();
+    let defer = dry && defer_enabled();
+    let fs_base: Vec<(&'static str, f64)> = fs_constants.to_vec();
+    let fs_far: Vec<(&'static str, f64)> =
+        fs_constants.iter().copied().chain(std::iter::once(("tw_far_only", 1.0))).collect();
+    let fs_dry: Vec<(&'static str, f64)> =
+        fs_constants.iter().copied().chain(std::iter::once(("wet_ground", 0.0))).collect();
+    let fs_dry_far: Vec<(&'static str, f64)> =
+        fs_dry.iter().copied().chain(std::iter::once(("tw_far_only", 1.0))).collect();
+    let make_pipeline = &make_pipeline;
+    let (pso_ref, fs_base_s, fs_far_s) = (&pso, &fs_base[..], &fs_far[..]);
+    let (fs_dry, fs_dry_far) = (&fs_dry[..], &fs_dry_far[..]);
+    let (wet_now, dry_pipelines, prepass_pipeline, planar_now) = std::thread::scope(|s| {
+        // Serial: built right here, in the order written. Parallel: one scoped thread each.
+        macro_rules! build {
+            ($($arg:expr),* $(,)?) => {
+                crate::pso_parallel::pso_build!(s, parallel, make_pipeline, $($arg),*)
+            };
+        }
+        // Not deferred: the wet set on a thread of this scope (it builds its four in parallel).
+        let wet = (!defer).then(|| {
+            crate::pso_parallel::pso_build!(s, parallel, || pso_ref.build_wet(
+                parallel, fs_base_s, fs_far_s, surface_format, sample_count, far_split,
+            ))
+        });
+        let dry = dry.then(|| {
+            let near = (
+                build!("wgr_terrain_pipeline_dry", "fs_terrain", fs_dry, surface_format, true, sample_count),
+                build!("wgr_terrain_pipeline_no_write_dry", "fs_terrain", fs_dry, surface_format, false,
+                       sample_count),
+            );
+            let far = far_split.then(|| {
+                (
+                    build!("wgr_terrain_pipeline_far_dry", "fs_terrain", fs_dry_far, surface_format, true,
+                           sample_count),
+                    build!("wgr_terrain_pipeline_no_write_far_dry", "fs_terrain", fs_dry_far, surface_format,
+                           false, sample_count),
+                )
+            });
+            (near, far)
+        });
+        let prepass = build!(
+            "wgr_terrain_prepass_pipeline",
+            "fs_terrain_prepass",
+            &[],
+            NORMAL_FORMAT,
+            true,
+            sample_count
+        );
+        let planar = (!defer).then(|| {
+            build!("wgr_terrain_planar_pipeline", "fs_terrain", fs_base_s, surface_format, true, 1)
+        });
+        (
+            wet.map(|w| w.get()),
+            dry.map(|((a, b), far)| ((a.get(), b.get()), far.map(|(c, d)| (c.get(), d.get())))),
+            prepass.get(),
+            planar.map(|p| p.get()),
+        )
+    });
+    // FOOTPRINT-POM: the print-march twin of the dry near pair (the far pipelines never reach POM range;
+    // wet ground keeps today's shader: wet mud deforms for real)
+    let dents_pipelines = (dry && crate::shaders::footprint_pom_on()).then(|| {
+        let fs_dents: Vec<(&'static str, f64)> =
+            fs_dry.iter().copied().chain(std::iter::once(("gp_dents", 1.0))).collect();
+        (
+            pso.build("wgr_terrain_pipeline_dry_dents", "fs_terrain", &fs_dents, surface_format, true, sample_count),
+            pso.build("wgr_terrain_pipeline_no_write_dry_dents", "fs_terrain", &fs_dents, surface_format, false,
+                      sample_count),
+        )
+    });
+    let wet = match wet_now {
+        Some(w) => crate::pso_parallel::Deferred::ready(w),
+        None => {
+            let (pso, fs_base, fs_far) = (pso.clone(), fs_base.clone(), fs_far.clone());
+            crate::pso_parallel::Deferred::later(move || {
+                pso.build_wet(parallel, &fs_base, &fs_far, surface_format, sample_count, far_split)
+            })
+        }
+    };
+    let planar_pipeline = match planar_now {
+        Some(p) => crate::pso_parallel::Deferred::ready(p),
+        None => {
+            let (pso, fs_base) = (pso.clone(), fs_base.clone());
+            crate::pso_parallel::Deferred::later(move || {
+                pso.build("wgr_terrain_planar_pipeline", "fs_terrain", &fs_base, surface_format, true, 1)
+            })
+        }
+    };
+    TerrainPipes { wet, dry_pipelines, dents_pipelines, prepass_pipeline, planar_pipeline }
+}
+
+/// The full (wet-capable) colour pipelines: the shading pipeline (depth-write ON), its write-off
+/// twin for the prepassed colour pass (docs/depth-prepass-plan.md), and -- PERF-TERRAIN-FAR-SPLIT
+/// -- the same two compiled with `tw_far_only` for nodes wholly beyond the Tidewater ground's near
+/// band (see `draw`; None when WGR_TERRAIN_FAR_SPLIT=0).
+struct WetPipelines {
+    pipeline: wgpu::RenderPipeline,
+    pipeline_no_write: wgpu::RenderPipeline,
+    far: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+}
+
+/// Everything a terrain pipeline is built from, owned, so the deferred variants can be built on a
+/// thread of their own after Terrain::new has returned.
+struct TerrainPso {
+    device: wgpu::Device,
+    layout: wgpu::PipelineLayout,
+    shader: wgpu::ShaderModule,
+    vs_constants: [(&'static str, f64); 1],
+}
+
+impl TerrainPso {
+    /// All variants share the VS (skirt_k), the layout and the geometry; they differ in the
+    /// fragment entry, its override constants, the target, depth write and the sample count.
+    fn build(
+        &self,
+        label: &str,
+        fs_entry: &str,
+        fs_constants: &[(&str, f64)],
+        target: wgpu::TextureFormat,
+        depth_write: bool,
+        pipeline_samples: u32,
+    ) -> wgpu::RenderPipeline {
+        let grid_attrs = wgpu::vertex_attr_array![0 => Float32x3];
+        let inst_attrs = wgpu::vertex_attr_array![1 => Float32x2, 2 => Float32, 3 => Uint32, 4 => Float32x2];
+        let vbuf_layouts = [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: 12,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &grid_attrs,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<WgrTerrainNode>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &inst_attrs,
+            }),
+        ];
+        let device = &self.device;
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&self.layout),
+            vertex: wgpu::VertexState {
+                module: &self.shader,
+                entry_point: Some("vs_terrain"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &self.vs_constants,
+                    ..Default::default()
+                },
+                buffers: &vbuf_layouts,
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format(device),
+                depth_write_enabled: Some(depth_write),
+                // Reversed-Z: nearer geometry has the larger depth value.
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: pipeline_samples,
+                ..Default::default()
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.shader,
+                entry_point: Some(fs_entry),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: fs_constants,
+                    ..Default::default()
+                },
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: crate::pipeline_cache::get(device),
+        })
+    }
+
+    /// The full colour pipelines (near pair, far pair), in parallel unless `parallel` is off.
+    fn build_wet(
+        &self,
+        parallel: bool,
+        fs_base: &[(&str, f64)],
+        fs_far: &[(&str, f64)],
+        surface_format: wgpu::TextureFormat,
+        sample_count: u32,
+        far_split: bool,
+    ) -> WetPipelines {
+        let make_pipeline = &|label: &str, fs: &[(&str, f64)], depth_write: bool| {
+            self.build(label, "fs_terrain", fs, surface_format, depth_write, sample_count)
+        };
+        std::thread::scope(|s| {
+            use crate::pso_parallel::pso_build;
+            let pipeline = pso_build!(s, parallel, make_pipeline, "wgr_terrain_pipeline", fs_base, true);
+            let no_write = pso_build!(s, parallel, make_pipeline, "wgr_terrain_pipeline_no_write", fs_base, false);
+            let far = far_split.then(|| {
+                (
+                    pso_build!(s, parallel, make_pipeline, "wgr_terrain_pipeline_far", fs_far, true),
+                    pso_build!(s, parallel, make_pipeline, "wgr_terrain_pipeline_no_write_far", fs_far, false),
+                )
+            });
+            WetPipelines {
+                pipeline: pipeline.get(),
+                pipeline_no_write: no_write.get(),
+                far: far.map(|(a, b)| (a.get(), b.get())),
+            }
+        })
+    }
+}
+
+/// KALTSTART-001 lever: WGR_TERRAIN_DEFER=0 builds the wet and planar variants inside
+/// Terrain::new again instead of in the background after start-up.
+fn defer_enabled() -> bool {
+    std::env::var("WGR_TERRAIN_DEFER").map(|v| v.trim() != "0").unwrap_or(true)
+}
+
 pub struct Terrain {
+    // LAWN (lawn/mod.rs): the parallax grass layer's group 4, when compiled in (WGR_LAWN set).
+    pub lawn: Option<crate::lawn::Lawn>,
     group1_layout: wgpu::BindGroupLayout,
     group2_layout: wgpu::BindGroupLayout,
 
@@ -460,6 +881,8 @@ pub struct Terrain {
     shadow_max_steps: u32,
     shadow_penumbra: f32,
     shadow_strength_mul: f32,
+    // WGR_HORIZON_SHADOW (render_shadow_mask): false sweeps the mask at strength 0.
+    shadow_horizon_on: bool,
     shadow_dirty: bool,
     last_sun_dir: glam::Vec3,
 
@@ -487,15 +910,13 @@ pub struct Terrain {
     instance_cap: u64,
     instance_count: u32,
 
-    pipeline: wgpu::RenderPipeline,
-    // Depth-prepass companions (docs/depth-prepass-plan.md): the same shading pipeline
-    // with depth-write OFF (colour pass of the prepassed segment), and the depth+normal
-    // prepass pipeline (writes the view-space normal G-buffer + depth).
-    pipeline_no_write: wgpu::RenderPipeline,
-    // PERF-TERRAIN-FAR-SPLIT: the two colour pipelines compiled with `tw_far_only`, for nodes
-    // that lie wholly beyond the Tidewater ground's near band (see `draw`). None when
-    // WGR_TERRAIN_FAR_SPLIT=0.
-    far_pipelines: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    // The full shading pipelines -- wet ground included -- (see WetPipelines). KALTSTART-001:
+    // with the dry twins on, a dry frame never draws them, so they build in the background after
+    // start-up (start_deferred_pipelines) and the first wet frame waits only if they are not done.
+    wet: crate::pso_parallel::Deferred<WetPipelines>,
+    // PERF (2026-11-07): last dry/full choice logged by `draw` (0 none yet, 1 dry twin, 2 full), so
+    // a capture's log says which shader it measured and why.
+    dry_logged: std::sync::atomic::AtomicU8,
     // PERF-TERRAIN-DRY: the colour pipelines compiled with `wet_ground` = 0 -- (colour, no-write)
     // and the far pair -- drawn while dry_now() holds. None when WGR_TERRAIN_DRY=0.
     dry_pipelines: Option<(
@@ -506,6 +927,11 @@ pub struct Terrain {
     // (a rut, ridge or disturbed soil, all of which wet the ground in terrain.wgsl).
     mud_near_any: bool,
     mud_far_any: bool,
+    // FOOTPRINT-POM: the dry near colour pair compiled with `gp_dents` = 1 (the print march), drawn only while
+    // the last ground dents upload held a print (`dents_live`); every other pipeline is compiled with 0, so
+    // without a print near the camera the terrain shader is today's. None unless WGR_FOOTPRINT_POM=1.
+    dents_pipelines: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    dents_live: bool,
     // The nodes `prepare` uploaded, for the near/far split in `draw`.
     nodes_cpu: Vec<WgrTerrainNode>,
     // Highest heightmap sample per block, rebuilt by `set_heightmap`: the far split's bound on
@@ -514,7 +940,14 @@ pub struct Terrain {
     prepass_pipeline: wgpu::RenderPipeline,
     // The reflection is already resolution-scaled and mip-filtered by water. Keeping a
     // dedicated 1x variant avoids multiplying that secondary view by the main scene's MSAA.
-    planar_pipeline: wgpu::RenderPipeline,
+    // KALTSTART-001: built in the background like `wet`; only a planar water reflection uses it.
+    planar_pipeline: crate::pso_parallel::Deferred<wgpu::RenderPipeline>,
+    // OFP-PERF-REGRESS: the pipeline set's build inputs, and whether it was built with the A3-GROUND-POM march
+    // live (None: not compiled in). set_materials builds it again when an authored stack arrives or leaves.
+    pipe_cfg: TerrainPipeCfg,
+    a3_live: Option<bool>,
+    /// LAWN-FOLD: whether the set was built with the lawn march live (None: LAWN not compiled in)
+    lawn_live: Option<bool>,
     max_dim: u32,
     // TW-WATER W3b: Tidewater's wet sand (group 3; a placeholder with Current OP).
     shore_wet: shore_wet::ShoreWet,
@@ -761,6 +1194,10 @@ impl Terrain {
             _pad2: 0.0,
             _pad3: 0.0,
             _pad4: 0.0,
+            snow_melt: 0.0,
+            snow_slush: 0.0,
+            snow_meltwater: 0.0,
+            _pad5: 0.0,
         };
         queue.write_buffer(&params_ubo, 0, bytemuck::bytes_of(&default_params));
 
@@ -788,7 +1225,7 @@ impl Terrain {
         // 1x1 stand-in sky-visibility mask (fully visible = 255) until a heightmap loads.
         let (skyvis_mask, skyvis_view) = create_skyvis(device, queue, 1, 1, &skyvis_texels_empty());
         // Default-ON with the user-tuned values (2026-07-12). Terrain params reach the renderer only
-        // via the SetShadowMapTuning FFI push, so — like the sun-shadow sweep — the RENDERER default is
+        // via the SetShadowMapTuning FFI push, so â€” like the sun-shadow sweep â€” the RENDERER default is
         // what makes it on out of the box; the C++ ShadowMapTuning defaults mirror these for ImGui.
         // Env overrides: WGR_SKY_VIS = strength (0 = off), WGR_SKY_VIS_FLOOR, WGR_SKY_VIS_CONTRAST.
         let sky_vis_strength = env_f32("WGR_SKY_VIS", 0.70);
@@ -810,7 +1247,8 @@ impl Terrain {
             // and conformed meshes aligned.
             // Four views, then one vec4 for the mud rut water level (set_mud_water), then the
             // BOOM-001 crater views (near heights, near materials, far heights, far materials).
-            size: ((SNOW_MARKS_BASE + SNOW_MARKS_FLOATS) * 4) as u64,
+            // FOOTPRINT-POM: then the ground dents (prints and tracks for the parallax march).
+            size: ((GROUND_DENTS_BASE + GROUND_DENTS_FLOATS) * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1113,6 +1551,11 @@ impl Terrain {
                 "cost_stage",
                 std::env::var("WGR_TERRAIN_COST_STAGE").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0),
             ),
+            // PERF (2026-11-07): one lighting term at a time off, profiling only (terrain.wgsl).
+            (
+                "cost_skip",
+                std::env::var("WGR_TERRAIN_COST_SKIP").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0) as f64,
+            ),
             ("far_shadow_budget", terrain_far_shadow().0),
             ("far_shadow_tent", terrain_far_shadow().1),
             ("surface_normalise", surface_normalise),
@@ -1128,9 +1571,84 @@ impl Terrain {
                     .unwrap_or(1.0)
                     .clamp(0.0, 1.0),
             ),
+            // GROUND-PBR-DLSS (2026-11-09): the fraction of the render-scale (DLSS) LOD bias the
+            // photographed ground sets keep (terrain.wgsl `gp_dlss_bias`). 0 = none (default: the
+            // sub-pixel gravel no longer aliases under the jitter and smears); 1 = the full bias,
+            // the behaviour before (WGR_GROUND_PBR_DLSS_BIAS=1).
+            (
+                "gp_dlss_bias",
+                std::env::var("WGR_GROUND_PBR_DLSS_BIAS")
+                    .ok()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0),
+            ),
+            // GROUND-PBR-PER-KIND (2026-11-10): each Tidewater kind of a pixel takes its own
+            // photographed set, not only the last set of the four blended cells -- the retail-
+            // coloured 50 m squares beside the photo ground (terrain.wgsl `gp_kind_set`).
+            // WGR_GROUND_PBR_PER_KIND=0 = the single-set path before.
+            // GROUND-MEADOW (2026-11-17, owner: "the grass ground texture needs a lot more contrast"):
+            // strength of the grass kind's meadow variation (terrain.wgsl `gp_meadow_grade`): greener,
+            // drier and darker patches at 13 / 47 / 173 m, soil in places, the photo's structure
+            // steepened. WGR_GROUND_MEADOW=0 = the grass ground before, exactly; default 1.5 (A/B of 1 and 1.5), 2 = max.
+            (
+                "gp_meadow",
+                std::env::var("WGR_GROUND_MEADOW")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.5)
+                    .clamp(0.0, 2.0),
+            ),
+            // EVERON-LOOK (2026-11-21, owner look feedback), each its own A/B switch, default on (terrain.wgsl):
+            // the grass ground's desaturation (share 0..1, default 0.3), the bare soil's variation (0..2, default 1),
+            // the runway's procedural asphalt wear (0/1, WGR_ROAD_ASPHALT2, which also picks the rebuilt set).
+            ("gp_grass_desat", crate::shaders::grass_ground_desat()),
+            ("gp_dirt_var", env_f64("WGR_GROUND_DIRT_VAR", 1.0).clamp(0.0, 2.0)),
+            ("gp_asphalt2", if std::env::var("WGR_ROAD_ASPHALT2").is_ok_and(|v| v.trim().starts_with('0')) { 0.0 } else { 1.0 }),
+            // GROVE-SEASONS: winter straw on the grass ground, autumn leaf litter on the forest floor (OP_GROVE_SEASONS, default on).
+            ("gp_season", if crate::forest_vox::grove_seasons_from_env() { 1.0 } else { 0.0 }),
+            (
+                "gp_per_kind",
+                if std::env::var("WGR_GROUND_PBR_PER_KIND").is_ok_and(|v| v.trim() == "0") { 0.0 } else { 1.0 },
+            ),
         ];
+        // GROUND-FAR-CONTRAST (terrain.wgsl ground_far_contrast): the far patchwork's strength, passed only when
+        // WGR_GROUND_FAR_CONTRAST > 0 compiled the override in (shaders::shader_defs).
+        let mut fs_constants = fs_constants.to_vec();
+        let gfc = crate::shaders::ground_far_contrast_strength();
+        if gfc > 0.0 {
+            fs_constants.push(("gfc_strength", gfc));
+        }
+        // A3-GROUND-POM (terrain.wgsl a3_pom_march): relief depth in metres, the fade distance (full depth to
+        // 0.8x, none past 1.3x) and the march's step cap; passed only when the define compiled the overrides in.
+        if crate::shaders::a3_ground_pom_on() || crate::shaders::arma_ground_pom_on() {
+            let env = |name: &str, default: f64, lo: f64, hi: f64| {
+                std::env::var(name)
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(default)
+                    .clamp(lo, hi)
+            };
+            // each generation's depth is 0 when its own switch is off (ARMA-GROUND-POM: Arma 1 / 2 / DayZ)
+            let a3_depth = if crate::shaders::a3_ground_pom_on() { env("WGR_A3_GROUND_POM_DEPTH", 0.25, 0.0, 0.5) } else { 0.0 };
+            let arma_depth =
+                if crate::shaders::arma_ground_pom_on() { env("WGR_ARMA_GROUND_POM_DEPTH", 0.25, 0.0, 0.5) } else { 0.0 };
+            fs_constants.push(("a3_pom_depth", a3_depth));
+            fs_constants.push(("arma_pom_depth", arma_depth));
+            fs_constants.push(("a3_pom_metres", env("WGR_A3_GROUND_POM_METRES", 20.0, 1.0, 60.0)));
+            fs_constants.push(("a3_pom_steps", env("WGR_A3_GROUND_POM_STEPS", 16.0, 6.0, 48.0)));
+            // PERF-A3-POM-FAR: WGR_A3_POM_FAR_STRIP=0 keeps the march in the far-only pipeline (as before)
+            if std::env::var("WGR_A3_POM_FAR_STRIP").is_ok_and(|v| v.trim() == "0") {
+                fs_constants.push(("a3_pom_far_keep", 1.0));
+            }
+        }
         let rain_flow = rain_flow::RainFlow::new(device);
         let shore_wet = shore_wet::ShoreWet::new(device, queue, rain_flow.view().clone());
+        // LAWN: the layer's atlas bakes on a thread (not in tests: they only need the layout and the stub).
+        let lawn = crate::lawn::compiled().then(|| crate::lawn::Lawn::new(device, queue, !cfg!(test)));
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("wgr_terrain_pipeline_layout"),
             bind_group_layouts: &[
@@ -1138,149 +1656,25 @@ impl Terrain {
                 Some(&group1_layout),
                 Some(&group2_layout),
                 Some(shore_wet.layout()),
+                lawn.as_ref().map(|l| l.layout()),
             ],
             immediate_size: 0,
         });
-        let grid_attrs = wgpu::vertex_attr_array![0 => Float32x3];
-        let inst_attrs =
-            wgpu::vertex_attr_array![1 => Float32x2, 2 => Float32, 3 => Uint32, 4 => Float32x2];
-        let vbuf_layouts = [
-            Some(wgpu::VertexBufferLayout {
-                array_stride: 12,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &grid_attrs,
-            }),
-            Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<WgrTerrainNode>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &inst_attrs,
-            }),
-        ];
-        // Three variants sharing the VS (skirt_k) + layout + geometry: the shading
-        // pipeline (fs_terrain, depth-write ON), its write-off twin for the prepassed
-        // colour pass, and the depth+normal prepass (fs_terrain_prepass -> NORMAL_FORMAT).
-        let make_pipeline = |label: &str,
-                             fs_entry: &str,
-                             fs_constants: &[(&str, f64)],
-                             target: wgpu::TextureFormat,
-                             depth_write: bool,
-                             pipeline_samples: u32| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_terrain"),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &vs_constants,
-                        ..Default::default()
-                    },
-                    buffers: &vbuf_layouts,
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: depth_format(device),
-                    depth_write_enabled: Some(depth_write),
-                    // Reversed-Z: nearer geometry has the larger depth value.
-                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                    stencil: wgpu::StencilState::default(),
-                    bias: wgpu::DepthBiasState::default(),
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: pipeline_samples,
-                    ..Default::default()
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(fs_entry),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: fs_constants,
-                        ..Default::default()
-                    },
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: crate::pipeline_cache::get(&device),
-            })
-        };
-        let pipeline = make_pipeline(
-            "wgr_terrain_pipeline",
-            "fs_terrain",
-            &fs_constants,
-            surface_format,
-            true,
-            sample_count,
-        );
-        let pipeline_no_write = make_pipeline(
-            "wgr_terrain_pipeline_no_write",
-            "fs_terrain",
-            &fs_constants,
-            surface_format,
-            false,
-            sample_count,
-        );
-        let far_split = std::env::var("WGR_TERRAIN_FAR_SPLIT").map(|v| v != "0").unwrap_or(true);
-        let far_pipelines = far_split.then(|| {
-            let fs_far: Vec<(&str, f64)> =
-                fs_constants.iter().copied().chain(std::iter::once(("tw_far_only", 1.0))).collect();
-            (
-                make_pipeline("wgr_terrain_pipeline_far", "fs_terrain", &fs_far, surface_format, true, sample_count),
-                make_pipeline(
-                    "wgr_terrain_pipeline_no_write_far",
-                    "fs_terrain",
-                    &fs_far,
-                    surface_format,
-                    false,
-                    sample_count,
-                ),
-            )
+        let pso = std::sync::Arc::new(TerrainPso {
+            device: device.clone(),
+            layout: pipeline_layout,
+            shader,
+            vs_constants,
         });
-        let dry_pipelines = dry_variant_enabled().then(|| {
-            let fs_dry: Vec<(&str, f64)> =
-                fs_constants.iter().copied().chain(std::iter::once(("wet_ground", 0.0))).collect();
-            let near = (
-                make_pipeline("wgr_terrain_pipeline_dry", "fs_terrain", &fs_dry, surface_format, true, sample_count),
-                make_pipeline("wgr_terrain_pipeline_no_write_dry", "fs_terrain", &fs_dry, surface_format, false,
-                              sample_count),
-            );
-            let far = far_split.then(|| {
-                let fs_dry_far: Vec<(&str, f64)> =
-                    fs_dry.iter().copied().chain(std::iter::once(("tw_far_only", 1.0))).collect();
-                (
-                    make_pipeline("wgr_terrain_pipeline_far_dry", "fs_terrain", &fs_dry_far, surface_format, true,
-                                  sample_count),
-                    make_pipeline("wgr_terrain_pipeline_no_write_far_dry", "fs_terrain", &fs_dry_far,
-                                  surface_format, false, sample_count),
-                )
-            });
-            (near, far)
-        });
-        let prepass_pipeline = make_pipeline(
-            "wgr_terrain_prepass_pipeline",
-            "fs_terrain_prepass",
-            &[],
-            NORMAL_FORMAT,
-            true,
-            sample_count,
-        );
-        let planar_pipeline = make_pipeline(
-            "wgr_terrain_planar_pipeline",
-            "fs_terrain",
-            &fs_constants,
-            surface_format,
-            true,
-            1,
-        );
+        let a3_live = (crate::shaders::a3_ground_pom_on() || crate::shaders::arma_ground_pom_on())
+            .then(|| a3_pom_live_from_env(false));
+        let pipe_cfg = TerrainPipeCfg { pso, fs_constants: fs_constants.to_vec(), surface_format, sample_count };
+        let lawn_live = lawn.is_some().then(|| lawn_live_from_env(crate::lawn::on_now()));
+        let TerrainPipes { wet, dry_pipelines, dents_pipelines, prepass_pipeline, planar_pipeline } =
+            build_terrain_pipes(&pipe_cfg, a3_live, lawn_live);
 
         Terrain {
+            lawn,
             group1_layout,
             group2_layout,
             params_ubo,
@@ -1334,6 +1728,7 @@ impl Terrain {
             shadow_max_steps,
             shadow_penumbra,
             shadow_strength_mul: 1.0,
+            shadow_horizon_on: true,
             // Force a recompute on the first frame after a heightmap arrives.
             shadow_dirty: true,
             last_sun_dir: glam::Vec3::ZERO,
@@ -1354,16 +1749,20 @@ impl Terrain {
             instance_buf,
             instance_cap,
             instance_count: 0,
-            pipeline,
-            pipeline_no_write,
-            far_pipelines,
+            wet,
+            dry_logged: std::sync::atomic::AtomicU8::new(0),
             dry_pipelines,
+            dents_pipelines,
+            dents_live: false,
             mud_near_any: false,
             mud_far_any: false,
             nodes_cpu: Vec::new(),
             height_blocks: None,
             prepass_pipeline,
             planar_pipeline,
+            pipe_cfg,
+            a3_live,
+            lawn_live,
             max_dim: device.limits().max_texture_dimension_2d,
             shore_wet,
             rain_flow,
@@ -1374,7 +1773,15 @@ impl Terrain {
     // (sea_level, time, swash, wet_*) animate every frame, and the static fields are re-sent
     // unchanged. Overwrites the whole params UBO.
     pub fn set_params(&mut self, queue: &wgpu::Queue, params: WgrTerrainParams) {
-        queue.write_buffer(&self.params_ubo, 0, bytemuck::bytes_of(&params));
+        let mut params = params;
+        // VBS1R-THAW: WGR_SNOW_MELT=0 (live) draws the snow as if no thaw had happened; the engine's
+        // melt state goes on (the same lever in the engine turns that off too)
+        if !crate::tunables::tune_flag("WGR_SNOW_MELT", true) {
+            params.snow_melt = 0.0;
+            params.snow_slush = 0.0;
+            params.snow_meltwater = 0.0;
+        }
+        queue.write_buffer(&self.params_ubo, 0, bytemuck::bytes_of(&gpu_params(params)));
         self.params = params;
     }
 
@@ -1404,8 +1811,11 @@ impl Terrain {
 
     // Standing water in mud ruts [0,1], read by terrain.wgsl mud_water_level().
     pub fn set_mud_water(&mut self, queue: &wgpu::Queue, level: f32) {
-        let v = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
-        queue.write_buffer(&self.snow_buffer, 4 * (4 + 512 * 512) * 4, bytemuck::cast_slice(&[v, 0.0, 0.0, 0.0]));
+        // VBS1R-RUTS: the integer part (0..16) is the soil's dryness in sixteenths (dust ruts, not wet
+        // mud), the fraction the water level [0, 0.999] -- one float, the vec4's other three hold CRATER-BOUND.
+        let v = if level.is_finite() { level.clamp(0.0, 16.999) } else { 0.0 };
+        // (one float: the vec4's other three hold CRATER-BOUND, set_craters)
+        queue.write_buffer(&self.snow_buffer, 4 * (4 + 512 * 512) * 4, bytemuck::cast_slice(&[v]));
     }
 
     pub fn set_mud_far(&mut self, queue: &wgpu::Queue, data: &[f32]) {
@@ -1419,12 +1829,37 @@ impl Terrain {
         if valid_crater_views(data, far) {
             let offset = CRATER_BASE + if far { 2 * (4 + 512 * 512) } else { 0 };
             queue.write_buffer(&self.snow_buffer, (offset * 4) as u64, bytemuck::cast_slice(data));
+            if far {
+                // CRATER-BOUND: the circle round everything the far view holds, in the rut-water
+                // vec4's last three floats (terrain.wgsl crater_near)
+                let bound = crater_bound(data);
+                queue.write_buffer(&self.snow_buffer, ((4 * (4 + 512 * 512) + 1) * 4) as u64, bytemuck::cast_slice(&bound));
+            }
         }
     }
 
     pub fn set_snow_marks(&mut self, queue: &wgpu::Queue, data: &[f32]) {
         if valid_snow_marks(data) {
             queue.write_buffer(&self.snow_buffer, (SNOW_MARKS_BASE * 4) as u64, bytemuck::cast_slice(data));
+        }
+    }
+
+    // FOOTPRINT-POM: the prints and tracks near the camera (the whole section; count 0 clears it).
+    pub fn set_ground_dents(&mut self, queue: &wgpu::Queue, data: &[f32]) {
+        let accepted = valid_ground_dents(data);
+        if accepted {
+            queue.write_buffer(&self.snow_buffer, (GROUND_DENTS_BASE * 4) as u64, bytemuck::cast_slice(data));
+            self.dents_live = data[0] > 0.5;
+        }
+        // WGR_GROUND_DENTS_TRACE=1: one stderr line per change of the packed count (the capture's
+        // marker for the on/off windows, on the GPU_TRACE clock)
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TRACE.get_or_init(|| std::env::var("WGR_GROUND_DENTS_TRACE").is_ok_and(|v| v == "1")) {
+            static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+            let count = if accepted { data[0] as i64 } else { -2 };
+            if LAST.swap(count, std::sync::atomic::Ordering::Relaxed) != count {
+                eprintln!("GROUND_DENTS t={:.0} count={count}", crate::upload_stats::clock_ms());
+            }
         }
     }
 
@@ -1478,9 +1913,36 @@ impl Terrain {
             data[0] = n as f32;
             data[4..4 + n * 4].copy_from_slice(&edges[..n * 4]);
         }
+        data[1] = cave_gtao_lane();
+        // the zones are set apart (set_cave_zones): keep them
+        data[TERRAIN_HOLES_ZONES_AT..].copy_from_slice(&self.holes_data[TERRAIN_HOLES_ZONES_AT..]);
         if data != self.holes_data {
             queue.write_buffer(&self.holes_buffer, 0, bytemuck::cast_slice(&data));
             self.holes_data = data;
+            self.holes_gen += 1;
+        }
+    }
+
+    /// (WASSER-ZONEN) The dry zones for the sky visibility (conform.wgsl `cave_zone_dark`), from the
+    /// water producer's zone lanes (water_tw `zone_lanes`: invalid slots already zeroed). Inside a sealed
+    /// zone a point is a closed room: no sun, no sky, no sky reflection -- the room under the sea stops
+    /// mirroring the sky. Flooded zones are never sent. `WGR_ZONE_SKY=0` turns it off (the look before).
+    pub fn set_cave_zones(&mut self, queue: &wgpu::Queue, lanes: &[[f32; 4]; CAVE_ZONE_LANES]) {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let off = *OFF.get_or_init(|| std::env::var("WGR_ZONE_SKY").as_deref() == Ok("0"));
+        let mut changed = false;
+        for (i, lane) in lanes.iter().enumerate() {
+            for (k, v) in lane.iter().enumerate() {
+                let v = if off { 0.0 } else { *v };
+                let slot = &mut self.holes_data[TERRAIN_HOLES_ZONES_AT + i * 4 + k];
+                if *slot != v {
+                    *slot = v;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            queue.write_buffer(&self.holes_buffer, 0, bytemuck::cast_slice(&self.holes_data));
             self.holes_gen += 1;
         }
     }
@@ -1536,7 +1998,7 @@ impl Terrain {
                 depth_or_array_layers: 1,
             },
         );
-        queue.write_buffer(&self.params_ubo, 0, bytemuck::bytes_of(&params));
+        queue.write_buffer(&self.params_ubo, 0, bytemuck::bytes_of(&gpu_params(params)));
 
         // Keep same-size allocations through terrain edits. Queue ordering preserves
         // earlier frames; content generations and shadow recomputation still advance.
@@ -1576,7 +2038,7 @@ impl Terrain {
         // Sky-visibility (sky-view factor): retain the source heightfield and (re)compute the coarse
         // AO grid from it. Sun-independent, so this is the only place it is produced from a new
         // heightmap. Phase A recomputes on every heightmap upload (including fractal subdivision) and
-        // runs synchronously; Phase B adds the base-map-only gate + disk cache (plan §3/§4a).
+        // runs synchronously; Phase B adds the base-map-only gate + disk cache (plan Â§3/Â§4a).
         let previous_skyvis = self.skyvis_src.take();
         self.skyvis_src = Some(SkyvisSrc {
             heights: heights[..(w as usize * h as usize)].to_vec(),
@@ -1611,7 +2073,7 @@ impl Terrain {
     // Amortized sun-shadow sweep: ray-march the heightfield toward the sun once
     // per texel into the mask, recomputing only when the heightmap changed or the
     // sun moved past SUN_MOVE_COS. `sun_to_light` is the (unit) surface-to-light
-    // direction — the negation of frame.sun_dir_world. Records a compute pass into
+    // direction â€” the negation of frame.sun_dir_world. Records a compute pass into
     // the frame encoder before the render segments sample the mask.
     pub fn native_height_bounds(&self) -> [f32;2] { [self.min_height,self.max_height] }
 
@@ -1625,6 +2087,14 @@ impl Terrain {
             return;
         }
         let moved = self.last_sun_dir.dot(sun_to_light) < SUN_MOVE_COS;
+        // VBS1R-HORIZON-SHADOW (VBS1 Remastered cb95513, "terrain horizon map: ridges shade valleys at low
+        // sun"): ours had it already -- this mask, kilometres past the cascades. WGR_HORIZON_SHADOW=0 (live,
+        // triRenderTune) sweeps it at strength 0 for an A/B; default on, as it always was.
+        let horizon = crate::tunables::tune_flag("WGR_HORIZON_SHADOW", true);
+        if horizon != self.shadow_horizon_on {
+            self.shadow_horizon_on = horizon;
+            self.shadow_dirty = true;
+        }
         if !self.shadow_dirty && !moved {
             return;
         }
@@ -1642,13 +2112,13 @@ impl Terrain {
             mask_width: self.mask_width,
             mask_height: self.mask_height,
             max_steps: self.shadow_max_steps,
-            strength: self.shadow_strength_mul,
+            strength: if self.shadow_horizon_on { self.shadow_strength_mul } else { 0.0 },
             sun_dir: sun_to_light.extend(self.max_height),
         };
         queue.write_buffer(&self.shadow_sweep_ubo, 0, bytemuck::bytes_of(&sweep));
 
         // Marker pushed here (not around the call site) so it only appears on frames
-        // the amortized sweep actually records — see the caller in lib.rs.
+        // the amortized sweep actually records â€” see the caller in lib.rs.
         encoder.push_debug_group("wgr_terrain_shadow_mask");
         let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("wgr_terrain_shadow_sweep"),
@@ -1759,7 +2229,7 @@ impl Terrain {
 
     // Re-run the sky-view scan from the retained source heightfield with the current options and
     // upload the fresh mask. No-op before any heightmap has loaded. Bumps mask_gen so the shared
-    // camera bind group (gfx3d ensure()) rebinds to the NEW skyvis view — without this, a live
+    // camera bind group (gfx3d ensure()) rebinds to the NEW skyvis view â€” without this, a live
     // radius/downsample re-scan produces a texture nothing samples (the bind keeps the old view).
     fn rebuild_skyvis(
         &mut self,
@@ -2024,11 +2494,14 @@ impl Terrain {
             enabled: if self.have_heightmap { 1.0 } else { 0.0 },
             hm_width: self.hm_width,
             hm_height: self.hm_height,
-            cdlod_base: GRID_N as f32 * self.terrain_grid * base_mult,
+            // TERRAIN-SMOOTH splits the leaf 2^subdiv times (TerrainWgpu::BuildQuadtree)
+            cdlod_base: GRID_N as f32 * self.terrain_grid * base_mult
+                / if smooth::settings().enabled { (1u32 << smooth::settings().subdiv) as f32 } else { 1.0 },
             cdlod_ratio: ratio,
             cdlod_morph: morph,
             cdlod_mode: mode,
-            _pad: [0, 0],
+            smooth_w: smooth::world_weight(self.params.land_grid, self.terrain_grid),
+            land_grid: self.params.land_grid,
         }
     }
 
@@ -2115,6 +2588,31 @@ impl Terrain {
         self.rebuild_group2(device);
     }
 
+    /// OFP-PERF-REGRESS / LAWN-FOLD: build the colour pipeline set again for the current a3_live / lawn_live.
+    fn rebuild_pipes(&mut self) {
+        let pipes = build_terrain_pipes(&self.pipe_cfg, self.a3_live, self.lawn_live);
+        pipes.wet.start("wgr-terrain-wet-pso");
+        pipes.planar_pipeline.start("wgr-terrain-planar-pso");
+        self.wet = pipes.wet;
+        self.dry_pipelines = pipes.dry_pipelines;
+        self.dents_pipelines = pipes.dents_pipelines;
+        self.prepass_pipeline = pipes.prepass_pipeline;
+        self.planar_pipeline = pipes.planar_pipeline;
+    }
+
+    /// LAWN-FOLD: per frame, with whether the layer draws this frame (lawn::on_now). Rebuilds the set when the
+    /// march must come live (the layer switched on, or WGR_LAWN_FOLD=0) or may fold away again. Returns a log line.
+    pub fn poll_folds(&mut self, lawn_drawing: bool) -> Option<String> {
+        let live = self.lawn_live?;
+        let want = lawn_live_from_env(lawn_drawing);
+        if want == live {
+            return None;
+        }
+        self.lawn_live = Some(want);
+        self.rebuild_pipes();
+        Some(format!("LAWN-FOLD: terrain pipelines rebuilt with the lawn march {}", if want { "live" } else { "folded away" }))
+    }
+
     pub fn set_materials(
         &mut self,
         device: &wgpu::Device,
@@ -2122,17 +2620,37 @@ impl Terrain {
         materials: &[WgrTerrainMaterial],
     ) {
         self.medium_source.replace_materials(!materials.is_empty());
+        // OFP-PERF-REGRESS: the A3-GROUND-POM march is live only while some material carries an authored
+        // stack (the march's slot loop runs over surface_count, so without one it never runs)
+        if let Some(live) = self.a3_live {
+            let want = a3_pom_live_from_env(materials.iter().any(|m| m.surface_count != 0));
+            if want != live {
+                self.a3_live = Some(want);
+                self.rebuild_pipes();
+                eprintln!("[wgr] OFP-PERF-REGRESS: terrain pipelines rebuilt with the A3 ground march {}",
+                          if want { "live" } else { "folded away" });
+            }
+        }
         let upload = if materials.is_empty() {
             &[WgrTerrainMaterial::zeroed()][..]
         } else {
             materials
         };
+        // PERF-TERRAIN-MATERIAL-REUSE (2026-11-21, Altis): a paged ground re-centre re-sends the WHOLE material
+        // table (14,731 entries, ~5.6 MB on Altis) every ~240 m of travel. It went into a new buffer each time
+        // (an allocation of that size, and the group-2 bind group rebuilt around it). Same size = the same
+        // buffer, overwritten in queue order (before the next submit, as a new buffer's contents would be), and
+        // the bind group, which already points at it, is kept. WGR_TERRAIN_MATERIAL_REUSE=0 = always a new one.
+        let bytes: &[u8] = bytemuck::cast_slice(upload);
+        if material_reuse_enabled() && self.materials.size() == bytes.len() as u64 {
+            queue.write_buffer(&self.materials, 0, bytes);
+            return;
+        }
         self.materials = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("wgr_terrain_materials"),
-            contents: bytemuck::cast_slice(upload),
+            contents: bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
-        let _ = queue;
         self.rebuild_group2(device);
     }
 
@@ -2232,6 +2750,12 @@ impl Terrain {
         self.shore_wet.set_rain(queue, self.rain_flow.window());
     }
 
+    /// PERF-TERRAIN-DEEP-SEA: per frame, the depth below the sea level from which the water hides
+    /// the sea floor and that sea level (water_tw `deep_sea_cut`), or None to shade all of it.
+    pub fn set_deep_sea(&mut self, queue: &wgpu::Queue, cut: Option<(f32, f32)>) {
+        self.shore_wet.set_deep_sea(queue, cut);
+    }
+
     /// TW-WATER W3b: Tidewater's wet sand for this frame (state, lace, generation, params), or
     /// None for OP's own coast wet band. See shore_wet.rs.
     pub fn set_shore_wetness(
@@ -2263,17 +2787,32 @@ impl Terrain {
         }
         // PERF-TERRAIN-DRY: the dry twins while nothing can wet the ground (dry_now).
         let dry = if self.dry_now() { self.dry_pipelines.as_ref() } else { None };
-        let pipeline = match (kind, dry) {
-            (TerrainPass::Color, Some(((p, _), _))) => p,
-            (TerrainPass::ColorNoWrite, Some(((_, p), _))) => p,
-            (TerrainPass::Color, None) => &self.pipeline,
-            (TerrainPass::ColorNoWrite, None) => &self.pipeline_no_write,
-            (TerrainPass::Prepass, _) => &self.prepass_pipeline,
-            (TerrainPass::Planar, _) => &self.planar_pipeline,
+        self.log_dry_choice(dry.is_some());
+        // KALTSTART-001: the full set is asked for only when a colour pass cannot use the dry twins;
+        // if its background build is not done yet, this waits for it.
+        let wet = match (kind, dry) {
+            (TerrainPass::Color | TerrainPass::ColorNoWrite, None) => Some(self.wet.get()),
+            _ => None,
         };
-        let far_pipelines = match dry {
-            Some((_, far)) => far.as_ref(),
-            None => self.far_pipelines.as_ref(),
+        let pipeline = match (kind, dry, wet) {
+            (TerrainPass::Color, Some(((p, _), _)), _) => p,
+            (TerrainPass::ColorNoWrite, Some(((_, p), _)), _) => p,
+            (TerrainPass::Color, None, Some(w)) => &w.pipeline,
+            (TerrainPass::ColorNoWrite, None, Some(w)) => &w.pipeline_no_write,
+            (TerrainPass::Prepass, ..) => &self.prepass_pipeline,
+            (TerrainPass::Planar, ..) => self.planar_pipeline.get(),
+            (TerrainPass::Color | TerrainPass::ColorNoWrite, None, None) => unreachable!("wet set fetched above"),
+        };
+        // FOOTPRINT-POM: a print within 20 m on dry ground: the near colour pair with the print march
+        let pipeline = match (kind, dry.is_some() && self.dents_live, self.dents_pipelines.as_ref()) {
+            (TerrainPass::Color, true, Some((p, _))) => p,
+            (TerrainPass::ColorNoWrite, true, Some((_, p))) => p,
+            _ => pipeline,
+        };
+        let far_pipelines = match (dry, wet) {
+            (Some((_, far)), _) => far.as_ref(),
+            (None, Some(w)) => w.far.as_ref(),
+            (None, None) => None,
         };
         // PERF-TERRAIN-FAR-SPLIT: the colour pass draws each run of nodes that lies wholly beyond
         // the Tidewater near band with the far-only pipeline. Exact: the shader's band test uses
@@ -2355,6 +2894,37 @@ impl Terrain {
         }
     }
 
+    /// KALTSTART-001: start building the variants a dry start does not need (the full colour set and
+    /// the planar one) in the background. Renderer::new calls it once everything it waits for is
+    /// built, so they do not compete with the start itself. Harmless if they are already built.
+    pub fn start_deferred_pipelines(&self) {
+        self.wet.start("wgr-terrain-wet-pso");
+        self.planar_pipeline.start("wgr-terrain-planar-pso");
+    }
+
+    /// Log once per change which colour shader the terrain draws and, for the full one, why.
+    fn log_dry_choice(&self, dry: bool) {
+        let now = if dry { 1u8 } else { 2u8 };
+        if self.dry_logged.swap(now, std::sync::atomic::Ordering::Relaxed) == now {
+            return;
+        }
+        if dry {
+            eprintln!("[wgr] PERF-TERRAIN-DRY: dry twin drawn");
+        } else {
+            eprintln!(
+                "[wgr] PERF-TERRAIN-DRY: full shader drawn (twin built={}, rain wetness {:.3} > 0.03={}, \
+                 wet-soil debug={}, rain-flow window={}, mud near={} far={})",
+                self.dry_pipelines.is_some(),
+                self.params._pad1,
+                self.params._pad1 > 0.03,
+                wet_soil_debug_mode(self.params._pad3) != 0.0,
+                self.rain_flow.window()[3] > 0.0,
+                self.mud_near_any,
+                self.mud_far_any,
+            );
+        }
+    }
+
     /// PERF-TERRAIN-DRY: true when the dry twin draws exactly what the full shader would: no
     /// cosmetic rain above the wetness threshold (terrain.wgsl soil_wet_amount's 0.03), no live
     /// rain-flow window, no rut in either mud view, and no wet-soil debug view (which shows the
@@ -2362,6 +2932,9 @@ impl Terrain {
     fn dry_now(&self) -> bool {
         self.dry_pipelines.is_some()
             && self.params._pad1 <= 0.03
+            // VBS1R-THAW: slush and meltwater are wet ground
+            && !(self.params.snow_slush > 0.0)
+            && !(self.params.snow_meltwater > 0.0)
             && wet_soil_debug_mode(self.params._pad3) == 0.0
             && self.rain_flow.window()[3] <= 0.0
             && !self.mud_near_any
@@ -2391,10 +2964,19 @@ impl Terrain {
         pass.set_bind_group(1, &self.group1_bind, &[]);
         pass.set_bind_group(2, &self.group2_bind, &[]);
         pass.set_bind_group(3, self.shore_wet.bind(), &[]);
+        if let Some(lawn) = &self.lawn {
+            pass.set_bind_group(4, lawn.bind(), &[]);
+        }
         pass.set_vertex_buffer(0, self.grid_vbuf.slice(..));
         pass.set_vertex_buffer(1, self.instance_buf.slice(..));
         pass.set_index_buffer(self.grid_ibuf.slice(..), wgpu::IndexFormat::Uint16);
     }
+}
+
+/// PERF-TERRAIN-MATERIAL-REUSE: WGR_TERRAIN_MATERIAL_REUSE=0 = a new material buffer on every set_materials.
+fn material_reuse_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("WGR_TERRAIN_MATERIAL_REUSE").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// PERF-TERRAIN-DRY lever: WGR_TERRAIN_DRY=0 builds no dry twins and always draws the full shader.
@@ -2513,7 +3095,7 @@ fn create_heightmap(device: &wgpu::Device, w: u32, h: u32) -> (wgpu::Texture, wg
 
 // Rgba16Float mask on the heightmap grid: storage-written by the sweep (.r =
 // shadow-ceiling world height, .g = penumbra half-width in metres, .b = strength),
-// sampled with hardware bilinear in fs_terrain. Rgba16Float is the sweet spot —
+// sampled with hardware bilinear in fs_terrain. Rgba16Float is the sweet spot â€”
 // core-guaranteed storage-writable *and* filterable (no FLOAT32_FILTERABLE), with
 // ample precision to store a world height (~0.5 m at 500 m).
 fn create_shadow_mask(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Texture {
@@ -3082,6 +3664,314 @@ mod enfusion_ground_tests {
         assert!(source.contains("authored_ao = mix(authored_ao, 1.0, coverage)"));
     }
 
+    // GROUND-PBR: the photographed-set block compiles and validates both ways, so the default
+    // (switch off, block compiled out) cannot break while tests only see it on, and the far-only
+    // pipeline's override folds it away cleanly.
+    #[test]
+    fn ground_pbr_composes_and_validates_on_and_off() {
+        use naga_oil::compose::{NagaModuleDescriptor, ShaderDefValue};
+        for (on, plain) in [(false, false), (true, false), (true, true)] {
+            let mut composer = crate::shaders::build_composer();
+            let mut defs = std::collections::HashMap::new();
+            if on {
+                defs.insert("GROUND_PBR".to_string(), ShaderDefValue::Bool(true));
+            }
+            if plain {
+                defs.insert("GROUND_PBR_PLAIN".to_string(), ShaderDefValue::Bool(true));
+            }
+            let module = match composer.make_naga_module(NagaModuleDescriptor {
+                source: include_str!("terrain.wgsl"),
+                file_path: "terrain/terrain.wgsl",
+                shader_defs: defs,
+                ..Default::default()
+            }) {
+                Ok(module) => module,
+                Err(error) => panic!("GROUND_PBR={on}: {}", error.emit_to_string(&composer)),
+            };
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("GROUND_PBR={on}: {e:?}"));
+            let has = module.functions.iter().any(|(_, f)| f.name.as_deref() == Some("ground_pbr"));
+            assert_eq!(has, on, "ground_pbr must exist exactly when GROUND_PBR is defined");
+            // hex-tiling (gp_hex_tap) is called only when the plain A/B arm is not compiled; naga keeps
+            // the declaration either way, so check the source split instead
+            let src = include_str!("terrain.wgsl");
+            assert!(src.contains("#ifdef GROUND_PBR_PLAIN"), "the plain arm must stay switchable");
+        }
+    }
+
+    // GROUND-FAR-CONTRAST: the far patchwork composes and validates with and without the define, with and
+    // without the photographed sets, and is absent from the default (off) shader.
+    #[test]
+    fn ground_far_contrast_composes_on_and_off() {
+        use naga_oil::compose::{NagaModuleDescriptor, ShaderDefValue};
+        for (gfc, pbr) in [(false, true), (true, true), (true, false)] {
+            let mut composer = crate::shaders::build_composer();
+            let mut defs = std::collections::HashMap::new();
+            if pbr {
+                defs.insert("GROUND_PBR".to_string(), ShaderDefValue::Bool(true));
+                defs.insert("GROUND_PBR_FAR".to_string(), ShaderDefValue::Bool(true));
+            }
+            if gfc {
+                defs.insert("GROUND_FAR_CONTRAST".to_string(), ShaderDefValue::Bool(true));
+            }
+            let module = match composer.make_naga_module(NagaModuleDescriptor {
+                source: include_str!("terrain.wgsl"),
+                file_path: "terrain/terrain.wgsl",
+                shader_defs: defs,
+                ..Default::default()
+            }) {
+                Ok(module) => module,
+                Err(error) => panic!("GROUND_FAR_CONTRAST={gfc}: {}", error.emit_to_string(&composer)),
+            };
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("GROUND_FAR_CONTRAST={gfc}: {e:?}"));
+            let has = module.functions.iter().any(|(_, f)| f.name.as_deref() == Some("ground_far_contrast"));
+            assert_eq!(has, gfc, "ground_far_contrast must exist exactly when GROUND_FAR_CONTRAST is defined");
+            let ov = module.overrides.iter().any(|(_, o)| o.name.as_deref() == Some("gfc_strength"));
+            assert_eq!(ov, gfc, "gfc_strength is declared only with the define (it is passed only then)");
+        }
+    }
+
+    // GROUND-PBR-ROCK: the sand / rock dispatch, the wet shore and the steep projection compile and
+    // validate with every neighbouring switch, and the hard kinds keep Tidewater's own ground under water.
+    #[test]
+    fn ground_pbr_snow_compiles_on_and_off() {
+        // GROUND-PBR-SNOW: the snow set on the dynamic cover composes and validates with and without the define,
+        // with and without the parallax
+        use naga_oil::compose::{NagaModuleDescriptor, ShaderDefValue};
+        for (snow, pom) in [(false, true), (true, false), (true, true)] {
+            let mut composer = crate::shaders::build_composer();
+            let mut defs = std::collections::HashMap::new();
+            defs.insert("GROUND_PBR".to_string(), ShaderDefValue::Bool(true));
+            for (on, name) in [(snow, "GROUND_PBR_SNOW"), (pom, "GROUND_PBR_POM")] {
+                if on {
+                    defs.insert(name.to_string(), ShaderDefValue::Bool(true));
+                }
+            }
+            let module = match composer.make_naga_module(NagaModuleDescriptor {
+                source: include_str!("terrain.wgsl"),
+                file_path: "terrain/terrain.wgsl",
+                shader_defs: defs,
+                ..Default::default()
+            }) {
+                Ok(module) => module,
+                Err(error) => panic!("SNOW={snow} POM={pom}: {}", error.emit_to_string(&composer)),
+            };
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("SNOW={snow} POM={pom}: {e:?}"));
+        }
+    }
+
+    // FOOTPRINT-POM: the print march composes and validates with and without its define, with and
+    // without the grazing fade, and exists only under GROUND_PBR_POM_DENTS.
+    #[test]
+    fn ground_pom_footprint_dents_compile_on_and_off() {
+        use naga_oil::compose::{NagaModuleDescriptor, ShaderDefValue};
+        for (dents, graze) in [(false, true), (true, true), (true, false)] {
+            let mut composer = crate::shaders::build_composer();
+            let mut defs = std::collections::HashMap::new();
+            defs.insert("GROUND_PBR".to_string(), ShaderDefValue::Bool(true));
+            defs.insert("GROUND_PBR_POM".to_string(), ShaderDefValue::Bool(true));
+            for (on, name) in [(dents, "GROUND_PBR_POM_DENTS"), (graze, "GROUND_PBR_POM_GRAZE")] {
+                if on {
+                    defs.insert(name.to_string(), ShaderDefValue::Bool(true));
+                }
+            }
+            let module = match composer.make_naga_module(NagaModuleDescriptor {
+                source: include_str!("terrain.wgsl"),
+                file_path: "terrain/terrain.wgsl",
+                shader_defs: defs,
+                ..Default::default()
+            }) {
+                Ok(module) => module,
+                Err(error) => panic!("DENTS={dents} GRAZE={graze}: {}", error.emit_to_string(&composer)),
+            };
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("DENTS={dents} GRAZE={graze}: {e:?}"));
+            let has = module.functions.iter().any(|(_, f)| f.name.as_deref() == Some("gd_depth"));
+            assert_eq!(has, dents, "gd_depth must exist exactly under GROUND_PBR_POM_DENTS");
+        }
+    }
+
+    #[test]
+    fn ground_pbr_hard_kinds_compile_on_and_off() {
+        use naga_oil::compose::{NagaModuleDescriptor, ShaderDefValue};
+        for (hard, pom, plain) in [(false, true, false), (true, false, false), (true, true, false), (true, true, true)] {
+            let mut composer = crate::shaders::build_composer();
+            let mut defs = std::collections::HashMap::new();
+            defs.insert("GROUND_PBR".to_string(), ShaderDefValue::Bool(true));
+            for (on, name) in [(hard, "GROUND_PBR_HARD"), (pom, "GROUND_PBR_POM"), (plain, "GROUND_PBR_PLAIN")] {
+                if on {
+                    defs.insert(name.to_string(), ShaderDefValue::Bool(true));
+                }
+            }
+            let module = match composer.make_naga_module(NagaModuleDescriptor {
+                source: include_str!("terrain.wgsl"),
+                file_path: "terrain/terrain.wgsl",
+                shader_defs: defs,
+                ..Default::default()
+            }) {
+                Ok(module) => module,
+                Err(error) => panic!("HARD={hard} POM={pom} PLAIN={plain}: {}", error.emit_to_string(&composer)),
+            };
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("HARD={hard} POM={pom} PLAIN={plain}: {e:?}"));
+        }
+        let src = include_str!("terrain.wgsl");
+        assert!(src.contains("if (gp_has) { gk_hard = smoothstep(-0.6, 0.12, h_sea); }"));
+    }
+
+    // GROUND-POM: the parallax block compiles and validates on and off, with and without the hex
+    // arm; the march exists exactly when GROUND_PBR_POM is defined (and only under GROUND_PBR), and
+    // its self-shadow reaches the sun shadow only through the GROUND_PBR arm of `shadow`.
+    #[test]
+    fn ground_pom_compiles_on_and_off() {
+        use naga_oil::compose::{NagaModuleDescriptor, ShaderDefValue};
+        for (pbr, pom, plain) in [(true, false, false), (true, true, false), (true, true, true), (false, true, false)] {
+            let mut composer = crate::shaders::build_composer();
+            let mut defs = std::collections::HashMap::new();
+            if pbr {
+                defs.insert("GROUND_PBR".to_string(), ShaderDefValue::Bool(true));
+            }
+            if pom {
+                defs.insert("GROUND_PBR_POM".to_string(), ShaderDefValue::Bool(true));
+            }
+            if plain {
+                defs.insert("GROUND_PBR_PLAIN".to_string(), ShaderDefValue::Bool(true));
+            }
+            let module = match composer.make_naga_module(NagaModuleDescriptor {
+                source: include_str!("terrain.wgsl"),
+                file_path: "terrain/terrain.wgsl",
+                shader_defs: defs,
+                ..Default::default()
+            }) {
+                Ok(module) => module,
+                Err(error) => panic!("PBR={pbr} POM={pom} PLAIN={plain}: {}", error.emit_to_string(&composer)),
+            };
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("PBR={pbr} POM={pom} PLAIN={plain}: {e:?}"));
+            let has = module.functions.iter().any(|(_, f)| f.name.as_deref() == Some("gp_pom"));
+            assert_eq!(has, pbr && pom, "gp_pom must exist exactly under GROUND_PBR + GROUND_PBR_POM");
+        }
+        let src = include_str!("terrain.wgsl");
+        // the march itself (gp_pom is the hex wrapper around it since GROUND-POM-ALL)
+        let pom = src.split("fn gp_pom_hx(").nth(1).expect("gp_pom_hx").split("\n}\n").next().unwrap();
+        // the march is bounded, refined, and samples explicit LODs (non-uniform control flow)
+        assert!(pom.contains("for (var i = 0u; i < 50u; i++)"), "the march bound covers the 48 grazing steps");
+        assert!(pom.contains("for (var j = 0u; j < 4u; j++)"));
+        // the heights' mip follows the footprint's SHORT axis: the long one flattened the relief past 2-3 m
+        assert!(pom.contains("let fs = min(length(gx * dims), length(gy * dims));"));
+        assert!(!pom.contains("let fp = max("), "the long-axis mip averages the relief flat");
+        assert!(!pom.contains("textureSample("), "no implicit-derivative samples inside the march");
+        // its height is the ARH alpha, as the colour lookup's blend height
+        assert!(src.contains("textureSampleLevel(ground[th], ground_samp, hx.uv0 + tws_rot(d, hx.a.x), lod).a"));
+        assert!(src.contains("o.h = textureSampleGrad(ground[th], ground_samp, uv, gx, gy).rga;"));
+        assert!(src.contains("canopy_sun_shadow(vec3<f32>(in.world_xz.x, world_y, in.world_xz.y))), gp_shadow)"));
+    }
+
+    // GROUND-POM-ALL: the steep side-projection march and the OFP layers' own relief compose and validate with
+    // the hard kinds on and off, with the footprint dents and the plain (no hex) arm, and exist only under the define.
+    #[test]
+    fn ground_pom_all_compiles_on_and_off() {
+        use naga_oil::compose::{NagaModuleDescriptor, ShaderDefValue};
+        for (all, hard, dents, plain) in [
+            (false, true, false, false),
+            (true, true, false, false),
+            (true, false, false, false),
+            (true, true, true, false),
+            (true, true, false, true),
+        ] {
+            let mut composer = crate::shaders::build_composer();
+            let mut defs = std::collections::HashMap::new();
+            defs.insert("GROUND_PBR".to_string(), ShaderDefValue::Bool(true));
+            defs.insert("GROUND_PBR_POM".to_string(), ShaderDefValue::Bool(true));
+            defs.insert("GROUND_PBR_POM_GRAZE".to_string(), ShaderDefValue::Bool(true));
+            for (on, name) in [
+                (all, "GROUND_POM_ALL"),
+                (hard, "GROUND_PBR_HARD"),
+                (dents, "GROUND_PBR_POM_DENTS"),
+                (plain, "GROUND_PBR_PLAIN"),
+            ] {
+                if on {
+                    defs.insert(name.to_string(), ShaderDefValue::Bool(true));
+                }
+            }
+            let module = match composer.make_naga_module(NagaModuleDescriptor {
+                source: include_str!("terrain.wgsl"),
+                file_path: "terrain/terrain.wgsl",
+                shader_defs: defs,
+                ..Default::default()
+            }) {
+                Ok(module) => module,
+                Err(error) => panic!("ALL={all} HARD={hard} DENTS={dents} PLAIN={plain}: {}", error.emit_to_string(&composer)),
+            };
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("ALL={all} HARD={hard} DENTS={dents} PLAIN={plain}: {e:?}"));
+            let has = module.global_variables.iter().any(|(_, g)| g.name.as_deref() == Some("ofp_rel_sh"));
+            assert_eq!(has, all, "the OFP relief exists exactly under GROUND_POM_ALL");
+        }
+    }
+
+    // A3-GROUND-POM: the authored surfaces' `_nopx` march composes and validates with and without the graze fade
+    // and with the OFP grounds off, reads the height from RED (TexConvert.cfg: `channelSwizzleR = "A"; //height
+    // field`), and exists only under its define.
+    #[test]
+    fn a3_ground_pom_compiles_on_and_off() {
+        use naga_oil::compose::{NagaModuleDescriptor, ShaderDefValue};
+        for (a3, graze, pbr) in [(false, true, true), (true, true, true), (true, false, true), (true, false, false)] {
+            let mut composer = crate::shaders::build_composer();
+            let mut defs = std::collections::HashMap::new();
+            for (on, name) in [
+                (pbr, "GROUND_PBR"),
+                (pbr, "GROUND_PBR_POM"),
+                (pbr, "GROUND_POM_ALL"),
+                (graze, "GROUND_PBR_POM_GRAZE"),
+                (a3, "A3_GROUND_POM"),
+            ] {
+                if on {
+                    defs.insert(name.to_string(), ShaderDefValue::Bool(true));
+                }
+            }
+            let module = match composer.make_naga_module(NagaModuleDescriptor {
+                source: include_str!("terrain.wgsl"),
+                file_path: "terrain/terrain.wgsl",
+                shader_defs: defs,
+                ..Default::default()
+            }) {
+                Ok(module) => module,
+                Err(error) => panic!("A3={a3} GRAZE={graze} PBR={pbr}: {}", error.emit_to_string(&composer)),
+            };
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("A3={a3} GRAZE={graze} PBR={pbr}: {e:?}"));
+            let has = module.global_variables.iter().any(|(_, g)| g.name.as_deref() == Some("a3_pom_sh"));
+            assert_eq!(has, a3, "the authored relief exists exactly under A3_GROUND_POM");
+            // ARMA-GROUND-POM: the other generations' depth is an override of the same module
+            let arma = module.overrides.iter().any(|(_, o)| o.name.as_deref() == Some("arma_pom_depth"));
+            assert_eq!(arma, a3, "arma_pom_depth exists exactly under A3_GROUND_POM");
+            // OFP-PERF-REGRESS: build_terrain_pipes passes a3_pom_live exactly when the define is on
+            let live = module.overrides.iter().any(|(_, o)| o.name.as_deref() == Some("a3_pom_live"));
+            assert_eq!(live, a3, "a3_pom_live exists exactly under A3_GROUND_POM");
+        }
+        let src = include_str!("terrain.wgsl");
+        assert!(src.contains("textureSampleLevel(ground[a.tex], ground_samp, a.uv + a.jx * dw.x + a.jz * dw.y, a.lod).r"));
+        assert!(src.contains("let slot_uv = terrain_uv(material.surface_uvs[i], 2u + i, material.uv_source_mask, surf_pos, surf_tile);"));
+        // ARMA-GROUND-POM: the per-material flag is the C ABI's bit; every generation's relief top is the polygon
+        // (A3-POM-SURFACE-TOP: the march never offsets by half the depth)
+        let header = include_str!("../../../include/wgpu_renderer.hpp");
+        assert!(header.contains("#define WGR_TERRAIN_UV_ARMA_POM 0x80000000u"));
+        assert!(src.contains("const TERRAIN_UV_ARMA_POM: u32 = 0x80000000u;"));
+        assert!(src.contains("let off = hit * dirw;"));
+        assert!(!src.contains("a3_pom_h(a, b, (d - 0.5 * S)"), "no generation straddles the polygon any more");
+    }
+
     #[test]
     fn native_ground_normals_use_raw_rg_and_skip_distant_fetches() {
         let src = include_str!("terrain.wgsl");
@@ -3187,7 +4077,7 @@ mod enfusion_ground_tests {
             "full on must skip the legacy tap rather than blending against it"
         );
         // Zero-initialised, so no world that never sets it can take the branch.
-        assert_eq!(std::mem::size_of::<WgrTerrainParams>(), 88);
+        assert_eq!(std::mem::size_of::<WgrTerrainParams>(), 104);
     }
 }
 
@@ -3296,10 +4186,13 @@ mod terrain_hole_tests {
 
     #[test]
     fn the_hole_buffer_matches_the_shader_struct() {
-        // vec4 header + 64 vec4 edges
-        assert_eq!(super::TERRAIN_HOLES_BYTES, (16 + 64 * 16) as u64);
+        // vec4 header + 64 vec4 edges (terrain.wgsl, grass.wgsl), then WASSER-ZONEN's 16 zone lanes (conform.wgsl)
+        assert_eq!(super::TERRAIN_HOLES_ZONES_AT * 4, 16 + 64 * 16);
+        assert_eq!(super::TERRAIN_HOLES_BYTES, (16 + 64 * 16 + 16 * 16) as u64);
     }
 }
 
 #[cfg(test)]
 mod hole_ceiling_tests;
+#[cfg(test)]
+mod parallel_pso_tests;

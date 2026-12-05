@@ -1,0 +1,16 @@
+; TERRAIN-HIRES check (docs/handover/TERRAIN-HIRES.md): an AI squad and an AI-driven jeep cross Everon's SE
+; coastal slope; every 10 s each logs "TH_POS name x z aboveGround speed" (pass: they move, aboveGround ~0
+; for the soldiers, nobody stuck). The player is moved off the camera poses.
+~2
+player setPos [9200, 1760, 0]
+_jeep = "Jeep" createVehicle [9620, 1330, 0]
+drv moveInDriver _jeep
+~3
+{_x doMove [9820, 1090]} forEach [ai1, ai2, ai3, ai4]
+drv doMove [9860, 1380]
+_i = 0
+#loop
+~10
+{logInfo format ["TH_POS %1 %2 %3 %4 %5", _x, (getPos _x) select 0, (getPos _x) select 1, (getPos _x) select 2, speed _x]} forEach [ai1, ai2, ai3, ai4, vehicle drv]
+_i = _i + 1
+?_i < 20: goto "loop"

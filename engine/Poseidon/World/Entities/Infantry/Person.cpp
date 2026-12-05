@@ -201,7 +201,7 @@ void Person::Simulate(float deltaT, SimulationImportance prec)
     } markWet{probe};
     if (GLandscape == nullptr || !std::isfinite(deltaT) || deltaT <= 0.0f)
         return;
-    const float weatherRain = GLandscape->GetRainDensity();
+    const float weatherRain = GLandscape->GetLiquidRainDensity();
     const float particleRain = GRain.EffectiveDensity();
     const bool particleSnowflakes = GRain.Params().snowflakes;
     const float rain = UniformWettingDensity(weatherRain, particleRain, particleSnowflakes);

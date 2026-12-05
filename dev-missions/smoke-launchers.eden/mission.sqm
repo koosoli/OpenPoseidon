@@ -1,0 +1,63 @@
+version=11;
+class Mission
+{
+    randomSeed=1234;
+    class Intel { year=1985; month=6; day=21; hour=10; minute=0; startWeather=0; forecastWeather=0; startFog=0; forecastFog=0; };
+    class Groups
+    {
+        items=5;
+        class Item0
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=1;
+                class Item0 { position[]={5300,16.33,4300}; azimut=180; id=0; side="WEST"; vehicle="SoldierWB"; player="PLAYER COMMANDER"; leader=1; skill=1; init="this allowDamage false;0 setOvercast 0;0 setRain 0;0 setFog 0;[] exec ""smoke.sqs"""; };
+            };
+        };
+        class Item1
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=1;
+                class Item0 { position[]={5078,0,3990}; azimut=180; id=1; side="WEST"; vehicle="T72"; leader=1; skill=0.9; text="tank1"; };
+            };
+        };
+        class Item2
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=1;
+                class Item0 { position[]={5112,0,3986}; azimut=180; id=2; side="WEST"; vehicle="T72"; leader=1; skill=0.9; text="tank2"; };
+            };
+        };
+        class Item3
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=1;
+                class Item0 { position[]={6400,45,3900}; azimut=270; id=3; side="WEST"; vehicle="UH60"; leader=1; skill=0.9; special="FLY"; text="heli1"; };
+            };
+            class Waypoints
+            {
+                items=1;
+                class Item0 { position[]={4300,0,3900}; type="MOVE"; combat="CARELESS"; speed="LIMITED"; };
+            };
+        };
+        class Item4
+        {
+            side="EAST";
+            class Vehicles
+            {
+                items=1;
+                class Item0 { position[]={5090,0,3700}; azimut=0; id=4; side="EAST"; vehicle="SoldierEAA"; leader=1; skill=0.9; text="aa1"; };
+            };
+        };
+    };
+};
+class Intro { randomSeed=1; class Intel {}; };
+class OutroWin { randomSeed=2; class Intel {}; };
+class OutroLoose { randomSeed=3; class Intel {}; };

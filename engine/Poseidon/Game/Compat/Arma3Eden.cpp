@@ -722,6 +722,10 @@ std::string GroupInitCode(const std::string& code)
     return out;
 }
 
+// Where a module's arguments end in its init line: the module's init event handler runs there
+// (ArcadeTemplate looks for this statement), not ahead of them.
+const char* const kModuleArgsEnd = "_op_m = nil";
+
 std::string SqfString(const std::string& s)
 {
     std::string q = "\"";
@@ -821,13 +825,19 @@ void AttributeCalls(const Node& entity, std::vector<std::string>& parts)
     }
 }
 
-// Inventory class -> addMagazine / addWeapon. Magazines first, so the weapons load.
+// Inventory class -> addMagazine / addWeapon. Magazines first, so the weapons load. Then
+// what he wears -- the inventory is his whole loadout, so a slot it leaves out is empty:
+// uniform, vest, backpack (their typeName), headgear, goggles, hmd -- and the weapons' items.
 void InventoryCalls(const Node& inventory, std::vector<std::string>& parts)
 {
     std::vector<std::string> mags;
     std::vector<std::string> weapons;
+    std::vector<std::string> items;
+    static const char* const itemCommand[] = {"addPrimaryWeaponItem", "addSecondaryWeaponItem", "addHandgunItem"};
+    int kind = 0;
     for (const char* slot : {"primaryWeapon", "secondaryWeapon", "handgun"})
     {
+        const int k = kind++;
         const Node* w = inventory.Class(slot);
         if (!w)
             continue;
@@ -839,31 +849,75 @@ void InventoryCalls(const Node& inventory, std::vector<std::string>& parts)
                 if (const std::string mag = m->S("name"); !mag.empty())
                     mags.push_back(mag);
         weapons.push_back(name);
+        for (const char* key : {"muzzle", "flashlight", "optics", "underBarrel"})
+            if (const std::string item = w->S(key); !item.empty())
+                items.push_back(std::string("this ") + itemCommand[k] + " " + SqfString(item));
     }
+    std::string wear;
+    const auto container = [&](const char* key, const char* add, const char* remove) {
+        const Node* c = inventory.Class(key);
+        const std::string type = c ? c->S("typeName") : std::string();
+        wear += type.empty() ? std::string("; ") + remove + " this" : std::string("; this ") + add + " " + SqfString(type);
+    };
+    container("uniform", "forceAddUniform", "removeUniform");
+    container("vest", "addVest", "removeVest");
+    container("backpack", "addBackpack", "removeBackpack");
+    const auto worn = [&](const char* key, const char* add, const char* remove) {
+        const std::string item = inventory.S(key);
+        wear += item.empty() ? std::string("; ") + remove + " this" : std::string("; this ") + add + " " + SqfString(item);
+    };
+    worn("headgear", "addHeadgear", "removeHeadgear");
+    worn("goggles", "addGoggles", "removeGoggles");
+    if (const std::string hmd = inventory.S("hmd"); !hmd.empty())
+        wear += "; this linkItem " + SqfString(hmd);
+    else
+        wear += "; this unlinkItem hmd this";
+    // the small items it lists, exactly: map, compass, watch, radio, GPS (a unit without a radio
+    // does not hear radio lines -- BIS_fnc_kbTellLocal asks assignedItems for "ItemRadio")
+    wear += "; {this unlinkItem _x} forEach ((assignedItems this) - [headgear this, goggles this, hmd this])";
+    for (const char* key : {"map", "compass", "watch", "radio", "gps"})
+        if (const std::string item = inventory.S(key); !item.empty())
+            wear += "; this linkItem " + SqfString(item);
+    parts.push_back(wear.substr(2));
+    // what each container holds goes into that container (addItemToUniform / -Vest / -Backpack): magazines, items
+    // (first aid kits, tools, attachments) and weapons, as the Arma 3 inventory keeps them
+    std::vector<std::string> cargo;
+    static const char* const containerCommand[] = {"addItemToUniform", "addItemToVest", "addItemToBackpack"};
+    int slot = 0;
     for (const char* container : {"uniform", "vest", "backpack"})
     {
+        const int k = slot++;
         const Node* c = inventory.Class(container);
-        const Node* cargo = c ? c->Class("MagazineCargo") : nullptr;
-        if (!cargo)
+        if (!c)
             continue;
-        for (const Node* item : cargo->Items())
+        for (const char* list : {"MagazineCargo", "ItemCargo", "WeaponCargo"})
         {
-            const std::string mag = item->S("name");
-            const long count = std::clamp(item->I("count", 1), 0L, 20L);
-            for (long i = 0; i < count && !mag.empty(); i++)
-                mags.push_back(mag);
+            const Node* items = c->Class(list);
+            if (!items)
+                continue;
+            for (const Node* item : items->Items())
+            {
+                const std::string name = item->S("name");
+                const long count = std::clamp(item->I("count", 1), 0L, 20L);
+                for (long i = 0; i < count && !name.empty(); i++)
+                    cargo.push_back(std::string("this ") + containerCommand[k] + " " + SqfString(name));
+            }
         }
     }
     if (const std::string binocular = inventory.Class("binocular") ? inventory.Class("binocular")->S("name") : "";
         !binocular.empty())
         weapons.push_back(binocular);
-    if (mags.empty() && weapons.empty())
+    if (mags.empty() && weapons.empty() && cargo.empty())
         return;
     std::string code = "removeAllWeapons this";
     for (const std::string& m : mags)
         code += "; this addMagazine " + SqfString(m);
+    for (const std::string& c : cargo)
+        code += "; " + c;
     for (const std::string& w : weapons)
         code += "; this addWeapon " + SqfString(w);
+    for (const std::string& item : items)
+        code += "; " + item;
     if (!weapons.empty())
         code += "; this selectWeapon " + SqfString(weapons.front());
     parts.push_back(code);
@@ -907,6 +961,9 @@ struct UnitOut
     bool leader = false;
     std::string player;
     std::vector<int> syncs;
+    // the objects it is synchronised with, by their ids (the Arma 2 layout's synchronizations[] of
+    // a unit, which synchronizedObjects reads)
+    std::vector<int> objectSyncs;
     std::vector<std::string> markers;
     std::vector<std::string> prefix; // init statements ahead of the unit's own
     std::vector<std::string> layers; // the Eden layers it sits in, innermost last
@@ -929,6 +986,7 @@ struct TriggerOut
     const Node* node = nullptr;
     std::vector<int> syncs;
     int owner = -1;
+    std::string autoName; // given when an object is synchronised with it and it has no name
 };
 
 struct Ref
@@ -1196,6 +1254,43 @@ class EdenConverter
             const std::string type = Lower(cd ? cd->S("type") : std::string());
             if (type == "sync" || type == "waypointactivation")
             {
+                // An object (unit, vehicle, logic; a group by its leader) synchronised with another:
+                // the Arma 2 layout keeps the other's id in its synchronizations[], which is what
+                // synchronizedObjects reads (a module's units: Zone Restriction, sector control).
+                // A trigger has no id there, so the object keeps its name (a variable), given one
+                // if it has none; waypoint links stay the sync pairs below.
+                const auto ra = _refs.find(a), rb = _refs.find(b);
+                UnitOut* ua = ra != _refs.end() ? UnitFor(ra->second) : nullptr;
+                UnitOut* ub = rb != _refs.end() ? UnitFor(rb->second) : nullptr;
+                if (ua || ub)
+                {
+                    if (ua && ub && ua != ub)
+                    {
+                        ua->objectSyncs.push_back(ub->legacyId);
+                        ub->objectSyncs.push_back(ua->legacyId);
+                        _report.links++;
+                    }
+                    else if (ua || ub)
+                    {
+                        const auto rt = ua ? rb : ra;
+                        if (rt != _refs.end() && rt->second.kind == Ref::Trigger)
+                        {
+                            TriggerOut& t = _triggers[static_cast<size_t>(rt->second.a)];
+                            std::string name = AttrS(*t.node, "name");
+                            if (name.empty())
+                            {
+                                if (t.autoName.empty())
+                                    t.autoName = "op_eden_trg" + std::to_string(rt->first);
+                                name = t.autoName;
+                            }
+                            (ua ? ua : ub)->prefix.push_back(
+                                "this setVariable ['op_syncTriggers', (this getVariable ['op_syncTriggers', []]) + [" +
+                                SqfString(name) + "]]");
+                            _report.links++;
+                        }
+                    }
+                    continue;
+                }
                 // Both ends or neither: a synchronisation the engine sees with one member is
                 // an error in its mission loader (ArcadeTemplate: "syncCounts >= 2"). A group
                 // linked to its own leader is one item too.
@@ -1332,7 +1427,19 @@ class EdenConverter
                     cmd = "moveInCommander";
                 else
                     cmd = "moveInCargo";
-                u.prefix.push_back("this " + cmd + " " + vehicle);
+                // a seat the carrying CWA vehicle does not have (the Ghost Hawk's co-pilot, turret [1], is a
+                // commander seat the UH60 lacks) left the crewman standing beside it -- and his group waited for
+                // him to board, so the helicopter never took off (Showcase_Combined_Arms, 2026-11-23). Ride in
+                // the cargo instead.
+                // a crew seat also makes the vehicle one of its group's vehicles, as Eden's crew are: moveIn*
+                // alone does not, and a group without its vehicle runs a TR UNLOAD waypoint without unloading
+                // anyone (the waypoint finds no cargo of other groups to wait for) -- Showcase_Combined_Arms'
+                // insertion helicopters flew their squads back out, 2026-11-23
+                if (cmd == "moveInCargo")
+                    u.prefix.push_back("this moveInCargo " + vehicle);
+                else
+                    u.prefix.push_back("(group this) addVehicle " + vehicle + "; this " + cmd + " " + vehicle +
+                                       "; if (vehicle this == this) then {this moveInCargo " + vehicle + "}");
             }
             // group attributes -> the leader's init line
             if (leader < 0 || !g.node)
@@ -1405,7 +1512,12 @@ class EdenConverter
                 if (a->Has(key))
                     w.Raw(key, a->S(key));
         }
-        const std::string name = a ? a->S("name") : std::string();
+        // An object's variable name is an attribute; a logic's (game logic, module) stands on the
+        // item itself: name="bis_town" beside dataType="Logic". Without it "position bis_town" was
+        // nil (Orange_Escape's town waypoints, tanks_m01's cottage).
+        std::string name = a ? a->S("name") : std::string();
+        if (name.empty() && u.node)
+            name = u.node->S("name");
         if (emptyVehicle && name.empty() && _vehicleNames.count(u.edenId))
             w.Str("text", _vehicleNames.at(u.edenId));
         else if (!name.empty())
@@ -1437,6 +1549,25 @@ class EdenConverter
                 parts.insert(parts.begin(), "if (" + h + " - " + surface + " > 1.5) then {this setPosASL [" + x +
                                                 "," + y + "," + h + "]}");
             }
+        // a module's arguments (its attributes) and its triggers are set before the module starts:
+        // the engine runs a module's init event handler where kModuleArgsEnd ends them
+        // (ArcadeTemplate), as Arma 3 has them set when the module function runs
+        if (u.logic)
+        {
+            // a module drawn with an area (areaSize[] = {a, height, b}, its rotation, areaIsRectangle) carries it
+            // as Arma 3's "objectArea" [a, b, angle, isRectangle, c]: Old Man's BIS_fnc_om_sectorInit builds its
+            // spawn and despawn areas from it, and without it every sector stayed without one
+            if (const std::vector<double> area = Floats(n, "areaSize"); area.size() >= 3)
+            {
+                const std::vector<double> angles = Floats(*PositionNode(n), "angles");
+                double deg = angles.size() >= 2 ? angles[1] * 180.0 / 3.14159265358979323846 : 0.0;
+                const bool rect = n.I("areaIsRectangle", 0) != 0;
+                parts.push_back("this setVariable ['objectArea', [" + Num(area[0]) + "," + Num(area[2]) + "," +
+                                Num(deg) + "," + (rect ? "true" : "false") + "," + Num(area[1]) + "]]");
+            }
+            AttributeCalls(n, parts);
+            parts.push_back(kModuleArgsEnd);
+        }
         if (a)
         {
             if (const Node* inv = a->Class("Inventory"))
@@ -1447,11 +1578,12 @@ class EdenConverter
             if (const std::string init = a->S("init"); !init.empty())
                 parts.push_back(init);
         }
-        AttributeCalls(n, parts);
+        if (!u.logic)
+            AttributeCalls(n, parts);
         if (const std::string init = JoinInit(parts); !init.empty())
             w.Str("init", init);
-        if (!u.syncs.empty())
-            w.Arr("synchronizations", IntArray(u.syncs));
+        if (!u.objectSyncs.empty())
+            w.Arr("synchronizations", IntArray(u.objectSyncs));
         if (a)
         {
             if (a->Has("presence"))
@@ -1537,6 +1669,8 @@ class EdenConverter
             w.Str("text", text);
         if (const std::string name = a->S("name"); !name.empty())
             w.Str("name", name);
+        else if (!t.autoName.empty())
+            w.Str("name", t.autoName);
         w.Str("expCond", condition);
         if (const std::string act = a->S("onActivation"); !act.empty())
             w.Str("expActiv", act);
@@ -1718,31 +1852,73 @@ class EdenConverter
 // Arma 2 layout: pairwise synchronisations -> groups of two
 // ---------------------------------------------------------------------------------------
 
-void CollectSyncNodes(Node& n, std::vector<Node*>& out, int depth)
+void CollectSyncNodes(Node& n, std::vector<std::pair<Node*, char>>& out, int depth, char kind)
 {
     if (depth > 64)
         return;
     if (n.Find("syncId") || n.Find("synchronizations"))
         if (n.isClass)
-            out.push_back(&n);
+            out.emplace_back(&n, kind);
+    // what the items of a list class are: units (Vehicles), waypoints, triggers (Sensors)
+    const char childKind = IEquals(n.name, "Vehicles") ? 'u' : IEquals(n.name, "Waypoints") ? 'w'
+                         : IEquals(n.name, "Sensors")  ? 's'
+                                                       : '?';
     for (auto& k : n.kids)
         if (k->isClass && !k->isExtern)
-            CollectSyncNodes(*k, out, depth + 1);
+            CollectSyncNodes(*k, out, depth + 1, childKind);
+}
+
+// statements ahead of a unit's own init (legacy layout)
+void PrependInit(Node& unit, const std::string& code)
+{
+    Node* init = unit.Find("init");
+    if (!init || !init->hasValue || init->value.array)
+    {
+        auto e = std::make_unique<Node>();
+        e->name = "init";
+        e->hasValue = true;
+        e->value.quoted = true;
+        e->value.s = code;
+        unit.kids.push_back(std::move(e));
+        return;
+    }
+    init->value.s = init->value.s.empty() ? code : code + "; " + init->value.s;
+}
+
+void SetIntList(Node& n, const char* key, const std::vector<int>& values)
+{
+    auto entry = std::make_unique<Node>();
+    entry->name = key;
+    entry->hasValue = true;
+    entry->value.array = true;
+    for (int g : values)
+    {
+        Val v;
+        v.s = std::to_string(g);
+        entry->value.items.push_back(v);
+    }
+    n.kids.push_back(std::move(entry));
 }
 
 bool RewritePairwiseSyncs(Node& scenario)
 {
-    std::vector<Node*> nodes;
-    CollectSyncNodes(scenario, nodes, 0);
-    std::map<long, Node*> bySyncId;
-    for (Node* n : nodes)
+    std::vector<std::pair<Node*, char>> nodes;
+    CollectSyncNodes(scenario, nodes, 0, '?');
+    std::map<long, std::pair<Node*, char>> bySyncId;
+    for (const auto& [n, kind] : nodes)
         if (n->Has("syncId"))
-            bySyncId[n->I("syncId", -1)] = n;
+            bySyncId[n->I("syncId", -1)] = {n, kind};
     if (bySyncId.empty())
         return false; // the engine's own layout: synchronizations are already groups
     std::map<std::pair<long, long>, int> edges;
     std::map<Node*, std::vector<int>> groups;
-    for (Node* n : nodes)
+    // a unit (module, soldier, vehicle) keeps the ids of the units it is synchronised with, as the
+    // Arma 2 layout does (synchronizedObjects), and the names of its triggers (op_syncTriggers);
+    // waypoints and triggers among themselves stay sync groups
+    std::map<Node*, std::vector<int>> unitIds;
+    std::map<Node*, std::vector<std::string>> unitTriggers;
+    int nextGroup = 0;
+    for (const auto& [n, kind] : nodes)
     {
         const long self = n->I("syncId", -1);
         const Val* list = n->V("synchronizations");
@@ -1755,36 +1931,99 @@ bool RewritePairwiseSyncs(Node& scenario)
             if (partner == bySyncId.end() || other == self)
                 continue;
             const std::pair<long, long> key{std::min(self, other), std::max(self, other)};
-            auto [it, inserted] = edges.emplace(key, static_cast<int>(edges.size()));
-            if (inserted)
+            if (edges.count(key))
+                continue;
+            Node* p = partner->second.first;
+            const char pk = partner->second.second;
+            if (kind == 'u' || pk == 'u')
             {
-                groups[n].push_back(it->second);
-                groups[partner->second].push_back(it->second);
+                edges.emplace(key, -1);
+                if (kind == 'u' && pk == 'u')
+                {
+                    unitIds[n].push_back(static_cast<int>(p->I("id", -1)));
+                    unitIds[p].push_back(static_cast<int>(n->I("id", -1)));
+                }
+                else if (kind == 's' || pk == 's')
+                {
+                    Node* trigger = kind == 's' ? n : p;
+                    Node* unit = kind == 's' ? p : n;
+                    std::string name = trigger->S("name");
+                    if (name.empty())
+                    {
+                        name = "op_legacy_trg" + std::to_string(trigger->I("syncId", -1));
+                        auto e = std::make_unique<Node>();
+                        e->name = "name";
+                        e->hasValue = true;
+                        e->value.quoted = true;
+                        e->value.s = name;
+                        trigger->kids.push_back(std::move(e));
+                    }
+                    unitTriggers[unit].push_back(name);
+                }
+                continue;
             }
+            const int group = nextGroup++;
+            edges.emplace(key, group);
+            groups[n].push_back(group);
+            groups[p].push_back(group);
         }
     }
-    for (Node* n : nodes)
+    for (const auto& [n, kind] : nodes)
     {
         // drop syncId and the pairwise list, then write the groups
         n->kids.erase(std::remove_if(n->kids.begin(), n->kids.end(),
                                      [](const std::unique_ptr<Node>& k)
                                      { return IEquals(k->name, "syncId") || IEquals(k->name, "synchronizations"); }),
                       n->kids.end());
-        const auto it = groups.find(n);
-        if (it == groups.end())
-            continue;
-        auto entry = std::make_unique<Node>();
-        entry->name = "synchronizations";
-        entry->hasValue = true;
-        entry->value.array = true;
-        for (int g : it->second)
-        {
-            Val v;
-            v.s = std::to_string(g);
-            entry->value.items.push_back(v);
-        }
-        n->kids.push_back(std::move(entry));
+        if (const auto it = unitIds.find(n); it != unitIds.end() && kind == 'u')
+            SetIntList(*n, "synchronizations", it->second);
+        else if (const auto g = groups.find(n); g != groups.end())
+            SetIntList(*n, "synchronizations", g->second);
+        if (const auto t = unitTriggers.find(n); t != unitTriggers.end())
+            for (const std::string& name : t->second)
+                PrependInit(*n, "this setVariable ['op_syncTriggers', (this getVariable ['op_syncTriggers', []]) + [" +
+                                    SqfString(name) + "]]");
     }
+    return true;
+}
+
+// A 2D-editor module's arguments (class args { class ItemN { value; parentCls; typeName; }; })
+// become its variables, as Arma 3 sets them: a NUMBER or BOOL argument (its class's Arguments >>
+// typeName) converted, the rest as the text the editor stored. Without them every Livonia-style
+// site of the old missions was of type "any" (site_inits\any.sqf) and spawned nobody.
+bool RewriteLegacyModuleArgs(Node& n, int depth)
+{
+    if (depth > 64)
+        return false;
+    bool changed = false;
+    for (auto& k : n.kids)
+        if (k->isClass && !k->isExtern)
+            changed = RewriteLegacyModuleArgs(*k, depth + 1) || changed;
+    const Node* args = n.Class("args");
+    if (!args || !n.Has("vehicle"))
+        return changed;
+    std::string list, cls;
+    for (const Node* item : args->Items())
+    {
+        const std::string name = item->S("typeName");
+        if (name.empty())
+            continue;
+        if (cls.empty())
+            cls = item->S("parentCls");
+        list += std::string(list.empty() ? "" : ",") + "[" + SqfString(name) + "," + SqfString(item->S("value")) + "]";
+    }
+    if (list.empty())
+        return changed;
+    if (cls.empty())
+        cls = n.S("vehicle");
+    PrependInit(n, "private _op_m = this; {private _t = toUpper getText (configFile >> 'CfgVehicles' >> " + SqfString(cls) +
+                       " >> 'Arguments' >> (_x select 0) >> 'typeName'); private _v = _x select 1; "
+                       "_op_m setVariable [_x select 0, if (_t == 'NUMBER') then {parseNumber _v} else "
+                       "{if (_t == 'BOOL') then {(toLower _v) in ['true', '1']} else {_v}}, true]} forEach [" +
+                       list + "]; " + kModuleArgsEnd);
+    n.kids.erase(std::remove_if(n.kids.begin(), n.kids.end(),
+                                [](const std::unique_ptr<Node>& k) { return k->isClass && IEquals(k->name, "args"); }),
+                 n.kids.end());
     return true;
 }
 } // namespace
@@ -1810,7 +2049,12 @@ bool ConvertArma3MissionText(const std::string& in, std::string& out, EdenReport
         bool changed = false;
         for (const char* scenario : {"Mission", "Intro", "OutroWin", "OutroLoose"})
             if (Node* s = root->Find(scenario); s && s->isClass && !s->isExtern)
+            {
+                // the arguments first: the synchronised triggers' names go ahead of them, so both
+                // are set before the module's init event handler (kModuleArgsEnd)
+                changed = RewriteLegacyModuleArgs(*s, 0) || changed;
                 changed = RewritePairwiseSyncs(*s) || changed;
+            }
         if (!changed)
             return false;
         for (const auto& k : root->kids)

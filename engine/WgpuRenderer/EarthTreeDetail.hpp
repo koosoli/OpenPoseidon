@@ -34,6 +34,10 @@ class EarthTreeDetail
     std::vector<WgrMesh> _meshes;
     std::vector<uint32_t> _indexCounts;
     WgrTexture _broadleaf = 0, _conifer = 0;
+    // EARTH-SNOW: the snow-laden conifer atlas and the bare broadleaves ([variant][lod])
+    WgrTexture _coniferSnow = 0;
+    std::vector<WgrMesh> _bare;
+    std::vector<uint32_t> _bareCounts;
     std::vector<EarthFeatureStream::TreeInstance> _trees;
     // the coarse batch, and which of its trees are collapsed (the ones drawn here), chosen around
     // _centre and refreshed when the camera has moved Rehide metres from it

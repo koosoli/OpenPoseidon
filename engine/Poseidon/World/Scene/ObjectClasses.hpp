@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+
 #include <Poseidon/IO/ParamFile/ParamFile.hpp>
 
 #include <Poseidon/World/Scene/Object.hpp>
@@ -74,6 +76,9 @@ class StreetLampType: public EntityHitType
 	float _brightness;
 	Color _colorDiffuse;
 	Color _colorAmbient;
+	// LAMP-DAY (MrDudeX, 2026-12-03): config `lightByDay = 1` lets the lamp shine by day too (interior lamps,
+	// e.g. the MGS2 Big Shell: a closed room is dark at noon). Default 0 = old night-only rule.
+	bool _lightByDay = false;
 
 	public:
 	StreetLampType( const ParamEntry *param );
@@ -157,6 +162,16 @@ class RoadTypeBank: public BankArray<RoadType>
 
 extern RoadTypeBank RoadTypes;
 
+//! ROAD-LOAD: what RoadType's model-space road cut did (ObjectClasses.cpp RoadDensifyGridMetres), summed
+//! over the road models created since the last report; RoadNet's "Road net:" line reports and clears it.
+struct RoadDensifyStats
+{
+	int models = 0;
+	int addedFaces = 0;
+	float gridMetres = -1.0f; //!< -1 = no road model built under the GPU conform
+};
+extern RoadDensifyStats GRoadDensifyStats;
+
 class Road: public Object
 {
 	typedef Object base;
@@ -181,6 +196,8 @@ class Road: public Object
 
 #define FOREST_PROXY_ENABLE 0
 
+struct ForestTreeState; // FOREST-DESTRUCT (ForestTreeDestruct.hpp)
+
 class ForestPlain: public Object
 {
 	typedef Object base;
@@ -197,8 +214,29 @@ class ForestPlain: public Object
 	bool _conformValid = false;
 	void ComputeConformPlane();
 
+	// FOREST-DESTRUCT (ForestTreeDestruct.cpp): the block's trees one by one -- damage, fall phase and
+	// direction per Geometry component. Null while every tree stands (one pointer per block).
+	std::unique_ptr<ForestTreeState> _trees;
+	friend struct ForestTreeAccess;
+
 	public:
 	ForestPlain( LODShapeWithShadow *type, int id );
+	~ForestPlain() override;
+
+	// FOREST-DESTRUCT
+	bool TakesPartDamage() const override;
+	bool ComponentRemoved(int level, int component) const override;
+	int PartTreeAt(Vector3Par baseModel) const override;
+	bool PartTreeFall(int tree, Vector3 &axis, float &angle) const override;
+	bool PartTreePose(int tree, PartTreePoseData &pose) const override;
+	void DoDammage(EntityAI *owner, Vector3Par pos, float val, float valRange, RString ammo) override;
+	bool MustBeSaved() const override;
+	LSError Serialize(ParamArchive &ar) override;
+	void ResetStatus() override;
+	/// Advance the falling trees; false when none falls any more.
+	bool SimulateTreeFalls(float deltaT);
+	/// Trees down (falling or fallen).
+	int FallenTrees() const;
 
 	void InitSkew( Landscape *land ) override; // call to prepare skew matrix
 	void OnTerrainChanged( Landscape *land ) override;
@@ -255,6 +293,8 @@ class Forest: public ForestPlain
 	
 	public:
 	Forest( BuildingType *type, int id );
+	// FOREST-MIX: the stock block's type drawn with a stand variant's shape (same non-visual LODs)
+	Forest( BuildingType *type, LODShapeWithShadow *shape, int id );
 	~Forest() override;
 
 	#if FOREST_PATHS // forest are working without paths much faster

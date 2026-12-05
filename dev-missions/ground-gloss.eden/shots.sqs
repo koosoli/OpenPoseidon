@@ -1,0 +1,16 @@
+; GGX-GROUND-ALL A/B poses on Everon (scripts/Capture-GroundGloss.ps1), 17:30 low sun in the west (mission.sqm).
+; [name, x, z, height above ground, azimuth, elevation]
+player setPos [4700, 3700, 0]
+_poses = [["field_into_sun", 3500, 4000, 6, 262, -8], ["field_sun_behind", 3500, 4000, 6, 82, -10], ["dirt_into_sun", 9000, 2500, 3, 262, -28], ["dirt_sun_behind", 9000, 2500, 3, 82, -28], ["path_into_sun", 7500, 2000, 6, 262, -8]]
+~8
+_i = 0
+#pose
+_p = _poses select _i
+_h = (triTerrainHeight [_p select 1, _p select 2]) + (_p select 3)
+_c = triFreeFlyPose format ["[%1,%2,%3] az %4 el %5", _p select 1, _p select 2, _h, _p select 4, _p select 5]
+~6
+triScreenshot format ["sun_%1", _p select 0]
+~0.6
+_i = _i + 1
+? _i < count _poses : goto "pose"
+triEndTest

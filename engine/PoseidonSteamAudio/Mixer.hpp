@@ -216,6 +216,7 @@ class Mixer
 
     void SetListener(const float pos[3], const float vel[3], const float dir[3], const float up[3]);
     void SetMasterGain(float gain) { _masterGain.store(gain, std::memory_order_release); }
+    float MasterGain() const { return _masterGain.load(std::memory_order_acquire); } // (the sound overlay)
     // (OP) the listener under water: 0..1 and the depth (m), Tidewater's muffling of everything from above
     void SetUnderwater(float under, float depth)
     {

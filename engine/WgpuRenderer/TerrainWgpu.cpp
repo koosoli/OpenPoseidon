@@ -1,8 +1,14 @@
 #include "TerrainWgpu.hpp"
+#include "RendererOwnerCheck.hpp" // thread-role check on direct wgr_* calls
+#include "TerrainGroundFallback.hpp"
+#include <Poseidon/World/Terrain/EarthCredits.hpp>
 #include <Poseidon/World/Terrain/EarthMoonFrame.hpp>
 #include <Poseidon/World/Terrain/CraterField.hpp>
+#include <Poseidon/World/Terrain/GroundDents.hpp>
 #include <functional>
 #include "TerrainWgpuTidewaterDetail.hpp"
+#include "TerrainWgpuGroundPbr.hpp"
+#include "TerrainWgpuArmaRelief.hpp"
 #include "FishSchools.hpp"
 #include "BirdFlocks.hpp"
 #include "ReefLife.hpp"
@@ -10,10 +16,13 @@
 #include "BeachDebris.hpp"
 #include "ProceduralTrees.hpp"
 #include "EarthTreeDetail.hpp"
+#include <Poseidon/World/Terrain/EarthClimateSnow.hpp>
+#include "EarthTraffic.hpp"
 #include "EarthTileCache.hpp"
 #include "EarthGroundNodes.hpp"
 #include <Poseidon/Dev/Diag/PhaseSplit.hpp>
 #include <Poseidon/World/Weather/SnowField.hpp>
+#include <Poseidon/World/Weather/SnowMelt.hpp> // VBS1R-THAW
 #include <Poseidon/World/Weather/SnowShelter.hpp>
 #include <Poseidon/World/Weather/MudField.hpp>
 #include <Poseidon/World/Weather/MudGroundAdmission.hpp>
@@ -32,6 +41,9 @@
 #include "EarthLandCover.hpp"
 #include "SandUploadReceipt.hpp"
 #include "EngineWgpu.hpp"
+#include "ClusterLodBuild.hpp" // EARTH-LOAD-TREES: the tree models' cluster-LOD entries read ahead
+#include <Poseidon/World/Terrain/LoadPreparse.hpp> // EARTH-LOAD-TREES: AsyncModelPreload
+#include <Poseidon/Graphics/Rendering/Shape/Shape.hpp>
 #include "TextureWgpu.hpp"
 #include "TextureBankWgpu.hpp"
 #include "WaterWgpu.hpp"
@@ -61,6 +73,7 @@
 #include <atomic>
 #include <unordered_set>
 #include <thread>
+#include <optional>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -77,6 +90,22 @@
 
 namespace Poseidon
 {
+namespace
+{
+// OFP-SNOW-EARTH (WGR_OFP_SNOW_EARTH, bit 0) and OFP-GROUND-EARTH (WGR_OFP_GROUND_EARTH, bit 1): the Whole World's
+// snow and ground rules on the island maps (terrain.wgsl ofp_rules), read EVERY frame so one launch can A/B them
+// (triSetEnv). Snow default on (=0 the cover before, exactly); ground default OFF (=1 on: its A/B of 2026-11-29 was
+// not clearly better). They ride TerrainParams' last padding lane.
+float OfpEarthRuleBits()
+{
+    const auto on = [](const char* name, bool byDefault)
+    {
+        const char* v = std::getenv(name);
+        return v == nullptr || v[0] == '\0' ? byDefault : v[0] != '0';
+    };
+    return float((on("WGR_OFP_SNOW_EARTH", true) ? 1u : 0u) | (on("WGR_OFP_GROUND_EARTH", false) ? 2u : 0u));
+}
+} // namespace
 // Grid-mesh resolution per axis; must match GRID_N in terrain/mod.rs.
 constexpr int TerrainGridN = 32;
 
@@ -124,6 +153,16 @@ struct EarthInstallTimes
                      waited, parts);
     }
 };
+// PERF-PAGE-MEMO (2026-11-21, Altis): WGR_TERRAIN_PAGE_MEMO=0 = the per-re-centre recomputation before.
+bool TerrainPageMemoEnabled()
+{
+    static const bool enabled = [] {
+        const char* value = std::getenv("WGR_TERRAIN_PAGE_MEMO");
+        return !(value && value[0] == '0');
+    }();
+    return enabled;
+}
+
 bool TerrainPageTimingsEnabled()
 {
     static const bool enabled = [] {
@@ -467,7 +506,7 @@ TerrainWgpu::TerrainWgpu(EngineWgpu& engine, WgrRenderer* renderer) : _engine(en
         if(cache && *cache)
         {
             provider=std::make_unique<EarthImageryTiles>(std::filesystem::u8path(cache),
-                EarthProviders::Load(std::filesystem::u8path(cache)).Imagery());
+                EarthProviders::Load(std::filesystem::u8path(cache)).Imagery(),"globe overview");
             if(!provider->Enabled()) provider.reset();
         }
         if(const char* image=std::getenv("POSEIDON_EARTH_IMAGERY");image && *image && std::filesystem::exists(std::filesystem::u8path(image)))
@@ -485,6 +524,9 @@ TerrainWgpu::TerrainWgpu(EngineWgpu& engine, WgrRenderer* renderer) : _engine(en
             }
             LOG_INFO(Graphics, "Earth imagery provider '{}': overview {}", provider->Source().id,
                      _earthImageryPath.empty() ? "unavailable (plain globe)" : _earthImageryPath.c_str());
+            // the on-screen credit line (EarthCredits.hpp; FABLEFLIGHT WP3 brought it in for Google's tiles)
+            if(!provider->Source().attribution.empty())
+                EarthStreaming::Credits().Set("0 imagery", "Imagery: " + provider->Source().attribution);
         }
         const char* surface=std::getenv("POSEIDON_EARTH_SURFACE");
         if(cache && *cache && !_earthImageryPath.empty() && ((surface && std::strcmp(surface,"1")==0) || provider))
@@ -531,6 +573,21 @@ TerrainWgpu::TerrainWgpu(EngineWgpu& engine, WgrRenderer* renderer) : _engine(en
             if(const char* cache=std::getenv("POSEIDON_EARTH_CACHE");cache && *cache)
                 _earthFeatures=std::make_unique<EarthFeatureStream>(std::filesystem::u8path(cache));
         }
+        // FABLEFLIGHT WP3: Google Photorealistic 3D Tiles, only with WGR_EARTH_PHOTO3D=1 AND the player's own key
+        // (POSEIDON_EARTH_PHOTO3D_KEY or providers.cfg photo3d_key); without a key: nothing, not one request.
+        if(EarthPhoto3D::Wanted())
+        {
+            const char* cache=std::getenv("POSEIDON_EARTH_CACHE");
+            const std::string key=EarthPhoto3D::Key(std::filesystem::u8path(cache?cache:""));
+            if(key.empty())
+                LOG_INFO(Graphics,"Earth photo 3D tiles: WGR_EARTH_PHOTO3D=1 but no Map Tiles API key (POSEIDON_EARTH_PHOTO3D_KEY or "
+                                  "photo3d_key in providers.cfg); off");
+            else
+            {
+                const char* detail=std::getenv("WGR_EARTH_PHOTO3D_DETAIL");
+                _earthPhoto=std::make_unique<EarthPhoto3D>(key,detail?std::atoi(detail):1);
+            }
+        }
         LOG_INFO(Graphics, "Earth terrain prototype enabled: adaptive 6.4/25.6km resident ground plus curved horizon");
     }
     _baseMult = EnvFloat("WGR_TERRAIN_LOD_BASE", 4.0f);
@@ -567,6 +624,129 @@ struct EarthSurfaceStreamAtlasRef
 // grey of road, roof and rock, the blue of water or the white of snow; dry grass and stubble (yellow
 // green) count too. Read per 3 m cell from the near atlas through its own chart (NearUv), so the mask
 // lies exactly under the imagery the ground is drawn with. WGR_EARTH_GRASS=0 keeps the earth bare.
+float TerrainWgpu::UploadEarthGroundClasses(const EarthTerrainStream::Patch& patch)
+{
+    constexpr uint32_t HmN = 257, N = 128;
+    EarthLandCover* landCover = EarthLandCover::Get();
+    if (!landCover || !_engine.EarthGroundMaterialsOn() || !(patch.gridMetres > 0))
+        return 1.0f; // nothing to wait for
+    const double span = patch.gridMetres * double(HmN - 1);
+    std::vector<std::pair<double, double>> points(size_t(N) * N);
+    for (uint32_t j = 0; j < N; ++j)
+        for (uint32_t i = 0; i < N; ++i)
+        {
+            const auto geo = Earth::FromLocal(patch.originLatitude, patch.originLongitude, patch.x + (i + 0.5) * span / N,
+                                              patch.z + (j + 0.5) * span / N);
+            points[size_t(j) * N + i] = {geo.latitude, geo.longitude};
+        }
+    std::vector<EarthLandCover::Class> cover;
+    landCover->PeekMany(points, cover);
+    // layer weights (grass, soil, paved, bare) per WorldCover class; water, snow and unknown stay zero (the
+    // photo's own colour decides there)
+    std::vector<uint8_t> rgba(size_t(N) * N * 4, 0);
+    // EARTH-GROUND2 (WGR_EARTH_GROUND2 set at all): forest, cropland, built-up, grassland
+    const bool ground2 = !(std::getenv("WGR_EARTH_GROUND2") && std::getenv("WGR_EARTH_GROUND2")[0] == '0'); // default on (owner 2026-11-29)
+    std::vector<uint8_t> rgba2(ground2 ? size_t(N) * N * 4 : 0, 0);
+    size_t known = 0;
+    for (size_t k = 0; k < cover.size() && k < size_t(N) * N; ++k)
+    {
+        uint8_t w[4] = {0, 0, 0, 0};
+        switch (cover[k])
+        {
+        case EarthLandCover::Trees: w[0] = 110; w[1] = 145; break; // forest floor: soil and some green
+        case EarthLandCover::Shrubland: w[0] = 128; w[1] = 127; break;
+        case EarthLandCover::Grassland: case EarthLandCover::Moss: w[0] = 255; break;
+        case EarthLandCover::Cropland: w[0] = 70; w[1] = 185; break;
+        case EarthLandCover::BuiltUp: w[2] = 200; w[1] = 55; break;
+        case EarthLandCover::Bare: w[3] = 255; break;
+        case EarthLandCover::Wetland: case EarthLandCover::Mangroves: w[0] = 170; w[1] = 85; break;
+        default: break;
+        }
+        known += (w[0] | w[1] | w[2] | w[3]) != 0;
+        std::memcpy(&rgba[k * 4], w, 4);
+        if (ground2)
+        {
+            uint8_t* o = &rgba2[k * 4];
+            switch (cover[k])
+            {
+            case EarthLandCover::Trees: o[0] = 255; break;
+            case EarthLandCover::Cropland: o[1] = 255; break;
+            case EarthLandCover::BuiltUp: o[2] = 255; break;
+            case EarthLandCover::Grassland: case EarthLandCover::Moss: case EarthLandCover::Shrubland:
+            case EarthLandCover::Wetland: case EarthLandCover::Mangroves: o[3] = 255; break;
+            default: break;
+            }
+        }
+    }
+    // EARTH-GROUND3 (after SmartImposter's World::ground_mask, MIT; see THIRD_PARTY_NOTICES.md): the biome mask the
+    // layer rules read -- R canopy cover (WorldCover trees, spread over ~2 cells: crowns overhang their 10 m pixel),
+    // G water proximity (1 at open water, 0 from ~60 m), B curvature (0.5 flat, > 0.5 convex ridges, < 0.5 hollows;
+    // from the patch heights over ~12 m), A wet soil (wetland, mangrove, moss and lichen). Always built while GROUND2
+    // is, so the per-frame switch (WGR_EARTH_GROUND3) can A/B it in one launch.
+    std::vector<uint8_t> rgba3(ground2 ? size_t(N) * N * 4 : 0, 0);
+    if (ground2 && cover.size() >= size_t(N) * N)
+    {
+        const auto at = [&](int i, int j) { return cover[size_t(std::clamp(j, 0, int(N) - 1)) * N + size_t(std::clamp(i, 0, int(N) - 1))]; };
+        // water distance in cells (two-pass chamfer)
+        std::vector<float> dist(size_t(N) * N, 1e9f);
+        for (uint32_t k = 0; k < N * N; ++k)
+            if (cover[k] == EarthLandCover::Water)
+                dist[k] = 0.0f;
+        for (int pass = 0; pass < 2; ++pass)
+            for (int jj = 0; jj < int(N); ++jj)
+                for (int ii = 0; ii < int(N); ++ii)
+                {
+                    const int i = pass ? int(N) - 1 - ii : ii, j = pass ? int(N) - 1 - jj : jj, d = pass ? 1 : -1;
+                    float& v = dist[size_t(j) * N + i];
+                    if (i + d >= 0 && i + d < int(N)) v = std::min(v, dist[size_t(j) * N + i + d] + 1.0f);
+                    if (j + d >= 0 && j + d < int(N)) v = std::min(v, dist[size_t(j + d) * N + i] + 1.0f);
+                    if (i + d >= 0 && i + d < int(N) && j + d >= 0 && j + d < int(N))
+                        v = std::min(v, dist[size_t(j + d) * N + i + d] + 1.4142f);
+                }
+        const double cellM = span / double(N);
+        const bool heights = patch.heights.size() == size_t(HmN) * HmN;
+        const auto hAt = [&](double fx, double fz) // fx, fz in heixels
+        {
+            const int i = std::clamp(int(std::lround(fx)), 0, int(HmN) - 1), j = std::clamp(int(std::lround(fz)), 0, int(HmN) - 1);
+            return double(patch.heights[size_t(j) * HmN + i]);
+        };
+        for (uint32_t j = 0; j < N; ++j)
+            for (uint32_t i = 0; i < N; ++i)
+            {
+                uint8_t* o = &rgba3[(size_t(j) * N + i) * 4];
+                float trees = 0.0f, wsum = 0.0f;
+                for (int dj = -2; dj <= 2; ++dj)
+                    for (int di = -2; di <= 2; ++di)
+                    {
+                        const float w = 1.0f / (1.0f + float(di * di + dj * dj));
+                        trees += w * (at(int(i) + di, int(j) + dj) == EarthLandCover::Trees ? 1.0f : 0.0f);
+                        wsum += w;
+                    }
+                o[0] = uint8_t(std::lround(255.0f * trees / wsum));
+                const float metres = dist[size_t(j) * N + i] * float(cellM);
+                o[1] = uint8_t(std::lround(255.0f * std::clamp(1.0f - metres / 60.0f, 0.0f, 1.0f)));
+                float curv = 0.0f;
+                if (heights)
+                {
+                    // Laplacian over +-r heixels (~12 m): negative on ridges (convex)
+                    const double r = std::max(1.0, 12.0 / double(patch.gridMetres));
+                    const double cx = (i + 0.5) * double(HmN - 1) / N, cz = (j + 0.5) * double(HmN - 1) / N;
+                    const double lap = hAt(cx + r, cz) + hAt(cx - r, cz) + hAt(cx, cz + r) + hAt(cx, cz - r) - 4.0 * hAt(cx, cz);
+                    curv = float(-lap / (r * double(patch.gridMetres)) * 8.0); // ~0.5 m over 12 m saturates
+                }
+                o[2] = uint8_t(std::lround(255.0f * std::clamp(0.5f + 0.5f * curv, 0.0f, 1.0f)));
+                const auto c = cover[size_t(j) * N + i];
+                o[3] = (c == EarthLandCover::Wetland || c == EarthLandCover::Mangroves || c == EarthLandCover::Moss) ? 255 : 0;
+            }
+    }
+    _engine.SetEarthGroundClasses(rgba.data(), N, float(patch.x), float(patch.z), float(span),
+                                  ground2 ? rgba2.data() : nullptr, rgba3.empty() ? nullptr : rgba3.data());
+    const double share = double(known) / double(cover.empty() ? 1 : cover.size());
+    LOG_INFO(Graphics, "Earth ground classes: WorldCover known on {:.0f}% of the near patch ({:.1f} km)", 100.0 * share,
+             span / 1000.0);
+    return float(share);
+}
+
 bool TerrainWgpu::UploadEarthGrass(const EarthTerrainStream::Patch& patch, const EarthSurfaceStreamAtlasRef& atlas)
 {
     static const bool enabled = []
@@ -623,6 +803,15 @@ bool TerrainWgpu::UploadEarthGrass(const EarthTerrainStream::Patch& patch, const
                     ruledOut += meadow || dry;
                     continue;
                 }
+                // Under a closed canopy the imagery shows the crowns, and a leafless or dead stand (Riddagshausen's
+                // Buchhorst, the Harz spruce) reads as meadow green: 85 % of a forested patch carried a full meadow
+                // of blades through the wood (2026-11-29). On WorldCover's tree class only bright, plainly grassy
+                // pixels -- clearings, rides, the sunny edge -- grow grass; the forest floor is the ground layer's.
+                if (c == EarthLandCover::Trees && !(meadow && lum > 0.26f && g >= r * 1.08f))
+                {
+                    ruledOut += meadow || dry;
+                    continue;
+                }
             }
             if (meadow || dry || all)
             {
@@ -631,10 +820,10 @@ bool TerrainWgpu::UploadEarthGrass(const EarthTerrainStream::Patch& patch, const
             }
         }
     EngineWgpu::AcquireProducerWindow("Earth grass ground");
-    wgr_grass_set_earth_ground(_renderer, patch.x, patch.z, patch.gridMetres, HmN, patch.heights.data(), cell, GeoN,
+    wgr_grass_set_earth_ground(WGR_OWNED(_renderer), patch.x, patch.z, patch.gridMetres, HmN, patch.heights.data(), cell, GeoN,
                                geography.data(), 0.0f);
     const auto [lo, hi] = std::minmax_element(patch.heights.begin(), patch.heights.end());
-    LOG_INFO(Graphics, "Earth grass: {:.0f}% of the near patch ({:.1f} km from {:.0f}, {:.0f}; {:.1f} m cells; ground {:.0f}..{:.0f} m) reads as meadow in the imagery; {:.0f}% more ruled out by WorldCover",
+    LOG_INFO(Graphics, "Earth grass: {:.0f}% of the near patch ({:.1f} km from {:.0f}, {:.0f}; {:.1f} m cells; ground {:.0f}..{:.0f} m) reads as meadow in the imagery; {:.0f}% more ruled out by WorldCover (built-up, bare, snow, water, closed canopy)",
              100.0 * double(grass) / double(geography.size()), span / 1000.0f, patch.x, patch.z, cell, *lo, *hi,
              100.0 * double(ruledOut) / double(geography.size()));
     return true;
@@ -734,6 +923,323 @@ std::vector<EarthFeatureStream::TreeInstance> TerrainWgpu::EarthCanopyTrees(cons
     return trees;
 }
 
+// The model tier's species, by the tree's geographic seed and its latitude (conifers toward the boreal belt, stone
+// pines and figs in the Mediterranean).
+static const char* const kEarthBroadleaf[] = {"data3d\\str buk.p3d", "data3d\\str dub.p3d", "data3d\\str lipa.p3d",
+                                              "data3d\\str javor.p3d", "data3d\\str kastan.p3d", "data3d\\str briza.p3d",
+                                              "data3d\\str habr.p3d", "data3d\\str dub jiny.p3d", "data3d\\str_topol.p3d"};
+static const char* const kEarthConifer[] = {"data3d\\str smrk.p3d", "data3d\\str smrk vysoky.p3d", "data3d\\str jedle.p3d",
+                                            "data3d\\str smrk dvoj.p3d", "data3d\\str borovice.p3d"};
+static const char* const kEarthMediterranean[] = {"data3d\\str_pinie.p3d", "data3d\\str borovice.p3d",
+                                                  "data3d\\str_fikovnik.p3d", "data3d\\str dub.p3d", "data3d\\str kastan.p3d"};
+static const char* EarthTreeModelFor(const EarthFeatureStream::TreeInstance& t)
+{
+    const uint64_t s = t.seed;
+    const float lat = float(std::fabs(t.latitude));
+    const float conifers = std::clamp((lat - 38.0f) / 22.0f, 0.0f, 0.85f);
+    const float pick = float((s >> 8) & 0xffff) / 65535.0f;
+    if (lat < 42.0f)
+        return kEarthMediterranean[(s >> 24) % std::size(kEarthMediterranean)];
+    if (pick < conifers)
+        return kEarthConifer[(s >> 24) % std::size(kEarthConifer)];
+    return kEarthBroadleaf[(s >> 24) % std::size(kEarthBroadleaf)];
+}
+
+// EARTH-LOAD-TREES (gap 2): every model the latitude band can pick is requested from the task pool the moment the
+// Whole World draws (north of 42 degrees always the same 14), and one is installed a frame.
+// WGR_EARTH_TREE_PRELOAD=0: the old synchronous loads inside the placement.
+void TerrainWgpu::PumpEarthTreePreload(double latitude)
+{
+    static const bool enabled = []
+    {
+        const char* models = std::getenv("WGR_EARTH_TREE_MODELS");
+        const char* preload = std::getenv("WGR_EARTH_TREE_PRELOAD");
+        return !(models && models[0] == '0') && !(preload && preload[0] == '0');
+    }();
+    if (!enabled)
+        return;
+    const int band = std::fabs(latitude) < 42.0 ? 1 : 2;
+    if (!_earthTreePreload)
+    {
+        _earthTreePreload = std::make_unique<AsyncModelPreload>();
+        _earthTreePreloadBand = 0;
+    }
+    if (band != _earthTreePreloadBand)
+    {
+        _earthTreePreloadBand = band;
+        std::vector<std::string> names;
+        const auto add = [&](const char* const* list, size_t n)
+        {
+            for (size_t i = 0; i < n; ++i)
+                if (std::find(names.begin(), names.end(), std::string(list[i])) == names.end())
+                    names.emplace_back(list[i]);
+        };
+        if (band == 1)
+            add(kEarthMediterranean, std::size(kEarthMediterranean));
+        else
+        {
+            add(kEarthBroadleaf, std::size(kEarthBroadleaf));
+            add(kEarthConifer, std::size(kEarthConifer));
+        }
+        _earthTreePreload->Request(names);
+        _earthTreePreloadAt = std::chrono::steady_clock::now();
+        // their registration reads a 20-40 MB cluster-LOD entry each on this thread: read them ahead meanwhile
+        if (!_earthClusterPrefetch.valid() ||
+            _earthClusterPrefetch.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+            _earthClusterPrefetch = std::async(std::launch::async, [names]
+            {
+                size_t n = 0;
+                for (const auto& name : names)
+                    n += render::cluster::PrefetchNamed(name) ? 1 : 0;
+                LOG_INFO(Graphics, "Earth tree models: {} of {} cluster-LOD entries read ahead", n, names.size());
+            });
+        LOG_INFO(Graphics, "Earth tree models: {} requested from the task pool (latitude {:.1f})", names.size(), latitude);
+    }
+    if (_earthTreePreload->InstallReady())
+        EngineWgpu::AcquireProducerWindow("Earth tree model"); // the install registers the model with the renderer
+    const bool installed = _earthTreePreload->Pump(1) > 0;
+    if (installed && _earthTreePreload->Idle())
+        render::cluster::DropPrefetched(); // what no registration took (a model already resident) is not kept
+    if (installed && _earthTreePreload->Idle() && _earthTreeModelsWaiting)
+    {
+        const auto began = std::chrono::steady_clock::now();
+        RefreshEarthTreeModels();
+        LOG_INFO(Graphics, "Earth tree models: the waiting placement went in once the models were resident ({:.1f} ms)",
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count());
+    }
+}
+
+// EARTH-LOAD-TREES (gap 3): the near patch's canopy trees and grass from ESA WorldCover alone (after SmartImposter's
+// forest.rs grow_tile, MIT: a candidate every few metres kept with the tree fraction around it). Run on a worker the
+// moment WorldCover covers the patch -- 0.15 s after a warm relocation, against 4.4 s for the window's final
+// imagery, which the trees and grass used to wait for. The imagery is not read, so nothing moves when it arrives.
+// The candidates are EarthCanopyTrees' (the same 7 m jittered grid and seeds), so a forest keeps its trees.
+TerrainWgpu::EarthCoverPlacement TerrainWgpu::BuildEarthCoverPlacement(std::shared_ptr<const EarthTerrainStream::Patch> patchPtr,
+                                                                       uint64_t revision)
+{
+    const auto t0 = std::chrono::steady_clock::now();
+    EarthCoverPlacement out;
+    const EarthTerrainStream::Patch& patch = *patchPtr;
+    out.generation = patch.generation;
+    out.revision = revision;
+    constexpr int HmN = 257, CN = 256, GeoN = 512;
+    EarthLandCover* landCover = EarthLandCover::Get();
+    if (!landCover || patch.heights.size() != size_t(HmN) * HmN || !(patch.gridMetres > 0))
+        return out;
+    const double span = patch.gridMetres * double(HmN - 1), cellC = span / CN;
+    std::vector<std::pair<double, double>> points(size_t(CN) * CN);
+    for (int j = 0; j < CN; ++j)
+        for (int i = 0; i < CN; ++i)
+        {
+            const auto geo = Earth::FromLocal(patch.originLatitude, patch.originLongitude, patch.x + (i + 0.5) * cellC,
+                                              patch.z + (j + 0.5) * cellC);
+            points[size_t(j) * CN + i] = {geo.latitude, geo.longitude};
+        }
+    std::vector<EarthLandCover::Class> cover;
+    landCover->PeekMany(points, cover); // what is not on disk yet is fetched for the next try
+    if (cover.size() != points.size())
+        return out;
+    size_t unknown = 0;
+    for (const auto c : cover)
+        unknown += c == EarthLandCover::Unknown;
+    out.known = 1.0f - float(unknown) / float(cover.size());
+    if (out.known < 0.6f)
+        return out; // not yet: the imagery path, or the next try (a later try adds what arrived meanwhile)
+    out.ready = true;
+    const auto classAt = [&](int i, int j)
+    { return cover[size_t(std::clamp(j, 0, CN - 1)) * CN + size_t(std::clamp(i, 0, CN - 1))]; };
+    // the tree share of each cover cell's 5 x 5 neighbourhood (~31 m), as a summed-area table
+    std::vector<uint32_t> sat(size_t(CN + 1) * (CN + 1), 0);
+    for (int j = 0; j < CN; ++j)
+        for (int i = 0; i < CN; ++i)
+        {
+            const auto c = cover[size_t(j) * CN + i];
+            const uint32_t t = (c == EarthLandCover::Trees || c == EarthLandCover::Mangroves) ? 1u : 0u;
+            sat[size_t(j + 1) * (CN + 1) + i + 1] =
+                t + sat[size_t(j) * (CN + 1) + i + 1] + sat[size_t(j + 1) * (CN + 1) + i] - sat[size_t(j) * (CN + 1) + i];
+        }
+    const auto treeShare = [&](int i, int j)
+    {
+        const int x0 = std::max(i - 2, 0), x1 = std::min(i + 3, CN), y0 = std::max(j - 2, 0), y1 = std::min(j + 3, CN);
+        const uint32_t n = sat[size_t(y1) * (CN + 1) + x1] - sat[size_t(y0) * (CN + 1) + x1] - sat[size_t(y1) * (CN + 1) + x0] +
+                           sat[size_t(y0) * (CN + 1) + x0];
+        return float(n) / float((x1 - x0) * (y1 - y0));
+    };
+    const auto height = [&](double x, double z, double& slope)
+    {
+        const double fx = std::clamp((x - patch.x) / patch.gridMetres, 0.0, HmN - 1.001),
+                     fz = std::clamp((z - patch.z) / patch.gridMetres, 0.0, HmN - 1.001);
+        const int ix = int(fx), iz = int(fz);
+        const double tx = fx - ix, tz = fz - iz;
+        const auto at = [&](int i, int j) { return double(patch.heights[size_t(j) * HmN + i]); };
+        const double a = at(ix, iz), b = at(ix + 1, iz), c = at(ix, iz + 1), d = at(ix + 1, iz + 1);
+        slope = std::hypot((b - a) * (1 - tz) + (d - c) * tz, (c - a) * (1 - tx) + (d - b) * tx) / patch.gridMetres;
+        return (a * (1 - tx) + b * tx) * (1 - tz) + (c * (1 - tx) + d * tx) * tz;
+    };
+    static const bool canopyOn = []
+    {
+        const char* v = std::getenv("WGR_EARTH_CANOPY_TREES");
+        return !(v && v[0] == '0');
+    }();
+    const double step = EarthFeatureStream::ForestSpacing;
+    const double cx = patch.x + span * 0.5, cz = patch.z + span * 0.5;
+    for (double z = patch.z + step * 0.5; canopyOn && z < patch.z + span; z += step)
+        for (double x = patch.x + step * 0.5; x < patch.x + span; x += step)
+        {
+            const auto geo = Earth::FromLocal(patch.originLatitude, patch.originLongitude, x, z);
+            const uint64_t cellSeed = EarthTrees::GeographicSeed(std::round(geo.latitude * 16000.0) / 16000.0,
+                                                                 std::round(geo.longitude * 16000.0) / 16000.0);
+            const double px = x + (double((cellSeed >> 8) & 0xffff) / 65535.0 - .5) * step * .8,
+                         pz = z + (double((cellSeed >> 24) & 0xffff) / 65535.0 - .5) * step * .8;
+            const int ci = int((px - patch.x) / cellC), cj = int((pz - patch.z) / cellC);
+            if (ci < 0 || cj < 0 || ci >= CN || cj >= CN)
+                continue;
+            const auto landClass = classAt(ci, cj);
+            bool canopy = false;
+            if (landClass == EarthLandCover::Trees || landClass == EarthLandCover::Mangroves)
+            {
+                // WorldCover's tree class is a 10 m pixel with at least 10 % canopy: one garden tree marks it. Kept
+                // with the tree share around it (SI forest.rs), a closed forest is whole and a lone pixel in a town
+                // gets a tree now and then, not a forest (the imagery test used to decide that).
+                const float keep = std::min(1.0f, treeShare(ci, cj) / 0.8f);
+                canopy = float((cellSeed >> 48) & 0xffff) / 65535.0f < keep;
+            }
+            else if (landClass == EarthLandCover::Shrubland)
+                canopy = (cellSeed >> 40) % 5 == 0;
+            if (!canopy)
+                continue;
+            double slope = 0;
+            const double y = height(px, pz, slope);
+            if (slope > 1.0 || y < -Earth::CurvatureDrop(px, pz) + 0.5)
+                continue;
+            const auto treeGeo = Earth::FromLocal(patch.originLatitude, patch.originLongitude, px, pz);
+            out.trees.push_back({float(px), float(y), float(pz), 9.0f,
+                                 EarthTrees::GeographicSeed(treeGeo.latitude, treeGeo.longitude), treeGeo.latitude});
+        }
+    std::sort(out.trees.begin(), out.trees.end(), [&](const auto& a, const auto& b)
+              { return Square(a.x - cx) + Square(a.z - cz) < Square(b.x - cx) + Square(b.z - cz); });
+    if (out.trees.size() > EarthFeatureStream::MaxForestTrees)
+        out.trees.resize(EarthFeatureStream::MaxForestTrees);
+    // Grass: open, vegetated cover (grassland, cropland, shrubland, wetland, moss). Each 3 m cell reads the cover a
+    // hashed fraction of a cover cell off its centre, so class edges are ragged rather than the 6 m grid.
+    out.grass.assign(size_t(GeoN) * GeoN, 0u);
+    static const bool all = std::getenv("WGR_EARTH_GRASS_ALL") != nullptr;
+    const double cell = span / GeoN;
+    for (int j = 0; j < GeoN; ++j)
+        for (int i = 0; i < GeoN; ++i)
+        {
+            const double x = patch.x + (i + 0.5) * cell, z = patch.z + (j + 0.5) * cell;
+            uint64_t h = (uint64_t(int64_t(std::floor(x / cell))) * 0x9E3779B97F4A7C15ull) ^
+                         (uint64_t(int64_t(std::floor(z / cell))) * 0xC2B2AE3D27D4EB4Full);
+            h ^= h >> 29;
+            h *= 0xBF58476D1CE4E5B9ull;
+            h ^= h >> 32;
+            const double jx = (double(h & 0xffff) / 65535.0 - 0.5) * 1.2 * cellC,
+                         jz = (double((h >> 16) & 0xffff) / 65535.0 - 0.5) * 1.2 * cellC;
+            const int ci = int((x + jx - patch.x) / cellC), cj = int((z + jz - patch.z) / cellC);
+            const auto c = classAt(ci, cj);
+            // A tree pixel among few others is a park or a garden (lawn under scattered crowns), not a forest floor:
+            // it keeps the grass the imagery's meadow test gave it before.
+            const bool parkTrees = c == EarthLandCover::Trees &&
+                                   treeShare(std::clamp(ci, 0, CN - 1), std::clamp(cj, 0, CN - 1)) < 0.6f;
+            const bool grass = all || parkTrees || c == EarthLandCover::Grassland || c == EarthLandCover::Cropland ||
+                               c == EarthLandCover::Shrubland || c == EarthLandCover::Wetland || c == EarthLandCover::Moss ||
+                               c == EarthLandCover::Mangroves;
+            if (grass)
+            {
+                out.grass[size_t(j) * GeoN + i] = 0x80000000u;
+                ++out.grassCells;
+            }
+        }
+    out.buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return out;
+}
+
+// Once a frame (main thread): start the cover placement for a new patch, and install a finished one. The window's final
+// imagery then leaves the trees and grass alone (TerrainWgpu.cpp, the atlas install). WGR_EARTH_COVER_PLACEMENT=0: off.
+void TerrainWgpu::UpdateEarthCoverPlacement(uint64_t revision)
+{
+    static const bool enabled = []
+    {
+        const char* v = std::getenv("WGR_EARTH_COVER_PLACEMENT");
+        return !(v && v[0] == '0');
+    }();
+    if (!enabled || !_earthPatch)
+        return;
+    const auto now = std::chrono::steady_clock::now();
+    if (_earthCoverBuilding && _earthCoverBuild.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+    {
+        _earthCoverBuilding = false;
+        EarthCoverPlacement result = _earthCoverBuild.get();
+        if (result.generation == _earthPatch->generation && result.revision == revision &&
+            result.generation == _earthCoverGeneration && result.revision == _earthCoverRevision)
+        {
+            // first placement, or more of WorldCover arrived (a refinement adds the trees of the newly known cells; the
+            // ones standing keep their ids and do not move)
+            if (result.ready && (!_earthCoverPlaced || result.known > _earthCoverKnown + 0.01f) &&
+                _earthImageryPlacedGeneration != result.generation)
+            {
+                const auto began = std::chrono::steady_clock::now();
+                static const bool grassOn = []
+                {
+                    const char* a = std::getenv("WGR_GRASS");
+                    const char* b = std::getenv("WGR_EARTH_GRASS");
+                    return !(a && a[0] == '0') && !(b && b[0] == '0');
+                }();
+                constexpr uint32_t HmN = 257, GeoN = 512;
+                if (grassOn && _earthPatch->heights.size() == size_t(HmN) * HmN)
+                {
+                    const float span = _earthPatch->gridMetres * float(HmN - 1);
+                    EngineWgpu::AcquireProducerWindow("Earth grass ground");
+                    wgr_grass_set_earth_ground(WGR_OWNED(_renderer), _earthPatch->x, _earthPatch->z, _earthPatch->gridMetres, HmN,
+                                               _earthPatch->heights.data(), span / float(GeoN), GeoN, result.grass.data(), 0.0f);
+                    _earthGrass = true;
+                }
+                _earthCanopyTrees = std::move(result.trees);
+                RefreshEarthTreeModels();
+                _earthCoverPlaced = true;
+                _earthCoverKnown = result.known;
+                if (result.known < 0.995f)
+                    _earthCoverRetryAt = now + std::chrono::milliseconds(1000);
+                LOG_INFO(Graphics,
+                         "Earth cover placement: {} canopy trees and grass on {:.0f}% of the near patch from WorldCover ({:.0f}% "
+                         "known; built in {:.1f} ms on a worker, installed in {:.1f} ms), {:.2f} s after the patch; the imagery "
+                         "will not move them",
+                         _earthCanopyTrees.size(), 100.0 * double(result.grassCells) / double(GeoN * GeoN), 100.0 * result.known,
+                         result.buildMs,
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(),
+                         std::chrono::duration<double>(now - _earthCoverPatchAt).count());
+            }
+            else if (!result.ready || result.known < 0.995f)
+                _earthCoverRetryAt = now + std::chrono::milliseconds(result.ready ? 1000 : 400);
+        }
+    }
+    if (_earthCoverBuilding)
+        return;
+    if (_earthPatch->generation != _earthCoverGeneration || revision != _earthCoverRevision)
+    {
+        _earthCoverGeneration = _earthPatch->generation;
+        _earthCoverRevision = revision;
+        _earthCoverPlaced = false;
+        _earthCoverKnown = 0.0f;
+        _earthCoverTries = 0;
+        _earthCoverRetryAt = now;
+        _earthCoverPatchAt = now;
+    }
+    // once the imagery path has placed this patch, a later cover placement would move trees: it stays
+    if ((_earthCoverPlaced && _earthCoverKnown >= 0.995f) || _earthImageryPlacedGeneration == _earthCoverGeneration ||
+        now < _earthCoverRetryAt ||
+        _earthCoverTries >= 75)
+        return;
+    ++_earthCoverTries;
+    auto patch = std::make_shared<EarthTerrainStream::Patch>(*_earthPatch);
+    patch->horizonHeights.clear();
+    patch->horizonValid.clear();
+    patch->farFloor.clear();
+    _earthCoverBuild = std::async(std::launch::async, [patch, revision] { return BuildEarthCoverPlacement(patch, revision); });
+    _earthCoverBuilding = true;
+}
+
 // The model tier's trees: single OSM trees always; the forest from the imagery when there is
 // one, else OSM's own forests (dense) -- never both, or a mapped forest would be planted twice.
 void TerrainWgpu::RefreshEarthTreeModels()
@@ -761,6 +1267,31 @@ bool TerrainWgpu::PlaceEarthTreeModels(const std::vector<EarthFeatureStream::Tre
         _engine.ClearEarthTreeObjects();
         return false;
     }
+    std::vector<const char*> models(trees.size());
+    for (size_t i = 0; i < trees.size(); ++i)
+        models[i] = EarthTreeModelFor(trees[i]);
+    // EARTH-LOAD-TREES (gap 2): the models come from the task pool (PumpEarthTreePreload). While one this placement
+    // needs is still on the way nothing is placed (the trees already standing stay), and the placement is redone
+    // once the preload is idle: the trees appear together, as before, without the main thread loading the models.
+    if (_earthTreePreload && !_earthTreePreload->Idle() &&
+        std::chrono::steady_clock::now() - _earthTreePreloadAt < std::chrono::seconds(30))
+    {
+        std::vector<std::string> missing;
+        for (const char* m : models)
+            if (Shapes.Find(m, false, true) == nullptr &&
+                std::find(missing.begin(), missing.end(), std::string(m)) == missing.end())
+                missing.emplace_back(m);
+        if (!missing.empty())
+        {
+            _earthTreePreload->Request(missing);
+            if (!_earthTreeModelsWaiting)
+                LOG_INFO(Graphics, "Earth tree models: {} trees wait for {} models still loading on the task pool",
+                         trees.size(), missing.size());
+            _earthTreeModelsWaiting = true;
+            return true; // the models will carry the trees: no procedural stand-in in between
+        }
+    }
+    _earthTreeModelsWaiting = false;
     // A tree's id is its geographic seed and its place (to 10 cm): the trees the last placement already stands
     // keep their objects, and only the ones that came or went are touched. Clearing and re-creating every one
     // (up to 40000) on each feature or canopy install was most of those installs' main-thread time.
@@ -778,28 +1309,12 @@ bool TerrainWgpu::PlaceEarthTreeModels(const std::vector<EarthFeatureStream::Tre
         std::sort(keep.begin(), keep.end());
         _engine.KeepEarthTreeObjects(keep);
     }
-    static const char* const broadleaf[] = {"data3d\\str buk.p3d", "data3d\\str dub.p3d", "data3d\\str lipa.p3d",
-                                            "data3d\\str javor.p3d", "data3d\\str kastan.p3d", "data3d\\str briza.p3d",
-                                            "data3d\\str habr.p3d", "data3d\\str dub jiny.p3d", "data3d\\str_topol.p3d"};
-    static const char* const conifer[] = {"data3d\\str smrk.p3d", "data3d\\str smrk vysoky.p3d", "data3d\\str jedle.p3d",
-                                          "data3d\\str smrk dvoj.p3d", "data3d\\str borovice.p3d"};
-    static const char* const mediterranean[] = {"data3d\\str_pinie.p3d", "data3d\\str borovice.p3d",
-                                                "data3d\\str_fikovnik.p3d", "data3d\\str dub.p3d", "data3d\\str kastan.p3d"};
     size_t placed = 0;
     for (size_t i = 0; i < trees.size(); ++i)
     {
         const auto& t = trees[i];
         const uint64_t s = t.seed;
-        const float lat = float(std::fabs(t.latitude));
-        const float conifers = std::clamp((lat - 38.0f) / 22.0f, 0.0f, 0.85f);
-        const float pick = float((s >> 8) & 0xffff) / 65535.0f;
-        const char* model;
-        if (lat < 42.0f)
-            model = mediterranean[(s >> 24) % std::size(mediterranean)];
-        else if (pick < conifers)
-            model = conifer[(s >> 24) % std::size(conifer)];
-        else
-            model = broadleaf[(s >> 24) % std::size(broadleaf)];
+        const char* model = models[i];
         const float yaw = float((s >> 32) & 0xffff) / 65535.0f * 6.2831853f;
         const float scale = 0.85f + 0.3f * float((s >> 48) & 0xffff) / 65535.0f;
         if (_engine.CreateEarthTreeObject(ids[i], model, t.x, t.y, t.z, yaw, scale))
@@ -827,13 +1342,40 @@ void TerrainWgpu::BuildQuadtree(const Landscape& land)
     // min/max the CDLOD selection frustum-tests against). Off-map texels clamp to the
     // nearest edge height — the vertex shader samples the heightmap the same clamped
     // way, so the extended border is a flat continuation of the boundary terrain.
+    // TERRAIN-SMOOTH (docs/handover/TERRAIN-SMOOTH.md, rust/src/terrain/smooth.rs): the drawn ground
+    // is SurfaceY plus a bounded fillet of the land-grid creases, which a vertex every heightmap texel
+    // (6.25 m on the stock islands) draws as a polyline. WGR_TERRAIN_SMOOTH=1 splits the leaf
+    // 2^WGR_TERRAIN_SMOOTH_SUBDIV (default 2) times: 1.56 m vertices to ranges[0]. The finer levels
+    // sample the same field, so the CDLOD morph stays crack-free; past them the ladder is unchanged.
+    // Leaf bounds widen by the offset's bound (WGR_TERRAIN_SMOOTH_MAX + _MICRO) for the frustum test.
+    // Default ON (=0 off), and only on a heightmap refined from a coarser land grid -- the rule of
+    // terrain/smooth.rs world_weight; a native grid (Enfusion, Earth) has no land-grid facets.
+    static const bool smoothEnv = [] {
+        const char* v = std::getenv("WGR_TERRAIN_SMOOTH");
+        return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0; // default OFF since TERRAIN-HIRES
+    }();
+    const bool smoothOn = smoothEnv && grid > 0.0f && land.GetLandGrid() / grid >= 1.5f;
+    const int smoothSubdiv = smoothOn ? std::clamp(static_cast<int>(EnvFloat("WGR_TERRAIN_SMOOTH_SUBDIV", 2.0f)), 0, 4) : 0;
+    const float smoothMargin = smoothOn
+        ? std::max(0.0f, EnvFloat("WGR_TERRAIN_SMOOTH_MAX", 0.3f)) + std::max(0.0f, EnvFloat("WGR_TERRAIN_SMOOTH_MICRO", 0.0f))
+        : 0.0f;
+    const int leafTexels = std::max(1, TerrainGridN >> smoothSubdiv);
     auto leafBounds = [&](int ox, int oz, int span, float& mn, float& mx)
     {
         CdlodHeightBounds(ox,oz,span,range,false,
             [&](int z,int x) { return land.GetHeight(z,x); },mn,mx);
+        mn -= smoothMargin;
+        mx += smoothMargin;
     };
-    BuildCdlodTree(rootTexels, originTexel, originTexel, grid, TerrainGridN, leafBounds, _tree, _rootIndex, _numLevels,
+    BuildCdlodTree(rootTexels, originTexel, originTexel, grid, leafTexels, leafBounds, _tree, _rootIndex, _numLevels,
                    _leafSize);
+    if (smoothOn)
+        LOG_INFO(Graphics, "TERRAIN-SMOOTH: on -- CDLOD leaf {} texels ({} m vertices), {} levels, {} nodes, bound +-{} m",
+                 leafTexels, _leafSize / TerrainGridN, _numLevels, _tree.size(), smoothMargin);
+    else
+        LOG_INFO(Graphics, "TERRAIN-SMOOTH: off -- {} (land grid {} m, heightmap {} m)",
+                 !smoothEnv ? "WGR_TERRAIN_SMOOTH=0" : "the heightmap is not refined from a coarser land grid",
+                 land.GetLandGrid(), grid);
     if (_rootIndex < 0)
     {
         return;
@@ -877,10 +1419,10 @@ bool TerrainWgpu::UploadIfNeeded(const Landscape& land)
     _params.data_scale = 1.0f;
     EngineWgpu::AcquireProducerWindow("terrain heightmap");
     // A proven new map invalidates source resources even if Landscape storage is reused.
-    if (!sameMap) { const WgrRainWaterSourceKey emptySource{}; wgr_rain_water_set_source(_renderer,&emptySource); }
+    if (!sameMap) { const WgrRainWaterSourceKey emptySource{}; wgr_rain_water_set_source(WGR_OWNED(_renderer),&emptySource); }
     // The FFI consumes/copies this slice synchronously. Borrowing the existing
     // heightfield avoids a 256 MiB temporary (plus STL alignment) on 8192 grids.
-    wgr_terrain_set_heightmap(_renderer, land.HeightmapData(), &_params);
+    wgr_terrain_set_heightmap(WGR_OWNED(_renderer), land.HeightmapData(), &_params);
     _earthPatchHeightmap = false;
     LOG_INFO(Graphics, "Wgpu heightfield upload: {}x{} grid={}m data={}", range, range,
              land.GetTerrainGrid(), land.HeightmapData() != nullptr);
@@ -889,7 +1431,7 @@ bool TerrainWgpu::UploadIfNeeded(const Landscape& land)
         _rainWaterSource={uint64_t(reinterpret_cast<uintptr_t>(&land)),rainWater.Generation(),
             _uploadedHeightRevision,uint32_t(range),land.GetTerrainGrid()};
         if(!land.HeightmapData())_rainWaterSource={};
-        wgr_rain_water_set_source(_renderer,&_rainWaterSource);
+        wgr_rain_water_set_source(WGR_OWNED(_renderer),&_rainWaterSource);
     }
     if (sameMap)
     {
@@ -942,6 +1484,19 @@ bool TerrainWgpu::UploadIfNeeded(const Landscape& land)
     return true;
 }
 
+// GROUND-PBR one-launch before/after (WGR_GROUND_PBR_SWITCHED_HIDDEN): the last uploaded materials and
+// whether they went up with the switched kinds hidden
+static std::vector<WgrTerrainMaterial> s_gpLastMaterials;
+static bool s_gpLastHidden = false;
+
+static void HideSwitchedGroundPbr(std::vector<WgrTerrainMaterial>& materials)
+{
+    const unsigned mask = GroundPbr::SwitchedKindMask();
+    for (WgrTerrainMaterial& m : materials)
+        if (m.surface_normals[0] != 0 && m.surface_normals[0] < 32 && ((mask >> m.surface_normals[0]) & 1u) != 0)
+            m.surface_normals[0] = 0; // terrain.wgsl: no kind, no set
+}
+
 void TerrainWgpu::UploadGroundTextures(const Landscape& land, const std::vector<int>* activeMaterials)
 {
     const bool timings = TerrainPageTimingsEnabled();
@@ -963,20 +1518,44 @@ void TerrainWgpu::UploadGroundTextures(const Landscape& land, const std::vector<
     std::vector<uint64_t> handles{0};
     std::vector<Texture*> boundTextures{nullptr};
     size_t dropped = 0;
+    // PERF-PAGE-MEMO: the bound layers and page images by pointer -- a re-centre binds a fallback for every
+    // material of the world, and each bind searched both lists linearly (Altis: 14,731 x ~300). Same indices.
+    const bool pageMemo = TerrainPageMemoEnabled();
+    std::unordered_map<Texture*, uint32_t> boundIndex;
+    std::unordered_set<TextureWgpu*> pageSet;
+    if (pageMemo)
+    {
+        boundIndex.reserve(layerLimit * 2);
+        pageSet.reserve(layerLimit * 2);
+    }
+    const auto notePage = [&](TextureWgpu* page)
+    {
+        if (pageMemo)
+        {
+            if (pageSet.insert(page).second)
+                _terrainPageTextures.push_back(page);
+        }
+        else if (std::find(_terrainPageTextures.begin(), _terrainPageTextures.end(), page) == _terrainPageTextures.end())
+            _terrainPageTextures.push_back(page);
+    };
     const auto bindLayer = [&](Texture* raw, bool terrainPage) -> uint32_t
     {
         if (raw == nullptr)
             return 0;
-        const auto found = std::find(boundTextures.begin(), boundTextures.end(), raw);
-        if (found != boundTextures.end())
+        if (pageMemo)
+        {
+            if (const auto hit = boundIndex.find(raw); hit != boundIndex.end())
+            {
+                if (terrainPage)
+                    notePage(static_cast<TextureWgpu*>(raw));
+                return hit->second;
+            }
+        }
+        else if (const auto found = std::find(boundTextures.begin(), boundTextures.end(), raw);
+                 found != boundTextures.end())
         {
             if (terrainPage)
-            {
-                auto* page = static_cast<TextureWgpu*>(raw);
-                if (std::find(_terrainPageTextures.begin(), _terrainPageTextures.end(), page) ==
-                    _terrainPageTextures.end())
-                    _terrainPageTextures.push_back(page);
-            }
+                notePage(static_cast<TextureWgpu*>(raw));
             return static_cast<uint32_t>(found - boundTextures.begin());
         }
         if (handles.size() >= layerLimit)
@@ -985,7 +1564,12 @@ void TerrainWgpu::UploadGroundTextures(const Landscape& land, const std::vector<
             return 0;
         }
         auto* texture = static_cast<TextureWgpu*>(raw);
-        if (_terrainPageDeferUploads && !texture->IsGpuResident() && QueueTerrainTilePrep(texture))
+        // Only a terrain PAGE (a satellite / mask tile, or a cell's own image) may wait for its
+        // background decode: its material keeps a resident fallback meanwhile. A surface or
+        // normal (terrainPage false) has nothing behind it -- deferring those left every
+        // material of the window with surfaces 0 and legacy 0, i.e. the white pad (GROUND-WHITE).
+        if (TerrainGroundFallback::MayDeferUpload(terrainPage || !TerrainGroundFallback::Enabled(), _terrainPageDeferUploads, texture->IsGpuResident()) &&
+            QueueTerrainTilePrep(texture))
         {
             ++dropped;
             return 0; // fallback until its background decode is in and the page is rebound
@@ -997,9 +1581,10 @@ void TerrainWgpu::UploadGroundTextures(const Landscape& land, const std::vector<
             return 0;
         boundTextures.push_back(raw);
         handles.push_back(handle);
-        if (terrainPage && std::find(_terrainPageTextures.begin(), _terrainPageTextures.end(), texture) ==
-                               _terrainPageTextures.end())
-            _terrainPageTextures.push_back(texture);
+        if (pageMemo)
+            boundIndex.emplace(raw, static_cast<uint32_t>(boundTextures.size() - 1));
+        if (terrainPage)
+            notePage(texture);
         return static_cast<uint32_t>(handles.size() - 1);
     };
 
@@ -1036,6 +1621,38 @@ void TerrainWgpu::UploadGroundTextures(const Landscape& land, const std::vector<
         return layer;
     };
 
+    // ARMA-GROUND-POM: the replacement for a surface normal map whose red is no height (TerrainWgpuArmaRelief),
+    // decided once per image from its own pixels; null = bind the map itself.
+    const auto armaReliefFor = [&](const RStringB& name) -> Texture*
+    {
+        if (name.GetLength() == 0)
+            return nullptr;
+        const std::string key(static_cast<const char*>(name));
+        auto hit = _armaRelief.find(key);
+        if (hit == _armaRelief.end())
+        {
+            Ref<Texture> texture;
+            if (const auto seen = loaded.find(static_cast<const char*>(name)); seen != loaded.end())
+                texture = seen->second;
+            else
+            {
+                texture = GlobLoadTexture(name);
+                loaded.emplace(static_cast<const char*>(name), texture);
+            }
+            ArmaRelief::Verdict verdict = ArmaRelief::Verdict::Unreadable;
+            float slope = 0.0f;
+            const DecodedImage image = ArmaRelief::Prepare(texture.GetRef(), verdict, slope);
+            Ref<Texture> replacement;
+            if (image.valid())
+                replacement = _engine.TextBank()->CreateDynamic(image.width, image.height, image.rgba.data(),
+                                                                uint32_t(image.rgba.size()), true);
+            LOG_INFO(Graphics, "Arma ground POM: {} {} (red x-slope vs normal r={:.2f}{})", key,
+                     ArmaRelief::Name(verdict), slope, image.valid() && replacement.GetRef() == nullptr ? ", upload failed" : "");
+            hit = _armaRelief.emplace(key, replacement).first;
+        }
+        return hit->second.GetRef();
+    };
+
     // The eager compatibility path remains byte-for-byte in spirit: every
     // legacy tile enters the layer array. On modern worlds, bind only a small
     // set of distinct surface albedos as the far-field fallback.
@@ -1047,7 +1664,18 @@ void TerrainWgpu::UploadGroundTextures(const Landscape& land, const std::vector<
     // source names or residency. Preserve semantic soft-soil metadata separately
     // for contact deformation; unknown soil is not promoted to soft mud.
     size_t puddleMaterials = 0;
-    for (int i = 0; i < materialCount; ++i)
+    // PERF-PAGE-MEMO: the flags below depend on the world alone; a re-centre takes the first bind's.
+    const bool puddleMemoHit = pageMemo && _pageMemoLand == &land && _pageMemoCount == materialCount &&
+                               _pageMemoEnfusion == _enfusionGround.size() &&
+                               _pageMemoName == (land.GetName() ? land.GetName() : "") &&
+                               _pageMemoPuddleFlags.size() == static_cast<size_t>(materialCount);
+    if (puddleMemoHit)
+    {
+        for (int i = 0; i < materialCount; ++i)
+            materials[static_cast<size_t>(i)].puddle_flags = _pageMemoPuddleFlags[static_cast<size_t>(i)];
+        puddleMaterials = static_cast<size_t>(materialCount);
+    }
+    else for (int i = 0; i < materialCount; ++i)
     {
         WgrTerrainMaterial& material = materials[static_cast<size_t>(i)];
         const A3TerrainMaterial* source = land.GetA3TerrainMaterial(i);
@@ -1083,6 +1711,16 @@ void TerrainWgpu::UploadGroundTextures(const Landscape& land, const std::vector<
         }
         material.puddle_flags |= TerrainPuddles::GroundReceiver;
         ++puddleMaterials;
+    }
+    if (pageMemo && !puddleMemoHit)
+    {
+        _pageMemoPuddleFlags.resize(static_cast<size_t>(materialCount));
+        for (int i = 0; i < materialCount; ++i)
+            _pageMemoPuddleFlags[static_cast<size_t>(i)] = materials[static_cast<size_t>(i)].puddle_flags;
+        _pageMemoLand = &land;
+        _pageMemoCount = materialCount;
+        _pageMemoEnfusion = _enfusionGround.size();
+        _pageMemoName = land.GetName() ? land.GetName() : "";
     }
     LOG_INFO(Graphics, "Wgpu terrain puddles: {} of {} source materials eligible (all ground; soft-soil metadata remains separate)",
              puddleMaterials, materialCount);
@@ -1125,6 +1763,106 @@ void TerrainWgpu::UploadGroundTextures(const Landscape& land, const std::vector<
     }
     if (!paged)
     {
+        int groundPbrLayers[16] = {};
+        // GROUND-ALLMAPS: Nogova (CfgWorlds Noe, noe\noe.wrp) gets its own grass grade below
+        const bool isNogova = [&]
+        {
+            std::string w = land.GetName() ? land.GetName() : "";
+            std::transform(w.begin(), w.end(), w.begin(), [](unsigned char ch) { return char(std::tolower(ch)); });
+            return w.find("noe.wrp") != std::string::npos;
+        }();
+        const bool isKolgujev = [&]
+        {
+            std::string w = land.GetName() ? land.GetName() : "";
+            std::transform(w.begin(), w.end(), w.begin(), [](unsigned char ch) { return char(std::tolower(ch)); });
+            return w.find("cain.wrp") != std::string::npos;
+        }();
+        // one ground-PBR set into a material's free authored-surface lanes (terrain.wgsl ground_pbr); false when its
+        // base textures are missing. Shared by the layers' kinds and the snow cover's entry (GROUND-PBR-SNOW).
+        const auto fillGroundPbr = [&](WgrTerrainMaterial& material, const GroundPbrSet& set, uint32_t kindLane) -> bool
+        {
+            const auto bind = [&](const std::string& path) -> uint32_t
+            {
+                if (path.empty())
+                    return 0;
+                bool resolved = false;
+                return bindTexture(RStringB(path.c_str()), 0, resolved, false);
+            };
+            // one set's three layers, all or none
+            const auto bindSet = [&](const GroundPbrTextures& t, uint32_t* out) -> bool
+            {
+                if (t.albedo.empty())
+                    return false;
+                const uint32_t c = bind(t.albedo), n = bind(t.normal), h = bind(t.arh);
+                if (c == 0 || n == 0 || h == 0)
+                    return false;
+                out[0] = c;
+                out[1] = n;
+                out[2] = h;
+                return true;
+            };
+            uint32_t base[3] = {}, var1[3] = {}, var2[3] = {};
+            if (!bindSet(set.base, base))
+                return false;
+            const bool has1 = bindSet(set.variant, var1), has2 = bindSet(set.variant2, var2);
+            // lanes (terrain.wgsl ground_pbr): surfaces[0..2] base, [3..5] variant,
+            // surface_normals[1..3] variant2, surface_normals[0] the kind
+            for (int k = 0; k < 3; ++k)
+            {
+                material.surfaces[k] = base[k];
+                material.surfaces[3 + k] = var1[k];
+                material.surface_normals[1 + k] = var2[k];
+            }
+            material.surface_normals[0] = kindLane;
+            material.surface_uvs[0].u[0] = 1.0f / set.base.metres;
+            material.surface_uvs[0].u[1] = has1 ? 1.0f / set.variant.metres : 0.0f;
+            material.surface_uvs[0].u[2] = set.detailMetres > 0.0f ? 1.0f / set.detailMetres : 0.0f;
+            material.surface_uvs[0].u[3] = set.nearMetres;
+            material.surface_uvs[0].v[0] = has1 ? set.variant.amount : 0.0f;
+            material.surface_uvs[0].v[1] = set.heightContrast;
+            material.surface_uvs[0].v[2] = set.normalStrength;
+            material.surface_uvs[0].v[3] = set.tone;
+            material.surface_uvs[1].u[0] = set.aoStrength;
+            material.surface_uvs[1].u[1] = has2 ? 1.0f / set.variant2.metres : 0.0f;
+            material.surface_uvs[1].u[2] = has2 ? set.variant2.amount : 0.0f;
+            material.surface_uvs[1].u[3] = set.hexRotation;
+            material.surface_uvs[1].v[0] = set.farScale;
+            material.surface_uvs[1].v[1] = set.macro;
+            material.surface_uvs[1].v[2] = set.wetness;
+            material.surface_uvs[2].u[0] = set.brightness;
+            material.surface_uvs[2].u[1] = set.saturation;
+            // GROUND-PBR-ROCK (terrain.wgsl ground_pbr, GROUND_PBR_HARD): the wet shore band and
+            // the steep side projection
+            material.surface_uvs[2].u[2] = set.shoreWet;
+            material.surface_uvs[2].u[3] = set.steep;
+            // GROUND-PBR grass/field: surface_uvs[3] is unused by a ground-PBR entry
+            // (surface_count 0): u[0] = chroma, u[1] = tint (rock owns [2].u[2..3])
+            material.surface_uvs[3].u[0] = set.chroma;
+            material.surface_uvs[3].u[1] = set.tint;
+            material.surface_uvs[3].u[2] = set.farContrast;
+            // GROUND-ALLMAPS (WGR_GROUND_ALLMAPS=1) on Nogova: its t1 meadow is a dark, lush green. The shared grass
+            // set's meadow grade (lime lush patches, pale dry turf) and its 0.6 chroma pull moved the island off it
+            // (A/B 2026-11-18): there the grade is a third and the photo follows t1's colour closely.
+            // surface_uvs[3].u[3] = the meadow-grade scale, 0 = the default 1 (terrain.wgsl gp_meadow_grade).
+            material.surface_uvs[3].u[3] = 0.0f;
+            if (GroundPbr::AllMaps() && kindLane == 3u && isNogova)
+            {
+                material.surface_uvs[3].u[0] = std::max(set.chroma, 0.9f);
+                material.surface_uvs[3].u[3] = 0.33f;
+            }
+            // surface_uvs[3].v[0] = the parallax march's step cap (terrain.wgsl gp_pom, 0 = 48). GROUND-ALLMAPS
+            // caps it at 20 on the islands it adds (cost target +0.3 ms): only the grazing views, past ~8 m, lose steps
+            material.surface_uvs[3].v[0] = GroundPbr::AllMaps() && (isNogova || isKolgujev) ? 20.0f : 0.0f;
+            // GROUND-POM (terrain.wgsl gp_pom): each set's relief depth, the fade distance
+            material.surface_uvs[2].v[0] = set.base.pomDepth;
+            material.surface_uvs[2].v[1] = has1 ? set.variant.pomDepth : 0.0f;
+            material.surface_uvs[2].v[2] = has2 ? set.variant2.pomDepth : 0.0f;
+            material.surface_uvs[2].v[3] = set.pomMetres;
+            return true;
+        };
+        int groundPbrMissing = 0;
+        int ownRelief = 0; // GROUND-POM-ALL: layers that march their own relief
+        int retailArh = 0, retailNormal = 0; // OFP-GROUND-PBR: layers with a derived ARH / normal from @OP_RetailHD
         for (int i = 0; i < materialCount; ++i)
         {
             WgrTerrainMaterial& material = materials[static_cast<size_t>(i)];
@@ -1167,6 +1905,55 @@ void TerrainWgpu::UploadGroundTextures(const Landscape& land, const std::vector<
                     material.detail_scale = b[0];
                     material.middle_scale = b[1];
                     material.middle_blend = b[2];
+                    // GROUND-PBR (WGR_GROUND_PBR=1): a photographed set for one of this layer's kinds,
+                    // in the authored-surface fields a legacy layer leaves free (surface_count stays 0,
+                    // so the authored route never reads them): surfaces[0..2] the base set, [3..5]
+                    // its variant, surface_normals[1..3] the second variant, surface_normals[0] the
+                    // kind, surface_uvs[0..1] the tiling, blend and variation (terrain.wgsl ground_pbr).
+                    if (GroundPbr::Enabled())
+                        // two passes: a set for the layer's main kind first, then for its second (with
+                        // grass and field sets beside the forest floor, a grass cell with a forest
+                        // corner must carry the grass set, not whichever kind the catalog lists first)
+                        for (size_t s = 0; s < 2 * GroundPbr::Catalog().size(); ++s)
+                        {
+                            const size_t catalogSize = GroundPbr::Catalog().size();
+                            const GroundPbrSet& set = GroundPbr::Catalog()[s % catalogSize];
+                            const int passKind = s < catalogSize ? plan.kindA : plan.kindB;
+                            // WGR_GROUND_PBR_PROOF=1, a DIAGNOSTIC: the first set on every kind, so an
+                            // open view across hundreds of metres shows whether the material repeats
+                            // (the forest floor itself is always under a canopy)
+                            // WGR_GROUND_PBR_PROOF=<kind name> (grass, field, dirt ...): that kind's set instead
+                            static const int proofKind = []
+                            {
+                                const char* v = std::getenv("WGR_GROUND_PBR_PROOF");
+                                return v == nullptr ? -1 : v[0] == '1' && v[1] == '\0' ? 0 : GroundPbr::KindFromName(v);
+                            }();
+                            const bool proof = proofKind >= 0;
+                            if (set.minShare > 0.0f && set.kind == passKind)
+                            {
+                                // the share of the layer's corners (two-letter codes of an 8-letter base) in this kind
+                                // (Kolgujev's l4 scree joins the rock kind but is not rock face: it keeps the plain set)
+                                const auto counts = [&](const std::string& code)
+                                { return TidewaterGround::KindOf(code) == set.kind && !(set.kind == 2 && code[0] != 's'); };
+                                int inKind = 0, corners = 0;
+                                if (base.size() == 8)
+                                    for (size_t c = 0; c < 8; c += 2, ++corners)
+                                        inKind += counts(base.substr(c, 2)) ? 1 : 0;
+                                else
+                                    corners = 1, inKind = counts(base) ? 1 : 0;
+                                if (float(inKind) / float(corners) < set.minShare)
+                                    continue;
+                            }
+                            if (set.kind != passKind && !(proof && s < catalogSize && (proofKind == 0 || set.kind == proofKind)))
+                                continue;
+                            if (!fillGroundPbr(material, set, uint32_t(proof && set.kind != plan.kindA && set.kind != plan.kindB ? plan.kindA : set.kind)))
+                            {
+                                ++groundPbrMissing;
+                                break;
+                            }
+                            ++groundPbrLayers[size_t(set.kind) & 15u];
+                            break;
+                        }
                 }
             }
             material.legacy = bindLayer(colour, false);
@@ -1194,6 +1981,86 @@ void TerrainWgpu::UploadGroundTextures(const Landscape& land, const std::vector<
                                          (const char*)source->Name(), (const char*)detail->Name(), material.legacy_detail_scale);
                             }
                         }
+                    }
+                }
+            }
+            // OFP-GROUND-PBR (2026-11-28, owner: make the retail ground textures themselves better): a retail OFP layer
+            // takes the AO / roughness / height (ARH) and _nohq normal derived from its own image at deploy time
+            // (bake_retail_ground_pbr.py, APL-SA, @OP_RetailHD only), keyed by its retail path: eden\plpltntn.pac ->
+            // op_retail_hd\ground\eden_plpltntn_arh.paa. The ARH rides `mask`, a lane only the authored (surface_count
+            // > 0) route reads; terrain.wgsl sample_authored_cell reads it on the legacy route (OFP_GROUND_ARH). The
+            // normal fills tile_normal only where nothing else does. WGR_OFP_GROUND_PBR=0 = before (nothing bound).
+            if (GroundPbr::RetailArh() && colour != nullptr && source != nullptr && enf == nullptr &&
+                land.GetA3TerrainMaterial(i) == nullptr && material.surface_count == 0)
+            {
+                std::string key = source->Name() ? (const char*)source->Name() : "";
+                for (char& c : key)
+                    c = c == '/' || c == '\\' ? '_' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (const size_t dot = key.find_last_of('.'); dot != std::string::npos)
+                    key.resize(dot);
+                const auto packed = [](const std::string& path)
+                {
+                    QFBank* b = QIFStreamB::AutoBank(path.c_str());
+                    return b != nullptr && b->FileExists(path.c_str() + b->GetPrefix().GetLength());
+                };
+                const std::string arh = "op_retail_hd\\ground\\" + key + "_arh.paa";
+                if (!key.empty() && packed(arh))
+                {
+                    auto* bank = static_cast<TextureBankWgpu*>(_engine.TextBank());
+                    Ref<Texture> arhTex = bank->Load(arh.c_str());
+                    const uint32_t lane = arhTex.GetRef() != nullptr ? bindLayer(arhTex.GetRef(), false) : 0u;
+                    if (lane != 0)
+                    {
+                        _a3TerrainTextures.push_back(arhTex);
+                        material.mask = lane;
+                        ++retailArh;
+                        const std::string nohq = "op_retail_hd\\ground\\" + key + "_nohq.paa";
+                        if (material.tile_normal == 0 && packed(nohq))
+                        {
+                            Ref<Texture> n = bank->Load(nohq.c_str());
+                            if (n.GetRef() != nullptr && (material.tile_normal = bindLayer(n.GetRef(), false)) != 0)
+                            {
+                                _a3TerrainTextures.push_back(n);
+                                ++retailNormal;
+                            }
+                        }
+                    }
+                }
+            }
+            // GROUND-POM-ALL: a layer with a part no photographed set covers (concrete, runways, pads, village ground,
+            // snow) gets a relief derived from its own image; terrain.wgsl sample_authored_cell marches it. Lanes a
+            // legacy layer leaves free: surface_normals[4] the relief, surface_uvs[4].u = depth (m), fade distance (m),
+            // normal strength, the march's step cap. WGR_GROUND_POM_ALL_DEPTH / _NORMAL tune the first and third.
+            if (GroundPbr::PomAll() && source != nullptr && enf == nullptr && land.GetA3TerrainMaterial(i) == nullptr)
+            {
+                const std::string base = TidewaterGround::BaseName(source->Name());
+                if (TidewaterGround::HasOwnPart(base))
+                {
+                    const DecodedImage relief = _twGround.Relief(base, source);
+                    Ref<Texture> tex;
+                    if (relief.valid())
+                        tex = _engine.TextBank()->CreateDynamic(relief.width, relief.height, relief.rgba.data(),
+                                                                uint32_t(relief.rgba.size()), true);
+                    const uint32_t lane = tex.GetRef() != nullptr ? bindLayer(tex.GetRef(), false) : 0u;
+                    if (lane != 0)
+                    {
+                        static const float depth = []
+                        {
+                            const char* v = std::getenv("WGR_GROUND_POM_ALL_DEPTH");
+                            return v != nullptr ? std::clamp(float(std::atof(v)), 0.0f, 0.3f) : 0.08f;
+                        }();
+                        static const float normal = []
+                        {
+                            const char* v = std::getenv("WGR_GROUND_POM_ALL_NORMAL");
+                            return v != nullptr ? std::clamp(float(std::atof(v)), 0.0f, 16.0f) : 3.0f;
+                        }();
+                        _a3TerrainTextures.push_back(tex);
+                        material.surface_normals[4] = lane;
+                        material.surface_uvs[4].u[0] = depth;
+                        material.surface_uvs[4].u[1] = 20.0f;
+                        material.surface_uvs[4].u[2] = normal;
+                        material.surface_uvs[4].u[3] = 16.0f;
+                        ++ownRelief;
                     }
                 }
             }
@@ -1231,6 +2098,92 @@ void TerrainWgpu::UploadGroundTextures(const Landscape& land, const std::vector<
                 }
             }
         }
+        // GROUND-PBR-SNOW (WGR_GROUND_PBR_SNOW=1, 2026-11-07): the snow cover's photographed set rides one extra
+        // material past the layers (no cell names it); terrain.wgsl snow_pbr finds it as the LAST entry, by its kind
+        // lane 10, and lays it wherever the dynamic snow cover lies (snowfall or the snowline), not on a terrain kind.
+        // (kind 11, snowthin: the thin and pressed cover, the entry before it)
+        if (GroundPbr::Enabled())
+            for (const GroundPbrSet& set : GroundPbr::Catalog())
+                if (set.kind == 11)
+                {
+                    WgrTerrainMaterial snowMaterial = materials.back();
+                    for (int k = 0; k < 6; ++k)
+                        snowMaterial.surfaces[k] = 0;
+                    for (int k = 0; k < 4; ++k)
+                        snowMaterial.surface_normals[k] = 0;
+                    if (fillGroundPbr(snowMaterial, set, 11u))
+                    {
+                        materials.push_back(snowMaterial);
+                        LOG_INFO(Graphics, "Ground PBR: thin-snow set {} bound as material {}", set.base.albedo,
+                                 materials.size() - 1);
+                    }
+                    break;
+                }
+        if (GroundPbr::Enabled())
+            for (const GroundPbrSet& set : GroundPbr::Catalog())
+                if (set.kind == 10)
+                {
+                    WgrTerrainMaterial snowMaterial = materials.back();
+                    for (int k = 0; k < 6; ++k)
+                        snowMaterial.surfaces[k] = 0;
+                    for (int k = 0; k < 4; ++k)
+                        snowMaterial.surface_normals[k] = 0;
+                    if (fillGroundPbr(snowMaterial, set, 10u))
+                    {
+                        materials.push_back(snowMaterial);
+                        LOG_INFO(Graphics, "Ground PBR: snow set {} bound as material {}", set.base.albedo,
+                                 materials.size() - 1);
+                    }
+                    break;
+                }
+        if (GroundPbr::Enabled())
+            LOG_INFO(Graphics, "Ground PBR: layers per kind: grass {} forest {} gravel {} dirt {} field {} rock {} sand {}; "
+                     "{} layers without their textures (the retail ground stays there)",
+                     groundPbrLayers[3], groundPbrLayers[4], groundPbrLayers[5], groundPbrLayers[6], groundPbrLayers[7],
+                     groundPbrLayers[2], groundPbrLayers[1], groundPbrMissing);
+        // GROUND-POM-ALL: a layer carries ONE photographed set, its first kind's. Its second kind (the rock of a
+        // grass-rock or sand-rock edge layer, the forest of a grass-forest one) found a set only where a neighbouring
+        // cell carried it, within the cell blend -- inside the cell it fell back to Tidewater's flat procedural ground,
+        // 5..12 % of each island's land (census 2026-11-19: Malden's mountain edges and scree, rock 2.6 %). The lane
+        // surface_normals[4 + 1] names 1 + a material that carries the missing kind's set (terrain.wgsl tw_cell).
+        int kindFallback = 0;
+        if (GroundPbr::PomAll())
+        {
+            int carrier[16] = {};
+            bool carrierPure[16] = {};
+            for (int i = 0; i < materialCount; ++i)
+            {
+                const WgrTerrainMaterial& m = materials[size_t(i)];
+                const uint32_t k = m.surface_normals[0];
+                if (k == 0 || k >= 16 || m.surfaces[0] == 0)
+                    continue;
+                // a pure layer of the kind first: the set it carries is that kind's main one (not the cliff set)
+                const bool pure = ((m.puddle_flags >> 20) & 15u) == 0u;
+                if (carrier[k] == 0 || (pure && !carrierPure[k]))
+                {
+                    carrier[k] = i + 1;
+                    carrierPure[k] = pure;
+                }
+            }
+            for (int i = 0; i < materialCount; ++i)
+            {
+                WgrTerrainMaterial& m = materials[size_t(i)];
+                const uint32_t ka = (m.puddle_flags >> 16) & 15u, kb = (m.puddle_flags >> 20) & 15u;
+                const uint32_t own = m.surfaces[0] != 0 ? m.surface_normals[0] : 0u;
+                const uint32_t missing = own != ka ? ka : (kb != 0 && kb != own ? kb : 0u);
+                if (missing != 0 && missing < 16 && carrier[missing] != 0)
+                {
+                    m.surface_normals[5] = uint32_t(carrier[missing]);
+                    ++kindFallback;
+                }
+            }
+        }
+        if (GroundPbr::RetailArh())
+            LOG_INFO(Graphics, "OFP ground PBR: {} retail layers take a derived ARH, {} a derived normal (@OP_RetailHD, "
+                     "WGR_OFP_GROUND_PBR)", retailArh, retailNormal);
+        if (GroundPbr::PomAll())
+            LOG_INFO(Graphics, "Ground POM all: {} OFP layers march their own relief, {} layers borrow their second kind's set "
+                     "(WGR_GROUND_POM_ALL)", ownRelief, kindFallback);
         // Tidewater sand / rock (terrain.wgsl tw_beach_sand, tw_rock): how many layers, and where a
         // pure rock cell is, to aim a capture at
         if (_twDetail.GetRef() != nullptr)
@@ -1312,6 +2265,49 @@ void TerrainWgpu::UploadGroundTextures(const Landscape& land, const std::vector<
     const std::vector<int>& ids = paged ? *activeMaterials : eagerIds;
     size_t authored = 0;
     size_t complete = 0;
+    // GROUND-WHITE: what the camera working set would sample instead of its authored image.
+    // Layer 0 is the white pad; a satellite or mask that is not bound yet falls back to
+    // another image. Counted so a flight can say "did not happen" instead of staying silent.
+    size_t satelliteFallback = 0, maskFallback = 0, whiteColour = 0;
+    // PERF-TERRAIN-PARALLEL-PREP: decode what the loop below binds synchronously, side by side, first. Pages
+    // (satellite, mask, cell image) only when this bind does not defer them anyway.
+    if (paged)
+    {
+        std::vector<Texture*> prep;
+        const auto want = [&](const RStringB& name)
+        {
+            if (name.GetLength() == 0)
+                return;
+            auto hit = loaded.find(static_cast<const char*>(name));
+            if (hit == loaded.end())
+                hit = loaded.emplace(static_cast<const char*>(name), GlobLoadTexture(name)).first;
+            if (Texture* raw = hit->second)
+                prep.push_back(raw);
+        };
+        for (const int id : ids)
+        {
+            if (id < 0 || id >= materialCount)
+                continue;
+            const A3TerrainMaterial* source = land.GetA3TerrainMaterial(id);
+            if (!_terrainPageDeferUploads)
+                if (Texture* cell = land.GetTexture(id))
+                    prep.push_back(cell);
+            if (source == nullptr || source->surfaceCount == 0 || source->mask.GetLength() == 0)
+                continue;
+            if (!_terrainPageDeferUploads)
+            {
+                want(source->satellite);
+                want(source->mask);
+            }
+            want(source->tileNormal);
+            for (uint32_t slot = 0; slot < source->surfaceCount; ++slot)
+            {
+                want(source->surfaces[slot]);
+                want(source->surfaceNormals[slot]);
+            }
+        }
+        PrepareTerrainImagesParallel(prep);
+    }
     for (const int id : ids)
     {
         if (id < 0 || id >= materialCount)
@@ -1349,13 +2345,20 @@ void TerrainWgpu::UploadGroundTextures(const Landscape& land, const std::vector<
         std::copy(source->maskUv.u.begin(), source->maskUv.u.end(), material.mask_uv.u);
         std::copy(source->maskUv.v.begin(), source->maskUv.v.end(), material.mask_uv.v);
         material.surface_count = source->surfaceCount;
+        // ARMA-GROUND-POM: the Arma 1 / Arma 2 / DayZ stacks take the shader's own depth (terrain.wgsl
+        // arma_pom_depth) and, where a normal map's red is no height, the image that carries one.
+        const bool armaPom = ArmaRelief::Enabled() && source->generation != 0 && source->generation != 3;
+        if (armaPom)
+            material.uv_source_mask |= WGR_TERRAIN_UV_ARMA_POM;
         bool anySurface = false;
         for (uint32_t slot = 0; slot < material.surface_count; ++slot)
         {
             bool surfaceResolved = false;
             material.surfaces[slot] = bindTexture(source->surfaces[slot], 0, surfaceResolved, false);
+            Texture* relief = armaPom ? armaReliefFor(source->surfaceNormals[slot]) : nullptr;
+            const uint32_t reliefLane = relief != nullptr ? bindLayer(relief, false) : 0u;
             material.surface_normals[slot] =
-                bindTexture(source->surfaceNormals[slot], 0, normalResolved, false);
+                reliefLane != 0 ? reliefLane : bindTexture(source->surfaceNormals[slot], 0, normalResolved, false);
             anySurface = anySurface || surfaceResolved;
             setUvSource(2 + slot, source->surfaceUvs[slot]);
             std::copy(source->surfaceUvs[slot].u.begin(), source->surfaceUvs[slot].u.end(),
@@ -1363,9 +2366,24 @@ void TerrainWgpu::UploadGroundTextures(const Landscape& land, const std::vector<
             std::copy(source->surfaceUvs[slot].v.begin(), source->surfaceUvs[slot].v.end(),
                       material.surface_uvs[slot].v);
         }
-        (void)satelliteResolved;
+        satelliteFallback += !satelliteResolved && source->satellite.GetLength() != 0;
+        maskFallback += !maskResolved;
         if (maskResolved && anySurface)
             ++complete;
+    }
+
+    // GROUND-WHITE: a material's colour must never be the white pad while it has ANY resident
+    // image. The satellite is the authority and the legacy cell image its near/fallback twin, so
+    // each stands in for the other; layer 0 only remains where neither resolved at all.
+    for (const int id : ids)
+    {
+        if (id < 0 || id >= materialCount)
+            continue;
+        WgrTerrainMaterial& material = materials[static_cast<size_t>(id)];
+        const A3TerrainMaterial* source = land.GetA3TerrainMaterial(id);
+        const bool authoredStack = source != nullptr && source->surfaceCount != 0 && source->mask.GetLength() != 0;
+        whiteColour += TerrainGroundFallback::ResolveWhiteFallback(material.legacy, material.satellite,
+                                                                   authoredStack && TerrainGroundFallback::Enabled());
     }
 
     // RFG-PBR: the grass leans its native blades towards the same satellite (SatMapLerp).
@@ -1373,7 +2391,7 @@ void TerrainWgpu::UploadGroundTextures(const Landscape& land, const std::vector<
         uint64_t satHandle = 0;
         if (!paged && _enfusionSatmap && _enfusionSatmapExtent > 0.0f)
             satHandle = static_cast<TextureWgpu*>(_enfusionSatmap.GetRef())->EnsureUploaded();
-        wgr_grass_set_satellite(_renderer, satHandle);
+        wgr_grass_set_satellite(WGR_OWNED(_renderer), satHandle);
     }
     Ref<Texture> previousSatmap = _automaticSatmap;
     if (!paged && authored == 0 && _enfusionGround.empty())
@@ -1391,6 +2409,22 @@ void TerrainWgpu::UploadGroundTextures(const Landscape& land, const std::vector<
         }
     }
     else _automaticSatmap = nullptr;
+
+    // GROUND-WHITE: hand the LRU the exact set this bind samples. Newly bound images are kept
+    // resident; images the previous bind sampled and this one does not are released to it.
+    {
+        std::vector<Ref<Texture>> nowBound;
+        nowBound.reserve(boundTextures.size());
+        for (Texture* bound : boundTextures)
+            if (bound != nullptr)
+                nowBound.emplace_back(bound);
+        for (const Ref<Texture>& old : _terrainBoundTextures)
+            if (old && std::find(boundTextures.begin(), boundTextures.end(), old.GetRef()) == boundTextures.end())
+                static_cast<TextureWgpu*>(old.GetRef())->SetTerrainBound(false);
+        for (const Ref<Texture>& bound : nowBound)
+            static_cast<TextureWgpu*>(bound.GetRef())->SetTerrainBound(TerrainGroundFallback::Enabled());
+        _terrainBoundTextures = std::move(nowBound);
+    }
 
     // Replace the terrain bind group before destroying pages referenced by the
     // previous group. Shared texture views then release cleanly on the Rust side.
@@ -1410,6 +2444,12 @@ void TerrainWgpu::UploadGroundTextures(const Landscape& land, const std::vector<
     size_t evicted = 0;
     double acquireMs = 0.0, bindMs = 0.0;
     const auto evictionStart = timings ? TerrainPageClock::now() : TerrainPageClock::time_point{};
+    // the one-launch before/after capture (GroundPbr::SwitchedKindsHidden): keep the full set, upload
+    // the switched kinds hidden while the flag is up; DrawTerrain re-uploads when it flips
+    s_gpLastMaterials = materials;
+    s_gpLastHidden = GroundPbr::SwitchedKindsHidden();
+    if (s_gpLastHidden)
+        HideSwitchedGroundPbr(materials);
     if (queuedBind)
     {
         _engine.QueueRendererCallback([handles = std::move(handles), materials = std::move(materials)](WgrRenderer* r)
@@ -1428,8 +2468,8 @@ void TerrainWgpu::UploadGroundTextures(const Landscape& land, const std::vector<
     EngineWgpu::AcquireProducerWindow("terrain ground layers");
     acquireMs = timings ? TerrainPageElapsedMs(acquireStart) : 0.0;
     const auto bindStart = timings ? TerrainPageClock::now() : TerrainPageClock::time_point{};
-    wgr_terrain_set_ground_layers(_renderer, handles.data(), static_cast<uint32_t>(handles.size()));
-    wgr_terrain_set_materials(_renderer, materials.data(), static_cast<uint32_t>(materials.size()));
+    wgr_terrain_set_ground_layers(WGR_OWNED(_renderer), handles.data(), static_cast<uint32_t>(handles.size()));
+    wgr_terrain_set_materials(WGR_OWNED(_renderer), materials.data(), static_cast<uint32_t>(materials.size()));
     bindMs = timings ? TerrainPageElapsedMs(bindStart) : 0.0;
     for (TextureWgpu* old : oldPageTextures)
     {
@@ -1458,9 +2498,9 @@ void TerrainWgpu::UploadGroundTextures(const Landscape& land, const std::vector<
     }
     LOG_INFO(Graphics,
              "Wgpu terrain material pages: mode={} candidates={} authored={} complete={} layers={}/{} dropped={} "
-             "evicted={}",
+             "evicted={} satelliteFallback={} maskFallback={} whiteColour={}",
              paged ? "paged" : "eager", ids.size(), authored, complete, layerCount, layerLimit, dropped,
-             evicted);
+             evicted, satelliteFallback, maskFallback, whiteColour);
 }
 
 void TerrainWgpu::UploadIndexMap(const Landscape& land)
@@ -1497,7 +2537,7 @@ void TerrainWgpu::UploadIndexMap(const Landscape& land)
         }
     }
     EngineWgpu::AcquireProducerWindow("terrain index map");
-    wgr_terrain_set_index_map(_renderer, static_cast<uint32_t>(n), static_cast<uint32_t>(n), indices.data());
+    wgr_terrain_set_index_map(WGR_OWNED(_renderer), static_cast<uint32_t>(n), static_cast<uint32_t>(n), indices.data());
     // RFG-PBR: a native Reforger world's fine surface map for the blend (see terrain.wgsl
     // surface_grid); WGR_TERRAIN_SURFACE_MAP=0 keeps the land-cell index.
     {
@@ -1511,13 +2551,13 @@ void TerrainWgpu::UploadIndexMap(const Landscape& land)
         _surfaceGrid = 0.0f;
         if (enabled && edge > 0 && map.size() == static_cast<size_t>(edge) * edge)
         {
-            wgr_terrain_set_surface_map(_renderer, static_cast<uint32_t>(edge), map.data());
+            wgr_terrain_set_surface_map(WGR_OWNED(_renderer), static_cast<uint32_t>(edge), map.data());
             _surfaceGrid = land.GetLandGrid() * static_cast<float>(n) / static_cast<float>(edge);
             LOG_INFO(Graphics, "Wgpu terrain surface map: {}x{} native surface texels at {:.2f} m (land cells {:.2f} m)",
                      edge, edge, _surfaceGrid, land.GetLandGrid());
         }
         else
-            wgr_terrain_set_surface_map(_renderer, 0, nullptr);
+            wgr_terrain_set_surface_map(WGR_OWNED(_renderer), 0, nullptr);
     }
 }
 
@@ -2057,6 +3097,9 @@ struct ClutterCard
 {
     std::string plate;
     float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+    int islands = 0; // >= 2: the plate is a sheet of plants and the card is one of them
+    bool solid = false; // the model is a solid object (no `_ca` cut-out plate): not a card
+    uint32_t odolVersion = 0;
     bool valid = false;
 };
 
@@ -2138,34 +3181,129 @@ ClutterCard ReadClutterCard(const char* modelPath, const std::vector<uint8_t>& b
         return card;
     }
     card.plate = best->mesh.materials[static_cast<size_t>(material)].texturePath;
-
-    float u0 = 1e9f, v0 = 1e9f, u1 = -1e9f, v1 = -1e9f;
-    const auto accumulate = [&](uint32_t index)
+    card.odolVersion = model.sourceVersion;
+    // A clutter model with no cut-out plate is a SOLID object: Sahrani's SmallRocks is
+    // clutter_stone_small.p3d on an opaque `_co` stone texture. Stood up as a card it drew the
+    // whole stone texture as an opaque grey square hanging over the meadow. A card cannot
+    // stand in for a 3D object, so the class is left out (its surface keeps its plants, or
+    // the primary card when it had none). OP_ARMA_CLUTTER_SOLID=1 = the old square.
+    static const bool keepSolid = []
     {
-        if (index >= best->mesh.vertices.size())
+        const char* v = std::getenv("OP_ARMA_CLUTTER_SOLID");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (!keepSolid && !ContainsNoCase(card.plate.c_str(), "_ca."))
+    {
+        card.solid = true;
+        return card;
+    }
+
+    // Each face's own UV rect. The union of all of them is the card -- unless the plate is a
+    // SHEET of whole plants that different faces pick from. Arma 1's clutter is authored that
+    // way: clutter_grass_long_ca.paa is a 2x2 grid of four grass tufts, and one model's 112 faces
+    // draw from all four. Its whole-plate box stood the grid upright on one quad, so the top
+    // row of tufts hung half a card above the ground ("the grass is flying", owner, Sahrani
+    // 2026-11-22). The faces' rects are therefore merged into islands (rects that overlap), and
+    // when the plate splits into several islands of plant-sized pieces the card takes the one
+    // the model draws most from. A plate whose faces form one island -- every OA/A3 plate
+    // measured on Arma 1/2 -- comes out exactly as the union did. Arma 3 (`a3\`) plates keep the
+    // union by default: several split into islands too, and nothing showed them floating, so they
+    // are not changed unasked. OP_ARMA_CLUTTER_SUBRECT=0 = the union everywhere, =1 = islands on A3 too.
+    struct Rect
+    {
+        float u0, v0, u1, v1, weight;
+    };
+    std::vector<Rect> faces;
+    const auto faceRect = [&](const uint32_t* indices, int n)
+    {
+        Rect r{1e9f, 1e9f, -1e9f, -1e9f, 0.0f};
+        for (int k = 0; k < n; ++k)
         {
-            return;
+            if (indices[k] >= best->mesh.vertices.size())
+                return;
+            const Poseidon::Model::Vector2& uv = best->mesh.vertices[indices[k]].uv;
+            r.u0 = std::min(r.u0, uv.u);
+            r.u1 = std::max(r.u1, uv.u);
+            r.v0 = std::min(r.v0, uv.v);
+            r.v1 = std::max(r.v1, uv.v);
         }
-        const Poseidon::Model::Vector2& uv = best->mesh.vertices[index].uv;
-        u0 = std::min(u0, uv.u);
-        u1 = std::max(u1, uv.u);
-        v0 = std::min(v0, uv.v);
-        v1 = std::max(v1, uv.v);
+        r.weight = std::max(r.u1 - r.u0, 0.0f) * std::max(r.v1 - r.v0, 0.0f);
+        faces.push_back(r);
     };
     for (const Poseidon::Model::Triangle& tri : best->mesh.triangles)
     {
         if (static_cast<int>(tri.materialIndex) != material)
             continue;
-        accumulate(tri.indices[0]);
-        accumulate(tri.indices[1]);
-        accumulate(tri.indices[2]);
+        const uint32_t idx[3] = {static_cast<uint32_t>(tri.indices[0]), static_cast<uint32_t>(tri.indices[1]),
+                                 static_cast<uint32_t>(tri.indices[2])};
+        faceRect(idx, 3);
     }
     for (const Poseidon::Model::Quad& quad : best->mesh.quads)
     {
         if (static_cast<int>(quad.materialIndex) != material)
             continue;
-        for (int k = 0; k < 4; ++k)
-            accumulate(quad.indices[k]);
+        const uint32_t idx[4] = {static_cast<uint32_t>(quad.indices[0]), static_cast<uint32_t>(quad.indices[1]),
+                                 static_cast<uint32_t>(quad.indices[2]), static_cast<uint32_t>(quad.indices[3])};
+        faceRect(idx, 4);
+    }
+    float u0 = 1e9f, v0 = 1e9f, u1 = -1e9f, v1 = -1e9f;
+    for (const Rect& r : faces)
+    {
+        u0 = std::min(u0, r.u0);
+        u1 = std::max(u1, r.u1);
+        v0 = std::min(v0, r.v0);
+        v1 = std::max(v1, r.v1);
+    }
+    static const int subRectMode = []
+    {
+        const char* v = std::getenv("OP_ARMA_CLUTTER_SUBRECT");
+        return v == nullptr ? -1 : (v[0] == '0' ? 0 : 1);
+    }();
+    const bool subRects = subRectMode == 1 || (subRectMode < 0 && !StartsWithNoCase(modelPath, "a3\\"));
+    if (subRects && faces.size() > 1)
+    {
+        // Islands: merge rects that overlap by more than a hairline (a texel's bleed between
+        // neighbouring sheet cells must not join them), until nothing changes.
+        std::vector<Rect> islands = faces;
+        const float eps = 0.004f;
+        bool merged = true;
+        while (merged && islands.size() > 1)
+        {
+            merged = false;
+            for (size_t i = 0; i < islands.size() && !merged; ++i)
+            {
+                for (size_t j = i + 1; j < islands.size(); ++j)
+                {
+                    Rect& a = islands[i];
+                    const Rect& b = islands[j];
+                    if (a.u0 < b.u1 - eps && b.u0 < a.u1 - eps && a.v0 < b.v1 - eps && b.v0 < a.v1 - eps)
+                    {
+                        a = Rect{std::min(a.u0, b.u0), std::min(a.v0, b.v0), std::max(a.u1, b.u1),
+                                 std::max(a.v1, b.v1), a.weight + b.weight};
+                        islands.erase(islands.begin() + static_cast<std::ptrdiff_t>(j));
+                        merged = true;
+                        break;
+                    }
+                }
+            }
+        }
+        // A sheet of whole plants: several islands, each at least a fifth of the plate tall
+        // (a leaf or stem piece of ONE plant laid out for UVs is smaller than that).
+        int plantSized = 0;
+        for (const Rect& r : islands)
+            plantSized += (r.v1 - r.v0) >= 0.2f && (r.u1 - r.u0) >= 0.1f ? 1 : 0;
+        if (islands.size() >= 2 && plantSized == static_cast<int>(islands.size()))
+        {
+            const Rect* pick = &islands[0];
+            for (const Rect& r : islands)
+                if (r.weight > pick->weight)
+                    pick = &r;
+            u0 = pick->u0;
+            v0 = pick->v0;
+            u1 = pick->u1;
+            v1 = pick->v1;
+            card.islands = static_cast<int>(islands.size());
+        }
     }
     // A degenerate or out-of-range box means the model tiles or mirrors its
     // plate rather than taking a sub-rect; the whole plate is then the honest
@@ -2260,7 +3398,7 @@ bool TerrainWgpu::BuildClutterAtlas(const std::vector<std::pair<std::string, RSt
     // tell them apart.
     double toneSum[2][3] = {{0, 0, 0}, {0, 0, 0}};
     double toneWeight[2] = {0, 0};
-    int cards = 0, missingModel = 0, missingPlate = 0, dropped = 0;
+    int cards = 0, missingModel = 0, missingPlate = 0, dropped = 0, solid = 0, arma1Cards = 0;
     std::string report;
 
     // ---- Phase 1: plan the atlas, serially ----------------------------------
@@ -2315,11 +3453,17 @@ bool TerrainWgpu::BuildClutterAtlas(const std::vector<std::pair<std::string, RSt
             }
             const std::vector<uint8_t> modelBytes = ReadVfsFile(entry.model.Data());
             const ClutterCard card = ReadClutterCard(entry.model.Data(), modelBytes);
+            if (card.solid)
+            {
+                ++solid;
+                continue;
+            }
             if (!card.valid || card.plate.empty())
             {
                 ++missingModel;
                 continue;
             }
+            arma1Cards += card.odolVersion != 0 && card.odolVersion <= 40 ? 1 : 0;
             std::string plateKey = card.plate;
             std::transform(plateKey.begin(), plateKey.end(), plateKey.begin(),
                            [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
@@ -2336,7 +3480,8 @@ bool TerrainWgpu::BuildClutterAtlas(const std::vector<std::pair<std::string, RSt
             if (report.size() < 900)
             {
                 char line[192];
-                snprintf(line, sizeof(line), "%s%s@%u", report.empty() ? "" : ", ", entry.name.Data(), outLayerCount);
+                snprintf(line, sizeof(line), "%s%s@%u%s", report.empty() ? "" : ", ", entry.name.Data(), outLayerCount,
+                         card.islands >= 2 ? "/sheet" : "");
                 report += line;
             }
             ++outLayerCount;
@@ -2460,10 +3605,25 @@ bool TerrainWgpu::BuildClutterAtlas(const std::vector<std::pair<std::string, RSt
     }
     LOG_INFO(Graphics,
              "Wgpu grass clutter atlas: {} cards over {} layers of {} ({} classes had no model, {} no readable plate, "
-             "{} dropped at the {}-per-surface / {}-layer caps) [{}]",
-             cards, outLayerCount, GrassAtlasLayers, missingModel, missingPlate, dropped, GrassAtlasMaxRun,
+             "{} solid objects left out, {} dropped at the {}-per-surface / {}-layer caps) [{}]",
+             cards, outLayerCount, GrassAtlasLayers, missingModel, missingPlate, solid, dropped, GrassAtlasMaxRun,
              GrassAtlasLayers, report.empty() ? "none" : report);
+    _clutterArma1 = cards > 0 && arma1Cards * 2 > cards;
+    if (_clutterArma1)
+        LOG_INFO(Graphics, "Wgpu grass clutter atlas: {} of {} cards are Arma 1 clutter -> procedural grass is drawn "
+                           "instead ({}; OP_ARMA_PROC_GRASS=0 keeps the cards)",
+                 arma1Cards, cards, GrassMapClutterPrefersProcedural() ? "on" : "OFF by OP_ARMA_PROC_GRASS");
     return cards > 0;
+}
+
+bool TerrainWgpu::GrassMapClutterPrefersProcedural() const
+{
+    static const bool enabled = []
+    {
+        const char* v = std::getenv("OP_ARMA_PROC_GRASS");
+        return v == nullptr || v[0] != '0';
+    }();
+    return enabled && _clutterArma1 && GrassHasMapClutterAtlas();
 }
 
 // Taps per land-cell axis. 4x4 is the smallest grid that resolves a coverage
@@ -3011,7 +4171,7 @@ void TerrainWgpu::UploadGeography(const Landscape& land, bool reuseClutterDefini
             }
             if (vertMb > 0.0 || indexMb > 0.0)
             {
-                wgr_geo_pool_reserve(_renderer, static_cast<uint64_t>(std::max(vertMb, 0.0) * 1048576.0),
+                wgr_geo_pool_reserve(WGR_OWNED(_renderer), static_cast<uint64_t>(std::max(vertMb, 0.0) * 1048576.0),
                                      static_cast<uint64_t>(std::max(indexMb, 0.0) * 1048576.0));
                 LOG_INFO(Graphics, "Wgpu: RFG-140 native world -- geometry pool reserved {:.0f} MB vertices, {:.0f} MB "
                                    "indices (WGR_GEO_POOL_RESERVE_MB)", vertMb, indexMb);
@@ -3290,7 +4450,7 @@ void TerrainWgpu::UploadGeography(const Landscape& land, bool reuseClutterDefini
     LOG_INFO(Graphics, "Wgpu terrain texture layers: [{}]", allLayerNames);
     _clutterGeoCopy = geography; // RFG-153: the near-mesh ring places from the same words
     EngineWgpu::AcquireProducerWindow("grass geography");
-    wgr_grass_set_geography(_renderer, static_cast<uint32_t>(n), static_cast<uint32_t>(n), geography.data());
+    wgr_grass_set_geography(WGR_OWNED(_renderer), static_cast<uint32_t>(n), static_cast<uint32_t>(n), geography.data());
 
     // The grass atlases are WORLD-scoped, not process-scoped.
     //
@@ -3327,7 +4487,7 @@ void TerrainWgpu::UploadGeography(const Landscape& land, bool reuseClutterDefini
             if (_renderer && _grassBladeAtlasWorld != "native:procedural")
             {
                 EngineWgpu::AcquireProducerWindow("grass blade atlas");
-                wgr_grass_set_blade_atlas(_renderer, 0, 0, 0, nullptr);
+                wgr_grass_set_blade_atlas(WGR_OWNED(_renderer), 0, 0, 0, nullptr);
                 _grassBladeAtlasWorld = "native:procedural";
                 LOG_INFO(Graphics, "Wgpu grass: native world without its PlantMat blade atlas -- near blades use "
                          "the built-in layers, not the stock meadow photos (WGR_NATIVE_STOCK_BLADES=1 = photos)");
@@ -3506,7 +4666,7 @@ void TerrainWgpu::ReportPhotoClumpState() const
         return;
     }
     EngineWgpu::AcquireProducerWindow("grass photo clumps");
-    const bool resident = wgr_grass_have_photo_clumps(_renderer) != 0;
+    const bool resident = wgr_grass_have_photo_clumps(WGR_OWNED(_renderer)) != 0;
     LOG_INFO(Graphics,
              "Wgpu grass photo cards: atlas resident={}; when resident, the near/mid rings still draw the procedural "
              "clump unless the game's use_photo_tuft opt-in is set (360/108 vertices per instance against 12)",
@@ -3568,8 +4728,8 @@ void TerrainWgpu::UploadGrassTuft(const std::string& worldKey)
         _grassPhotoFamilies.clear();
         _grassPhotoFamilies.emplace_back("map clutter (per surface)");
         EngineWgpu::AcquireProducerWindow("grass tufts");
-        wgr_grass_set_tufts(_renderer, GrassAtlasSize, GrassAtlasSize, GrassAtlasLayers, _clutterAtlas.data());
-        wgr_grass_set_layer_pick(_renderer, _clutterLayerWeight, _clutterLayerFar, 32);
+        wgr_grass_set_tufts(WGR_OWNED(_renderer), GrassAtlasSize, GrassAtlasSize, GrassAtlasLayers, _clutterAtlas.data());
+        wgr_grass_set_layer_pick(WGR_OWNED(_renderer), _clutterLayerWeight, _clutterLayerFar, 32);
         {
             float sizes[32], spreads[32];
             for (int i = 0; i < 32; ++i)
@@ -3577,9 +4737,9 @@ void TerrainWgpu::UploadGrassTuft(const std::string& worldKey)
                 sizes[i] = _clutterLayerSize[i] * _clutterLayerScale[i][0];
                 spreads[i] = _clutterLayerScale[i][1];
             }
-            wgr_grass_set_layer_size(_renderer, sizes, spreads, 32);
+            wgr_grass_set_layer_size(WGR_OWNED(_renderer), sizes, spreads, 32);
         }
-        wgr_grass_set_blade_skip(_renderer, _clutterBladeSkip);
+        wgr_grass_set_blade_skip(WGR_OWNED(_renderer), _clutterBladeSkip);
         SendEnfusionBladeSets(); // RFG-138: card-free (crop) layers and the per-layer blade sets
         _grassTuftWorld = worldKey;
         LOG_INFO(Graphics, "Wgpu grass: uploaded the map's clutter atlas ({} of {} layers used, {}x{}, {:.1f} MB)",
@@ -3625,6 +4785,21 @@ void TerrainWgpu::UploadGrassTuft(const std::string& worldKey)
         if (authored != nullptr && *authored != '\0' && appendLayer(authored, nullptr))
             break;
     }
+    // GRASS-PLANTS (default on since 2026-11-07, WGR_GRASS_PLANTS=0 off): meadow plant cards behind the nine clump
+    // layers (grass.wgsl vs_grass_plant, PLANT_LAYER0 = 9). They do not need the clump plate,
+    // so without it the first plant stands in as the (unused, opt-in) primary layer.
+    constexpr uint32_t PlantCards = 20; // grass.wgsl PLANT_CARD_COUNT, scripts/build_grass_plant_atlas.py
+    const char* plantsEnv = std::getenv("WGR_GRASS_PLANTS");
+    const bool plants = plantsEnv == nullptr || std::string_view(plantsEnv) != "0"; // default on
+    // WGR_GRASS_PLANT_DIR=<dir> points at another folder (a worktree's dist for an A/B).
+    const char* plantDirEnv = std::getenv("WGR_GRASS_PLANT_DIR");
+    const std::filesystem::path plantDir =
+        plantDirEnv != nullptr && *plantDirEnv != '\0' ? plantDirEnv : "assets/grass/plants";
+    const auto plantPath = [&](uint32_t k) { return (plantDir / ("plant-" + std::to_string(k) + ".png")).string(); };
+    if (plants && layers.empty())
+    {
+        appendLayer(plantPath(0).c_str(), nullptr);
+    }
     if (!layers.empty())
     {
         _grassPhotoFamilies.clear();
@@ -3659,11 +4834,33 @@ void TerrainWgpu::UploadGrassTuft(const std::string& worldKey)
         {
             layers.insert(layers.end(), primaryLayer.begin(), primaryLayer.end());
         }
+        uint32_t atlasLayers = MaxPhotoGrassFamilies + 1u;
+        if (plants)
+        {
+            uint32_t loaded = 0;
+            for (uint32_t k = 0; k < PlantCards; ++k)
+            {
+                const std::string path = plantPath(k);
+                if (!appendLayer(path.c_str(), nullptr))
+                    break;
+                ++loaded;
+            }
+            if (loaded == PlantCards)
+            {
+                atlasLayers += PlantCards;
+            }
+            else
+            {
+                layers.resize(static_cast<size_t>(atlasLayers) * primaryBytes);
+            }
+            LOG_INFO(Graphics, "Wgpu grass plants: {} of {} plant cards loaded from {} ({})", loaded,
+                     PlantCards, plantDir.string(), loaded == PlantCards ? "on" : "INCOMPLETE - plants off");
+        }
         EngineWgpu::AcquireProducerWindow("grass tufts");
-        wgr_grass_set_tufts(_renderer, TargetSize, TargetSize, MaxPhotoGrassFamilies + 1u, layers.data());
-        wgr_grass_set_layer_pick(_renderer, nullptr, nullptr, 0);
-        wgr_grass_set_layer_size(_renderer, nullptr, nullptr, 0);
-        wgr_grass_set_blade_skip(_renderer, 0);
+        wgr_grass_set_tufts(WGR_OWNED(_renderer), TargetSize, TargetSize, atlasLayers, layers.data());
+        wgr_grass_set_layer_pick(WGR_OWNED(_renderer), nullptr, nullptr, 0);
+        wgr_grass_set_layer_size(WGR_OWNED(_renderer), nullptr, nullptr, 0);
+        wgr_grass_set_blade_skip(WGR_OWNED(_renderer), 0);
         _clutterCardSkip = 0; // RFG-138: no native runs on this world
         _clutterCardFull = 0;
         SendEnfusionBladeSets();
@@ -3694,11 +4891,39 @@ void TerrainWgpu::UploadGrassBladeAtlas(const std::string& worldKey)
         "assets/grass/meadow-grass-blade-6.png", "assets/grass/meadow-grass-blade-7.png",
     };
 
+    // GRASS-LOOK2 (default on since 2026-11-07, WGR_GRASS_LOOK2=0 off): the photographed CC0 Poly Haven blades
+    // (scripts/build_grass_blade_atlas_look2.py) in assets/grass/look2/, same names and layout.
+    // WGR_GRASS_BLADE_DIR=<dir> points at another directory (a worktree's dist for an A/B).
+    // Missing files fall back to the stock layers below, never to nothing.
+    std::string bladeDir = "assets/grass";
+    if (const char* look2 = std::getenv("WGR_GRASS_LOOK2"); look2 == nullptr || std::string_view(look2) != "0")
+    {
+        bladeDir = "assets/grass/look2";
+        if (const char* dir = std::getenv("WGR_GRASS_BLADE_DIR"); dir != nullptr && *dir != '\0')
+        {
+            bladeDir = dir;
+        }
+        bool complete = true;
+        for (int i = 0; i < static_cast<int>(BladePaths.size()); ++i)
+        {
+            complete = complete && std::filesystem::exists(std::filesystem::path(bladeDir) / ("meadow-grass-blade-" + std::to_string(i) + ".png"));
+        }
+        LOG_INFO(Graphics, "Wgpu grass: look2 blade layers from {} ({})", bladeDir,
+                 complete ? "complete" : "INCOMPLETE - stock layers used");
+        if (!complete)
+        {
+            bladeDir = "assets/grass";
+        }
+    }
+
     int width = 0;
     int height = 0;
     std::vector<uint8_t> layers;
-    for (const char* path : BladePaths)
+    for (size_t layer = 0; layer < BladePaths.size(); ++layer)
     {
+        const std::string pathString =
+            (std::filesystem::path(bladeDir) / ("meadow-grass-blade-" + std::to_string(layer) + ".png")).string();
+        const char* path = bladeDir == "assets/grass" ? BladePaths[layer] : pathString.c_str();
         int w = 0;
         int h = 0;
         int channels = 0;
@@ -3721,9 +4946,9 @@ void TerrainWgpu::UploadGrassBladeAtlas(const std::string& worldKey)
     }
 
     EngineWgpu::AcquireProducerWindow("grass blade atlas");
-    wgr_grass_set_blade_atlas(_renderer, static_cast<uint32_t>(width), static_cast<uint32_t>(height),
+    wgr_grass_set_blade_atlas(WGR_OWNED(_renderer), static_cast<uint32_t>(width), static_cast<uint32_t>(height),
                               static_cast<uint32_t>(BladePaths.size()), layers.data());
-    wgr_grass_set_native_tufts(_renderer, nullptr, nullptr, nullptr); // RFG-117: blades again
+    wgr_grass_set_native_tufts(WGR_OWNED(_renderer), nullptr, nullptr, nullptr); // RFG-117: blades again
     _enfusionBladeSetParamsReady = false; // RFG-138: and one set
     SendEnfusionBladeSets();
     _grassBladeAtlasWorld = worldKey;
@@ -3785,7 +5010,7 @@ void TerrainWgpu::UploadJitterMap(const Landscape& land)
         }
     }
     EngineWgpu::AcquireProducerWindow("terrain jitter map");
-    wgr_terrain_set_jitter_map(_renderer, static_cast<uint32_t>(n), static_cast<uint32_t>(n), offsets.data());
+    wgr_terrain_set_jitter_map(WGR_OWNED(_renderer), static_cast<uint32_t>(n), static_cast<uint32_t>(n), offsets.data());
 }
 
 void TerrainWgpu::ResetForRemount()
@@ -3799,6 +5024,10 @@ void TerrainWgpu::ResetForRemount()
     // Raw pointers the next upload would dereference (EvictGpu on the old page set) or match
     // against new textures by address; the bank is about to release what they point at.
     _terrainPageTextures.clear();
+    for (const Ref<Texture>& bound : _terrainBoundTextures)
+        if (bound)
+            static_cast<TextureWgpu*>(bound.GetRef())->SetTerrainBound(false);
+    _terrainBoundTextures.clear();
     _twGroundBaked.clear();
     _twGroundWorld.clear();
     _twGround.Reset();
@@ -3827,7 +5056,7 @@ void TerrainWgpu::UploadDetailNoise()
     if (handle != 0)
     {
         EngineWgpu::AcquireProducerWindow("terrain detail layer");
-        wgr_terrain_set_detail_layer(_renderer, handle);
+        wgr_terrain_set_detail_layer(WGR_OWNED(_renderer), handle);
     }
 }
 
@@ -3882,28 +5111,117 @@ void TerrainWgpu::ReportGrassScreenMetric(Scene& scene) const
 
 // PERF-TERRAIN-TILE-PREP: capture a non-resident page tile's PBO member (main thread) for the
 // background batch. False = upload it in place, as before (not a plain member, store full, ...).
-bool TerrainWgpu::QueueTerrainTilePrep(TextureWgpu* texture)
+// Read + LZO-decode a batch of terrain images into the PreparedTextureStore (any thread). EnsureUploaded then
+// takes the decoded chain (TextureWgpu: Take) and only the GPU upload is left -- the same bytes either way.
+static void DecodeTerrainTileBatch(std::pair<std::string, BankReadRequest>* batch, size_t count, uint64_t generation)
 {
-    const std::string key = render::PreparedTextureStore::Key(texture->SourceName());
+    render::PreparedTextureStore& store = render::PreparedTextureStore::Instance();
+    std::vector<char> bytes;
+    for (size_t i = 0; i < count; ++i)
+    {
+        auto& [key, read] = batch[i];
+        try
+        {
+            PAABlockChain chain;
+            if (read.Read(bytes) &&
+                ReadPAABlockChainBuffer(bytes.data(), bytes.size(), chain, nullptr, 64u * 1024 * 1024) &&
+                chain.valid())
+            {
+                std::unique_ptr<render::PreparedAlphaFacts> facts;
+                if (read.HasArchiveIdentity())
+                    facts = render::PreparedTextureStore::BuildAlphaFacts(chain, read);
+                const bool put = store.Put(key, std::move(chain), generation, std::move(facts));
+                static const bool tileLog = [] { const char* v = std::getenv("WGR_TERRAIN_TILE_LOG"); return v && v[0] == '1'; }();
+                static std::atomic<int> rows{0};
+                if (tileLog && rows.fetch_add(1) < 12)
+                    LOG_INFO(Graphics, "Terrain tile prep: {} put={}", key, put);
+            }
+        }
+        catch (...)
+        {
+        }
+    }
+}
+
+// The archive read of a terrain image that may be prepared off the main thread; false = not one (not a
+// .paa/.pac in a bank, too big, or the store would not take it).
+static bool CaptureTerrainTileRead(TextureWgpu* texture, std::string& key, std::optional<BankReadRequest>& read)
+{
+    key = render::PreparedTextureStore::Key(texture->SourceName());
     if (key.size() < 4 || (key.compare(key.size() - 4, 4, ".paa") != 0 && key.compare(key.size() - 4, 4, ".pac") != 0))
         return false;
-    if (_terrainTilePendingKeys.count(key))
-        return true;
     if (!render::PreparedTextureStore::Instance().ShouldPrepare(key))
         return false;
     QFBank* archive = QIFStreamB::AutoBank(key.c_str());
     if (!archive || archive->GetPrefix().GetLength() >= static_cast<int>(key.size()))
         return false;
     const char* member = key.c_str() + archive->GetPrefix().GetLength();
-    auto read = archive->CaptureReadRequest(member, true);
-    if (!read)
-        read = archive->CaptureReadRequest(member);
-    if (!read || read->bytes == 0 || read->bytes > 32u * 1024 * 1024)
+    auto captured = archive->CaptureReadRequest(member, true);
+    if (!captured)
+        captured = archive->CaptureReadRequest(member);
+    if (!captured || captured->bytes == 0 || captured->bytes > 32u * 1024 * 1024)
+        return false;
+    read = std::move(*captured);
+    return true;
+}
+
+bool TerrainWgpu::QueueTerrainTilePrep(TextureWgpu* texture)
+{
+    if (_terrainTilePendingKeys.count(render::PreparedTextureStore::Key(texture->SourceName())))
+        return true;
+    std::string key;
+    std::optional<BankReadRequest> read;
+    if (!CaptureTerrainTileRead(texture, key, read))
         return false;
     _terrainTilePendingKeys.insert(key);
     _terrainTileBatch.emplace_back(key, std::move(*read));
     _terrainTileTextures.emplace_back(texture);
     return true;
+}
+
+// PERF-TERRAIN-PARALLEL-PREP (2026-11-21, Altis; WGR_TERRAIN_PARALLEL_PREP=0 off): the images a re-centre must
+// bind at once (each new tile's normal map, a surface or its _nopx seen for the first time) were read and
+// decoded one after another on the main thread inside EnsureUploaded -- 60-160 ms per Altis re-centre, ~1.4 ms
+// each. They are decoded here first, side by side on worker threads, and the binds that follow take the decoded
+// chains. The main thread still waits for all of them: what is bound, and when, is unchanged.
+void TerrainWgpu::PrepareTerrainImagesParallel(const std::vector<Texture*>& textures)
+{
+    static const bool enabled = [] {
+        const char* v = std::getenv("WGR_TERRAIN_PARALLEL_PREP");
+        return !(v && v[0] == '0');
+    }();
+    if (!enabled || textures.size() < 2 || !render::PreparedTextureStore::Enabled())
+        return;
+    std::vector<std::pair<std::string, BankReadRequest>> batch;
+    std::unordered_set<std::string> keys;
+    for (Texture* raw : textures)
+    {
+        auto* texture = static_cast<TextureWgpu*>(raw);
+        if (texture == nullptr || texture->IsGpuResident())
+            continue;
+        std::string key;
+        std::optional<BankReadRequest> read;
+        if (!CaptureTerrainTileRead(texture, key, read) || _terrainTilePendingKeys.count(key) || !keys.insert(key).second)
+            continue;
+        batch.emplace_back(std::move(key), std::move(*read));
+    }
+    if (batch.size() < 2)
+        return;
+    const uint64_t generation = render::PreparedTextureStore::Instance().Generation();
+    const size_t hw = std::max<size_t>(2, std::thread::hardware_concurrency() / 2);
+    const size_t workers = std::min<size_t>(std::min<size_t>(hw, 8), batch.size());
+    const size_t per = (batch.size() + workers - 1) / workers;
+    std::vector<std::future<void>> tasks;
+    tasks.reserve(workers);
+    for (size_t begin = 0; begin < batch.size(); begin += per)
+    {
+        const size_t count = std::min(per, batch.size() - begin);
+        tasks.push_back(std::async(std::launch::async, [&batch, begin, count, generation] {
+            DecodeTerrainTileBatch(batch.data() + begin, count, generation);
+        }));
+    }
+    for (auto& task : tasks)
+        task.wait();
 }
 
 void TerrainWgpu::UpdateGroundTexturePages(const Landscape& land, const Camera& camera, bool force)
@@ -4043,31 +5361,7 @@ void TerrainWgpu::UpdateGroundTexturePages(const Landscape& land, const Camera& 
             [batch = std::move(_terrainTileBatch), generation]() mutable
         {
             Foundation::poSetMyPriority(-1);
-            render::PreparedTextureStore& store = render::PreparedTextureStore::Instance();
-            std::vector<char> bytes;
-            for (auto& [key, read] : batch)
-            {
-                try
-                {
-                    PAABlockChain chain;
-                    if (read.Read(bytes) &&
-                        ReadPAABlockChainBuffer(bytes.data(), bytes.size(), chain, nullptr, 64u * 1024 * 1024) &&
-                        chain.valid())
-                    {
-                        std::unique_ptr<render::PreparedAlphaFacts> facts;
-                        if (read.HasArchiveIdentity())
-                            facts = render::PreparedTextureStore::BuildAlphaFacts(chain, read);
-                        const bool put = store.Put(key, std::move(chain), generation, std::move(facts));
-                        static const bool tileLog = [] { const char* v = std::getenv("WGR_TERRAIN_TILE_LOG"); return v && v[0] == '1'; }();
-                        static std::atomic<int> rows{0};
-                        if (tileLog && rows.fetch_add(1) < 12)
-                            LOG_INFO(Graphics, "Terrain tile prep: {} put={}", key, put);
-                    }
-                }
-                catch (...)
-                {
-                }
-            }
+            DecodeTerrainTileBatch(batch.data(), batch.size(), generation);
         }));
         _terrainTileBatch.clear();
         _terrainPageRebindPending = true;
@@ -4086,6 +5380,8 @@ TerrainWgpu::~TerrainWgpu()
 {
     _earthSurface.reset();
     _earthBuildings.reset();
+    if (_earthPhoto) _earthPhoto->ReleaseAll(_renderer);
+    _earthPhoto.reset();
     _earthFeatures.reset();
     _earthWorldgen.reset();
     _engine.ClearEarthWorldgenObjects();
@@ -4094,16 +5390,85 @@ TerrainWgpu::~TerrainWgpu()
     _earthStream.reset(); // Cancel HTTPS and join before any render-owned state disappears.
     // EngineWgpu releases TerrainWgpu after stopping its render thread, while
     // the renderer and texture bank are still alive.
-    if (_earthHorizonMesh) wgr_mesh_destroy(_renderer,_earthHorizonMesh);
-    if (_earthGlobeMesh) wgr_mesh_destroy(_renderer,_earthGlobeMesh);
-    for (auto mesh : _earthBuildingMeshes) if (mesh) wgr_mesh_destroy(_renderer,mesh);
-    if (_earthBuildingTexture) wgr_texture_destroy(_renderer,_earthBuildingTexture);
-    if (_earthGlobeTexture) wgr_texture_destroy(_renderer,_earthGlobeTexture);
-    if (_earthNearMesh) wgr_mesh_destroy(_renderer,_earthNearMesh);
-    if (_earthSurfaceTexture) wgr_texture_destroy(_renderer,_earthSurfaceTexture);
-    if (_earthFarTexture) wgr_texture_destroy(_renderer,_earthFarTexture);
-    for(auto mesh:_earthFeatureMeshes)if(mesh)wgr_mesh_destroy(_renderer,mesh);
-    for(auto texture:_earthFeatureTextures)if(texture)wgr_texture_destroy(_renderer,texture);
+    if (_earthHorizonMesh) wgr_mesh_destroy(WGR_OWNED(_renderer),_earthHorizonMesh);
+    if (_earthGlobeMesh) wgr_mesh_destroy(WGR_OWNED(_renderer),_earthGlobeMesh);
+    for (auto mesh : _earthBuildingMeshes) if (mesh) wgr_mesh_destroy(WGR_OWNED(_renderer),mesh);
+    _earthFacades.reset();
+    _earthHorizonTrees.reset();
+    if (_earthBuildingTexture) wgr_texture_destroy(WGR_OWNED(_renderer),_earthBuildingTexture);
+    if (_earthGlobeTexture) wgr_texture_destroy(WGR_OWNED(_renderer),_earthGlobeTexture);
+    if (_earthNearMesh) wgr_mesh_destroy(WGR_OWNED(_renderer),_earthNearMesh);
+    if (_earthSurfaceTexture) wgr_texture_destroy(WGR_OWNED(_renderer),_earthSurfaceTexture);
+    if (_earthFarTexture) wgr_texture_destroy(WGR_OWNED(_renderer),_earthFarTexture);
+    for(auto mesh:_earthFeatureMeshes)if(mesh)wgr_mesh_destroy(WGR_OWNED(_renderer),mesh);
+    for(auto texture:_earthFeatureTextures)if(texture)wgr_texture_destroy(WGR_OWNED(_renderer),texture);
+    // (the render thread has stopped: destroy directly)
+    if(_earthRoads2Upload){std::lock_guard lock(_earthRoads2Upload->mutex);_earthRoads2Upload->abandoned=true;
+        for(auto m:_earthRoads2Upload->meshes)if(m)wgr_mesh_destroy(WGR_OWNED(_renderer),m);_earthRoads2Upload->meshes.clear();}
+    for(auto m:_earthRoads2Meshes)if(m)wgr_mesh_destroy(WGR_OWNED(_renderer),m);
+    _earthRoads2Meshes.clear();
+    _earthTraffic.reset();
+}
+
+// EARTH-ROADS2: one piece of the pending ribbons a frame (~12k quads, ~1.6 MB); the old set is drawn until the new one
+// is complete, then swapped in whole.
+void TerrainWgpu::UploadEarthRoads2Piece()
+{
+    if(!_earthRoads2Pending)return;
+    auto& o=*_earthRoads2Pending;
+    constexpr size_t PieceIndices=6*12000;
+    if(!_earthRoads2Upload)_earthRoads2Upload=std::make_shared<EarthRoads2Upload>();
+    // one piece a frame, its copy made here and its mesh created on the render thread at the next resource drain:
+    // no producer-window wait on this thread (a window wait was 6-19 ms a piece under the render overlap)
+    if(_earthRoads2Cursor<o.indices.size())
+    {
+        const size_t i0=_earthRoads2Cursor,i1=std::min(o.indices.size(),i0+PieceIndices);
+        uint32_t lo=UINT32_MAX,hi=0;
+        for(size_t i=i0;i<i1;++i){lo=std::min(lo,o.indices[i]);hi=std::max(hi,o.indices[i]);}
+        _earthRoads2Cursor=i1;
+        if(lo<=hi && hi<o.vertices.size())
+        {
+            std::vector<uint32_t> idx(i1-i0);
+            for(size_t i=i0;i<i1;++i)idx[i-i0]=o.indices[i]-lo;
+            std::vector<WgrMeshVertex> verts(o.vertices.begin()+lo,o.vertices.begin()+hi+1);
+            ++_earthRoads2Queued;
+            _engine.QueueRendererCallback([state=_earthRoads2Upload,verts=std::move(verts),idx=std::move(idx)](WgrRenderer* r) {
+                const WgrMesh m=wgr_mesh_create(r,WgrSlice<WgrMeshVertex>(verts),WgrSlice<uint32_t>(idx));
+                std::lock_guard lock(state->mutex);
+                ++state->done;
+                if(state->abandoned){if(m)wgr_mesh_destroy(r,m);return;}
+                if(m){state->meshes.push_back(m);state->counts.push_back(uint32_t(idx.size()));}
+            });
+        }
+    }
+    if(_earthRoads2Cursor<o.indices.size())return;
+    // all queued: swap in once the render thread has made every piece (the old set is drawn until then)
+    std::vector<WgrMesh> meshes;std::vector<uint32_t> counts;
+    {
+        std::lock_guard lock(_earthRoads2Upload->mutex);
+        if(_earthRoads2Upload->done<_earthRoads2Queued)return;
+        meshes.swap(_earthRoads2Upload->meshes);counts.swap(_earthRoads2Upload->counts);
+    }
+    RetireEarthRoads2(std::move(_earthRoads2Meshes));
+    _earthRoads2Meshes=std::move(meshes);_earthRoads2Indices=std::move(counts);
+    LOG_INFO(Graphics,"Earth roads2: {} ways, {} triangles in {} pieces",o.ways,o.indices.size()/3,_earthRoads2Meshes.size());
+    _earthRoads2Upload.reset();_earthRoads2Queued=0;
+    _earthRoads2Pending.reset();
+}
+// the old pieces are destroyed on the render thread too, at the drain of the frame that no longer draws them
+void TerrainWgpu::RetireEarthRoads2(std::vector<WgrMesh> meshes)
+{
+    if(meshes.empty())return;
+    _engine.QueueRendererCallback([meshes=std::move(meshes)](WgrRenderer* r){for(auto m:meshes)if(m)wgr_mesh_destroy(r,m);});
+}
+void TerrainWgpu::ClearEarthRoads2()
+{
+    if(_earthRoads2Upload){std::lock_guard lock(_earthRoads2Upload->mutex);_earthRoads2Upload->abandoned=true;
+        RetireEarthRoads2(std::move(_earthRoads2Upload->meshes));}
+    _earthRoads2Upload.reset();_earthRoads2Queued=0;
+    RetireEarthRoads2(std::move(_earthRoads2Meshes));
+    _earthRoads2Meshes.clear();_earthRoads2Indices.clear();
+    _earthRoads2Pending.reset();_earthRoads2Cursor=0;
 }
 
 void TerrainWgpu::UploadEarthGlobe(double latitude,double longitude)
@@ -4136,9 +5501,9 @@ void TerrainWgpu::UploadEarthGlobe(double latitude,double longitude)
             }
         }
     }
-    const auto mesh=wgr_mesh_create(_renderer,WgrSlice<WgrMeshVertex>(vertices),WgrSlice<uint32_t>(indices));
+    const auto mesh=wgr_mesh_create(WGR_OWNED(_renderer),WgrSlice<WgrMeshVertex>(vertices),WgrSlice<uint32_t>(indices));
     if (!mesh) throw std::runtime_error("Earth globe mesh allocation failed");
-    if (_earthGlobeMesh) wgr_mesh_destroy(_renderer,_earthGlobeMesh);
+    if (_earthGlobeMesh) wgr_mesh_destroy(WGR_OWNED(_renderer),_earthGlobeMesh);
     _earthGlobeMesh=mesh;
     _earthGlobeIndices=uint32_t(indices.size());
     // An external, optional local cache. Never reads or redistributes game assets.
@@ -4153,7 +5518,7 @@ void TerrainWgpu::UploadEarthGlobe(double latitude,double longitude)
             std::vector<uint8_t> pixels(w*h*4);
             stbir_resize_uint8_linear(rgba,width,height,width*4,pixels.data(),w,h,w*4,STBIR_RGBA);
             stbi_image_free(rgba);
-            _earthGlobeTexture=wgr_texture_create(_renderer,w,h,WGR_TEXTURE_RGBA8,1,
+            _earthGlobeTexture=wgr_texture_create(WGR_OWNED(_renderer),w,h,WGR_TEXTURE_RGBA8,1,
                 WGR_TEXTURE_GEN_MIPS,pixels.data(),uint32_t(pixels.size()));
         }
     }
@@ -4358,16 +5723,16 @@ TerrainWgpu::EarthMeshData TerrainWgpu::BuildEarthMeshes(const EarthTerrainStrea
 // The GPU half: hand built meshes over (main thread).
 void TerrainWgpu::UploadEarthMeshes(const EarthMeshData& data)
 {
-    const WgrMesh replacement = wgr_mesh_create(_renderer,WgrSlice<WgrMeshVertex>(data.horizonVertices),WgrSlice<uint32_t>(data.horizonIndices));
+    const WgrMesh replacement = wgr_mesh_create(WGR_OWNED(_renderer),WgrSlice<WgrMeshVertex>(data.horizonVertices),WgrSlice<uint32_t>(data.horizonIndices));
     if (!replacement) throw std::runtime_error("Earth horizon mesh allocation failed");
-    if (_earthHorizonMesh) wgr_mesh_destroy(_renderer,_earthHorizonMesh);
+    if (_earthHorizonMesh) wgr_mesh_destroy(WGR_OWNED(_renderer),_earthHorizonMesh);
     _earthHorizonMesh = replacement;
     _earthHorizonIndices = uint32_t(data.horizonIndices.size());
     if(data.hasNear)
     {
-        const auto mesh=wgr_mesh_create(_renderer,WgrSlice<WgrMeshVertex>(data.nearVertices),WgrSlice<uint32_t>(data.nearIndices));
+        const auto mesh=wgr_mesh_create(WGR_OWNED(_renderer),WgrSlice<WgrMeshVertex>(data.nearVertices),WgrSlice<uint32_t>(data.nearIndices));
         if(!mesh)throw std::runtime_error("Earth near surface mesh allocation failed");
-        if(_earthNearMesh)wgr_mesh_destroy(_renderer,_earthNearMesh);
+        if(_earthNearMesh)wgr_mesh_destroy(WGR_OWNED(_renderer),_earthNearMesh);
         _earthNearMesh=mesh;_earthNearIndices=uint32_t(data.nearIndices.size());
     }
     _earthHorizonUvGeneration=data.localUv?data.generation:0;
@@ -4378,10 +5743,10 @@ void TerrainWgpu::DropEarthPrevious()
 {
     if(!_earthPrevHorizonMesh && !_earthPrevNearMesh && !_earthPrevSurfaceTexture && !_earthPrevFarTexture)return;
     EngineWgpu::AcquireProducerWindow("Earth previous ground");
-    if(_earthPrevHorizonMesh)wgr_mesh_destroy(_renderer,_earthPrevHorizonMesh);
-    if(_earthPrevNearMesh)wgr_mesh_destroy(_renderer,_earthPrevNearMesh);
-    if(_earthPrevSurfaceTexture)wgr_texture_destroy(_renderer,_earthPrevSurfaceTexture);
-    if(_earthPrevFarTexture)wgr_texture_destroy(_renderer,_earthPrevFarTexture);
+    if(_earthPrevHorizonMesh)wgr_mesh_destroy(WGR_OWNED(_renderer),_earthPrevHorizonMesh);
+    if(_earthPrevNearMesh)wgr_mesh_destroy(WGR_OWNED(_renderer),_earthPrevNearMesh);
+    if(_earthPrevSurfaceTexture)wgr_texture_destroy(WGR_OWNED(_renderer),_earthPrevSurfaceTexture);
+    if(_earthPrevFarTexture)wgr_texture_destroy(WGR_OWNED(_renderer),_earthPrevFarTexture);
     _earthPrevHorizonMesh=_earthPrevNearMesh=0;_earthPrevHorizonIndices=_earthPrevNearIndices=0;
     _earthPrevSurfaceTexture=_earthPrevFarTexture=0;
 }
@@ -4446,8 +5811,8 @@ void TerrainWgpu::DrawEarthTerrain(Scene& scene, Camera& camera, const Landscape
             _earthHorizonMesh=_earthNearMesh=0;_earthHorizonIndices=_earthNearIndices=0;
             _earthSurfaceTexture=_earthFarTexture=0;
         }
-        if(_earthSurfaceTexture){EngineWgpu::AcquireProducerWindow("Earth surface relocate");wgr_texture_destroy(_renderer,_earthSurfaceTexture);_earthSurfaceTexture=0;}
-        if(_earthFarTexture){EngineWgpu::AcquireProducerWindow("Earth far surface relocate");wgr_texture_destroy(_renderer,_earthFarTexture);_earthFarTexture=0;}
+        if(_earthSurfaceTexture){EngineWgpu::AcquireProducerWindow("Earth surface relocate");wgr_texture_destroy(WGR_OWNED(_renderer),_earthSurfaceTexture);_earthSurfaceTexture=0;}
+        if(_earthFarTexture){EngineWgpu::AcquireProducerWindow("Earth far surface relocate");wgr_texture_destroy(WGR_OWNED(_renderer),_earthFarTexture);_earthFarTexture=0;}
         if(_earthFeatures)_earthFeatures->Relocate();
         if(_earthWorldgen)_earthWorldgen->Relocate();
         _earthWorldgenSnapshot.reset();_earthWorldgenGeneration=0;
@@ -4455,11 +5820,16 @@ void TerrainWgpu::DrawEarthTerrain(Scene& scene, Camera& camera, const Landscape
         if(_earthTreeDetail)_earthTreeDetail->Clear();
         _engine.ClearEarthTreeObjects();_earthTreeModels=false;
         _earthFeatureTreeSet.clear();_earthForestTreeSet.clear();_earthCanopyTrees.clear();
-        if(_earthGrass){EngineWgpu::AcquireProducerWindow("Earth grass relocate");wgr_grass_clear_earth_ground(_renderer);_earthGrass=false;}
-        for(size_t i=0;i<_earthFeatureMeshes.size();++i)if(_earthFeatureMeshes[i]){EngineWgpu::AcquireProducerWindow("Earth features relocate");wgr_mesh_destroy(_renderer,_earthFeatureMeshes[i]);_earthFeatureMeshes[i]=0;_earthFeatureIndices[i]=0;}
+        _earthImageryPlacedGeneration=~0ull;_earthCoverPlaced=false;_earthCoverGeneration=~0ull; // EARTH-LOAD-TREES
+        if(_earthGrass){EngineWgpu::AcquireProducerWindow("Earth grass relocate");wgr_grass_clear_earth_ground(WGR_OWNED(_renderer));_earthGrass=false;}
+        for(size_t i=0;i<_earthFeatureMeshes.size();++i)if(_earthFeatureMeshes[i]){EngineWgpu::AcquireProducerWindow("Earth features relocate");wgr_mesh_destroy(WGR_OWNED(_renderer),_earthFeatureMeshes[i]);_earthFeatureMeshes[i]=0;_earthFeatureIndices[i]=0;}
+        ClearEarthRoads2();
+        if(_earthTraffic)_earthTraffic->Clear();
 
         if(_earthBuildings)_earthBuildings->Relocate();
-        for(size_t i=0;i<_earthBuildingMeshes.size();++i)if(_earthBuildingMeshes[i]){EngineWgpu::AcquireProducerWindow("Earth buildings relocate");wgr_mesh_destroy(_renderer,_earthBuildingMeshes[i]);_earthBuildingMeshes[i]=0;_earthBuildingIndices[i]=0;}
+        if(_earthFacades && (_earthFacades->Live() || _earthFacades->Busy())){EngineWgpu::AcquireProducerWindow("Earth facades relocate");_earthFacades->Clear();}
+        if(_earthHorizonTrees){EngineWgpu::AcquireProducerWindow("Earth horizon trees relocate");_earthHorizonTrees->Clear();}
+        for(size_t i=0;i<_earthBuildingMeshes.size();++i)if(_earthBuildingMeshes[i]){EngineWgpu::AcquireProducerWindow("Earth buildings relocate");wgr_mesh_destroy(WGR_OWNED(_renderer),_earthBuildingMeshes[i]);_earthBuildingMeshes[i]=0;_earthBuildingIndices[i]=0;}
         _earthOriginRevision=origin.revision;
         _earthRelocatedFrom=origin;
         _earthAtlasWaiting.reset();_earthMeshWant.reset(); // a running build's result is dropped by its revision
@@ -4468,6 +5838,8 @@ void TerrainWgpu::DrawEarthTerrain(Scene& scene, Camera& camera, const Landscape
         _earthRelocatedAt=std::chrono::steady_clock::now();
         LOG_INFO(Graphics,"Earth relocated: origin [{},{}], revision {}",origin.latitude,origin.longitude,origin.revision);
     }
+    // Where the camera will be shortly (EarthMotionLead): both tile pyramids fetch the ground ahead first.
+    _earthLead.Update(camera.Position().X(), camera.Position().Z(), std::chrono::steady_clock::now(), origin.revision);
     if (_earthTiles)
     {
         // The tile pyramid follows the camera (not at the moon: the globe keeps what it has).
@@ -4477,8 +5849,10 @@ void TerrainWgpu::DrawEarthTerrain(Scene& scene, Camera& camera, const Landscape
             const auto where = Earth::FromLocal(origin.latitude, origin.longitude, cam.X(), cam.Z());
             const auto ground = EarthStreaming::QueryGround(cam.X(), cam.Z());
             const double above = ground ? double(cam.Y()) - ground->height : double(cam.Y());
+            const auto ahead = Earth::FromLocal(origin.latitude, origin.longitude, cam.X() + _earthLead.lead[0],
+                                                cam.Z() + _earthLead.lead[1]);
             // the angle one pixel spans: ~70 degrees over the screen height of a 1080-line view
-            _earthTiles->View(where.latitude, where.longitude, above, 0.0012);
+            _earthTiles->View(where.latitude, where.longitude, above, 0.0012, _earthLead.active, ahead.latitude, ahead.longitude);
         }
         _earthTiles->Install();
     }
@@ -4487,10 +5861,10 @@ void TerrainWgpu::DrawEarthTerrain(Scene& scene, Camera& camera, const Landscape
         // At the moon (EarthMoonFrame.hpp) the world is the moon frame: only the globe is drawn, through
         // the frame transform. The Earth's near ground (grass, trees, worldgen, water) is local to the
         // Earth origin and would otherwise appear on the moon's surface.
-        if(_earthGrass){EngineWgpu::AcquireProducerWindow("Earth grass moon");wgr_grass_clear_earth_ground(_renderer);_earthGrass=false;}
+        if(_earthGrass){EngineWgpu::AcquireProducerWindow("Earth grass moon");wgr_grass_clear_earth_ground(WGR_OWNED(_renderer));_earthGrass=false;}
         _engine.ClearEarthTreeObjects();_earthTreeModels=false;
         _engine.ClearEarthWorldgenObjects();
-        wgr_earth_shadow_input(_renderer,0,0.0f,0.0f,0.0,0.0); // no Earth mountains to shade the moon
+        wgr_earth_shadow_input(WGR_OWNED(_renderer),0,0.0f,0.0f,0.0,0.0); // no Earth mountains to shade the moon
         // The object shaders' cave test compares every pixel with the terrain heightmap: the Earth patch
         // left in it (the Alps stand 4 km over the moon frame's surface) put the moon underground, and a
         // soldier there was lit as deep in a cave -- black. A flat heightmap far below takes it out; the
@@ -4507,7 +5881,7 @@ void TerrainWgpu::DrawEarthTerrain(Scene& scene, Camera& camera, const Landscape
             _params.enfusion_ground = 0;
             const std::vector<float> below(size_t(Earth::GridSamples) * Earth::GridSamples, -100000.0f);
             EngineWgpu::AcquireProducerWindow("Earth moon heightmap");
-            wgr_terrain_set_heightmap(_renderer, below.data(), &_params);
+            wgr_terrain_set_heightmap(WGR_OWNED(_renderer), below.data(), &_params);
             _earthMoonHeightmap = true;
             _earthPatchHeightmap = false;
         }
@@ -4538,7 +5912,7 @@ void TerrainWgpu::DrawEarthTerrain(Scene& scene, Camera& camera, const Landscape
                                v.aside[0]=a.X();v.aside[1]=a.Y();v.aside[2]=a.Z();
                                v.tanX=camera.Left();v.tanY=camera.Top();
                                return v;
-                           }());
+                           }(),_earthLead.lead[0],_earthLead.lead[1]);
     }
     // Orbit needs only the fixed global overview. Do not download finer terrain
     // that covers less than one pixel at this distance.
@@ -4588,8 +5962,14 @@ void TerrainWgpu::DrawEarthTerrain(Scene& scene, Camera& camera, const Landscape
             EarthSurfaceStream::Window w;
             w.latitude = origin.latitude;
             w.longitude = origin.longitude;
-            w.x = Earth::CenterCell(x, stride) * stride - half;
-            w.z = Earth::CenterCell(z, stride) * stride - half;
+            // the patch's own cell keeps its hysteresis here too (EarthTerrainStream::Request, Earth::StickyCell)
+            const bool same = _earthPatch && _earthPatch->gridMetres == grid;
+            const int cx = same ? Earth::StickyCell(x, stride, int(std::lround((_earthPatch->x + half) / stride)))
+                                : Earth::CenterCell(x, stride);
+            const int cz = same ? Earth::StickyCell(z, stride, int(std::lround((_earthPatch->z + half) / stride)))
+                                : Earth::CenterCell(z, stride);
+            w.x = float(cx) * stride - half;
+            w.z = float(cz) * stride - half;
             w.span = 256.0f * grid;
             w.revision = origin.revision;
             w.horizonRadius = Earth::HorizonRadius(y);
@@ -4641,10 +6021,10 @@ void TerrainWgpu::DrawEarthTerrain(Scene& scene, Camera& camera, const Landscape
         {
             if(_earthSurfaceTexture)
                 LOG_INFO(Graphics,"Earth terrain patch {} replaces the shown imagery (no atlas for it yet)",p.generation);
-            if(_earthSurfaceTexture){wgr_texture_destroy(_renderer,_earthSurfaceTexture);_earthSurfaceTexture=0;}
-            if(_earthFarTexture){wgr_texture_destroy(_renderer,_earthFarTexture);_earthFarTexture=0;}
+            if(_earthSurfaceTexture){wgr_texture_destroy(WGR_OWNED(_renderer),_earthSurfaceTexture);_earthSurfaceTexture=0;}
+            if(_earthFarTexture){wgr_texture_destroy(WGR_OWNED(_renderer),_earthFarTexture);_earthFarTexture=0;}
         }
-        wgr_terrain_set_heightmap(_renderer, p.heights.data(), &_params);
+        wgr_terrain_set_heightmap(WGR_OWNED(_renderer), p.heights.data(), &_params);
         _earthPatchHeightmap = true;
         // Tidewater's sea floor beyond the window (its depth colour): again when the window has gone an eighth of the
         // far grid's span, or the origin moved
@@ -4655,7 +6035,7 @@ void TerrainWgpu::DrawEarthTerrain(Scene& scene, Camera& camera, const Landscape
             if(p.originRevision!=_earthFarFloorRevision || std::abs(p.farX-_earthFarFloorX)>span/8 || std::abs(p.farZ-_earthFarFloorZ)>span/8 ||
                std::abs(p.farCell-_earthFarFloorCell)>0.01f*p.farCell)
             {
-                wgr_water_set_far_floor(_renderer,p.farFloor.data(),uint32_t(EarthTerrainStream::Patch::FarFloorSamples),p.farX,p.farZ,p.farCell);
+                wgr_water_set_far_floor(WGR_OWNED(_renderer),p.farFloor.data(),uint32_t(EarthTerrainStream::Patch::FarFloorSamples),p.farX,p.farZ,p.farCell);
                 _earthFarFloorRevision=p.originRevision;_earthFarFloorX=p.farX;_earthFarFloorZ=p.farZ;_earthFarFloorCell=p.farCell;
             }
         }
@@ -4739,7 +6119,28 @@ void TerrainWgpu::DrawEarthTerrain(Scene& scene, Camera& camera, const Landscape
     // permanent line falls from ~5,000 m at the equator to ~2,900 m in the Alps and ~1,700 m in Norway
     // (5000 cos(lat)^1.5), and outside the tropics winter brings it down by up to 600 m (Alps in December
     // ~2,300 m). 250 m ramp; 30 cm of cover above it, deep enough for footprints and tracks to press in.
-    if (GSnow().EffSnowlineEnabled() && !SnowField::ResolveSnowlineOverride().active)
+    if (GSnow().EffSnowlineEnabled() && !SnowField::ResolveSnowlineOverride().active && EarthClimateSnow::Enabled())
+    {
+        // EARTH-SNOW (EarthClimateSnow.hpp, after SmartImposter): the line from the place's climate and the time of
+        // year, so a January Harz or Finland is white to the valleys and a January Paris is not. The ground lays its
+        // own per pixel from the same climate (shader3d es_*); this line is the objects' and the game's trees'.
+        const auto line = EarthClimateSnow::SnowLine(origin.latitude, origin.longitude,
+                                                     EarthClimateSnow::WinterNorth(Glob.clock.GetTimeInYear()));
+        GSnow().snowlineHeight = line.start;
+        GSnow().snowlineRange = line.range;
+        GSnow().snowlineDepth = 0.3f;
+        static auto nextLog = std::chrono::steady_clock::time_point{};
+        if (std::chrono::steady_clock::now() >= nextLog)
+        {
+            nextLog = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+            const float w = EarthClimateSnow::WinterNorth(Glob.clock.GetTimeInYear());
+            const auto t = EarthClimateSnow::At(origin.latitude, origin.longitude, 0.0f, w);
+            LOG_INFO(Graphics, "Earth snow at {:.3f} {:.3f}: day {:.0f} (winter {:.2f}), sea-level air {:.1f} C now, {:.1f} C warmest; "
+                     "snowline {:.0f} m + {:.0f} m", origin.latitude, origin.longitude, Glob.clock.GetTimeInYear() * 365.2425, w,
+                     t.now, t.warmest, line.start, line.range);
+        }
+    }
+    else if (GSnow().EffSnowlineEnabled() && !SnowField::ResolveSnowlineOverride().active)
     {
         const double lat = std::abs(origin.latitude);
         const double c = std::cos(lat * Earth::Pi / 180.0);
@@ -4758,6 +6159,15 @@ void TerrainWgpu::DrawEarthTerrain(Scene& scene, Camera& camera, const Landscape
         GSnow().EffSnowlineEnabled() && GSnow().snowlineRange > 0.0f ? GSnow().EffSnowlineHeight() : -1.0f;
     _params.snowline_range = std::max(GSnow().snowlineRange, 0.0f);
     _params.snowline_depth = std::clamp(GSnow().snowlineDepth, 0.0f, 1.0f);
+    // VBS1R-THAW (SnowMelt.hpp): the melt on the deposited snow (zeros without a thaw: the old look)
+    {
+        const SnowMelt& melt = GSnowMelt();
+        const bool deposit = GSnow().enabled && GSnow().Depth() > 0.0f;
+        _params.snow_melt = deposit ? std::clamp(melt.MeltLoss(GSnow().Depth()), 0.0f, 3.0f) : 0.0f;
+        _params.snow_slush = deposit ? std::clamp(melt.Slush(), 0.0f, 1.0f) : 0.0f;
+        _params.snow_meltwater = std::clamp(melt.Meltwater(), 0.0f, 1.0f);
+    }
+    _params._pad5 = OfpEarthRuleBits(); // OFP-SNOW-EARTH / OFP-GROUND-EARTH (terrain.wgsl ofp_rules)
     _engine.QueueTerrainParams(_params);
     {
         // The deficit window (footprints, wheel and rotor tracks) the snow shading reads.
@@ -4835,16 +6245,16 @@ void TerrainWgpu::DrawEarthTerrain(Scene& scene, Camera& camera, const Landscape
                 // stuttering").
                 static const uint8_t standIn[4*4*4]={};
                 const bool tiles=EarthTilesOn();
-                const auto texture=tiles?wgr_texture_create(_renderer,4,4,WGR_TEXTURE_RGBA8,1,0,standIn,sizeof(standIn)):
-                    wgr_texture_create(_renderer,EarthSurfaceStream::AtlasSize,EarthSurfaceStream::AtlasSize,WGR_TEXTURE_RGBA8,
+                const auto texture=tiles?wgr_texture_create(WGR_OWNED(_renderer),4,4,WGR_TEXTURE_RGBA8,1,0,standIn,sizeof(standIn)):
+                    wgr_texture_create(WGR_OWNED(_renderer),EarthSurfaceStream::AtlasSize,EarthSurfaceStream::AtlasSize,WGR_TEXTURE_RGBA8,
                     uint32_t(atlas->mipLevels),atlas->mipLevels>1?0:WGR_TEXTURE_GEN_MIPS,atlas->pixels.data(),uint32_t(atlas->pixels.size()));
                 if(!texture)throw std::runtime_error("Earth surface atlas allocation failed");
-                const auto farTexture=tiles?wgr_texture_create(_renderer,4,4,WGR_TEXTURE_RGBA8,1,0,standIn,sizeof(standIn)):
-                    wgr_texture_create(_renderer,atlas->farSize,atlas->farSize,WGR_TEXTURE_RGBA8,
+                const auto farTexture=tiles?wgr_texture_create(WGR_OWNED(_renderer),4,4,WGR_TEXTURE_RGBA8,1,0,standIn,sizeof(standIn)):
+                    wgr_texture_create(WGR_OWNED(_renderer),atlas->farSize,atlas->farSize,WGR_TEXTURE_RGBA8,
                     uint32_t(atlas->farMipLevels),atlas->farMipLevels>1?0:WGR_TEXTURE_GEN_MIPS,atlas->farPixels.data(),uint32_t(atlas->farPixels.size()));
-                if(!farTexture){wgr_texture_destroy(_renderer,texture);throw std::runtime_error("Earth far surface atlas allocation failed");}
+                if(!farTexture){wgr_texture_destroy(WGR_OWNED(_renderer),texture);throw std::runtime_error("Earth far surface atlas allocation failed");}
                 installTimes.Mark("atlas textures");
-                if(_earthSurfaceTexture)wgr_texture_destroy(_renderer,_earthSurfaceTexture);
+                if(_earthSurfaceTexture)wgr_texture_destroy(WGR_OWNED(_renderer),_earthSurfaceTexture);
                 _earthSurfaceTexture=texture;
                 // What is derived from the imagery waits for the window's final atlas (imagery first, then
                 // grass and trees) and was computed on the worker where it could be.
@@ -4852,15 +6262,23 @@ void TerrainWgpu::DrawEarthTerrain(Scene& scene, Camera& camera, const Landscape
                 if(atlas->final)
                 {
                     _earthImageryFinal=true;
-                    if(grassOn)_earthGrass=UploadEarthGrass(*_earthPatch,EarthSurfaceStreamAtlasRef{atlas->window,atlas->pixels});
-                    installTimes.Mark("grass");
-                    if(const auto* canopy=std::any_cast<std::vector<EarthFeatureStream::TreeInstance>>(&atlas->derived))
-                        _earthCanopyTrees=*canopy;
-                    installTimes.Mark("canopy");
-                    RefreshEarthTreeModels();
-                    installTimes.Mark("tree models");
+                    // EARTH-LOAD-TREES (gap 3): a patch whose trees and grass came from WorldCover keeps them; the
+                    // imagery-derived ones are only the fallback where WorldCover could not be had in time
+                    const bool coverPlaced=_earthCoverPlaced && _earthCoverGeneration==_earthPatch->generation &&
+                                           _earthCoverRevision==origin.revision;
+                    if(!coverPlaced)
+                    {
+                        _earthImageryPlacedGeneration=_earthPatch->generation;
+                        if(grassOn)_earthGrass=UploadEarthGrass(*_earthPatch,EarthSurfaceStreamAtlasRef{atlas->window,atlas->pixels});
+                        installTimes.Mark("grass");
+                        if(const auto* canopy=std::any_cast<std::vector<EarthFeatureStream::TreeInstance>>(&atlas->derived))
+                            _earthCanopyTrees=*canopy;
+                        installTimes.Mark("canopy");
+                        RefreshEarthTreeModels();
+                        installTimes.Mark("tree models");
+                    }
                 }
-                if(_earthFarTexture)wgr_texture_destroy(_renderer,_earthFarTexture);
+                if(_earthFarTexture)wgr_texture_destroy(WGR_OWNED(_renderer),_earthFarTexture);
                 _earthFarTexture=farTexture;
                 LOG_INFO(Graphics,"Earth local surface: near 2048 / far {} (warped) atlases, generation {}, revision {}; {}",
                     atlas->farSize,atlas->window.generation,atlas->window.revision,atlas->sources);
@@ -4868,6 +6286,11 @@ void TerrainWgpu::DrawEarthTerrain(Scene& scene, Camera& camera, const Landscape
         }
     }
     installTimes.Mark("atlas other");
+    // EARTH-LOAD-TREES: the tree models from the task pool, the near patch's trees and grass from WorldCover
+    PumpEarthTreePreload(origin.latitude);
+    installTimes.Mark("tree preload");
+    UpdateEarthCoverPlacement(origin.revision);
+    installTimes.Mark("cover placement");
     // The pending window got its imagery (or was dropped): the newest queued window is next.
     if(!_earthPendingPatch && _earthNewestPatch)
     {
@@ -4899,10 +6322,16 @@ void TerrainWgpu::DrawEarthTerrain(Scene& scene, Camera& camera, const Landscape
     // competed with it. 20 s after a relocation they go ahead regardless (no imagery provider answering).
     const bool contentAllowed = !_earthSurface || _earthImageryFinal ||
         std::chrono::steady_clock::now() - _earthRelocatedAt > std::chrono::seconds(20);
+    // EARTH-FLICKER trace (WGR_EARTH_FLICKER_TRACE=1): the indices of the buildings, roads and ribbons drawn this frame
+    static const bool flickerTrace=std::getenv("WGR_EARTH_FLICKER_TRACE")!=nullptr;
+    uint64_t flickerBuildings=0,flickerRoads=0,flickerRoads2=0;
     if(_earthFeatures && camera.Position().Y()<12000.0f && contentAllowed)
     {
         _earthFeatures->Request(*_earthPatch,camera.Position().X(),camera.Position().Z());
-        if(auto mesh=_earthFeatures->TakeReady();mesh && mesh->revision==origin.revision && mesh->generation==_earthPatch->generation)
+        // EARTH-FLICKER (EarthBuildingStream::Hold): a set built on an earlier patch of this origin is taken too -- it is
+        // in the same frame, and in steady flight the patch moved on before most builds finished
+        if(auto mesh=_earthFeatures->TakeReady();mesh && mesh->revision==origin.revision &&
+           (EarthBuildingStream::Hold() || mesh->generation==_earthPatch->generation))
         {
             EngineWgpu::AcquireProducerWindow("Earth cached landscape features");
             constexpr uint8_t colors[EarthFeatureStream::KindCount][4]={{67,65,59,255},{116,97,69,255},{46,67,38,255},{184,178,153,255},{42,73,79,255}};
@@ -4917,22 +6346,36 @@ void TerrainWgpu::DrawEarthTerrain(Scene& scene, Camera& camera, const Landscape
                     for(size_t i=0;i<vertices.size();++i){const auto& v=batch.vertices[i];vertices[i].pos={v.x,v.y,v.z};vertices[i].normal={v.nx,v.ny,v.nz};vertices[i].uv={v.u,v.v};}
                 }
                 WgrMesh replacement=0;
-                if(!batch.indices.empty())replacement=wgr_mesh_create(_renderer,WgrSlice<WgrMeshVertex>(vertices),WgrSlice<uint32_t>(batch.indices));
+                if(!batch.indices.empty())replacement=wgr_mesh_create(WGR_OWNED(_renderer),WgrSlice<WgrMeshVertex>(vertices),WgrSlice<uint32_t>(batch.indices));
                 if(!batch.indices.empty() && !replacement)throw std::runtime_error("Earth feature mesh allocation failed");
                 if(!_earthFeatureTextures[kind])
                 {
                     if(kind==EarthFeatureStream::Trees)
-                        _earthFeatureTextures[kind]=wgr_texture_create(_renderer,EarthTrees::PaletteWidth,1,WGR_TEXTURE_RGBA8,1,0,
+                        _earthFeatureTextures[kind]=wgr_texture_create(WGR_OWNED(_renderer),EarthTrees::PaletteWidth,1,WGR_TEXTURE_RGBA8,1,0,
                             EarthTrees::PalettePixels.data(),uint32_t(EarthTrees::PalettePixels.size()));
-                    else _earthFeatureTextures[kind]=wgr_texture_create(_renderer,1,1,WGR_TEXTURE_RGBA8,1,0,colors[kind],4);
+                    else _earthFeatureTextures[kind]=wgr_texture_create(WGR_OWNED(_renderer),1,1,WGR_TEXTURE_RGBA8,1,0,colors[kind],4);
                 }
                 if(!_earthFeatureTextures[kind])throw std::runtime_error("Earth feature tint allocation failed");
-                if(_earthFeatureMeshes[kind])wgr_mesh_destroy(_renderer,_earthFeatureMeshes[kind]);
+                if(_earthFeatureMeshes[kind])wgr_mesh_destroy(WGR_OWNED(_renderer),_earthFeatureMeshes[kind]);
                 _earthFeatureMeshes[kind]=replacement;_earthFeatureIndices[kind]=uint32_t(batch.indices.size());
                 if(kind==EarthFeatureStream::Trees)treeVertices=std::move(vertices);
                 LOG_INFO(Graphics,"Earth cached feature kind {}: {} features, {} triangles; OpenStreetMap contributors, ODbL",kind,batch.features,batch.indices.size()/3);
             }
-            _earthFeatureGeneration=mesh->generation;
+            _earthFeatureGeneration=mesh->generation;_earthFeatureRevision=mesh->revision;
+            // EARTH-ROADS2 / EARTH-TRAFFIC: built on the worker while armed; the ribbons go up a piece a frame
+            if(mesh->roads2.built)
+            {
+                // a new set: pieces still being made for the previous one destroy themselves
+                if(_earthRoads2Upload){std::lock_guard lock(_earthRoads2Upload->mutex);_earthRoads2Upload->abandoned=true;
+                    RetireEarthRoads2(std::move(_earthRoads2Upload->meshes));}
+                _earthRoads2Upload.reset();_earthRoads2Queued=0;_earthRoads2Cursor=0;
+                if(EarthTraffic::Armed())
+                {
+                    if(!_earthTraffic)_earthTraffic=std::make_unique<EarthTraffic>(_engine,_renderer);
+                    _earthTraffic->SetWays(std::move(mesh->roads2.traffic));
+                }
+                _earthRoads2Pending=std::make_unique<EarthRoads2::Output>(std::move(mesh->roads2));
+            }
             if(!_earthTreeDetail)_earthTreeDetail=std::make_unique<EarthTreeDetail>(_engine,_renderer);
             _earthTreeDetail->SetTrees(mesh->trees,_earthFeatureMeshes[EarthFeatureStream::Trees],std::move(treeVertices));
             _earthFeatureTreeSet=mesh->trees;
@@ -4940,7 +6383,8 @@ void TerrainWgpu::DrawEarthTerrain(Scene& scene, Camera& camera, const Landscape
             RefreshEarthTreeModels();
             if(!mesh->error.empty())LOG_INFO(Graphics,"Earth cached features: {}",mesh->error);
         }
-        if(_earthFeatureGeneration==_earthPatch->generation)
+        // EARTH-FLICKER: drawn until replaced (Hold), not only while its own patch is the current one
+        if(EarthBuildingStream::Hold()?_earthFeatureRevision==origin.revision:_earthFeatureGeneration==_earthPatch->generation)
         {
             // with the game's own tree models standing in for every tree, neither the coarse batch nor
             // the procedural detail tier draws
@@ -4957,14 +6401,49 @@ void TerrainWgpu::DrawEarthTerrain(Scene& scene, Camera& camera, const Landscape
                 LOG_INFO(Graphics,"Earth roads: paved {}, unpaved {} from the game data",
                     _earthRoadTextures[0].NotNull()?"textured":"plain",_earthRoadTextures[1].NotNull()?"textured":"plain");
             }
+            const auto lookStart=std::chrono::steady_clock::now();
+            UploadEarthRoads2Piece();
+            // EARTH-ROADS2 (WGR_EARTH_ROADS2=1, read every frame): the cross-sectioned ribbons stand in for the plain ones
+            const bool roads2=EarthRoads2::On() && !_earthRoads2Meshes.empty();
+            if(roads2)
+                for(size_t k=0;k<_earthRoads2Meshes.size();++k)
+                    {_engine.SubmitEarthRoads2(_earthRoads2Meshes[k],_earthRoads2Indices[k],_earthFeatureTextures[EarthFeatureStream::PavedRoad]);
+                     flickerRoads2+=_earthRoads2Indices[k];}
+            if(_earthTraffic && EarthTraffic::On())
+                _earthTraffic->Draw(camera.Position().X(),camera.Position().Y(),camera.Position().Z());
+            else if(_earthTraffic)
+                _earthTraffic->SetCamera(camera.Position().X(),camera.Position().Y(),camera.Position().Z());
+            {
+                // EARTH-LOOK timing (WGR_EARTH_LOOK_TIMING=1): this main-thread work's worst frame, once a second on stderr
+                static const bool timing=std::getenv("WGR_EARTH_LOOK_TIMING")!=nullptr;
+                if(timing)
+                {
+                    static double worst=0;
+                    static auto since=std::chrono::steady_clock::now();
+                    const auto now=std::chrono::steady_clock::now();
+                    worst=std::max(worst,std::chrono::duration<double,std::milli>(now-lookStart).count());
+                    if(now-since>std::chrono::seconds(1))
+                    {
+                        std::fprintf(stderr,"EARTH_LOOK main_max=%.2f roads2=%d pieces=%zu traffic=%d\n",worst,roads2?1:0,
+                                     _earthRoads2Meshes.size(),_earthTraffic && EarthTraffic::On()?1:0);
+                        worst=0;since=now;
+                    }
+                }
+            }
             for(size_t kind=0;kind<EarthFeatureStream::KindCount;++kind)
             {
                 if(_earthTreeModels && kind==EarthFeatureStream::Trees)continue;
+                if(roads2 && (kind==EarthFeatureStream::PavedRoad || kind==EarthFeatureStream::UnpavedRoad))continue;
                 Texture* road=kind==EarthFeatureStream::PavedRoad?(Texture*)_earthRoadTextures[0]:
                               kind==EarthFeatureStream::UnpavedRoad?(Texture*)_earthRoadTextures[1]:nullptr;
                 const WgrTexture roadTexture=road?static_cast<TextureWgpu*>(road)->EnsureUploaded():0;
+                if(_earthFeatureMeshes[kind] && (kind==EarthFeatureStream::PavedRoad || kind==EarthFeatureStream::UnpavedRoad))
+                    flickerRoads+=_earthFeatureIndices[kind];
                 if(roadTexture)_engine.SubmitEarthHorizon(_earthFeatureMeshes[kind],_earthFeatureIndices[kind],roadTexture,0);
                 else _engine.SubmitEarthHorizon(_earthFeatureMeshes[kind],_earthFeatureIndices[kind],_earthFeatureTextures[kind]);
+                // EARTH-SNOW: roads are ploughed, lakes freeze (shader3d es_*)
+                if(kind==EarthFeatureStream::PavedRoad || kind==EarthFeatureStream::UnpavedRoad)_engine.SetLastEarthSnowKind(1);
+                else if(kind==EarthFeatureStream::InlandWater)_engine.SetLastEarthSnowKind(2);
             }
             // the trees near the camera in detail (Tidewater's technique; the batch keeps the far ones)
             if(_earthTreeDetail && !_earthTreeModels)_earthTreeDetail->Draw(camera.Position(),Glob.time.toFloat());
@@ -4974,9 +6453,12 @@ void TerrainWgpu::DrawEarthTerrain(Scene& scene, Camera& camera, const Landscape
     if(_earthBuildings && camera.Position().Y()<12000.0f && contentAllowed)
     {
         _earthBuildings->Request(*_earthPatch,camera.Position().X(),camera.Position().Z());
-        if(auto mesh=_earthBuildings->TakeReady();mesh && mesh->revision==origin.revision && mesh->generation==_earthPatch->generation)
+        if(auto mesh=_earthBuildings->TakeReady();mesh && mesh->revision==origin.revision &&
+           (EarthBuildingStream::Hold() || mesh->generation==_earthPatch->generation))
         {
-            EngineWgpu::AcquireProducerWindow("Earth cached buildings");
+            // (EARTH-FACADES makes its meshes on the render thread: the window only for the textures, the first time)
+            if(!EarthFacades::Enabled() || !_earthBuildingTexturesTried || !_earthBuildingTexture)
+                EngineWgpu::AcquireProducerWindow("Earth cached buildings");
             // The game's own house textures (loaded from the player's install, never shipped): once, and only
             // those that resolve; WGR_EARTH_BUILDING_TEXTURES=0 keeps the plain colours.
             if(!_earthBuildingTexturesTried)
@@ -4994,37 +6476,117 @@ void TerrainWgpu::DrawEarthTerrain(Scene& scene, Camera& camera, const Landscape
                 _earthBuildings->SetTexturedMaterials(mask);
             }
             if(!_earthBuildingTexture)
-                _earthBuildingTexture=wgr_texture_create(_renderer,EarthBuildingStream::PaletteSize,1,WGR_TEXTURE_RGBA8,1,0,
+                _earthBuildingTexture=wgr_texture_create(WGR_OWNED(_renderer),EarthBuildingStream::PaletteSize,1,WGR_TEXTURE_RGBA8,1,0,
                     &EarthBuildingStream::Palette[0][0],uint32_t(sizeof(EarthBuildingStream::Palette)));
             // Split by material: on the worker already when it knew which textures resolved (EarthBuildingStream::Split),
             // else here (the first mesh, which arrives before the textures are tried).
             uint32_t mask=0;
             for(size_t m=0;m<EarthBuildingStream::MaterialCount;++m)if(_earthBuildingTextures[m].NotNull())mask|=1u<<m;
+            if(EarthFacades::Enabled())
+            {
+                // EARTH-FACADES: by chunks, uploaded over the next frames (EarthFacades::Chunks)
+                LOG_INFO(Graphics,"Earth cached buildings: cell [{},{}], {} buildings, {} triangles ({} with facades, {} facade triangles), {} skipped; {}",
+                    mesh->cell.latitude,mesh->cell.longitude,mesh->buildings,mesh->indices.size()/3,mesh->facades,mesh->kitIndices.size()/3,
+                    mesh->skipped,mesh->error);
+                if(!_earthFacades)_earthFacades=std::make_unique<EarthFacades::Chunks>(_engine,_renderer);
+                if(!mesh->chunksReady || mesh->partsMask!=mask)_earthFacades->TakeUnsplit(std::move(mesh),mask);
+                else _earthFacades->Take(std::move(mesh));
+            }
+            else {
             if(!mesh->partsReady || mesh->partsMask!=mask)EarthBuildingStream::Split(*mesh,mask);
             const auto& parts=mesh->parts;
             const auto& partIndices=mesh->partIndices;
             for(size_t m=0;m<parts.size();++m)
             {
                 WgrMesh replacement=0;
-                if(!partIndices[m].empty())replacement=wgr_mesh_create(_renderer,WgrSlice<WgrMeshVertex>(parts[m]),WgrSlice<uint32_t>(partIndices[m]));
-                if(_earthBuildingMeshes[m])wgr_mesh_destroy(_renderer,_earthBuildingMeshes[m]);
+                if(!partIndices[m].empty())replacement=wgr_mesh_create(WGR_OWNED(_renderer),WgrSlice<WgrMeshVertex>(parts[m]),WgrSlice<uint32_t>(partIndices[m]));
+                if(_earthBuildingMeshes[m])wgr_mesh_destroy(WGR_OWNED(_renderer),_earthBuildingMeshes[m]);
                 _earthBuildingMeshes[m]=replacement;_earthBuildingIndices[m]=replacement?uint32_t(partIndices[m].size()):0;
             }
-            _earthBuildingGeneration=mesh->generation;
+            _earthBuildingGeneration=mesh->generation;_earthBuildingRevision=mesh->revision;
             LOG_INFO(Graphics,"Earth cached buildings: cell [{},{}], {} buildings, {} triangles, {} skipped, {} estimated heights; {}",
                 mesh->cell.latitude,mesh->cell.longitude,mesh->buildings,mesh->indices.size()/3,mesh->skipped,mesh->estimatedHeights,mesh->error);
+            }
         }
-        if(_earthBuildingGeneration==_earthPatch->generation)
+        if(_earthFacades)
+        {
+            // EARTH-FACADES: uploads within the budget, the near / far choice, and the draws (the set stays in its
+            // origin's frame, so it is drawn through patch rebuilds until the next one replaces it)
+            _earthFacades->Update(camera.Position().X(),camera.Position().Z());
+            const bool siBuildings=EarthFacades::SiBuildings(); // EARTH-SI-BUILDINGS, read every frame
+            const bool shaderFacades=EarthBuildingStream::ShaderFacades(); // WW-FACADES, read every frame
+            if(_earthFacades->Revision()==origin.revision)
+                _earthFacades->Draw([&](WgrMesh drawMesh,uint32_t count,uint32_t m) {
+                    flickerBuildings+=count;
+                    if(m>=EarthBuildingStream::FacadeWindows0)
+                    {
+                        _engine.SubmitEarthHorizon(drawMesh,count,_earthFacades->WindowTexture(m),0);
+                        if(siBuildings)_engine.SetLastEarthBuilding();
+                        return;
+                    }
+                    Texture* raw=_earthBuildingTextures[m];
+                    const WgrTexture texture=raw?static_cast<TextureWgpu*>(raw)->EnsureUploaded():0;
+                    if(texture)_engine.SubmitEarthHorizon(drawMesh,count,texture,0);
+                    else _engine.SubmitEarthHorizon(drawMesh,count,_earthBuildingTexture);
+                    if(siBuildings)_engine.SetLastEarthBuilding();
+                    if(shaderFacades)_engine.SetLastEarthFacades(); // WW-FACADES: the extrusions' walls (the kit's carry none)
+                });
+        }
+        else if(EarthBuildingStream::Hold()?_earthBuildingRevision==origin.revision:_earthBuildingGeneration==_earthPatch->generation)
             for(size_t m=0;m<_earthBuildingMeshes.size();++m)
             {
                 Texture* raw=_earthBuildingTextures[m];
                 const WgrTexture texture=raw?static_cast<TextureWgpu*>(raw)->EnsureUploaded():0;
                 // a texture tiles (sampler 0, repeat); the palette is a strip (sampler 2)
+                if(_earthBuildingMeshes[m])flickerBuildings+=_earthBuildingIndices[m];
                 if(texture)_engine.SubmitEarthHorizon(_earthBuildingMeshes[m],_earthBuildingIndices[m],texture,0);
                 else _engine.SubmitEarthHorizon(_earthBuildingMeshes[m],_earthBuildingIndices[m],_earthBuildingTexture);
+                if(_earthBuildingMeshes[m] && EarthFacades::SiBuildings())_engine.SetLastEarthBuilding();
+                if(_earthBuildingMeshes[m] && EarthBuildingStream::ShaderFacades())_engine.SetLastEarthFacades(); // WW-FACADES
             }
     }
     installTimes.Mark("buildings");
+    if(flickerTrace)
+    {
+        static const auto t0=std::chrono::steady_clock::now();
+        const auto c=camera.Position();
+        std::fprintf(stderr,"EARTH_FLICKER t=%.3f cam=%.0f,%.0f,%.0f patch=%llu bld=%llu road=%llu roads2=%llu cars=%zu\n",
+            std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count(),c.X(),c.Y(),c.Z(),
+            (unsigned long long)(_earthPatch?_earthPatch->generation:0),(unsigned long long)flickerBuildings,
+            (unsigned long long)flickerRoads,(unsigned long long)flickerRoads2,_earthTraffic && EarthTraffic::On()?_earthTraffic->Cars():size_t(0));
+    }
+    // EARTH-HORIZON-TREES: trees beyond the near patch out towards the horizon (EarthHorizonTrees.hpp)
+    if(EarthHorizonTrees::Enabled() && _earthPatch && contentAllowed && camera.Position().Y()<20000.0f)
+    {
+        if(!_earthHorizonTrees)_earthHorizonTrees=std::make_unique<EarthHorizonTrees>(_engine,_renderer);
+        _earthHorizonTrees->Update(*_earthPatch,camera.Position().X(),camera.Position().Y(),camera.Position().Z());
+        // (WGR_EARTH_HORIZON_TREES_DRAW=0, read every frame: built but not drawn -- an A/B in one launch by triSetEnv)
+        const char* drawTrees=std::getenv("WGR_EARTH_HORIZON_TREES_DRAW");
+        if(_earthHorizonTrees->Revision()==origin.revision && !(drawTrees && drawTrees[0]=='0'))
+            // each crown's colour is its texel (the imagery under it): nearest, clamped (sampler bits point|clampV|clampU)
+            _earthHorizonTrees->Draw([&](WgrMesh treeMesh,uint32_t count,WgrTexture colours){_engine.SubmitEarthHorizon(treeMesh,count,colours,7);});
+    }
+    installTimes.Mark("horizon trees");
+    // FABLEFLIGHT WP2: the near patch's WorldCover classes for the ground materials, once a patch (again a few
+    // seconds later while WorldCover's blocks are still arriving)
+    if(_earthPatch && (_earthPatch->generation!=_earthClassGeneration ||
+                       (_earthClassKnown<0.5 && _earthClassTries<8 && (++_earthClassFrames%120)==0)))
+    {
+        if(_earthPatch->generation!=_earthClassGeneration)_earthClassTries=0;
+        _earthClassGeneration=_earthPatch->generation;
+        ++_earthClassTries;
+        _earthClassKnown=UploadEarthGroundClasses(*_earthPatch);
+    }
+    if(_earthPhoto && !EarthStreaming::MoonFrameActive())
+    {
+        const auto location=EarthStreaming::GetLocation();
+        const double tanTop=std::max(0.05,double(camera.Top()));
+        const double ppr=720.0/(2.0*tanTop); // pixels per radian of a 720-line view (FableFlight's screen error)
+        std::vector<EarthPhoto3D::Draw> photo;
+        _earthPhoto->Frame(_renderer,location.latitude,location.longitude,location.revision,camera.Position().X(),
+                           camera.Position().Y(),camera.Position().Z(),ppr,photo);
+        for(const auto& d:photo)_engine.SubmitEarthHorizon(d.mesh,d.indices,d.texture,2);
+    }
     if(_earthWorldgen && worldgenNear && contentAllowed)
     {
         _earthWorldgen->Request(*_earthPatch,camera.Position().X(),camera.Position().Z());
@@ -5105,6 +6667,17 @@ void TerrainWgpu::DrawTerrain(Scene& scene, int xBeg, int zBeg, int xEnd, int zE
     TerrainDrawFrame perfFrame;
     auto& perf = TerrainDrawSplit();
     _drawCoverage = {};
+    // GROUND-PBR one-launch before/after: the flag flipped since the last upload -> re-upload the materials
+    if (!s_gpLastMaterials.empty() && GroundPbr::SwitchedKindsHidden() != s_gpLastHidden)
+    {
+        s_gpLastHidden = !s_gpLastHidden;
+        std::vector<WgrTerrainMaterial> materials = s_gpLastMaterials;
+        if (s_gpLastHidden)
+            HideSwitchedGroundPbr(materials);
+        _engine.QueueRendererCallback([materials = std::move(materials)](WgrRenderer* r)
+                                      { wgr_terrain_set_materials(r, materials.data(), static_cast<uint32_t>(materials.size())); });
+        LOG_INFO(Graphics, "Ground PBR: switched kinds {} (WGR_GROUND_PBR_SWITCHED_HIDDEN)", s_gpLastHidden ? "hidden" : "shown");
+    }
     if (_renderer == nullptr || GLandscape == nullptr)
     {
         return;
@@ -5206,6 +6779,15 @@ void TerrainWgpu::DrawTerrain(Scene& scene, int xBeg, int zBeg, int xEnd, int zE
         GSnow().EffSnowlineEnabled() && GSnow().snowlineRange > 0.0f ? GSnow().EffSnowlineHeight() : -1.0f;
     _params.snowline_range = std::max(GSnow().snowlineRange, 0.0f);
     _params.snowline_depth = std::clamp(GSnow().snowlineDepth, 0.0f, 1.0f);
+    // VBS1R-THAW (SnowMelt.hpp): the melt on the deposited snow (zeros without a thaw: the old look)
+    {
+        const SnowMelt& melt = GSnowMelt();
+        const bool deposit = GSnow().enabled && GSnow().Depth() > 0.0f;
+        _params.snow_melt = deposit ? std::clamp(melt.MeltLoss(GSnow().Depth()), 0.0f, 3.0f) : 0.0f;
+        _params.snow_slush = deposit ? std::clamp(melt.Slush(), 0.0f, 1.0f) : 0.0f;
+        _params.snow_meltwater = std::clamp(melt.Meltwater(), 0.0f, 1.0f);
+    }
+    _params._pad5 = OfpEarthRuleBits(); // OFP-SNOW-EARTH / OFP-GROUND-EARTH (terrain.wgsl ofp_rules)
     const auto& weather = render::frame::GPresentationSnapshot();
     _params._pad2 = UniformWettingDensity(weather.landscapeRainDensity, weather.rainEffectiveDensity,
                                         weather.rainParticleSnowflakes);
@@ -5237,7 +6819,12 @@ void TerrainWgpu::DrawTerrain(Scene& scene, int xBeg, int zBeg, int xEnd, int zE
     // Standing water in mud ruts (terrain.wgsl mud_water_level, one float after the mud views):
     // how full the ruts are, from the mud field's soil wetness. WGR_MUD_RUT_WATER=0 turns it off.
     static const bool rutWaterEnabled = EnvFloat("WGR_MUD_RUT_WATER", 1.0f) > 0.5f;
-    _engine.QueueMudWater(rutWaterEnabled && GMud().enabled ? MudRutWaterLevel(GMud().Wetness()) : 0.0f);
+    // VBS1R-RUTS: dryness rides in the integer part (sixteenths), so the shader draws ruts in dry soil as dust.
+    {
+        const float water = rutWaterEnabled && GMud().enabled ? std::min(MudRutWaterLevel(GMud().Wetness()), 0.999f) : 0.0f;
+        const float dry = GMud().enabled && GMud().dustEnabled ? std::floor(GMud().Dryness() * 16.0f + 0.5f) : 0.0f;
+        _engine.QueueMudWater(dry + water);
+    }
     _engine.QueueTerrainParams(_params); // REN-THR-013: queued, applied before wgr_render_frame
     perf.Lap(TdParams);
     const auto& snow = GSnow();
@@ -5356,6 +6943,32 @@ void TerrainWgpu::DrawTerrain(Scene& scene, int xBeg, int zBeg, int xEnd, int zE
                                                                 std::floor(cz / 64.0f) * 64.0f, 64, 80.0f));
             _snowMarksRevision = snowField.BulletMarksRevision(); _snowMarksX = mx; _snowMarksZ = mz;
             _snowMarksUploaded = true;
+        }
+    }
+    // FOOTPRINT-POM: the live boot prints and track segments within 20 m, nearest first, for the parallax
+    // march. Every frame while any live (their depth fades with the decal), once more to clear.
+    if (camera && std::isfinite(camera->Position().X()) && std::isfinite(camera->Position().Z()) &&
+        GroundDents::Compiled())
+    {
+        const bool on = GroundDents::Enabled();
+        // FOOTPRINT-POM-LIFE: with prints living 10 min the set rarely empties, so it is packed again only
+        // when a print came or went, the camera moved half a metre, or 1 s passed (the age fade)
+        const float px = camera->Position().X(), pz = camera->Position().Z(), now = Glob.time.toFloat();
+        const uint64_t rev = GGroundDents().Revision();
+        const bool stale = !on || rev != _groundDentsRev || std::abs(px - _groundDentsX) > 0.5f ||
+                           std::abs(pz - _groundDentsZ) > 0.5f || !(std::abs(now - _groundDentsT) < 1.0f);
+        if (stale && ((on && GGroundDents().Size() > 0) || _groundDentsLast > 0))
+        {
+            _groundDentsRev = rev;
+            _groundDentsX = px;
+            _groundDentsZ = pz;
+            _groundDentsT = now;
+            int packed = 0;
+            auto data = on ? GGroundDents().Pack(camera->Position().X(), camera->Position().Z(), Glob.time.toFloat(), &packed)
+                           : std::vector<float>(GroundDents::PackedFloats, 0.0f);
+            if (packed > 0 || _groundDentsLast > 0)
+                _engine.QueueGroundDents(std::move(data));
+            _groundDentsLast = packed;
         }
     }
     perf.Lap(TdCraters);

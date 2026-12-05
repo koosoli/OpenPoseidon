@@ -102,3 +102,34 @@ TEST_CASE("Prefab entity Flags are the root entity's own (set, clear) pair", "[e
     const char* none = "GenericEntity : \"{A}Prefabs/X.et\" {\n ID \"3\"\n}\n";
     CHECK_FALSE(FindEntityFlags(Bytes(none), set, clear));
 }
+
+namespace
+{
+// RFG-HOUSE: Greenhouse_01.et as shipped -- no MeshObject of its own (the frame is inherited from
+// Greenhouse_01_Base.et), one glass pane declared as an INLINE child entity.
+const char* kGreenhouse = R"(SCR_DestructibleBuildingEntity : "{264F14BB6F1309F3}Prefabs/Greenhouse_01_Base.et" {
+ ID "F0DBA538AC2A0552"
+ coords 3.926 3.1 2.098
+ {
+  GenericEntity {
+   ID "55EE9070D3C970DF"
+   components {
+    MeshObject "{51C4DA208DB0E200}" {
+     Object "{B8B4984DCA92026D}Assets/Glass_GreenHouse_01_Left_119x44.xob"
+    }
+   }
+  }
+ }
+}
+)";
+} // namespace
+
+TEST_CASE("A prefab's mesh is its root entity's own, never an inline child's", "[enfusion][prefab][rfg-house]")
+{
+    // The first-match read took the child's pane for the greenhouse itself.
+    CHECK(FindObjectReference(Bytes(kGreenhouse), false) == "Assets/Glass_GreenHouse_01_Left_119x44.xob");
+    // Root only: nothing here, so the chain walk goes on to the parent that names the frame.
+    CHECK(FindObjectReference(Bytes(kGreenhouse)).empty());
+    // A root MeshObject is still found, and a socket child's mesh after it does not replace it.
+    CHECK(FindObjectReference(Bytes(kDoor)) == "Assets/Door.xob");
+}

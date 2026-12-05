@@ -2,6 +2,8 @@
 
 #include <Poseidon/World/Terrain/EarthGravity.hpp>
 #include <Poseidon/World/Scene/Object.hpp>
+#include <string>
+#include <unordered_map>
 #include <Poseidon/Audio/IAudioSystem.hpp>
 #include <Poseidon/Audio/SoundScene.hpp>
 #include <Poseidon/Core/HandledList.hpp>
@@ -164,6 +166,29 @@ class VehicleTypeBank: public BankInitArray<EntityType>
 	EntityType *New( const char *name );
 	EntityType *FindShape( const char *shape );	
 	EntityType *FindShapeAndSimulation( const char *shape, const char *sim);	
+
+	// PERF-SHAPE-LOOKUP (2026-11-04): FindShape / FindShapeAndSimulation walk every type with a
+	// case-insensitive compare, and an island load asks once per placed object (each forest block,
+	// building, sign...): ~10 s on a large island with ~100k placements. While a ShapeLookupScope is
+	// open (the island's object list) the answers are remembered per model name: a hit is re-checked
+	// against the live entry, and the remembered misses are dropped whenever the bank grows. Outside
+	// a scope nothing changes.
+	struct ShapeLookupScope
+	{
+		VehicleTypeBank &bank;
+		explicit ShapeLookupScope(VehicleTypeBank &b) : bank(b) { ++bank._shapeCacheDepth; }
+		~ShapeLookupScope() { if (--bank._shapeCacheDepth == 0) bank.ClearShapeCache(); }
+		ShapeLookupScope(const ShapeLookupScope &) = delete;
+		ShapeLookupScope &operator=(const ShapeLookupScope &) = delete;
+	};
+
+	private:
+	int ScanShape( const char *shape, const char *sim );
+	EntityType *FindShapeCachedOrScan( const char *shape, const char *sim );
+	void ClearShapeCache() { _shapeCache.clear(); _shapeCacheSize = -1; }
+	int _shapeCacheDepth = 0;
+	int _shapeCacheSize = -1;
+	std::unordered_map<std::string, int> _shapeCache; // lower-case "shape\n=sim" / "shape\n*" -> index, -1 = none
 };
 
 extern VehicleTypeBank VehicleTypes;
@@ -293,6 +318,10 @@ class Entity: public Object
 	NetworkId _networkId;
 
 	RemoteInterp _remoteInterp; // MP: eases this unit toward server updates when it is remote (anti-warp)
+	// MP: a remote copy is created at the create message's position with an identity orientation
+	// (facing north); its first position update places it. That jump is not a movement: no easing
+	// and no turret stabilization (VBS1 Remastered 4e4ca8c).
+	bool _netAwaitingPlacement = false;
 
 	AutoArray<float> _animateTexturesTimes;
 	// WRL-004: where this entity was last step, for the water-entry splash (see
@@ -461,6 +490,9 @@ class Entity: public Object
 	// MP: ease a remote unit toward the latest server update (see RemoteInterp).
 	// No-op for local units; runs once per simulation step after Simulate().
 	void ApplyRemoteState( float deltaT );
+	// MP: a remote copy that has not had its first position update yet (read it before
+	// Entity::TransferMsg(NMCUpdatePosition), which clears it)
+	bool NetAwaitingPlacement() const {return _netAwaitingPlacement;}
 
 	__forceinline float SimulationPrecision() const {return _simulationPrecision;}
 	void SetSimulationPrecision( float val ) {_simulationPrecision=val;}

@@ -5,7 +5,23 @@
       "source": "data\\silnice.paa",
       "sourceArchive": "Dta\\Data.pbo",
       "albedo": "op_ground_materials\\road_asphalt_co.paa",
-      "normal": "op_ground_materials\\road_asphalt_nohq.paa"
+      "normal": "op_ground_materials\\road_asphalt_nohq.paa",
+      "photoSwitch": "WGR_ROAD_PBR",
+      "photoAlbedo": "op_ground_materials\\roads_asphalt_co.paa",
+      "photoNormal": "op_ground_materials\\roads_asphalt_nohq.paa",
+      "asphalt2Switch": "WGR_ROAD_ASPHALT2",
+      "asphalt2Albedo": "op_ground_materials\\road_asphalt2r_co.paa",
+      "asphalt2Normal": "op_ground_materials\\road_asphalt2r_nohq.paa"
+    },
+    {
+      "source": "data\\asfaltka.paa",
+      "sourceArchive": "Dta\\Data.pbo",
+      "albedo": "op_ground_materials\\road_asphalt2v_co.paa",
+      "normal": "op_ground_materials\\road_asphalt2v_nohq.paa",
+      "asphalt2Switch": "WGR_ROAD_ASPHALT2",
+      "asphalt2Only": true,
+      "asphalt2Albedo": "op_ground_materials\\road_asphalt2v_co.paa",
+      "asphalt2Normal": "op_ground_materials\\road_asphalt2v_nohq.paa"
     },
     {
       "source": "eden\\ps.paa",
@@ -40,10 +56,39 @@
       "detailNormalMetres": 0.5
     },
     {
-      "source": "data\\cesta.paa",
+      "source": "data\\skala_piskovec2.pac",
       "sourceArchive": "Dta\\Data.pbo",
-      "albedo": "op_ground_materials\\gravel_co.paa",
-      "normal": "op_ground_materials\\gravel_nohq.paa"
+      "albedo": "op_ground_materials\\obj_rock_pale_co.paa",
+      "normal": "op_ground_materials\\obj_rock_pale_nohq.paa",
+      "upgradeSwitch": "WGR_TEX_UPGRADE_ROCK_PALE"
+    },
+    {
+      "source": "data\\skala_piskovec3.pac",
+      "sourceArchive": "Dta\\Data.pbo",
+      "albedo": "op_ground_materials\\obj_rock_dark_co.paa",
+      "normal": "op_ground_materials\\obj_rock_dark_nohq.paa",
+      "upgradeSwitch": "WGR_TEX_UPGRADE_ROCK_DARK"
+    },
+    {
+      "source": "o\\skal\\kamen04.pac",
+      "sourceArchive": "AddOns\\O.pbo",
+      "albedo": "op_ground_materials\\obj_cliff_slate_co.paa",
+      "normal": "op_ground_materials\\obj_cliff_slate_nohq.paa",
+      "upgradeSwitch": "WGR_TEX_UPGRADE_CLIFF_SLATE"
+    },
+    {
+      "source": "o\\skal\\kamen05.pac",
+      "sourceArchive": "AddOns\\O.pbo",
+      "albedo": "op_ground_materials\\obj_cliff_sandstone_co.paa",
+      "normal": "op_ground_materials\\obj_cliff_sandstone_nohq.paa",
+      "upgradeSwitch": "WGR_TEX_UPGRADE_CLIFF_SANDSTONE"
+    },
+    {
+      "source": "data\\kamennazed.pac",
+      "sourceArchive": "Dta\\Data.pbo",
+      "albedo": "op_ground_materials\\obj_wall_drystone_co.paa",
+      "normal": "op_ground_materials\\obj_wall_drystone_nohq.paa",
+      "upgradeSwitch": "WGR_TEX_UPGRADE_STONEWALL"
     }
   ]
 }

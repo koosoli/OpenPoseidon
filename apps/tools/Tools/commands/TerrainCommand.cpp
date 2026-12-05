@@ -1513,10 +1513,13 @@ void TerrainCommand::Setup(CLI::App& app)
         // models, of which N resolve" is one that can go up or down between runs.
         static std::string inputFile;
         static bool asJson = false;
+        static bool listEntities = false;
         static std::string addonRoot;
         auto* cmd = terrain->add_subcommand("census", "Report compatibility coverage for a later-generation world");
         cmd->add_option("input", inputFile, "WRP terrain file")->required()->check(CLI::ExistingFile);
         cmd->add_flag("--json", asJson, "Emit the census as JSON");
+        cmd->add_flag("--entities", listEntities,
+                      "Also list the static entities (config-classed placements) per class: count and model");
         cmd->add_option("--addons", addonRoot,
                         "Game install to resolve referenced models against (searched recursively for PBOs)")
             ->check(CLI::ExistingDirectory);
@@ -1561,6 +1564,20 @@ void TerrainCommand::Setup(CLI::App& app)
                 }
 
                 PrintWorldCensus(world, inputFile, asJson);
+                if (listEntities && !asJson)
+                {
+                    std::map<std::string, std::pair<int, std::string>> byClass;
+                    for (const auto& entity : world.staticEntities)
+                    {
+                        auto& slot = byClass[entity.className];
+                        slot.first++;
+                        slot.second = entity.shapeName;
+                    }
+                    std::cout << "-- static entities by class --\n";
+                    for (const auto& [name, slot] : byClass)
+                        std::cout << std::setw(7) << slot.first << "  " << name << "  " << slot.second << "\n";
+                    std::cout << "\n";
+                }
                 if (!addonRoot.empty())
                 {
                     int archives = 0;

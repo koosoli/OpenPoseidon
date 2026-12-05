@@ -107,6 +107,7 @@ void HelicopterType::Load(const ParamEntry& par)
     base::Load(par);
 
     _turret.Load(par >> "Turret");
+    _turret.ArmaServoSound(par);
 
     _enableSweep = par >> "enableSweep";
 
@@ -120,6 +121,14 @@ void HelicopterType::Load(const ParamEntry& par)
     _minBackRotorDive = float(par >> "minBackRotorDive") * (H_PI / 180);
     _maxBackRotorDive = float(par >> "maxBackRotorDive") * (H_PI / 180);
     _neutralBackRotorDive = float(par >> "neutralBackRotorDive") * (H_PI / 180);
+
+    // opAISpeedCoef (optional): how much of its speed mode's limit the AI pilot asks for. Arma 2's
+    // AI flies its helicopters well under maxSpeed (UH1Y: 244 of 293 km/h, drive3o); CWA's flies
+    // at it. Written for Arma 2 classes by VehicleHandlingText.
+    if (const ParamEntry* e = par.FindEntry("opAISpeedCoef"); e && !e->IsClass() && !e->IsArray())
+        _aiSpeedCoef = std::clamp(float(*e), 0.3f, 1.5f);
+    if (const ParamEntry* e = par.FindEntry("opAICruiseSpeed"); e && !e->IsClass() && !e->IsArray())
+        _aiCruiseSpeed = std::max(float(*e), 0.0f) / 3.6f;
 }
 
 void HelicopterType::InitShape()
@@ -645,7 +654,7 @@ void Helicopter::EmitLandRotorRing(float dt, SimulationImportance prec)
     wash.discRadius = std::max(GetRadius() * 0.8f, 3.0f);
     wash.strength = 14.0f * _rotorSpeed * _rotorSpeed * std::clamp(airflowScale, 0.0f, 3.0f);
     wash.groundY = centreGround;
-    const float rain = UniformWettingDensity(GLandscape->GetRainDensity(), GRain.EffectiveDensity(),
+    const float rain = UniformWettingDensity(GLandscape->GetLiquidRainDensity(), GRain.EffectiveDensity(),
                                             GRain.Params().snowflakes);
     static RotorGroundBudget probeBudget;
     unsigned emitted = 0, snowPuffs = 0, blocked = 0;
@@ -1136,7 +1145,9 @@ void Helicopter::Simulate(float deltaT, SimulationImportance prec)
                     saturateMax(_speed[1], -0.1f);
                 }
                 const float maxFord = 1.1f;
-                if (maxUnderWater > maxFord)
+                // (OP) not while damage is held off: a helicopter lashed to a ship's deck (Ship::Park) stood in the
+                // storm's green water on the battleship's helipad and drowned, and its blast sank her
+                if (maxUnderWater > maxFord && Glob.time > _disableDammageUntil)
                 {
                     float dammage = (maxUnderWater - maxFord) * 0.5f;
                     saturateMin(dammage, 0.2f);
@@ -1791,6 +1802,7 @@ void Helicopter::Draw(int level, ClipFlags clipFlags, const FrameBase& pos)
                         textColor, 0, text, 0, 0, x2c, 1);
 }
 
+DEFINE_CASTING(Helicopter)
 DEFINE_CASTING(HelicopterAuto)
 
 HelicopterAuto::HelicopterAuto(VehicleType* name, Person* pilot)

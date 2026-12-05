@@ -1,0 +1,16 @@
+; The showcase camera following a moving object from an offset in its own frame (owner, 2026-11-01: "make sure if a
+; camera follows a vehicle that the movement is smooth", "following the a10 really is shaky"): the engine holds it
+; there every simulation step (camAttach, CameraVehicle::Attach) -- the object's heading frame, so a tank's pitching or
+; a plane's roll does not swing the view -- for so many seconds; the next shot's camCommit lets it go.
+; The heights are from the object's bottom (its ground, for a tank), not its model's centre: a tank's centre is 1.5-3 m
+; up, and a "track-level" camera measured from it looked down over the barrel at the grass. (A flying plane keeps its
+; centre: its offsets are round the plane, not the ground 150 m below.)
+; [camera, target, [right, ahead, up] offset, [right, ahead, up] aim point, seconds] exec "follow.sqs"
+_c = _this select 0
+_o = _this select 1
+_off = _this select 2
+_aim = _this select 3
+_dz = 0
+? ((getPos _o) select 2) < 5 : _dz = ((_o modelToWorld [0, 0, 0]) select 2) - ((getPos _o) select 2)
+_c camAttach [_o, [_off select 0, _off select 1, (_off select 2) - _dz], [_aim select 0, _aim select 1, (_aim select 2) - _dz]]
+~(_this select 4)

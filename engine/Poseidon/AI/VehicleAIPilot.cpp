@@ -1,3 +1,4 @@
+#include <Poseidon/Dev/Diag/OpDiag.hpp> // diag_events (empty unless POSEIDON_DIAG)
 #include <Poseidon/Game/Scripting/Scripts.hpp>
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/AI/VehicleAI.hpp>
@@ -48,6 +49,17 @@ const float LostUnitMax = 500.0f;
 const float MaxBackAngle = H_PI * 0.25;
 
 /*! Common functionality for FormationPilot and LeaderPilot*/
+
+// Squared distance to a path's end. A ground target at or under the terrain is reached when the unit stands over
+// it: formation points carry the leader's height, and on Arma 3's steep islands that put a follower's point metres
+// under the hillside he stood on. Measured in 3D he never arrived and ran back and forth across it (A_m04, Nichols,
+// 0.2 m around his point at 5 km/h for a minute). Targets above the ground (an upper floor) still count in 3D.
+static float DistToPathEnd2(Vector3Par pos, Vector3Par end)
+{
+    if (GLandscape && end.Y() <= GLandscape->SurfaceY(end.X(), end.Z()) + 0.5f)
+        return (pos - end).SquareSizeXZ();
+    return pos.Distance2(end);
+}
 
 bool EntityAI::PathPilot(float& speedWanted, float& headChange, float& turnPredict, float speedCoef)
 {
@@ -105,7 +117,7 @@ bool EntityAI::PathPilot(float& speedWanted, float& headChange, float& turnPredi
     Vector3Val pos = path.PosAtCost(cost, Position());
 
     float distPath2 = Position().Distance2(pos);
-    float distEnd2 = Position().Distance2(path.End());
+    float distEnd2 = DistToPathEnd2(Position(), path.End());
 
     speedWanted = path.SpeedAtCost(cost) * speedCoef;
 
@@ -141,6 +153,30 @@ bool EntityAI::PathPilot(float& speedWanted, float& headChange, float& turnPredi
     {
         saturate(speedWanted, -_avoidSpeed, +_avoidSpeed);
     }
+    // OP_A3_PILOTLOG=1: a unit near the end of its path that still moves -- why it did not arrive
+    static const bool pilotLog = [] {
+        const char* e = std::getenv("OP_A3_PILOTLOG");
+        return e && *e == '1';
+    }();
+    if (pilotLog && unit != leader && Speed().SquareSize() > Square(0.5f) &&
+        (Position() - path.End()).SquareSizeXZ() < Square(3.0f))
+    {
+        static int logged = 0;
+        if (logged < 120)
+        {
+            ++logged;
+            const Vector3 end = path.End();
+            LOG_INFO(AI,
+                     "A3 pilot {}: endXZ {:.2f} m endY-surface {:.2f} myY-surface {:.2f} distEnd {:.2f} distPath {:.2f} "
+                     "thold {:.2f} leaderSpd {:.1f} inForm {} speedWanted {:.2f} avoid {:.2f} n={} mode {}",
+                     (const char*)GetDebugName(), sqrtf((Position() - end).SquareSizeXZ()),
+                     end.Y() - GLandscape->SurfaceY(end.X(), end.Z()),
+                     Position().Y() - GLandscape->SurfaceY(Position().X(), Position().Z()), sqrtf(distEnd2),
+                     sqrtf(distPath2), sqrtf(tholdDist2), leader->GetVehicle()->Speed().Size(), _inFormation,
+                     speedWanted, Glob.time < _avoidSpeedTime ? _avoidSpeed : -1.0f, path.Size(),
+                     static_cast<int>(unit->GetSubgroup()->GetMode()));
+        }
+    }
     return _inFormation;
 }
 
@@ -157,7 +193,7 @@ void EntityAI::LeaderPathPilot(AIUnit* unit, float& speedWanted, float& headChan
 
         // measure distance from corresponding surface point?
         float distPath2 = (Position() - pos).SquareSizeXZ();
-        float distEnd2 = Position().Distance2(path.End());
+        float distEnd2 = DistToPathEnd2(Position(), path.End());
 
         float precision = GetPrecision();
 
@@ -406,7 +442,10 @@ void EntityAI::PositionPilot(float& speedWanted, float& headChange, float& turnP
     // control vehicle to get to given position
     // default: no speed limit
     _limitSpeed = GetType()->GetMaxSpeedMs() * 1.5;
-    float dist2 = pos.Distance2(Position());
+    // over the ground for a ground target: a formation point is set at the surface plus GetCombatHeight()
+    // (-shape Min y), which for an Arma 3 man is -3.3 m, metres under his feet -- measured in 3D he never got
+    // there and ran back and forth across the spot at the 1.5 m/s minimum (A_m04, tests_nichols)
+    float dist2 = DistToPathEnd2(Position(), pos);
 
     saturateMin(precision, floatMax(4, GetPrecision()));
     float limit = precision;
@@ -450,7 +489,7 @@ void EntityAI::PositionPilot(float& speedWanted, float& headChange, float& turnP
         Vector3 freePos = pos;
         unit->FindNearestEmpty(freePos);
 
-        dist2 = freePos.Distance2(Position());
+        dist2 = DistToPathEnd2(Position(), freePos);
 
         if (dist2 < Square(limit))
         {
@@ -471,7 +510,17 @@ void EntityAI::PositionPilot(float& speedWanted, float& headChange, float& turnP
         {
             simple = true;
         }
-        if (simple)
+        if (simple && _inFormation)
+        {
+            // the free spot nearest his formation point is where he already stands: stay. Driven towards it at the
+            // 1.5 m/s minimum he overshot it every frame and ran back and forth across it (A_m04, Nichols, whose
+            // point lay 31 m off on a Stratis slope; OP_A3_PILOTLOG)
+            speedWanted = 0;
+            Vector3Val relMoveDir = DirectionWorldToModel(dir);
+            headChange = atan2(relMoveDir.X(), relMoveDir.Z());
+            unit->SetWantedPosition(freePos, AIUnit::DoNotPlan, true);
+        }
+        else if (simple)
         {
             Vector3Val moveDir = PositionWorldToModel(freePos);
             headChange = atan2(moveDir.X(), moveDir.Z());
@@ -1354,9 +1403,8 @@ static void GetReloadActions(EntityAI* veh, UIActions& actions, int iSlot, const
     const Magazine* magazine = slot._magazine;
     const MagazineType* mType = magazine ? magazine->_type : nullptr;
     bool empty = false;
-    if (mType && slot._mode >= 0 && slot._mode < mType->_modes.Size())
+    if (const WeaponModeType* mode = mType ? SlotMode(mType, slot._muzzle, slot._mode) : nullptr)
     {
-        const WeaponModeType* mode = mType->_modes[slot._mode];
         if (mode->_ammo && mType->_maxAmmo > 0)
         {
             empty = magazine->_ammo == 0;
@@ -1672,6 +1720,18 @@ class GameArrayTypeRef
 
 bool EntityAI::IsEventHandler(EntityEvent event) const
 {
+#if POSEIDON_DIAG
+    // (from Open Malprave) the OpDiag entity-event log (diag_events) wants it: its arguments are built as for a handler
+    if (Dev::OpDiag::EntityEventsWanted(event))
+        return true;
+#endif
+    return HasScriptEventHandler(event);
+}
+
+// a handler a script or the config really set (IsEventHandler also says yes for the diag event log): anything an
+// event does beyond running handlers - the IncomingMissile network message - asks this
+bool EntityAI::HasScriptEventHandler(EntityEvent event) const
+{
     const AutoArray<RString>& handlers = GetEventHandlers(event);
     if (handlers.Size() > 0)
     {
@@ -1683,6 +1743,10 @@ bool EntityAI::IsEventHandler(EntityEvent event) const
 
 void EntityAI::OnEvent(EntityEvent event, const GameValue& pars)
 {
+#if POSEIDON_DIAG
+    if (Dev::OpDiag::EntityEventsWanted(event))
+        Dev::OpDiag::LogEntityEvent(this, Dev::OpDiag::EntityEventName(event), pars.GetText());
+#endif
     // a copy: a handler may add or remove handlers (itself) while they run
     const AutoArray<RString> handlers = GetEventHandlers(event);
     for (int i = 0; i < handlers.Size(); i++)
@@ -1923,12 +1987,16 @@ void EntityAI::AvoidCollision(float deltaT, float& speedWanted, float& headChang
     float maxSpeed = GetType()->GetMaxSpeedMs();
     float myBrakeDist = Square(mySpeedSize) * 0.2;
     float myBrakeTime = mySpeedSize * 0.05;
-    float maxDist = floatMax(GetPrecision() * 4, 5) + myBrakeDist * 1.3;
+    // A vehicle looks a second further ahead and keeps a fifth more room than a soldier: trucks and tanks of a
+    // convoy, or of squads sent to one place, ran into each other (owner, 2026-10-27: "vehicles should try to
+    // avoid bumping into each other"). Soldiers as before.
+    const float vehicleLook = unit->IsSoldier() ? 0.0f : 1.0f;
+    float maxDist = floatMax(GetPrecision() * 4, 5) + myBrakeDist * 1.3 + mySpeedSize * vehicleLook;
     // check if we are on collision course
     VehicleCollisionBuffer ret;
     float gapFactor = Interpolativ(mySpeedSize, maxSpeed * 0.5, maxSpeed, 0.5, 1);
-    float gap = mySize * gapFactor;
-    float maxTime = 1.5 + myBrakeTime * 1.3;
+    float gap = mySize * gapFactor * (1.0f + 0.2f * vehicleLook);
+    float maxTime = 1.5 + myBrakeTime * 1.3 + vehicleLook;
 
     GLOB_LAND->PredictCollision(ret, this, maxTime, gap, maxDist);
     if (ret.Size() <= 0)

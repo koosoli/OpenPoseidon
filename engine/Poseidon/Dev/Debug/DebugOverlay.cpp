@@ -3,6 +3,7 @@
 #include <SDL3/SDL_scancode.h>
 #include <stdint.h>
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <string_view>
 #include <system_error>
@@ -12,6 +13,7 @@
 #include <Poseidon/Foundation/Strings/RString.hpp>
 #include <Poseidon/Foundation/platform.hpp>
 #include <Poseidon/World/Terrain/EarthStreamingMode.hpp>
+#include <Poseidon/World/Terrain/EarthTileStages.hpp>
 #include <Poseidon/World/Terrain/EarthFreeFlight.hpp>
 
 // The PCH pulls in Logging.hpp which #defines DebugLog() as a logging macro.
@@ -22,6 +24,7 @@
 #endif
 
 #include <imgui.h>
+#include <imgui_internal.h> // ImHashStr, OpenPopupEx: the POSEIDON_ZEUS_SHOW_LIST seed
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_opengl3.h>
 #include <SDL3/SDL.h>
@@ -31,6 +34,10 @@
 #include <Poseidon/Dev/Debug/ReShadeOptional.hpp>
 #include <Poseidon/Dev/Debug/DevPanelWidgets.hpp>
 #include <Poseidon/Dev/Debug/DebugCheats.hpp>
+#include <Poseidon/Dev/Debug/ZeusAirSpawn.hpp>
+#include <Poseidon/Dev/Debug/FreeflyPoseString.hpp>
+#include <Poseidon/Core/BuildInfo.hpp>
+#include <Poseidon/World/Terrain/EarthFrame.hpp>
 #include <Poseidon/Dev/Debug/DebugCommands.hpp>
 #include <Poseidon/Dev/Debug/WtrTestHarness.hpp>
 #include <Poseidon/Foundation/Logging/Logging.hpp>
@@ -60,17 +67,25 @@
 #include <Poseidon/Dev/Diag/MapEditorTab.hpp>
 #include <Poseidon/Dev/Diag/PictureModeTab.hpp>
 #include <Poseidon/Dev/Diag/WeatherTab.hpp>
+#include <Poseidon/World/Weather/SeasonFoliage.hpp>
+#include <Poseidon/Dev/Diag/ConquestTab.hpp>
+#include <Poseidon/Game/Conquest/ConquestView.hpp>
 #include <Poseidon/Dev/Diag/SmokeTab.hpp>
 #include <Poseidon/Dev/Diag/AudioTab.hpp>
 #include <Poseidon/Dev/Debug/DevPanelHome.hpp>
+#include <Poseidon/Dev/Debug/DesktopCursorState.hpp>
 #include <Poseidon/Dev/NpcChat/NpcChat.hpp>
 #include <Poseidon/Dev/NpcChat/NpcChatUi.hpp>
 #include <Poseidon/Dev/Diag/OpDiag.hpp> // DIAG-001 3D overlay (--diag-draw)
+#include <Poseidon/Dev/Debug/SoundOverlay.hpp>   // (from Open Malprave) what is sounding, Ctrl+Shift+F8
+#include <Poseidon/Dev/Debug/WorldDebugView.hpp> // (from Open Malprave) the World tab
 #include <Poseidon/UI/Settings/GameSettingsConfig.hpp>
 #include <Poseidon/UI/Settings/AspectRatio.hpp>
 #include <Poseidon/UI/Controls/UIControls.hpp>
 #include <Poseidon/Graphics/Core/Engine.hpp>
 #include <Poseidon/Graphics/Core/FoliageDusk.hpp>
+#include <Poseidon/World/Model/ModelCache.hpp> // Foliage tab: tree-pack opt-ins
+#include <Poseidon/World/Model/TreeSets.hpp>
 #include <Poseidon/Graphics/Rendering/WaterInteractionBridge.hpp>
 #include <Poseidon/Core/Global.hpp>
 #include <Poseidon/IO/ParamFileExt.hpp>
@@ -120,6 +135,8 @@ extern void SetVisibility(float distance);
 extern bool showCinemaBorder;
 void ShowCinemaBorder(bool show);
 
+namespace Poseidon { int GetDaysInMonth(int year, int month); } // Globals; UIMapCommon.hpp declares it too
+
 namespace Poseidon::Dev
 {
 namespace DebugOverlay
@@ -139,11 +156,16 @@ RenderBackend s_backend = RenderBackend::OpenGL3;
 bool s_initialized = false;
 bool s_visible = false;
 bool s_selectShadowsTab = false; // one-shot: force-select the Shadows tab next draw
+bool s_selectWorldTab = false;   // one-shot: force-select the World tab next draw
 bool s_selectMemoryTab = false;  // one-shot: force-select the Memory tab next draw
 SDL_Window* s_window = nullptr;
 // Saved mouse-grab state while the dev panel holds the cursor released.
 bool s_mouseReleasedByPanel = false;
 bool s_savedMouseGrab = false;
+// Frames left until the cursor state is logged once more after a panel open/close, so the log
+// shows what the transition settled to and not only the instant of the key press.
+int s_cursorLogCountdown = 0;
+const char* s_cursorLogTag = "";
 
 bool MultiplayerSession()
 {
@@ -240,12 +262,39 @@ constexpr std::array<const char*, 4> kZeusSideNames = {"West", "East", "Resistan
 constexpr std::array<TargetSide, 4> kZeusSides = {TWest, TEast, TGuerrila, TCivilian};
 constexpr std::array<const char*, 6> kZeusUnitPresets = {"SoldierWB", "SoldierEB", "SoldierGB",
                                                          "OfficerW",  "OfficerE",  "Civilian"};
-constexpr std::array<const char*, 9> kZeusVehiclePresets = {"Jeep", "UAZ", "M1A1", "T72", "BMP", "UH60", "Mi17",
-                                                            "BoatW", "OP_TidewaterBoat"};
+// ZEUS-AIR: the planes last -- the retail A-10 and Su-25, and the F-16C (OP_F16) from @OP_Jet. A preset whose class the
+// loaded config does not have (a pack not loaded) is listed greyed out and cannot be picked (ZeusConfigHasVehicle).
+constexpr std::array<const char*, 13> kZeusVehiclePresets = {
+    "Jeep", "UAZ", "M1A1", "T72", "BMP", "UH60", "Mi17", "BoatW", "OP_PBR_East", "OP_TidewaterBoat",
+    "A10", "Su25", "OP_F16"};
+// the F-16C (@OP_Jet, Build-Jet.ps1); without the pack the air spawn flies the retail A-10, as the whole-world jet start does
+constexpr const char* kZeusJetClass = "OP_F16";
+constexpr const char* kZeusJetFallbackClass = "A10";
+float s_zeusAirAltitude = kZeusAirDefaultAltitude;
+float s_zeusAirSpeed = kZeusAirDefaultSpeed;
+// Harness seed: POSEIDON_ZEUS_SHOW_LIST=1 starts the Zeus spawn section on Vehicle with the preset list held open
+// on OP_F16 (the panel opens itself on the Zeus tab), so --auto-screenshot can photograph the list.
+bool s_zeusShowPresetList = []
+{
+    const char* v = std::getenv("POSEIDON_ZEUS_SHOW_LIST");
+    return v && v[0] == '1';
+}();
 // Tidewater's lobster boat (@OP_TidewaterBoat, generate_tidewater_boat.py)
 constexpr const char* kTidewaterBoatClass = "OP_TidewaterBoat";
+// the game's own gun boat (PBR Mark II); its deck is the roadway ShipType makes from its geometry
+constexpr const char* kGunBoatClass = "BoatW";
+// the same boat for the East, under the Soviet flag (@OP_TidewaterBoat's config)
+constexpr const char* kGunBoatEastClass = "OP_PBR_East";
 // Tidewater's humpback whale (@OP_TidewaterWildlife, Whale.cpp)
 constexpr const char* kTidewaterWhaleClass = "OP_TidewaterHumpback";
+
+bool ZeusConfigHasVehicle(const char* className)
+{
+    if (!className || !*className)
+        return false;
+    const ParamEntry* entry = (Pars >> "CfgVehicles").FindEntry(className);
+    return entry && entry->IsClass();
+}
 
 bool ZeusWorldAvailable()
 {
@@ -375,44 +424,18 @@ struct ZeusGotoPose
 
 ZeusGotoPose ParseZeusGoto(const char* text)
 {
+    // The parsing itself is ParseZeusGotoText (FreeflyPoseString.hpp, unit-tested): the readout in
+    // either form, read from its brackets on, or bare numbers.
     ZeusGotoPose pose;
     if (!text)
         return pose;
-
-    float values[5] = {};
-    int found = 0;
-    const char* p = text;
-    while (*p && found < 5)
-    {
-        const bool numeric = (*p >= '0' && *p <= '9') || *p == '.' ||
-                             ((*p == '-' || *p == '+') && p[1] && ((p[1] >= '0' && p[1] <= '9') || p[1] == '.'));
-        if (!numeric)
-        {
-            ++p;
-            continue;
-        }
-        char* end = nullptr;
-        const float v = std::strtof(p, &end);
-        if (end == p) // strtof refused it after all; do not spin on the same byte
-        {
-            ++p;
-            continue;
-        }
-        values[found++] = v;
-        p = end;
-    }
-
-    pose.count = found;
-    if (found >= 1)
-        pose.x = values[0];
-    if (found >= 2)
-        pose.z = values[1];
-    if (found >= 3)
-        pose.altitude = values[2];
-    if (found >= 4)
-        pose.azimuth = values[3];
-    if (found >= 5)
-        pose.elevation = values[4];
+    const ZeusGotoText t = ParseZeusGotoText(text);
+    pose.x = float(t.x);
+    pose.z = float(t.z);
+    pose.altitude = float(t.altitude);
+    pose.azimuth = float(t.azimuth);
+    pose.elevation = float(t.elevation);
+    pose.count = t.count;
     return pose;
 }
 
@@ -558,9 +581,65 @@ std::optional<ZeusGps> ParseZeusGps(const char* text)
 // Altitude is taken as ABSOLUTE when it was authored, matching the readout and
 // --test-world-freefly. Two numbers alone mean "this spot, sensible height": the terrain
 // there plus an eye offset, because a paste of just X/Z otherwise buries the camera.
+// A pasted readout that carries the date and the weather (FreeflyPoseString.hpp) sets them too, so
+// one paste reproduces what the sender saw; the returned note goes on the end of the status line.
+std::string ApplyReadoutContext(const FreeflyPoseString& readout)
+{
+    std::string note;
+    if (!GWorld)
+        return note;
+    if (readout.hasDate)
+    {
+        GWorld->SetDate(readout.year, readout.month, readout.day, readout.hour, readout.minute);
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), " Time %04d-%02d-%02d %02d:%02d.", readout.year, readout.month, readout.day,
+                      readout.hour, readout.minute);
+        note += buf;
+    }
+    if (readout.hasWeather)
+    {
+        const float overcast = std::clamp(float(readout.overcast), 0.0f, 1.0f);
+        const float fog = std::clamp(float(readout.fog), 0.0f, 1.0f);
+        GWorld->SetWeather(overcast, fog, 0);
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), " Overcast %.2f fog %.2f.", overcast, fog);
+        note += buf;
+    }
+    return note;
+}
+
 void GoToZeusCoordinates()
 {
-    if (EarthStreaming::Enabled())
+    const ZeusGotoText paste = ParseZeusGotoText(s_zeusGotoBuf);
+    const auto& readout = paste.readout;
+    // A readout from another map is refused with a message, never flown to (owner, 2026-11-21).
+    if (const std::string refusal = ZeusGotoWorldRefusal(paste, Glob.header.worldname, EarthStreaming::Enabled());
+        !refusal.empty())
+    {
+        s_zeusStatus = refusal;
+        return;
+    }
+    if (EarthStreaming::Enabled() && readout && readout->hasGeo)
+    {
+        // A whole-world readout: the place is the latitude/longitude, the map x/z are only the floating origin.
+        const std::string pasted = s_zeusGotoBuf;
+        if (!SetEarthPreviewLocation(readout->latitude, readout->longitude, readout->altitude))
+        {
+            s_zeusStatus = "Readout position rejected (latitude -84..84, single-player free flight).";
+            return;
+        }
+        char pose[160];
+        std::snprintf(pose, sizeof(pose), "[%g,%g,%.9g] az %g el %g", double(EarthStreaming::CameraAnchor),
+                      double(EarthStreaming::CameraAnchor), readout->altitude, readout->azimuth, readout->elevation);
+        SetFreeFlyTestPose(pose); // the readout's heading; SetEarthPreviewLocation looks steeply down
+        std::snprintf(s_zeusGotoBuf, sizeof(s_zeusGotoBuf), "%s", pasted.c_str());
+        char status[192];
+        std::snprintf(status, sizeof(status), "Moved to %.6f, %.6f, %.0f m up; the ground there is streaming in.",
+                      readout->latitude, readout->longitude, readout->altitude);
+        s_zeusStatus = status + ApplyReadoutContext(*readout);
+        return;
+    }
+    if (EarthStreaming::Enabled() && !readout)
         if (const auto gps = ParseZeusGps(s_zeusGotoBuf))
         {
             // 500 m over the place unless an altitude was given, where the Earth tab's Go starts too
@@ -626,6 +705,29 @@ void GoToZeusCoordinates()
     std::snprintf(status, sizeof(status), "Moved free-fly to %.2f, %.2f, %.2f%s (terrain %.1f m).", pose.x, pose.z,
                   altitude, pose.count >= 5 ? " with heading" : "", groundY);
     s_zeusStatus = status;
+    if (readout)
+        s_zeusStatus += ApplyReadoutContext(*readout);
+}
+
+// Ends free flight and puts the view on `target` (the player, or the aircraft he now flies) from inside.
+// The camera must be released before switching back to the player.  This returns input and view control in
+// the same operation, rather than leaving the user in a detached camera after the teleport.
+void EndZeusFreeFlyOnto(Object* target)
+{
+    if (s_zeusCamera)
+    {
+        GWorld->SetCameraEffect(nullptr);
+        ShowCinemaBorder(s_zeusPrevCinemaBorder);
+        s_zeusCamera->SetDelete();
+    }
+    s_zeusCamera = nullptr;
+    s_zeusClickPlacement = false;
+    s_zeusRotateDrag = false;
+    s_zeusMoveDrag = false;
+    s_zeusLassoDrag = false;
+    s_zeusCursor = nullptr;
+    GWorld->SwitchCameraTo(target, CamInternal);
+    ApplyDevPanelMouseState();
 }
 
 void BeamPlayerToZeusCamera()
@@ -673,20 +775,7 @@ void BeamPlayerToZeusCamera()
     player->SetTransform(transform);
     if (EarthStreaming::Enabled()) player->SetSpeed(VZero);
 
-    // The camera must be released before switching back to the player.  This
-    // returns input and view control in the same operation, rather than
-    // leaving the user in a detached camera after the teleport.
-    GWorld->SetCameraEffect(nullptr);
-    ShowCinemaBorder(s_zeusPrevCinemaBorder);
-    s_zeusCamera->SetDelete();
-    s_zeusCamera = nullptr;
-    s_zeusClickPlacement = false;
-    s_zeusRotateDrag = false;
-    s_zeusMoveDrag = false;
-    s_zeusLassoDrag = false;
-    s_zeusCursor = nullptr;
-    GWorld->SwitchCameraTo(player, CamInternal);
-    ApplyDevPanelMouseState();
+    EndZeusFreeFlyOnto(player);
     s_zeusStatus = "Player beamed to the free-fly position; free-fly ended.";
 }
 
@@ -1077,6 +1166,150 @@ bool SpawnZeusVehicle(const char* className, Vector3Par position, float heading)
     return true;
 }
 
+// ZEUS-AIR: takes the player out of whatever he sits in, at once and quietly (no get-out animation, no door
+// sound) -- the deleteVehicle path (GameStateExtWorld.cpp) does the same for a crewman it removes.
+void ZeusQuietGetOut(Person* man)
+{
+    AIUnit* unit = man ? man->Brain() : nullptr;
+    Transport* in = unit ? unit->GetVehicleIn() : nullptr;
+    if (!in)
+        return;
+    Vector3 pos = in->GetUnitGetOutPos(unit);
+    Matrix4 transform;
+    transform.SetPosition(pos);
+    transform.SetUpAndDirection(VUp, pos - in->Position());
+    in->GetOutFinished(unit);
+    if (in->DriverBrain() == unit)
+        in->GetOutDriver(transform, false);
+    else if (in->GunnerBrain() == unit)
+        in->GetOutGunner(transform, false);
+    else if (in->CommanderBrain() == unit)
+        in->GetOutCommander(transform, false);
+    else
+        in->GetOutCargo(man, transform, false);
+    GetNetworkManager().UpdateObject(in);
+}
+
+// ZEUS-AIR "Spawn in the air as pilot": the Config class (an air class: the F-16C OP_F16 from @OP_Jet, falling back
+// to the retail A-10 when the pack is not loaded; any plane or helicopter works) appears s_zeusAirAltitude metres
+// above the ground under the Zeus cursor (else the camera's aim point), heading where the camera looks, engine
+// running, gear up and at s_zeusAirSpeed (capped at the class's maxSpeed) -- the mission "FLY" placement
+// (AICenter, MakeAirborne) at a height and speed of our choosing. The player is put in the pilot seat and free
+// flight ends with the view inside the cockpit. Works on an island and on the whole-world Earth (the ground under
+// the spot must be resident there, as for any Zeus spawn).
+void SpawnZeusAirAsPilot(bool atCursor)
+{
+    if (!ZeusWorldAvailable())
+    {
+        s_zeusStatus = "Spawning requires a loaded world.";
+        return;
+    }
+    Person* player = GWorld->GetRealPlayer();
+    AIUnit* unit = player ? player->Brain() : nullptr;
+    if (!unit || player->IsDammageDestroyed())
+    {
+        s_zeusStatus = "No living player to put in the pilot seat.";
+        return;
+    }
+
+    std::string className = s_zeusClassName;
+    std::string note;
+    if (className.empty() || !ZeusConfigHasVehicle(className.c_str()))
+    {
+        // the F-16 needs @OP_Jet: without it (or with an unknown class typed) the retail A-10 flies instead
+        const bool jet = className.empty() || className == kZeusJetClass;
+        if (!jet)
+        {
+            s_zeusStatus = "'" + className + "' is not a CfgVehicles class in the loaded config.";
+            return;
+        }
+        className = ZeusAirClassOrFallback(kZeusJetClass, ZeusConfigHasVehicle(kZeusJetClass), kZeusJetFallbackClass);
+        if (className != kZeusJetClass)
+            note = " (@OP_Jet is not loaded: the retail A-10 instead)";
+    }
+
+    // the spot: the ground or sea under the Zeus cursor, else the camera's aim point at the spawn distance
+    Object* source = s_zeusCamera ? static_cast<Object*>(s_zeusCamera) : GWorld->CameraOn();
+    Vector3 spot;
+    if (!atCursor || !ZeusClickPosition(spot))
+        spot = source->Position() + source->Direction() * s_zeusDistance;
+    if (EarthStreaming::Enabled() && !EarthStreaming::OnMoon)
+    {
+        const auto ground = EarthStreaming::Locations().Ground();
+        // a far aim point can lie beyond the resident near ground: then right under the camera, which always is
+        if (ground && !ground->Contains(spot.X(), spot.Z(), 20.0f))
+            spot = source->Position();
+        if (!ground || !ground->Contains(spot.X(), spot.Z(), 20.0f))
+        {
+            s_zeusStatus = "Earth ground is not resident under that spot yet. Wait for near elevation, then spawn.";
+            return;
+        }
+    }
+
+    Ref<Entity> vehicle = NewNonAIVehicle(className.c_str());
+    EntityAI* air = dyn_cast<EntityAI>(vehicle.GetRef());
+    Transport* transport = dyn_cast<Transport>(vehicle.GetRef());
+    if (!air || !transport || !air->GetType()->IsKindOf(GWorld->Preloaded(VTypeAir)))
+    {
+        s_zeusStatus = "'" + className + "' is not an aircraft (CfgVehicles Air), so it cannot be spawned in the air.";
+        return;
+    }
+
+    ZeusAirSpawnRequest request;
+    request.groundX = spot.X();
+    request.groundZ = spot.Z();
+    request.groundY = GLandscape->SurfaceYAboveWater(spot.X(), spot.Z());
+    request.camDirX = source->Direction().X();
+    request.camDirZ = source->Direction().Z();
+    request.camUpX = source->DirectionUp().X();
+    request.camUpZ = source->DirectionUp().Z();
+    request.altitude = s_zeusAirAltitude;
+    request.speed = s_zeusAirSpeed;
+    request.maxSpeedMs = air->GetType()->GetMaxSpeedMs();
+    const ZeusAirSpawnPlan plan = PlanZeusAirSpawn(request);
+
+    // as AICenter places a "FLY" aircraft: level, engine on and gear up (MakeAirborne), then our height and speed
+    const Vector3 direction(plan.dirX, 0.0f, plan.dirZ);
+    Matrix4 transform;
+    transform.SetPosition(Vector3(plan.x, plan.y, plan.z));
+    transform.SetDirectionAndUp(direction, VUp);
+    vehicle->SetTransform(transform);
+    air->MakeAirborne();
+    vehicle->SetTransform(transform);
+    vehicle->Init(transform);
+    GWorld->AddVehicle(vehicle);
+    if (GWorld->GetMode() == GModeNetware)
+        GetNetworkManager().CreateVehicle(vehicle, VLTVehicle, "", -1);
+    transport->SetSpeed(direction * plan.speed);
+    RememberZeusSpawn(vehicle, className.c_str(), 1, TLogic);
+
+    // the player into the pilot seat (moveInDriver's path, GameStateExtUi.cpp), from wherever he was
+    ZeusQuietGetOut(player);
+    if (!transport->QCanIGetIn(player))
+    {
+        s_zeusStatus = "Spawned " + className + " in the air, but the player cannot take its pilot seat.";
+        return;
+    }
+    transport->GetInDriver(player, false);
+    unit->AssignAsDriver(transport);
+    unit->OrderGetIn(true);
+    // The pilot flies where the mouse cursor points (KeyboardPilot: _mouseDirWanted from AimDriver), and that cursor
+    // still aims where the player on foot or the free-fly camera last looked -- usually down. Point it straight
+    // ahead, level, or the jet noses over into the ground within seconds.
+    if (GWorld->UI())
+        GWorld->UI()->SetCursorDirection(direction);
+    transport->AimDriver(direction);
+    EndZeusFreeFlyOnto(transport);
+    SetVisible(false);
+
+    char status[256];
+    std::snprintf(status, sizeof(status), "In the air: %s at %.0f m above the ground, %.0f m/s, heading %.0f%s.",
+                  className.c_str(), plan.y - request.groundY, plan.speed, plan.headingDeg, note.c_str());
+    s_zeusStatus = status;
+    LOG_INFO(Core, "Zeus air spawn: {} at [{:.1f} {:.1f} {:.1f}] ground {:.1f}, {:.0f} m/s heading {:.0f}{}",
+             className, plan.x, plan.z, plan.y, request.groundY, plan.speed, plan.headingDeg, note);
+}
+
 bool SpawnZeusUnit(const char* className, TargetSide side, Vector3Par position, float heading)
 {
     if (EarthStreaming::Enabled())
@@ -1190,9 +1423,9 @@ void SpawnZeusSelection()
     s_zeusStatus = "Spawned " + std::to_string(spawned) + " / " + std::to_string(count) + " " + s_zeusClassName + ".";
 }
 
-// The Tidewater boat on the sea in front of the camera (the free-fly camera, else the player): the first point
-// along the view, 12 m out or more, with 2 m of water under the whole hull, its bow pointing away.
-void SpawnTidewaterBoatAhead()
+// A boat on the sea in front of the camera (the free-fly camera, else the player): the first point along the
+// view, 12 m out or more, with 2 m of water under the whole hull (half length / half beam), its bow pointing away.
+void SpawnBoatAhead(const char* className, const char* label, float halfLength, float halfBeam, const char* missing)
 {
     if (!ZeusWorldAvailable())
     {
@@ -1211,20 +1444,26 @@ void SpawnTidewaterBoatAhead()
     for (float d = 12.0f; d <= 400.0f; d += 4.0f)
     {
         Vector3 p = source->Position() + dir * d;
-        if (!deep(p) || !deep(p + dir * 5.0f) || !deep(p - dir * 5.0f) || !deep(p + aside * 2.5f) || !deep(p - aside * 2.5f))
+        if (!deep(p) || !deep(p + dir * halfLength) || !deep(p - dir * halfLength) || !deep(p + aside * halfBeam) ||
+            !deep(p - aside * halfBeam))
             continue;
         p[1] = sea;
         const float heading = std::atan2(dir.X(), dir.Z()) * (180.0f / H_PI);
-        const bool spawned = SpawnZeusVehicle(kTidewaterBoatClass, p, heading < 0 ? heading + 360.0f : heading);
+        const bool spawned = SpawnZeusVehicle(className, p, heading < 0 ? heading + 360.0f : heading);
         char buf[160];
         if (spawned)
-            std::snprintf(buf, sizeof(buf), "Tidewater boat placed %.0f m ahead.", d);
+            std::snprintf(buf, sizeof(buf), "%s placed %.0f m ahead (at %.0f, %.0f).", label, d, p.X(), p.Z());
         else
-            std::snprintf(buf, sizeof(buf), "Could not create %s (is @OP_TidewaterBoat installed?)", kTidewaterBoatClass);
+            std::snprintf(buf, sizeof(buf), "Could not create %s%s", className, missing);
         s_zeusStatus = buf;
         return;
     }
     s_zeusStatus = "No open sea within 400 m in front of the camera.";
+}
+
+void SpawnTidewaterBoatAhead()
+{
+    SpawnBoatAhead(kTidewaterBoatClass, "Tidewater boat", 5.0f, 2.5f, " (is @OP_TidewaterBoat installed?)");
 }
 
 // The humpback in front of the camera: the first point along the view, 40 m out or more, over 12 m of water (it
@@ -1708,6 +1947,13 @@ void ZeusThrow()
 
 } // namespace
 
+// Defined with the Position section further down (the Game tab's freefly row); the Zeus tab's
+// "Copy coordinates" button reuses it.
+namespace
+{
+std::string CurrentFreeflyPoseLine();
+} // namespace
+
 void DrawZeusTab()
 {
     const bool worldAvailable = ZeusWorldAvailable();
@@ -1736,6 +1982,15 @@ void DrawZeusTab()
             Defer([] { BeamPlayerToZeusCamera(); });
         Dev::PanelTooltip(
             "Places the real player at the current free-fly X/Z position on the terrain, then exits free-fly.");
+        Dev::PanelSameLine();
+        if (Dev::Button("Copy coordinates##zeus"))
+        {
+            const std::string line = CurrentFreeflyPoseLine();
+            ImGui::SetClipboardText(line.c_str());
+            s_zeusStatus = "Free-fly coordinates copied: " + line;
+        }
+        Dev::PanelTooltip("Copies the same freefly line as the Game tab's Position row: pose, map, date/time,\n"
+                          "weather, world type and build -- paste it to fly back to this exact view.");
     }
     ImGui::EndDisabled();
     if (Dev::PanelItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
@@ -1887,132 +2142,6 @@ void DrawZeusTab()
     ImGui::EndDisabled();
     }
 
-    // Tooltips kept to one line each on purpose: a C++ string literal containing a newline
-    // escape, written through a script, is the edit that has broken this build four times.
-    static const char* const kLampPoolTip =
-        "The lamp's bright core, as a fraction of the authored radius. Small is what makes a pool instead of a "
-        "floodlight -- and it is also why a town looks dark from the air, because reach falls as the square of it. "
-        "The spill below is what carries the far field.";
-    static const char* const kLampSpillTip =
-        "A second, dim, wide light at the same bulb. It is what you see when you fly over a lit town; the core "
-        "alone is almost nothing at 100 m and that is correct inverse-square behaviour, not a bug.";
-    static const char* const kSpillAmbientTip =
-        "The spill's direction-independent term. Zero keeps the spill directional, so it can be strong enough to "
-        "carry the far field without lifting every wall and roof uniformly -- a flat lift is exactly what reads as "
-        "floodlight rather than as street lamps.";
-    static const char* const kBulbGlowTip =
-        "POSEIDON_BULB_GLOW=0. The bulb's own appearance -- a peak-white core plus a soft halo "
-        "sprite -- and nothing about the light it CASTS. A wgpu night frame has no value above "
-        "the 1.0 bloom knee, so this halo is drawn, not bloomed; see LGT-025.";
-    static const char* const kShadowCacheTip =
-        "POSEIDON_LOCAL_SHADOW_CACHE=0. A view is re-rendered only when its light, its casters or the "
-        "shadow settings change; a settled village re-uses all 24. Measured 2.90 ms -> 0.000, and the "
-        "whole frame 13.38 -> 8.17 ms, because the per-view cull dispatches go with it.";
-    static const char* const kShadowForceTip =
-        "POSEIDON_LOCAL_SHADOW_FORCE_REFRESH=1. Re-renders every view every frame with the cache still "
-        "on. This is the switch for telling a STALE shadow apart from a real one: if a shadow in the "
-        "wrong place survives this, the cache is not what put it there.";
-    static const char* const kLocalShadowTip =
-        "Point lights get six shadow faces each, spots one; all of them are tiles in one depth layer. Four lights "
-        "is twenty-four of the twenty-four views, so this is the whole budget.";
-
-    // LGT-018: the street-lamp and local-shadow levers. These shipped as environment
-    // variables only, which means the owner could not taste them -- and every one of them is
-    // a taste call with a real trade-off behind it, so they belong on a slider.
-    if (ImGui::CollapsingHeader("Street lamps and light shadows##zeus"))
-    {
-        if (Dev::Button("Reset lamps, glow and shadows"))
-            Poseidon::Dev::ResetLightingSettings();
-        Poseidon::Dev::LampLightSettings& lamp = Poseidon::Dev::GLampLightSettings();
-        const float beforeRadius = lamp.radiusScale;
-        const float beforeSpill = lamp.spill;
-        const float beforeSpillR = lamp.spillRadius;
-        const float beforeSpillA = lamp.spillAmbient;
-        const float beforeBright = lamp.brightnessScale;
-        const float beforeAmbient = lamp.ambientScale;
-        bool colourChanged = Dev::Checkbox("Override lamp colour", &lamp.colorOverride);
-        ImGui::BeginDisabled(!lamp.colorOverride);
-        colourChanged |= Dev::Checkbox("Use colour temperature", &lamp.useColorTemperature);
-        ImGui::BeginDisabled(!lamp.useColorTemperature);
-        colourChanged |= Dev::SliderFloat("Lamp temperature (K)", &lamp.colorTemperature, 1000.0f, 12000.0f, "%.0f K");
-        Dev::PanelTooltip("Approximate warm-to-cool lamp colour. Intensity is controlled separately. Disable temperature mode for custom RGB.");
-        ImGui::EndDisabled();
-        ImGui::BeginDisabled(lamp.useColorTemperature);
-        colourChanged |= Dev::ColorEdit3("Lamp colour", lamp.color);
-        ImGui::EndDisabled();
-        ImGui::EndDisabled();
-        Dev::PanelTooltip("Applies to existing street lamps immediately. Disable the override to use each lamp's authored colour.");
-        ImGui::SetNextItemWidth(160.0f);
-        Dev::SliderFloat("Pool size", &lamp.radiusScale, 0.05f, 1.0f, "%.2f");
-        Dev::PanelTooltip(kLampPoolTip);
-        ImGui::SetNextItemWidth(160.0f);
-        Dev::SliderFloat("Spill strength", &lamp.spill, 0.0f, 1.0f, "%.2f");
-        Dev::PanelTooltip(kLampSpillTip);
-        ImGui::SetNextItemWidth(160.0f);
-        Dev::SliderFloat("Spill reach", &lamp.spillRadius, 1.0f, 12.0f, "%.2f");
-        ImGui::SetNextItemWidth(160.0f);
-        Dev::SliderFloat("Spill ambient", &lamp.spillAmbient, 0.0f, 1.0f, "%.2f");
-        Dev::PanelTooltip(kSpillAmbientTip);
-        ImGui::SetNextItemWidth(160.0f);
-        Dev::SliderFloat("Lamp intensity", &lamp.brightnessScale, 0.0f, 8.0f, "%.2f");
-        ImGui::SetNextItemWidth(160.0f);
-        Dev::SliderFloat("Lamp ambient", &lamp.ambientScale, 0.0f, 1.0f, "%.2f");
-        if (colourChanged || lamp.radiusScale != beforeRadius || lamp.spill != beforeSpill || lamp.spillRadius != beforeSpillR ||
-            lamp.spillAmbient != beforeSpillA || lamp.brightnessScale != beforeBright ||
-            lamp.ambientScale != beforeAmbient)
-        {
-            // StreetLamp::CreateLight rebuilds a lamp whose generation moved; without this
-            // the sliders do nothing until a lamp happens to be re-created.
-            lamp.generation++;
-        }
-
-        ImGui::Separator();
-        // LGT-025: how much a bulb GLOWS, as opposed to how much it lights. Both sliders
-        // touch only the marker and its halo; the light a lamp or a headlight casts on the
-        // ground is the Light object above and is not reachable from here.
-        BulbGlowSettings& glow = GBulbGlow();
-        Dev::Checkbox("Bulbs glow (LGT-025)", &glow.enabled);
-        Dev::PanelTooltip(kBulbGlowTip);
-        ImGui::BeginDisabled(!glow.enabled);
-        ImGui::SetNextItemWidth(160.0f);
-        Dev::SliderFloat("Glow strength", &glow.strength, 0.0f, 8.0f, "%.2f");
-        Dev::PanelTooltip("POSEIDON_BULB_GLOW_STRENGTH. Scales the halo's alpha cap "
-                          "(1.0 = the old wgpu 0.10, hard ceiling 0.75).");
-        ImGui::SetNextItemWidth(160.0f);
-        Dev::SliderFloat("Glow size", &glow.size, 0.0f, 16.0f, "%.2f");
-        Dev::PanelTooltip("POSEIDON_BULB_GLOW_SIZE. Scales the halo's screen size "
-                          "(1.0 = the old wgpu 0.030, about two pixels).");
-        ImGui::SetNextItemWidth(160.0f);
-        Dev::SliderFloat("Glow off-beam", &glow.sideGlow, 0.0f, 1.0f, "%.2f");
-        Dev::PanelTooltip("POSEIDON_BULB_GLOW_SIDE. How much halo a HEADLIGHT keeps when you "
-                          "are not standing in its beam. 0 is the 2001 hard cut at 12 degrees, "
-                          "which is why a parked car's lamps read as off from the side.");
-        Dev::Checkbox("Bulb core at peak white", &glow.peakNormalised);
-        Dev::PanelTooltip("POSEIDON_BULB_GLOW_PEAK=0 restores the unit-length colour "
-                          "normalisation, which asks a warm bulb for ~66% of white.");
-        ImGui::EndDisabled();
-
-        ImGui::Separator();
-        Poseidon::Dev::LocalShadowSettings& ls = Poseidon::Dev::GLocalShadowSettings();
-        Dev::Checkbox("Local lights cast shadows", &ls.enabled);
-        Dev::PanelTooltip(kLocalShadowTip);
-        ImGui::SetNextItemWidth(160.0f);
-        Dev::SliderInt("Shadowing lights", &ls.maxLights, 0, 4);
-        ImGui::SetNextItemWidth(160.0f);
-        Dev::SliderFloat("Shadow darkness", &ls.darkness, 0.0f, 1.0f, "%.2f");
-        ImGui::SetNextItemWidth(160.0f);
-        Dev::SliderFloat("Self radius m", &ls.selfRadius, 0.0f, 4.0f, "%.2f");
-        ImGui::SetNextItemWidth(160.0f);
-        Dev::SliderFloat("Beam shape", &Poseidon::Dev::GSpotBeam().shape, 0.15f, 1.5f, "%.2f");
-        // LGT-026: a street lamp never moves and neither does the house beside it, so its six
-        // cube faces were being recomputed sixty times a second to produce an identical depth
-        // map. Caching them takes the local-shadow pass from 2.90 ms to 0.000.
-        Dev::Checkbox("Cache static light shadows", &ls.cacheStatic);
-        Dev::PanelTooltip(kShadowCacheTip);
-        Dev::Checkbox("Force shadow re-render", &ls.forceRefresh);
-        Dev::PanelTooltip(kShadowForceTip);
-    }
-
     // DST-003: how far a wrecked building comes down.
     if (ImGui::CollapsingHeader("Building destruction##zeus"))
     {
@@ -2041,6 +2170,17 @@ void DrawZeusTab()
         Defer([] { SpawnTidewaterBoatAhead(); });
     Dev::PanelTooltip("Tidewater's lobster boat on the sea in front of the camera (the first spot with 2 m of\n"
                       "water under the hull, bow away from you). Get in at the helm; step out onto the deck.");
+    if (Dev::Button("Spawn gun boat (PBR) ahead"))
+        Defer([] { SpawnBoatAhead(kGunBoatClass, "Gun boat", 6.0f, 2.5f, ""); });
+    Dev::PanelTooltip("The PBR Mark II gun boat on the sea in front of the camera, bow away from you. Take the\n"
+                      "helm or the gun; under way, step out and walk its deck -- it carries you as it moves.");
+    if (Dev::Button("Spawn Soviet gun boat (PBR) ahead"))
+        Defer(
+            []
+            {
+                SpawnBoatAhead(kGunBoatEastClass, "Soviet gun boat", 6.0f, 2.5f, " (is @OP_TidewaterBoat installed?)");
+            });
+    Dev::PanelTooltip("The same PBR for the East: Soviet crew, the Soviet flag on its mast.");
     if (Dev::Button("Spawn humpback whale ahead"))
         Defer([] { SpawnTidewaterWhaleAhead(); });
     Dev::PanelTooltip("Tidewater's humpback whale in the deep water in front of the camera (12 m of water or more).\n"
@@ -2065,6 +2205,19 @@ void DrawZeusTab()
                    ? kZeusUnitPresets[std::clamp(s_zeusPreset, 0, static_cast<int>(kZeusUnitPresets.size()) - 1)]
                    : kZeusVehiclePresets[std::clamp(s_zeusPreset, 0, static_cast<int>(kZeusVehiclePresets.size()) - 1)];
     };
+    if (s_zeusShowPresetList)
+    {
+        static bool seeded = false;
+        if (!seeded)
+        {
+            seeded = true;
+            s_zeusSpawnKind = 1;
+            s_zeusPreset = static_cast<int>(kZeusVehiclePresets.size()) - 1; // OP_F16
+            SetZeusClassFromPreset();
+        }
+        ImGui::SetScrollHereY(0.25f);
+        ImGui::OpenPopupEx(ImHashStr("##ComboPopup", 0, ImGui::GetID("Preset")), ImGuiPopupFlags_None);
+    }
     if (Dev::BeginCombo("Preset", presetName()))
     {
         const int count = s_zeusSpawnKind == 0 ? static_cast<int>(kZeusUnitPresets.size())
@@ -2072,11 +2225,17 @@ void DrawZeusTab()
         for (int i = 0; i < count; ++i)
         {
             const char* name = s_zeusSpawnKind == 0 ? kZeusUnitPresets[i] : kZeusVehiclePresets[i];
-            if (ImGui::Selectable(name, s_zeusPreset == i))
+            // a vehicle from a pack that is not loaded (OP_F16 without @OP_Jet) is shown greyed and cannot be picked
+            const bool present = s_zeusSpawnKind == 0 || !worldAvailable || ZeusConfigHasVehicle(name);
+            const std::string label = present ? std::string(name) : std::string(name) + " (pack not loaded)";
+            if (ImGui::Selectable(label.c_str(), s_zeusPreset == i,
+                                  present ? ImGuiSelectableFlags_None : ImGuiSelectableFlags_Disabled))
             {
                 s_zeusPreset = i;
                 SetZeusClassFromPreset();
             }
+            if (s_zeusShowPresetList && s_zeusPreset == i)
+                ImGui::SetScrollHereY(0.5f); // the seeded list shows its pick (OP_F16 is last)
         }
         ImGui::EndCombo();
     }
@@ -2102,6 +2261,30 @@ void DrawZeusTab()
             SetVisible(false);
     }
     ImGui::EndDisabled();
+
+    // ZEUS-AIR: an aircraft in flight above the cursor with the player at the controls (SpawnZeusAirAsPilot)
+    Dev::PanelSeparator();
+    Dev::SliderFloat("Air altitude (m AGL)", &s_zeusAirAltitude, kZeusAirMinAltitude, 5000.0f, "%.0f",
+                     ImGuiSliderFlags_Logarithmic);
+    Dev::SliderFloat("Air speed (m/s)", &s_zeusAirSpeed, kZeusAirMinSpeed, kZeusAirMaxSpeed, "%.0f");
+    Dev::PanelTooltip("For the in-air spawn. The speed is capped at the aircraft's own maxSpeed (the F-16 ~408 m/s,\n"
+                      "the A-10 ~200, a helicopter far less). Ctrl+click a slider to type a value.");
+    if (Dev::Button("Spawn in the air as pilot"))
+        Defer([] { SpawnZeusAirAsPilot(true); });
+    Dev::PanelTooltip("Puts the Config class (pick OP_F16, A10, Su25, UH60 ... -- any CfgVehicles air class) in flight\n"
+                      "above the Zeus cursor (else the camera's aim point) at the altitude and speed above, heading the\n"
+                      "way the camera looks, engine on and gear up, with YOU in the pilot seat; free flight ends.\n"
+                      "OP_F16 needs @OP_Jet; without it the retail A10 flies. With click placement armed,\n"
+                      "Alt+left-click does the same at the clicked spot.");
+    Dev::PanelSameLine();
+    if (Dev::Button("F-16 in the air"))
+        Defer(
+            []
+            {
+                snprintf(s_zeusClassName, sizeof(s_zeusClassName), "%s", kZeusJetClass);
+                SpawnZeusAirAsPilot(true);
+            });
+    Dev::PanelTooltip("The same with the F-16C (OP_F16, @OP_Jet; the retail A10 when the pack is missing).");
     ImGui::EndDisabled();
     }
 
@@ -2820,12 +3003,121 @@ struct PositionLines
 {
     char player[192] = {};
     char cam[192] = {};
-    char freefly[192] = {};
+    char freefly[512] = {};
     char tgt[192] = {};
     char time[128] = {};
     bool valid = false;
     bool hasFreefly = false;
 };
+
+// Everything the free-fly readout carries besides the pose (FreeflyPoseString.hpp): which world, when,
+// under what sky, from which build -- so a copied line can be flown to again. Cheap: a few globals and
+// one config lookup, once per frame while the Position section is open.
+FreeflyPoseString FreeflyReadoutContext(const Vector3& pos)
+{
+    FreeflyPoseString r;
+    r.x = pos.X();
+    r.z = pos.Z();
+    r.altitude = pos.Y();
+    r.worldClass = Glob.header.worldname;
+    r.world = r.worldClass;
+    if (const ParamEntry* worlds = Pars.FindEntry("CfgWorlds"); worlds && !r.worldClass.empty())
+        if (const ParamEntry* world = worlds->FindEntry(r.worldClass.c_str()))
+            if (const ParamEntry* desc = world->FindEntry("description"))
+            {
+                const RString text = *desc;
+                std::string name = text.Data() ? text.Data() : "";
+                // brackets and bars would confuse the parser; a stringtable key is no name at all
+                name.erase(std::remove_if(name.begin(), name.end(),
+                                          [](char c) { return c == '[' || c == ']' || c == '|' || c == '(' || c == ')'; }),
+                           name.end());
+                if (!name.empty() && name[0] != '$')
+                    r.world = name;
+            }
+
+    // The date the way Clock::FormatDate derives it. Not FormatDate itself: its localized formatter knows
+    // %a %b %d and a few more, not %Y or %m, so a "%Y-%m-%d" came back unparseable and the date silently fell off.
+    {
+        const int year = Glob.clock.GetYear();
+        int dayOfYear = std::clamp(int(std::floor(Glob.clock.GetTimeInYear() * 365.0f)), 0, 364);
+        if (Glob.clock.GetTimeOfDay() > 1.0f && dayOfYear < 364)
+            ++dayOfYear;
+        int month = 0;
+        while (month < 11 && dayOfYear >= Poseidon::GetDaysInMonth(year, month))
+            dayOfYear -= Poseidon::GetDaysInMonth(year, month++);
+        const int minutes = std::clamp(int(Glob.clock.GetTimeOfDay() * 1440.0f), 0, 1439);
+        r.hasDate = true;
+        r.year = year, r.month = month + 1, r.day = dayOfYear + 1, r.hour = minutes / 60, r.minute = minutes % 60;
+    }
+    if (GLandscape)
+    {
+        r.hasWeather = true;
+        r.overcast = GLandscape->GetOvercast();
+        r.fog = GLandscape->GetFog();
+        r.rain = GLandscape->GetRainDensity();
+    }
+
+    const auto& app = Foundation::AppConfig::Instance();
+    if (EarthStreaming::Enabled())
+    {
+        r.worldType = "earth";
+        r.world = "Earth";
+        const auto origin = EarthStreaming::GetLocation();
+        r.hasGeo = true;
+        r.latitude = origin.latitude;
+        r.longitude = origin.longitude;
+        try
+        {
+            const auto c = Earth::FromLocal(origin.latitude, origin.longitude, pos.X(), pos.Z());
+            r.latitude = c.latitude;
+            r.longitude = c.longitude;
+        }
+        catch (const std::out_of_range&)
+        {
+        }
+    }
+    else if (!app.GetReforgerWorld().empty())
+        r.worldType = "reforger " + app.GetReforgerWorld();
+    else if (!app.GetTestWorldPath().empty())
+    {
+        std::string file = app.GetTestWorldPath();
+        if (const size_t slash = file.find_last_of("/\\"); slash != std::string::npos)
+            file = file.substr(slash + 1);
+        r.worldType = "testworld " + file;
+    }
+    else
+        r.worldType = "native";
+    if (app.GetModPaths().GetLength() > 0)
+        r.mod = app.GetModPaths().Data();
+    r.build = BuildInfo::GitSha;
+    return r;
+}
+
+// The free-fly camera's full readout line (FreeflyPoseString.hpp): pose plus map, date, weather,
+// world type and build. One formatter for both copy buttons -- the Game tab's Position row and the
+// Zeus tab's "Copy coordinates" -- so the two can never drift apart. Empty when free-fly is off.
+std::string FreeflyPoseLine(int prec)
+{
+    if (!s_zeusCamera)
+        return {};
+    const Vector3 freeflyPos = s_zeusCamera->Position();
+    const Vector3 freeflyDir = s_zeusCamera->Direction();
+    float freeflyAz = atan2(freeflyDir.X(), freeflyDir.Z()) * (180.0f / H_PI);
+    if (freeflyAz < 0.0f)
+        freeflyAz += 360.0f;
+    const float freeflyHoriz = sqrtf(freeflyDir.X() * freeflyDir.X() + freeflyDir.Z() * freeflyDir.Z());
+    const float freeflyEl = atan2(freeflyDir.Y(), freeflyHoriz > 1e-6f ? freeflyHoriz : 1e-6f) * (180.0f / H_PI);
+    FreeflyPoseString readout = FreeflyReadoutContext(freeflyPos);
+    readout.azimuth = freeflyAz;
+    readout.elevation = freeflyEl;
+    return FormatFreeflyPoseString(readout, prec);
+}
+
+// The same line at the precision the Position section's "decimals" slider is set to.
+std::string CurrentFreeflyPoseLine()
+{
+    return FreeflyPoseLine(gPosPrecision);
+}
 
 PositionLines BuildPositionLines(int prec)
 {
@@ -2888,16 +3180,7 @@ PositionLines BuildPositionLines(int prec)
     // camera (for example a cutscene shake).
     if (s_zeusCamera)
     {
-        const Vector3 freeflyPos = s_zeusCamera->Position();
-        const Vector3 freeflyDir = s_zeusCamera->Direction();
-        float freeflyAz = atan2(freeflyDir.X(), freeflyDir.Z()) * (180.0f / H_PI);
-        if (freeflyAz < 0.0f)
-            freeflyAz += 360.0f;
-        const float freeflyHoriz = sqrtf(freeflyDir.X() * freeflyDir.X() + freeflyDir.Z() * freeflyDir.Z());
-        const float freeflyEl = atan2(freeflyDir.Y(), freeflyHoriz > 1e-6f ? freeflyHoriz : 1e-6f) * (180.0f / H_PI);
-        char v[128];
-        FormatVec(v, sizeof(v), "freefly", freeflyPos, prec);
-        snprintf(out.freefly, sizeof(out.freefly), "%s  az %.1f  el %.1f  (active)", v, freeflyAz, freeflyEl);
+        snprintf(out.freefly, sizeof(out.freefly), "%s", FreeflyPoseLine(prec).c_str());
         out.hasFreefly = true;
     }
 
@@ -2944,10 +3227,13 @@ void DrawPositionDiagnostics()
 
     if (out.hasFreefly)
     {
-        Dev::PanelHeading(out.freefly);
-        Dev::PanelSameLine();
+        // The button first and the line wrapped: with the world, date, weather and build on it the
+        // readout is wider than the panel, and a trailing button would sit off the right edge.
         if (Dev::Button("Copy##freefly"))
             ImGui::SetClipboardText(out.freefly);
+        Dev::PanelSameLine();
+        if (!Dev::PanelFilterActive())
+            ImGui::TextWrapped("%s", out.freefly);
     }
 
     Dev::PanelHeading(out.tgt);
@@ -2957,7 +3243,7 @@ void DrawPositionDiagnostics()
 
     Dev::PanelHeading(out.time);
 
-    char all[960];
+    char all[1280];
     if (out.hasFreefly)
         snprintf(all, sizeof(all), "%s | %s | %s | %s | %s", out.player, out.cam, out.freefly, out.tgt, out.time);
     else
@@ -3784,6 +4070,43 @@ void DrawGrassTab()
     {
         Dev::PanelHelp("No engine.");
         return;
+    }
+
+    // LAWN (wgpu_renderer lawn/mod.rs): the parallax far-grass layer past the mid blade ring. The renderer polls
+    // WGR_LAWN, WGR_LAWN_SHADE and WGR_LAWN_GAIN every frame, so writing the variables takes effect on the next
+    // frame, no restart (the first switch-on bakes the atlas, or reads it from its disk cache, in the background:
+    // the blade rings stay until it is resident). Default off.
+    {
+        const auto setVar = [](const char* name, const std::string& value)
+        {
+#ifdef _WIN32
+            _putenv_s(name, value.c_str());
+#else
+            setenv(name, value.c_str(), 1);
+#endif
+        };
+        const auto getFloat = [](const char* name, float fallback)
+        {
+            const char* v = std::getenv(name);
+            return v && *v ? static_cast<float>(std::atof(v)) : fallback;
+        };
+        const char* lawnVar = std::getenv("WGR_LAWN");
+        bool lawn = lawnVar && std::strcmp(lawnVar, "1") == 0;
+        if (ImGui::Checkbox("Lawn (far grass layer)", &lawn))
+            setVar("WGR_LAWN", lawn ? "1" : "0");
+        if (lawn)
+        {
+            float shade = getFloat("WGR_LAWN_SHADE", 0.5f);
+            if (ImGui::SliderFloat("Lawn shade", &shade, 0.0f, 1.0f, "%.2f"))
+                setVar("WGR_LAWN_SHADE", std::to_string(shade));
+            float gain = getFloat("WGR_LAWN_GAIN", 1.7f);
+            if (ImGui::SliderFloat("Lawn gain", &gain, 0.0f, 4.0f, "%.2f"))
+                setVar("WGR_LAWN_GAIN", std::to_string(gain));
+            Dev::PanelHelp("Past the mid ring end (WGR_LAWN_START, 80 m) the grass is a baked blade tile marched in the "
+                           "terrain shader. Shade: how much of its baked self-shadow and AO the light takes. Gain: its "
+                           "colour.");
+        }
+        ImGui::Separator();
     }
 
     struct GrassMapChoice
@@ -4773,6 +5096,182 @@ void DrawGrassTab()
                    "Keep the camera still -- placement is camera-relative.");
 }
 
+// A collapsible section of the Foliage tab, the way the Weather tab groups its controls. While the
+// panel search is active every section is forced open, or the filter could not see what is inside.
+bool FoliageSection(const char* label, bool defaultOpen)
+{
+    if (Dev::PanelFilterActive())
+        ImGui::SetNextItemOpen(true);
+    return ImGui::CollapsingHeader(label, defaultOpen ? ImGuiTreeNodeFlags_DefaultOpen : 0);
+}
+
+// Writes one of the Foliage tab's restart switches to graphics.cfg; GameApplication's
+// SeedRendererEnvFromGraphicsConfig puts it into the environment at the next boot.
+void SaveFoliageRestartSwitch(const char* what, int GraphicsConfig::*field, int value)
+{
+    const std::string cfgPath = GamePaths::Instance().UserDir() + "graphics.cfg";
+    GraphicsConfig cfg;
+    cfg.Load(cfgPath);
+    cfg.*field = value;
+    if (cfg.Save(cfgPath))
+        LOG_INFO(Graphics, "Dev panel: {} = {} (persisted to graphics.cfg; applies after a game restart)", what,
+                 value);
+    else
+        LOG_ERROR(Graphics, "Dev panel: saving '{}' failed", cfgPath);
+}
+
+GraphicsConfig LoadFoliageRestartSwitches()
+{
+    GraphicsConfig cfg;
+    cfg.Load(GamePaths::Instance().UserDir() + "graphics.cfg");
+    return cfg;
+}
+
+// One persisted on/off pin of an environment switch: "Default" (no override), "Off", "On".
+void DrawRestartPin(const char* label, const char* env, bool activeNow, int GraphicsConfig::*field,
+                    GraphicsConfig& cfg, const char* help)
+{
+    static const char* const kItems[] = {"Default (no override)", "Off", "On"};
+    int item = cfg.*field < 0 ? 0 : (cfg.*field == 0 ? 1 : 2);
+    if (Dev::Combo(label, &item, kItems, 3))
+    {
+        cfg.*field = item == 0 ? -1 : item - 1;
+        SaveFoliageRestartSwitch(env, field, cfg.*field);
+    }
+    Dev::PanelTooltip("%s\n\n%s. Running now: %s. Persisted to graphics.cfg and applied at the next game start; "
+                      "an explicitly set %s in the environment still wins.",
+                      help, env, activeNow ? "ON" : "off", env);
+    const bool pendingOn = cfg.*field < 0 ? activeNow : cfg.*field == 1;
+    Dev::PanelHelp("  %s: now %s%s", env, activeNow ? "ON" : "off",
+                   pendingOn != activeNow ? (pendingOn ? " -> ON after restart" : " -> off after restart") : "");
+}
+
+void DrawFoliageTreesSection()
+{
+    using namespace Poseidon::TreeSets;
+    GraphicsConfig cfg = LoadFoliageRestartSwitches();
+
+    const int active = FromFlags(Poseidon::ModelCache::RedirectsDisabled(), Poseidon::ModelCache::OptInEnabled("OP_TREES"),
+                                 Poseidon::ModelCache::OptInEnabled("OP_FOREST_TREES"), Poseidon::ModelCache::OptInEnabled("OP_FAB_TREES"),
+                                 Poseidon::ModelCache::OptInEnabled("OP_GROVE_TREES") &&
+                                     Poseidon::ModelCache::ManifestMounted("op_grove_trees\\models.json"));
+    Dev::PanelHelp("Running now: %s", Label(active));
+
+    // Combo row 0 = no override (-1), rows 1.. = the sets in order.
+    int selected = cfg.treeSet;
+    const char* preview = selected < 0 ? Label(kPackDefault) : Label(selected);
+    if (Dev::BeginCombo("Tree version", preview))
+    {
+        for (int set = kPackDefault; set < kCount; ++set)
+        {
+            const char* manifest = RequiredManifest(set);
+            const bool installed = !manifest || Poseidon::ModelCache::ManifestMounted(manifest);
+            char row[160];
+            snprintf(row, sizeof(row), "%s%s", Label(set), installed ? "" : "  (pack not installed)");
+            if (ImGui::Selectable(row, set == selected, installed ? 0 : ImGuiSelectableFlags_Disabled))
+            {
+                cfg.treeSet = set;
+                SaveFoliageRestartSwitch("treeSet", &GraphicsConfig::treeSet, set);
+            }
+        }
+        ImGui::EndCombo();
+    }
+    Dev::PanelTooltip(
+        "Which trees and forest blocks replace OFP's stock models.\n\n"
+        "Stock OFP     OP_HEDGES=0: no pack model at all (hedges and the forest-floor scatter go too).\n"
+        "SW Vegetation the visual pack's trees and forest blocks (OP_TREES=0, OP_FOREST_TREES=0, OP_FAB_TREES=0).\n"
+        "+ procedural  the forest upgrade's own trees for the stock tree models (OP_TREES=1).\n"
+        "+ forest blk  the forest blocks rebuilt from generated trees (OP_FOREST_TREES=1; costly in forest).\n"
+        "+ Fab         the Megaplants-form trees for the stock trees they name (OP_FAB_TREES=1).\n"
+        "+ Grove       the forest blocks as Grove Studio trees (OP_GROVE_TREES=1, the default since 2026-11-15).\n\n"
+        "APPLIES AFTER A GAME RESTART: the redirects are resolved once, at the first model load, and every\n"
+        "placed tree and forest block is cached and registered under the stock name, so a live swap would\n"
+        "have to tear the whole forest down. Persisted to graphics.cfg; an explicitly set variable wins.");
+    const int pending = cfg.treeSet < 0 ? active : cfg.treeSet;
+    if (pending != active)
+        Dev::PanelHelp("  -> %s after a game restart", Label(pending));
+    else
+        Dev::PanelHelp("  applies after a game restart (models are resolved once per run)");
+
+    Dev::PanelHelp("Installed tree packs:");
+    for (int set = kSwv; set < kCount; ++set)
+    {
+        const char* manifest = RequiredManifest(set);
+        Dev::PanelHelp("  %-30s %s", manifest, Poseidon::ModelCache::ManifestMounted(manifest) ? "mounted" : "not installed");
+    }
+
+    DrawRestartPin("Grove single trees and bushes", "OP_GROVE_SINGLES",
+                   Poseidon::ModelCache::OptInEnabled("OP_GROVE_SINGLES") &&
+                       Poseidon::ModelCache::ManifestMounted("op_grove_singles\\models.json"),
+                   &GraphicsConfig::groveSingles, cfg,
+                   "@OP_GroveSingles (GROVE-SINGLES): every single tree and bush outside the forest blocks as a Grove "
+                   "Studio tree, the stock collision, view and fire geometry kept. On by default; a tree version other "
+                   "than Grove switches it off unless this is pinned.");
+    Dev::PanelHelp("  %-30s %s", "op_grove_singles\\models.json",
+                   Poseidon::ModelCache::ManifestMounted("op_grove_singles\\models.json") ? "mounted" : "not installed");
+
+    const char* pom = std::getenv("WGR_BARK_POM");
+    DrawRestartPin("Bark parallax (BARK-POM)", "WGR_BARK_POM", !(pom && pom[0] == '0'), &GraphicsConfig::barkPom, cfg,
+                   "Parallax occlusion on the bark of trees whose nearest LOD asks for it. Compiled into the shader "
+                   "at renderer creation (default on).");
+
+    const char* haze = std::getenv("WGR_OFP_AERIAL");
+    DrawRestartPin("Reforger far haze + canopy tint", "WGR_OFP_AERIAL", !(haze && std::strtof(haze, nullptr) <= 0.0f),
+                   &GraphicsConfig::farForestHaze, cfg,
+                   "FAR-FOREST-REFORGER: Reforger-style aerial haze on OFP worlds (WGR_OFP_AERIAL) plus the world-noise "
+                   "colour variation of the far forest canopy (WGR_FAR_FOREST_TINT). Default on since 2026-11-15. "
+                   "Read at renderer creation.");
+}
+
+void DrawFoliageFloorSection()
+{
+    GraphicsConfig cfg = LoadFoliageRestartSwitches();
+    DrawRestartPin("Forest ground debris", "OP_FOREST_GROUND", Poseidon::ModelCache::OptInEnabled("OP_FOREST_GROUND"),
+                   &GraphicsConfig::forestGround, cfg,
+                   "@OP_ForestGround: CC0 rocks, stumps and deadwood scattered on the forest squares' floor.");
+    DrawRestartPin("Undergrowth", "OP_UNDERGROWTH", Poseidon::ModelCache::OptInEnabled("OP_UNDERGROWTH"),
+                   &GraphicsConfig::undergrowth, cfg, "@OP_ForestGround: undergrowth and litter in the forest squares.");
+    DrawRestartPin("Fab forest ground", "OP_FAB_FOREST", Poseidon::ModelCache::OptInEnabled("OP_FAB_FOREST"),
+                   &GraphicsConfig::fabForest, cfg, "@OP_FabForest: the Megascans forest-floor scatter.");
+    Dev::PanelHelp("Scatter is placed when the world loads: applies after a game restart.");
+    Dev::PanelHelp("Grass and the ground cover between trees: the Grass tab.");
+}
+
+// GROVE-SEASONS: status of the seasonal Grove trees and the date preview (SeasonFoliage.hpp).
+void DrawFoliageSeasonsSection()
+{
+    namespace SF = Poseidon::SeasonFoliage;
+    const bool on = SF::GroveSeasonsEnabled();
+    Dev::PanelHelp("GROVE-SEASONS: %s (default on, OP_GROVE_SEASONS=0 at start = off; read once, models carry it)", on ? "ON" : "off");
+    const float dateDay = Glob.clock.GetTimeInYear() * 365.0f;
+    float preview = SF::SeasonPreviewDay();
+    const float day = preview >= 0.0f ? preview : dateDay;
+    const SF::Season s = SF::GroveSeasonOnDay(day, GWorld ? SF::GeoLatitudeDeg(GWorld->GetLatitude()) : SF::GroveRefLatitude);
+    Dev::PanelHelp("  day %.0f (%s): %.0f %% of the leaves down, turn %.2f", day, preview >= 0.0f ? "preview" : "mission date",
+                   100.0f * s.loss, s.turn);
+    bool usePreview = preview >= 0.0f;
+    if (ImGui::Checkbox("Preview a day of the year", &usePreview))
+        SF::SetSeasonPreviewDay(usePreview ? dateDay : -1.0f);
+    if (usePreview)
+    {
+        float d = std::max(preview, 0.0f);
+        if (Dev::SliderFloat("Day of year", &d, 0.0f, 364.0f, "%.0f"))
+            SF::SetSeasonPreviewDay(d);
+        static const char* const names[] = {"Jan", "Apr", "May", "Jul", "Sep", "Oct", "Nov", "Dec"};
+        static const float days[] = {14.0f, 104.0f, 134.0f, 195.0f, 257.0f, 287.0f, 318.0f, 348.0f};
+        for (int i = 0; i < 8; ++i)
+        {
+            if (i > 0)
+                ImGui::SameLine();
+            if (ImGui::SmallButton(names[i]))
+                SF::SetSeasonPreviewDay(days[i]);
+        }
+    }
+    Dev::PanelTooltip("Fewer, turned leaves on the Grove trees (and the generated trees) by the date: bare Dec-Mar, light "
+                      "green from mid-April, full May-Sept, yellow-orange in October, brown and falling in November. "
+                      "OP_SEASON_DAY=<0..364|jan..dec> sets the preview at start.");
+}
+
 void DrawFoliageTab()
 {
     if (!GEngine)
@@ -4781,98 +5280,241 @@ void DrawFoliageTab()
         return;
     }
 
-    Dev::PanelHelp("Emulated leaf subsurface scattering for alpha-tested vegetation (wgpu).");
-    Dev::PanelHelp("Evens out the hard lit/dark split on low-poly canopy at harsh sun angles.");
-    Dev::PanelHelp("Stage 1: applies to every alpha-tested cutout section.");
-    Dev::PanelSeparator();
+    if (FoliageSection("Trees: version and bark", true))
+        DrawFoliageTreesSection();
+    if (FoliageSection("Forest floor: debris and undergrowth", false))
+        DrawFoliageFloorSection();
+    if (FoliageSection("Seasons: leaves by the date (GROVE-SEASONS)", false))
+        DrawFoliageSeasonsSection();
 
     Engine::FoliageSettings f = GEngine->GetFoliageSettings();
     bool changed = false;
-    if (ResetToDefaultsButton(f))
+
+    if (FoliageSection("Leaf lighting: subsurface, ambient, dusk", true))
     {
-        // ResetToDefaultsButton copies a default-constructed struct; the dusk curve lives
-        // outside that struct (see FoliageDusk.hpp), so it is reset by hand here.
-        Poseidon::SetFoliageDuskCurve(Poseidon::kFoliageDuskCurveDefault);
-        changed = true;
+        Dev::PanelHelp("Emulated leaf subsurface scattering for alpha-tested vegetation (wgpu).");
+        Dev::PanelHelp("Evens out the hard lit/dark split on low-poly canopy at harsh sun angles.");
+        Dev::PanelHelp("Stage 1: applies to every alpha-tested cutout section.");
+        if (ResetToDefaultsButton(f))
+        {
+            // ResetToDefaultsButton copies a default-constructed struct; the dusk curve lives
+            // outside that struct (see FoliageDusk.hpp), so it is reset by hand here.
+            Poseidon::SetFoliageDuskCurve(Poseidon::kFoliageDuskCurveDefault);
+            changed = true;
+        }
+
+        changed |= Dev::SliderFloat("Transmission", &f.transScale, 0.0f, 2.0f, "%.2f");
+        Dev::PanelHelp("  DICE fast-SSS: light through the leaf, lifting the dark/backlit side (0 = off)");
+        changed |= Dev::SliderFloat("Distortion", &f.distortion, 0.0f, 1.0f, "%.2f");
+        Dev::PanelHelp("  bends the transmitted light toward the normal; higher = broader wrap-around");
+        changed |= Dev::SliderFloat("Transmission power", &f.transPower, 1.0f, 16.0f, "%.1f");
+        Dev::PanelHelp("  lobe tightness; higher = a smaller, sharper backlit glow near the sun");
+        changed |= Dev::SliderFloat("Wrap", &f.wrap, 0.0f, 1.0f, "%.2f");
+        Dev::PanelHelp("  softens the front terminator; 0 = hard Lambert (lit side stays unchanged)");
+        // Range starts at 0, not 0.5: on DayZ-era canopy zero is a real look the owner prefers
+        // (see FoliageSettings::ambientBoost), and a slider that cannot reach it hides that.
+        changed |= Dev::SliderFloat("Ambient boost", &f.ambientBoost, 0.0f, 4.0f, "%.2f");
+        Dev::PanelHelp("  sky-ambient multiplier for foliage only (1 = off); fades with distance");
+        // FOLIAGE-DUSK. Sits next to Ambient boost because it decides WHEN that boost (and the
+        // foliage night floor) is allowed to fade: both are gated on `daylight`, which collapses
+        // before the geometric sunset and used to black out trees in the golden hour. Not part of
+        // FoliageSettings only because Engine.hpp was out of bounds for this change --
+        // Poseidon::FoliageDuskCurve() is the storage, and the reset buttons below cover it.
+        float duskCurve = Poseidon::FoliageDuskCurve();
+        if (Dev::SliderFloat("Dusk curve", &duskCurve, 0.05f, 1.0f, "%.2f"))
+        {
+            Poseidon::SetFoliageDuskCurve(duskCurve);
+            changed = true;
+        }
+        Dev::PanelHelp("  exponent on `daylight` for the two foliage-only ambient terms above.");
+        Dev::PanelHelp("  1.00 = the pre-2026-09 look exactly (trees go dark during golden hour);");
+        Dev::PanelHelp("  lower holds the evening up. Night is identical at every setting (0^k = 0).");
+        changed |= Dev::SliderFloat("GI (ambient x light)", &f.giStrength, 0.0f, 1.0f, "%.2f");
+        Dev::PanelHelp("  scale ambient by terrain light level so shadowed foliage stops glowing (0 = off)");
+        changed |= Dev::SliderFloat("Fill fade end (m)", &f.fillFadeEnd, 0.0f, 1000.0f, "%.0f");
+        Dev::PanelHelp("  distance where fill + ambient boost fade out (distant foliage -> plain sky-ambient; 0 = never)");
     }
 
-    changed |= Dev::SliderFloat("Transmission", &f.transScale, 0.0f, 2.0f, "%.2f");
-    Dev::PanelHelp("  DICE fast-SSS: light through the leaf, lifting the dark/backlit side (0 = off)");
-    changed |= Dev::SliderFloat("Distortion", &f.distortion, 0.0f, 1.0f, "%.2f");
-    Dev::PanelHelp("  bends the transmitted light toward the normal; higher = broader wrap-around");
-    changed |= Dev::SliderFloat("Transmission power", &f.transPower, 1.0f, 16.0f, "%.1f");
-    Dev::PanelHelp("  lobe tightness; higher = a smaller, sharper backlit glow near the sun");
-    changed |= Dev::SliderFloat("Wrap", &f.wrap, 0.0f, 1.0f, "%.2f");
-    Dev::PanelHelp("  softens the front terminator; 0 = hard Lambert (lit side stays unchanged)");
-    // Range starts at 0, not 0.5: on DayZ-era canopy zero is a real look the owner prefers
-    // (see FoliageSettings::ambientBoost), and a slider that cannot reach it hides that.
-    changed |= Dev::SliderFloat("Ambient boost", &f.ambientBoost, 0.0f, 4.0f, "%.2f");
-    Dev::PanelHelp("  sky-ambient multiplier for foliage only (1 = off); fades with distance");
-    // FOLIAGE-DUSK. Sits next to Ambient boost because it decides WHEN that boost (and the
-    // foliage night floor) is allowed to fade: both are gated on `daylight`, which collapses
-    // before the geometric sunset and used to black out trees in the golden hour. Not part of
-    // FoliageSettings only because Engine.hpp was out of bounds for this change --
-    // Poseidon::FoliageDuskCurve() is the storage, and the reset buttons below cover it.
-    float duskCurve = Poseidon::FoliageDuskCurve();
-    if (Dev::SliderFloat("Dusk curve", &duskCurve, 0.05f, 1.0f, "%.2f"))
+    if (FoliageSection("Canopy normals: round crowns", false))
     {
-        Poseidon::SetFoliageDuskCurve(duskCurve);
-        changed = true;
+        Dev::PanelHelp("Spherical canopy normals (GPU-driven path; leaf sections only)");
+        changed |= Dev::SliderFloat("Bush bend", &f.normalBend, 0.0f, 1.0f, "%.2f");
+        Dev::PanelHelp("  bend bush leaf normals toward a radial crown normal so the blob shades round (0 = off)");
+        changed |= Dev::SliderFloat("Bush crown Y (m)", &f.crownYOffset, -5.0f, 5.0f, "%.2f");
+        Dev::PanelHelp("  lift the bush crown centre up into the canopy (bounding-sphere centre sits a bit low)");
+        changed |= Dev::SliderFloat("Tree bend", &f.treeBend, 0.0f, 1.0f, "%.2f");
+        Dev::PanelHelp("  same, for trees — applies only to leaf/canopy sections; the solid trunk is untouched");
+        changed |= Dev::SliderFloat("Tree crown Y (m)", &f.treeCrownY, -2.0f, 12.0f, "%.2f");
+        Dev::PanelHelp("  lift the tree crown centre up above the trunk (the centre sits mid-trunk)");
     }
-    Dev::PanelHelp("  exponent on `daylight` for the two foliage-only ambient terms above.");
-    Dev::PanelHelp("  1.00 = the pre-2026-09 look exactly (trees go dark during golden hour);");
-    Dev::PanelHelp("  lower holds the evening up. Night is identical at every setting (0^k = 0).");
-    changed |= Dev::SliderFloat("GI (ambient x light)", &f.giStrength, 0.0f, 1.0f, "%.2f");
-    Dev::PanelHelp("  scale ambient by terrain light level so shadowed foliage stops glowing (0 = off)");
-    changed |= Dev::SliderFloat("Fill fade end (m)", &f.fillFadeEnd, 0.0f, 1000.0f, "%.0f");
-    Dev::PanelHelp("  distance where fill + ambient boost fade out (distant foliage -> plain sky-ambient; 0 = never)");
 
-    Dev::PanelSeparator();
-    Dev::PanelHelp("Spherical canopy normals (GPU-driven path; leaf sections only)");
-    changed |= Dev::SliderFloat("Bush bend", &f.normalBend, 0.0f, 1.0f, "%.2f");
-    Dev::PanelHelp("  bend bush leaf normals toward a radial crown normal so the blob shades round (0 = off)");
-    changed |= Dev::SliderFloat("Bush crown Y (m)", &f.crownYOffset, -5.0f, 5.0f, "%.2f");
-    Dev::PanelHelp("  lift the bush crown centre up into the canopy (bounding-sphere centre sits a bit low)");
-    changed |= Dev::SliderFloat("Tree bend", &f.treeBend, 0.0f, 1.0f, "%.2f");
-    Dev::PanelHelp("  same, for trees — applies only to leaf/canopy sections; the solid trunk is untouched");
-    changed |= Dev::SliderFloat("Tree crown Y (m)", &f.treeCrownY, -2.0f, 12.0f, "%.2f");
-    Dev::PanelHelp("  lift the tree crown centre up above the trunk (the centre sits mid-trunk)");
+    if (FoliageSection("Reset and share", false))
+    {
+        if (Dev::Button("Reset foliage to defaults"))
+        {
+            f = Engine::FoliageSettings{};
+            Poseidon::SetFoliageDuskCurve(Poseidon::kFoliageDuskCurveDefault);
+            changed = true;
+        }
+        Dev::PanelSameLine();
+        if (Dev::Button("Disable (zero strengths)"))
+        {
+            f.transScale = 0.0f;
+            f.wrap = 0.0f;
+            f.ambientBoost = 1.0f;
+            f.normalBend = 0.0f;
+            // "Disable" means the legacy response, not the softened one: k = 1 is the untouched
+            // daylight ramp the shader had before FOLIAGE-DUSK.
+            Poseidon::SetFoliageDuskCurve(1.0f);
+            changed = true;
+        }
 
-    Dev::PanelSeparator();
-    if (Dev::Button("Reset foliage to defaults"))
-    {
-        f = Engine::FoliageSettings{};
-        Poseidon::SetFoliageDuskCurve(Poseidon::kFoliageDuskCurveDefault);
-        changed = true;
-    }
-    Dev::PanelSameLine();
-    if (Dev::Button("Disable (zero strengths)"))
-    {
-        f.transScale = 0.0f;
-        f.wrap = 0.0f;
-        f.ambientBoost = 1.0f;
-        f.normalBend = 0.0f;
-        // "Disable" means the legacy response, not the softened one: k = 1 is the untouched
-        // daylight ramp the shader had before FOLIAGE-DUSK.
-        Poseidon::SetFoliageDuskCurve(1.0f);
-        changed = true;
+        Dev::PanelHelp("Current tuning (copy back to share):");
+        char summary[256];
+        snprintf(summary, sizeof(summary),
+                 "foliage: trans=%.2f dist=%.2f transPow=%.1f wrap=%.2f amb=%.2f dusk=%.2f gi=%.2f fadeEnd=%.0f | "
+                 "bush=%.2f/%.2f tree=%.2f/%.2f",
+                 f.transScale, f.distortion, f.transPower, f.wrap, f.ambientBoost, Poseidon::FoliageDuskCurve(),
+                 f.giStrength, f.fillFadeEnd, f.normalBend, f.crownYOffset, f.treeBend, f.treeCrownY);
+        ImGui::SetNextItemWidth(-1.0f);
+        Dev::InputText("##foliageSummary", summary, sizeof(summary), ImGuiInputTextFlags_ReadOnly);
+        if (Dev::Button("Copy foliage summary to clipboard"))
+            ImGui::SetClipboardText(summary);
     }
 
     if (changed)
         GEngine->SetFoliageSettings(f);
+}
 
-    Dev::PanelSeparator();
-    Dev::PanelHelp("Current tuning (copy back to share):");
-    char summary[256];
-    snprintf(summary, sizeof(summary),
-             "foliage: trans=%.2f dist=%.2f transPow=%.1f wrap=%.2f amb=%.2f dusk=%.2f gi=%.2f fadeEnd=%.0f | "
-             "bush=%.2f/%.2f tree=%.2f/%.2f",
-             f.transScale, f.distortion, f.transPower, f.wrap, f.ambientBoost, Poseidon::FoliageDuskCurve(),
-             f.giStrength, f.fillFadeEnd, f.normalBend, f.crownYOffset, f.treeBend, f.treeCrownY);
-    ImGui::SetNextItemWidth(-1.0f);
-    Dev::InputText("##foliageSummary", summary, sizeof(summary), ImGuiInputTextFlags_ReadOnly);
-    if (Dev::Button("Copy foliage summary to clipboard"))
-        ImGui::SetClipboardText(summary);
+// LGT-018 street-lamp, bulb-glow and local-light shadow controls. They lived in the Zeus tab until
+// 2026-11-21 (owner: they do not belong there); moved here unchanged, only the place differs.
+static void DrawStreetLampControls()
+{
+    // Tooltips kept to one line each on purpose: a C++ string literal containing a newline
+    // escape, written through a script, is the edit that has broken this build four times.
+    static const char* const kLampPoolTip =
+        "The lamp's bright core, as a fraction of the authored radius. Small is what makes a pool instead of a "
+        "floodlight -- and it is also why a town looks dark from the air, because reach falls as the square of it. "
+        "The spill below is what carries the far field.";
+    static const char* const kLampSpillTip =
+        "A second, dim, wide light at the same bulb. It is what you see when you fly over a lit town; the core "
+        "alone is almost nothing at 100 m and that is correct inverse-square behaviour, not a bug.";
+    static const char* const kSpillAmbientTip =
+        "The spill's direction-independent term. Zero keeps the spill directional, so it can be strong enough to "
+        "carry the far field without lifting every wall and roof uniformly -- a flat lift is exactly what reads as "
+        "floodlight rather than as street lamps.";
+    static const char* const kBulbGlowTip =
+        "POSEIDON_BULB_GLOW=0. The bulb's own appearance -- a peak-white core plus a soft halo "
+        "sprite -- and nothing about the light it CASTS. A wgpu night frame has no value above "
+        "the 1.0 bloom knee, so this halo is drawn, not bloomed; see LGT-025.";
+    static const char* const kShadowCacheTip =
+        "POSEIDON_LOCAL_SHADOW_CACHE=0. A view is re-rendered only when its light, its casters or the "
+        "shadow settings change; a settled village re-uses all 24. Measured 2.90 ms -> 0.000, and the "
+        "whole frame 13.38 -> 8.17 ms, because the per-view cull dispatches go with it.";
+    static const char* const kShadowForceTip =
+        "POSEIDON_LOCAL_SHADOW_FORCE_REFRESH=1. Re-renders every view every frame with the cache still "
+        "on. This is the switch for telling a STALE shadow apart from a real one: if a shadow in the "
+        "wrong place survives this, the cache is not what put it there.";
+    static const char* const kLocalShadowTip =
+        "Point lights get six shadow faces each, spots one; all of them are tiles in one depth layer. Four lights "
+        "is twenty-four of the twenty-four views, so this is the whole budget.";
+
+    // LGT-018: the street-lamp and local-shadow levers. These shipped as environment
+    // variables only, which means the owner could not taste them -- and every one of them is
+    // a taste call with a real trade-off behind it, so they belong on a slider.
+    if (ImGui::CollapsingHeader("Street lamps and light shadows##shadows"))
+    {
+        if (Dev::Button("Reset lamps, glow and shadows"))
+            Poseidon::Dev::ResetLightingSettings();
+        Poseidon::Dev::LampLightSettings& lamp = Poseidon::Dev::GLampLightSettings();
+        const float beforeRadius = lamp.radiusScale;
+        const float beforeSpill = lamp.spill;
+        const float beforeSpillR = lamp.spillRadius;
+        const float beforeSpillA = lamp.spillAmbient;
+        const float beforeBright = lamp.brightnessScale;
+        const float beforeAmbient = lamp.ambientScale;
+        bool colourChanged = Dev::Checkbox("Override lamp colour", &lamp.colorOverride);
+        ImGui::BeginDisabled(!lamp.colorOverride);
+        colourChanged |= Dev::Checkbox("Use colour temperature", &lamp.useColorTemperature);
+        ImGui::BeginDisabled(!lamp.useColorTemperature);
+        colourChanged |= Dev::SliderFloat("Lamp temperature (K)", &lamp.colorTemperature, 1000.0f, 12000.0f, "%.0f K");
+        Dev::PanelTooltip("Approximate warm-to-cool lamp colour. Intensity is controlled separately. Disable temperature mode for custom RGB.");
+        ImGui::EndDisabled();
+        ImGui::BeginDisabled(lamp.useColorTemperature);
+        colourChanged |= Dev::ColorEdit3("Lamp colour", lamp.color);
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+        Dev::PanelTooltip("Applies to existing street lamps immediately. Disable the override to use each lamp's authored colour.");
+        ImGui::SetNextItemWidth(160.0f);
+        Dev::SliderFloat("Pool size", &lamp.radiusScale, 0.05f, 1.0f, "%.2f");
+        Dev::PanelTooltip(kLampPoolTip);
+        ImGui::SetNextItemWidth(160.0f);
+        Dev::SliderFloat("Spill strength", &lamp.spill, 0.0f, 1.0f, "%.2f");
+        Dev::PanelTooltip(kLampSpillTip);
+        ImGui::SetNextItemWidth(160.0f);
+        Dev::SliderFloat("Spill reach", &lamp.spillRadius, 1.0f, 12.0f, "%.2f");
+        ImGui::SetNextItemWidth(160.0f);
+        Dev::SliderFloat("Spill ambient", &lamp.spillAmbient, 0.0f, 1.0f, "%.2f");
+        Dev::PanelTooltip(kSpillAmbientTip);
+        ImGui::SetNextItemWidth(160.0f);
+        Dev::SliderFloat("Lamp intensity", &lamp.brightnessScale, 0.0f, 8.0f, "%.2f");
+        ImGui::SetNextItemWidth(160.0f);
+        Dev::SliderFloat("Lamp ambient", &lamp.ambientScale, 0.0f, 1.0f, "%.2f");
+        if (colourChanged || lamp.radiusScale != beforeRadius || lamp.spill != beforeSpill || lamp.spillRadius != beforeSpillR ||
+            lamp.spillAmbient != beforeSpillA || lamp.brightnessScale != beforeBright ||
+            lamp.ambientScale != beforeAmbient)
+        {
+            // StreetLamp::CreateLight rebuilds a lamp whose generation moved; without this
+            // the sliders do nothing until a lamp happens to be re-created.
+            lamp.generation++;
+        }
+
+        ImGui::Separator();
+        // LGT-025: how much a bulb GLOWS, as opposed to how much it lights. Both sliders
+        // touch only the marker and its halo; the light a lamp or a headlight casts on the
+        // ground is the Light object above and is not reachable from here.
+        BulbGlowSettings& glow = GBulbGlow();
+        Dev::Checkbox("Bulbs glow (LGT-025)", &glow.enabled);
+        Dev::PanelTooltip(kBulbGlowTip);
+        ImGui::BeginDisabled(!glow.enabled);
+        ImGui::SetNextItemWidth(160.0f);
+        Dev::SliderFloat("Glow strength", &glow.strength, 0.0f, 8.0f, "%.2f");
+        Dev::PanelTooltip("POSEIDON_BULB_GLOW_STRENGTH. Scales the halo's alpha cap "
+                          "(1.0 = the old wgpu 0.10, hard ceiling 0.75).");
+        ImGui::SetNextItemWidth(160.0f);
+        Dev::SliderFloat("Glow size", &glow.size, 0.0f, 16.0f, "%.2f");
+        Dev::PanelTooltip("POSEIDON_BULB_GLOW_SIZE. Scales the halo's screen size "
+                          "(1.0 = the old wgpu 0.030, about two pixels).");
+        ImGui::SetNextItemWidth(160.0f);
+        Dev::SliderFloat("Glow off-beam", &glow.sideGlow, 0.0f, 1.0f, "%.2f");
+        Dev::PanelTooltip("POSEIDON_BULB_GLOW_SIDE. How much halo a HEADLIGHT keeps when you "
+                          "are not standing in its beam. 0 is the 2001 hard cut at 12 degrees, "
+                          "which is why a parked car's lamps read as off from the side.");
+        Dev::Checkbox("Bulb core at peak white", &glow.peakNormalised);
+        Dev::PanelTooltip("POSEIDON_BULB_GLOW_PEAK=0 restores the unit-length colour "
+                          "normalisation, which asks a warm bulb for ~66% of white.");
+        ImGui::EndDisabled();
+
+        ImGui::Separator();
+        Poseidon::Dev::LocalShadowSettings& ls = Poseidon::Dev::GLocalShadowSettings();
+        Dev::Checkbox("Local lights cast shadows", &ls.enabled);
+        Dev::PanelTooltip(kLocalShadowTip);
+        ImGui::SetNextItemWidth(160.0f);
+        Dev::SliderInt("Shadowing lights", &ls.maxLights, 0, 4);
+        ImGui::SetNextItemWidth(160.0f);
+        Dev::SliderFloat("Shadow darkness", &ls.darkness, 0.0f, 1.0f, "%.2f");
+        ImGui::SetNextItemWidth(160.0f);
+        Dev::SliderFloat("Self radius m", &ls.selfRadius, 0.0f, 4.0f, "%.2f");
+        ImGui::SetNextItemWidth(160.0f);
+        Dev::SliderFloat("Beam shape", &Poseidon::Dev::GSpotBeam().shape, 0.15f, 1.5f, "%.2f");
+        // LGT-026: a street lamp never moves and neither does the house beside it, so its six
+        // cube faces were being recomputed sixty times a second to produce an identical depth
+        // map. Caching them takes the local-shadow pass from 2.90 ms to 0.000.
+        Dev::Checkbox("Cache static light shadows", &ls.cacheStatic);
+        Dev::PanelTooltip(kShadowCacheTip);
+        Dev::Checkbox("Force shadow re-render", &ls.forceRefresh);
+        Dev::PanelTooltip(kShadowForceTip);
+    }
 }
 
 void DrawShadowsTab()
@@ -4929,10 +5571,14 @@ void DrawShadowsTab()
 
     changed |= Dev::SliderFloat("PCF spread", &t.pcf, 0.0f, 3.0f, "%.2f");
     Dev::PanelHelp("  Fixed mode: < 0.5 = bilinear tap; otherwise a 3x3 tent (wgpu)");
-    changed |= Dev::SliderInt("Contact shadows: 0 fixed / 1 full / 2 budget", &t.contactShadows, 0, 2);
+    changed |= Dev::SliderInt("Contact shadows: 0 fixed / 1 full / 2 budget / 3 sun PCSS", &t.contactShadows, 0, 3);
+    changed |= Dev::SliderFloat("Sun PCSS source (degrees, mode 3)", &t.sunPcssDeg, 0.0f, 4.0f, "%.3f");
     changed |= Dev::SliderFloat("Sun angular radius (degrees)", &t.sunAngularRadius, 0.0f, 8.0f, "%.3f");
     Dev::PanelHelp("0.266 = physical sun; larger values are experimental artistic area-source settings.");
-    Dev::PanelHelp("  Experimental PCSS modes follow caster/receiver separation. Reset restores budget mode 2.");
+    changed |= Dev::SliderFloat("Sun source under cloud (degrees)", &t.cloudSunAngularRadius, 0.0f, 8.0f, "%.2f");
+    Dev::PanelHelp("  cloud cover 5%%..75%% grows the PCSS source from the sun radius to this: softer shadows");
+    Dev::PanelHelp("  under cloud (<= sun radius = off). Overcast still fades them out on top.");
+    Dev::PanelHelp("  Experimental PCSS modes follow caster/receiver separation. Reset restores sun PCSS mode 3.");
 
     changed |= Dev::SliderFloat("Caster LOD bias", &t.casterLodBias, 1.0f, 8.0f, "%.1f");
     Dev::PanelHelp("  casters pick their LOD as if this many times farther away");
@@ -4987,6 +5633,20 @@ void DrawShadowsTab()
     Dev::PanelHelp("  terrain shows the contrast-shaped sky-view factor for tuning");
 
     Dev::PanelSeparator();
+    Dev::PanelHelp("Ground gloss LIVE TEST (wgpu) — ground without its own roughness map (OFP/Arma/Reforger)");
+    changed |= Dev::SliderFloat("Ground gloss gain (x)", &t.groundGlossGain, 0.0f, 200.0f, "%.1f",
+                                ImGuiSliderFlags_Logarithmic);
+    Dev::PanelHelp("  0 = build default (1x, no boost). Drag to the extreme to see where it lands");
+    changed |= Dev::SliderFloat("Ground roughness override", &t.groundGlossRough, 0.0f, 1.0f, "%.3f",
+                                ImGuiSliderFlags_Logarithmic);
+    Dev::PanelHelp("  0 = from the texture class (0.7-0.95); down to 0.001. Lower = tighter, brighter highlight");
+    changed |= Dev::SliderFloat("Wet ground roughness", &t.groundGlossWetRough, 0.0f, 1.0f, "%.3f",
+                                ImGuiSliderFlags_Logarithmic);
+    Dev::PanelHelp("  roughness wet soil moves toward (0 = build default 0.15). Lower = wet ground shinier");
+    changed |= Dev::Checkbox("Ground gloss debug view", &t.groundGlossDebug);
+    Dev::PanelHelp("  R = gloss runs, G = sunlit, B = photographed PBR set; magenta = non-HDR path, black = none");
+
+    Dev::PanelSeparator();
     if (Dev::Button("Reset knobs to defaults"))
     {
         const bool keepEnabled = t.enabled;
@@ -5017,6 +5677,9 @@ void DrawShadowsTab()
     Dev::InputText("##shadowSummary", summary, sizeof(summary), ImGuiInputTextFlags_ReadOnly);
     if (Dev::Button("Copy summary to clipboard"))
         ImGui::SetClipboardText(summary);
+
+    Dev::PanelSeparator();
+    DrawStreetLampControls();
 }
 
 // Screen-space ambient occlusion (GTAO) — its own tab rather than a section buried under
@@ -5151,6 +5814,36 @@ void DrawAmbientOcclusionTab()
 // you actually do here are A/B the effect and flip to the raw reach buffer, and both have to be
 // one click away. Judging this through full lighting is much harder than looking at the buffer.
 // REN-GI-001: the irradiance probe volume.
+// HW-RT phase 1: what the adapter offers, what is active, and the acceleration structures' memory and
+// time. The switches are runtime tunables (same names as the env vars), so they flip live.
+void DrawRayTracingTab()
+{
+    if (!GEngine)
+    {
+        return;
+    }
+    Dev::PanelHelp("Hardware ray tracing (wgpu inline ray queries). Used only where the adapter");
+    Dev::PanelHelp("has it; WGR_RAYTRACING=0 forces it off. Every RT feature falls back to");
+    Dev::PanelHelp("today's path exactly when off or unavailable.");
+    Dev::PanelSeparator();
+    const std::string status = GEngine->GetRayTracingStatus();
+    ImGui::TextUnformatted(status.empty() ? "(no status)" : status.c_str());
+    Dev::PanelSeparator();
+    static bool shadow = !(std::getenv("WGR_RT_SHADOW") && std::getenv("WGR_RT_SHADOW")[0] == '0'); // default on
+    static bool sceneOnly = false;
+    if (Dev::Checkbox("RT sun shadows (WGR_RT_SHADOW)", &shadow))
+    {
+        GEngine->SetRenderTunable("WGR_RT_SHADOW", shadow ? 1.0f : 0.0f);
+    }
+    Dev::PanelHelp("  rays toward the sun tighten the screen-space sun mask for surfaces");
+    Dev::PanelHelp("  within ~45 m; can only add shadow the cascades and the screen march miss");
+    if (Dev::Checkbox("Build the RT scene with no consumer (WGR_RT_SCENE)", &sceneOnly))
+    {
+        GEngine->SetRenderTunable("WGR_RT_SCENE", sceneOnly ? 1.0f : 0.0f);
+    }
+    Dev::PanelHelp("  for the memory / build-time readout above");
+}
+
 void DrawGiTab()
 {
     if (!GEngine)
@@ -5851,10 +6544,10 @@ void DrawTemporalTab()
     Dev::PanelHelp("temporal %s | DLSS route %s | DLSS %s (quality %d)",
                    info.temporalActive ? "on" : "off", info.dlssRoute ? "up" : "down",
                    info.dlssActive ? "active" : "inactive", info.dlssQuality);
-    static const char* kUpscalerNames[] = {"native (no upscaler)", "DLSS", "FSR 1", "bilinear"};
+    static const char* kUpscalerNames[] = {"native (no upscaler)", "DLSS", "FSR 1", "bilinear", "TAAU"};
     const std::string dlssVer = DlssRuntimeVersionString();
     Dev::PanelHelp("active upscaler: %s%s%s%s",
-                   kUpscalerNames[info.activeUpscaler >= 0 && info.activeUpscaler <= 3 ? info.activeUpscaler : 0],
+                   kUpscalerNames[info.activeUpscaler >= 0 && info.activeUpscaler <= 4 ? info.activeUpscaler : 0],
                    dlssVer.empty() ? "" : "  (DLSS runtime ",
                    dlssVer.c_str(),
                    dlssVer.empty() ? "" : ", FSR 1.0)");
@@ -5875,6 +6568,9 @@ void DrawTemporalTab()
     auto t = GEngine->GetTemporalTuning();
     bool changed = false;
     changed |= Dev::Checkbox("Temporal (jitter + motion vectors)", &t.temporalOn);
+    Dev::PanelTooltip("The jitter only runs while something averages it: DLSS, or the engine's own TAA/TAAU\n"
+                      "(which takes the frame when FSR 1 is off). FSR 1, bilinear and native are spatial, so\n"
+                      "with them the jitter stays 0 - a jitter nobody accumulates is edge crawl.");
     changed |= Dev::Checkbox("DLSS Super Resolution", &t.dlssOn);
     Dev::PanelTooltip("Needs the NGX route (NVIDIA, detected at launch). Off/unavailable -> FSR 1 takes over.");
     changed |= Dev::Checkbox("FSR 1 (vendor-neutral upscaler)", &t.fsrOn);
@@ -5928,6 +6624,14 @@ void DrawTemporalTab()
         {
             const int samples[] = {0, 2, 4, 8};
             GEngine->SetMsaaSamples(samples[msaaChoice]);
+            // The choice applies on the next launch, so store it now, as the tooltip says (it used
+            // to reach graphics.cfg only through "Save as default"). Only the MSAA field changes.
+            const std::string cfgPath = GamePaths::Instance().UserDir() + "graphics.cfg";
+            GraphicsConfig cfg;
+            cfg.Load(cfgPath);
+            cfg.msaaSamples = samples[msaaChoice];
+            if (!cfg.Save(cfgPath))
+                LOG_ERROR(Graphics, "Dev panel: saving MSAA to '{}' failed", cfgPath);
         }
         const int chosen[] = {0, 2, 4, 8};
         if (chosen[msaaChoice] != active)
@@ -5949,7 +6653,8 @@ void DrawTemporalTab()
             // surfaces stay coupled: upscaler choice from the DLSS/FSR switches,
             // sub-100% scale into upscalerQuality vs SSAA into renderScale, plus
             // sharpness and the DLSS sharpen pass.
-            cfg.dlssMode = t.dlssOn && t.fsrOn ? -1 : t.dlssOn ? 1 : t.fsrOn ? 2 : 0;
+            // TAA (3): the temporal path on with DLSS off -- the engine's own TAAU takes the frame.
+            cfg.dlssMode = t.dlssOn && t.fsrOn ? -1 : t.dlssOn ? 1 : t.temporalOn ? 3 : t.fsrOn ? 2 : 0;
             const int samplesForChoice[] = {0, 2, 4, 8};
             cfg.msaaSamples = samplesForChoice[msaaChoice];
             if (t.renderScalePct < 100)
@@ -6080,6 +6785,26 @@ void DrawTonemapTab()
     bloomChanged |= Dev::SliderFloat("Knee##bloom", &t.bloomKnee, 0.0f, 2.0f, "%.3f");
     if (bloomChanged)
         GEngine->SetTonemapSettings(t);
+
+    // TUNNEL-HAZE-OPTION (owner 12.11.): the underground haze and the cave colour for players.
+    // Same setter as SQF setTunnelHaze / the tunnel mission's radio; wgpu only (GL33 ignores it).
+    Dev::PanelSeparator();
+    Dev::PanelHeading("Underground haze (tunnels, caves)");
+    float haze = GEngine->GetTunnelHazeStrength();
+    if (Dev::SliderFloat("Haze##tunnelhaze", &haze, 0.0f, Engine::kTunnelHazeMax, "%.1f"))
+        GEngine->SetTunnelHazeStrength(std::round(haze * 10.0f) / 10.0f);
+    Dev::PanelTooltip("0 = no haze, 1 = the look measured against the Fab tunnel shots (12.11.), up to 3.\n"
+                      "Acts whenever the camera is below the terrain surface. SQF: setTunnelHaze 0.4");
+    // Shown as saturation: -WGR_CAVE_DESAT (renderer default 0.25). Start from the environment, so a start file that
+    // sets WGR_CAVE_DESAT (F: 0) shows its own value instead of the default (licht-aa plan 18.11., phase 2).
+    static float caveColour = [] {
+        const char* e = std::getenv("WGR_CAVE_DESAT");
+        return e && *e ? std::clamp(-static_cast<float>(std::atof(e)), -1.0f, 1.0f) : -0.25f;
+    }();
+    if (Dev::SliderFloat("Cave saturation##cavesat", &caveColour, -1.0f, 1.0f, "%.2f"))
+        GEngine->SetRenderTunable("WGR_CAVE_DESAT", -caveColour);
+    Dev::PanelTooltip("Colour strength under ground: below 0 paler (the old cave look was -0.25), above 0 more\n"
+                      "saturated. Same knob as WGR_CAVE_DESAT (with the opposite sign).");
 
     // Auto-exposure / eye adaptation. Separate from the grade (its own setter), off by
     // default so it doesn't fight manual per-ToD exposure. Independent of auto/manual.
@@ -6426,6 +7151,13 @@ void DrawSkyTab()
     Dev::PanelTooltip("Beer-Powder dark-edge term (the fluffy look)");
     changed |= Dev::SliderFloat("Ambient fill", &s.cloudAmbient, 0.0f, 2.0f, "%.2f");
     Dev::PanelTooltip("Sky-ambient scale on the shadowed cloud sides");
+    changed |= Dev::SliderFloat("Dark bases", &s.cloudBaseShade, 0.0f, 1.0f, "%.2f");
+    Dev::PanelTooltip("How dark the undersides of broken cloud go below their sunlit tops (CLOUD-SHADE).\n"
+                      "1 = the signed-off look, 0 = off. A closed overcast deck is not affected.");
+    changed |= Dev::SliderFloat("Overcast gloom", &s.overcastGloom, 0.0f, 1.0f, "%.2f");
+    Dev::PanelTooltip("The more overcast, the darker the clouds (from 40% overcast up): the deck lets less "
+                      "light through and the auto-exposure no longer brightens it all back.\n"
+                      "1 = default, 0 = the old behaviour (overcast brightened again above 70%).");
     changed |= Dev::SliderFloat("Max distance (m)", &s.cloudMaxDist, 5000.0f, 80000.0f, "%.0f");
     Dev::PanelTooltip("March / visibility cap; the far deck dissolves into the horizon haze");
 
@@ -6936,6 +7668,19 @@ void DrawWaterTab()
         changed |= Dev::SliderFloat("TW foam coverage", &t.foamCoverage, 0.0f, 3.0f, "%.2f");
         changed |= Dev::SliderFloat("TW foam intensity", &t.foamIntensity, 0.0f, 3.0f, "%.2f");
         changed |= Dev::Checkbox("TW screen-space reflections", &t.ssr);
+        changed |= Dev::Checkbox("TW sun glitter", &t.sunGlitter);
+        Dev::PanelTooltip("The sun's sparkle on the sea: tiny facets on the water that mirror the sun, "
+                          "along the glitter path and round it. On by default.");
+        changed |= Dev::Checkbox("TW crest bunching", &t.seaHydro);
+        Dev::PanelTooltip("Short ripples bunched on the wave crests and downwind faces, glassy troughs "
+                          "(open-water's hydrodynamic modulation). On by default; WGR_SEA_HYDRO=0 compiles it out.");
+        changed |= Dev::Checkbox("TW froth smear", &t.seaSmear);
+        Dev::PanelTooltip("Whitecaps trail their froth downwind (open-water). On by default; WGR_SEA_SMEAR=0 compiles it out.");
+        changed |= Dev::Checkbox("TW Ultra-Water reflections", &t.ultraWater);
+        Dev::PanelTooltip("Far shores and islands reflect in the sea: the reflected ray is traced over the terrain "
+                          "heightfield and takes the shore's colour from the scene, under the screen-space "
+                          "reflection; rough water keeps its colour at the horizon (roughness-aware F90). "
+                          "Costs ~0.1-0.3 ms at 720p (no extra render pass). On by default; WGR_WATER_ULTRA=1 forces it on.");
         changed |= Dev::SliderFloat("TW reflection strength", &t.reflectionStrength, 0.0f, 2.0f, "%.2f");
         changed |= Dev::SliderFloat("TW water glow", &t.waterGlow, 0.0f, 1.0f, "%.2f");
         Dev::PanelTooltip("Light scattered inside the water toward the eye (W3j). 0 = the surface's reflection "
@@ -7172,8 +7917,10 @@ void DrawWaterTab()
                           "dispatches for a frame that resolves to no water.");
         Dev::PanelHelp("Colour");
         changed |= Dev::SliderFloat("Density", &s.underwaterDensity, 0.0f, 4.0f, "%.2f");
-        Dev::PanelTooltip("Absorption density multiplier. Lower is clearer water and a longer "
-                          "view; higher closes the view down faster. 1.0 is the tuned default.");
+        Dev::PanelTooltip("Absorption density multiplier for the view from inside the water (both "
+                          "water backends). Lower is clearer water, a longer view and brighter "
+                          "depths; higher closes the view down faster. 0.3 is the default "
+                          "(~45-60 m of sight), 1.0 the old look.");
         changed |= Dev::SliderFloat("Colour bias", &s.underwaterColorBias, 0.0f, 1.0f, "%.2f");
         Dev::PanelTooltip("1 = absorption hue taken from the Deep colour above, so submerging "
                           "keeps the same substance you swam into. 0 = the fixed curve the "
@@ -7933,6 +8680,36 @@ void DrawMainWindow()
             ImGui::Text("Origin %.6f, %.6f; revision %llu",current.latitude,current.longitude,
                 static_cast<unsigned long long>(current.revision));
             ImGui::TextWrapped("%s",s_zeusStatus.c_str());
+            // WP-TILE-STAGES: where the pyramid's tiles spend their time (thread time summed over the tiles made; also in the log)
+            if (ImGui::CollapsingHeader("Tile load stages##Earth"))
+            {
+                const auto stages=EarthTileStages::Read();
+                ImGui::Text("%llu heights, %llu cover reads, %llu uploads",static_cast<unsigned long long>(stages.baked),
+                    static_cast<unsigned long long>(stages.covered),static_cast<unsigned long long>(stages.uploaded));
+                if (ImGui::BeginTable("##earthstages",4,ImGuiTableFlags_Borders|ImGuiTableFlags_RowBg|ImGuiTableFlags_SizingFixedFit))
+                {
+                    ImGui::TableSetupColumn("Stage");
+                    ImGui::TableSetupColumn("Total ms");
+                    ImGui::TableSetupColumn("ms / tile");
+                    ImGui::TableSetupColumn("Share");
+                    ImGui::TableHeadersRow();
+                    const double total=double(stages.totalNs());
+                    for (int s=0;s<EarthTileStages::Count;++s)
+                    {
+                        ImGui::TableNextRow();
+                        ImGui::TableNextColumn();
+                        ImGui::TextUnformatted(EarthTileStages::Name(s));
+                        ImGui::TableNextColumn();
+                        ImGui::Text("%.0f",stages.Ms(s));
+                        ImGui::TableNextColumn();
+                        ImGui::Text("%.2f",stages.MsPerTile(s));
+                        ImGui::TableNextColumn();
+                        ImGui::Text("%.0f%%",total>0.0 ? 100.0*double(stages.ns[size_t(s)])/total : 0.0);
+                    }
+                    ImGui::EndTable();
+                }
+                ImGui::TextDisabled("Worker thread time; upload is the main thread's, coverNet WorldCover's download thread.");
+            }
             ImGui::EndTabItem();
         }
         // Not a diagnostic: this tab CHANGES what the AI does. See AITab.cpp.
@@ -7957,6 +8734,11 @@ void DrawMainWindow()
             Poseidon::Dev::DrawWeatherTab();
             ImGui::EndTabItem();
         }
+        if (Dev::PanelTabItem("Conquest")) // the Conquest referee: objectives, sides, groups, war log (ConquestTab.cpp)
+        {
+            Poseidon::Dev::DrawConquestTab();
+            ImGui::EndTabItem();
+        }
         if (Dev::PanelTabItem("Audio")) // the audio engine (Steam Audio / OpenAL) and HRTF (AudioTab.cpp)
         {
             Poseidon::Dev::DrawAudioTab();
@@ -7966,6 +8748,10 @@ void DrawMainWindow()
         if (Dev::PanelTabItem("NPC Chat"))
         {
             Poseidon::NpcChat::DrawTab();
+            if (ImGui::CollapsingHeader("What this AI sees (AI eye)"))
+            {
+                Poseidon::Dev::DrawAIEyeSection();
+            }
             ImGui::EndTabItem();
         }
         if (Dev::PanelTabItem("Particles")) // smoke, fire and the emitters (SmokeTab.cpp)
@@ -8065,6 +8851,11 @@ void DrawMainWindow()
             DrawGiTab();
             ImGui::EndTabItem();
         }
+        if (Dev::PanelTabItem("Ray Tracing"))
+        {
+            DrawRayTracingTab();
+            ImGui::EndTabItem();
+        }
         if (Dev::PanelTabItem("Grass"))
         {
             DrawGrassTab();
@@ -8081,6 +8872,26 @@ void DrawMainWindow()
             DrawShadowsTab();
             ImGui::EndTabItem();
         }
+        ImGuiTabItemFlags worldFlags = 0;
+        if (s_selectWorldTab)
+        {
+            worldFlags = ImGuiTabItemFlags_SetSelected;
+            s_selectWorldTab = false;
+        }
+        // (from Open Malprave) geometry, walkable surfaces, memory points, building paths, unit info over the world
+        if (Dev::PanelTabItem("World", nullptr, worldFlags))
+        {
+            WorldDebug::DrawTab();
+            ImGui::EndTabItem();
+        }
+#if POSEIDON_DIAG
+        // (from Open Malprave) the rewind scrubber: the last seconds of every unit, recorded with --diag
+        if (Dev::PanelTabItem("Rewind", nullptr, 0))
+        {
+            Dev::OpDiag::RewindPanel();
+            ImGui::EndTabItem();
+        }
+#endif
         ImGui::EndTabBar();
     }
 
@@ -8270,14 +9081,39 @@ void Shutdown()
     s_initialized = false;
 }
 
-void ProcessEvent(const SDL_Event& event)
+bool ProcessEvent(const SDL_Event& event)
 {
     if (SuspendMultiplayerTools())
-        return;
+        return false;
     if (!s_initialized)
-        return;
+        return false;
+    // (from Open Malprave) Ctrl+Shift+F8: the sound overlay, in any build (no --dev), so sounds can be judged while
+    // playing. The press and its release are kept from the game (F8 alone selects squad member 8).
+    {
+        static bool s_swallowF8Up = false;
+        if (event.type == SDL_EVENT_KEY_UP && event.key.scancode == SDL_SCANCODE_F8 && s_swallowF8Up)
+        {
+            s_swallowF8Up = false;
+            return true;
+        }
+        if (event.type == SDL_EVENT_KEY_DOWN && event.key.scancode == SDL_SCANCODE_F8 &&
+            (event.key.mod & SDL_KMOD_CTRL) != 0 && (event.key.mod & SDL_KMOD_SHIFT) != 0)
+        {
+            if (!event.key.repeat)
+                SoundOverlay::Toggle();
+            s_swallowF8Up = true;
+            return true;
+        }
+    }
     s_zeusConsumeMouseEvent = false;
     s_zeusConsumeKeyboardEvent = false;
+    // The Conquest commander view (Ctrl+M) owns the mouse and keyboard while it is up; ImGui
+    // still sees the event, because the view's HUD is ImGui windows.
+    if (Poseidon::Conquest::View::ProcessEvent(event))
+    {
+        ImGui_ImplSDL3_ProcessEvent(&event);
+        return false;
+    }
     if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) s_terrainBrushDragging = false;
     if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED && s_zeusCamera && !s_visible)
     {
@@ -8324,6 +9160,12 @@ void ProcessEvent(const SDL_Event& event)
             {
                 s_zeusRotateDrag = true;
                 s_zeusStatus = "Drag left/right to rotate the selected Zeus object(s).";
+            }
+            else if (s_zeusClickPlacement && (modifiers & SDL_KMOD_ALT) != 0)
+            {
+                // ZEUS-AIR: Alt+click puts the Config class in flight above the clicked spot, player at the controls
+                s_zeusSuppressNextMouseUp = true;
+                Defer([] { SpawnZeusAirAsPilot(true); });
             }
             else if (s_zeusClickPlacement)
             {
@@ -8464,7 +9306,7 @@ void ProcessEvent(const SDL_Event& event)
     if (Poseidon::NpcChat::ProcessEvent(event))
     {
         s_zeusConsumeKeyboardEvent = true;
-        return;
+        return false;
     }
 
     if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat)
@@ -8472,7 +9314,7 @@ void ProcessEvent(const SDL_Event& event)
         // Ctrl+Grave + F5 are dev-only hotkeys (toggle dev panel +
         // role-slot flicker) gated by --dev.
         if (!AppConfig::Instance().DevMode())
-            return;
+            return false;
         // Ctrl+` (US) / Ctrl+; (CZ) — toggle the dev panel.  Bound by physical
         // scancode (GRAVE = the key above Tab) so the same key works regardless
         // of keyboard layout.  Ctrl is required so the unmodified key stays
@@ -8482,7 +9324,7 @@ void ProcessEvent(const SDL_Event& event)
                          event.key.scancode == SDL_SCANCODE_F8))
         {
             ToggleVisible();
-            return;
+            return false;
         }
         // ZEUS-THROW: G while the Zeus free-fly camera is active, Ctrl+G at any time (plain G
         // is the gear key when playing). Raw SDL scancode like the other panel shortcuts, so
@@ -8492,7 +9334,7 @@ void ProcessEvent(const SDL_Event& event)
         {
             ZeusThrow();
             s_zeusConsumeKeyboardEvent = true;
-            return;
+            return false;
         }
         const bool shiftDown = (event.key.mod & SDL_KMOD_SHIFT) != 0;
         // Ctrl+Shift+I / Ctrl+Shift+O — interior sky visibility: toggle the EFFECT, and toggle
@@ -8505,7 +9347,7 @@ void ProcessEvent(const SDL_Event& event)
             is.enabled = !is.enabled;
             GEngine->SetInteriorSkySettings(is);
             LOG_INFO(Core, "Interior sky visibility: {}", is.enabled ? "ON" : "off");
-            return;
+            return false;
         }
         if (event.key.scancode == SDL_SCANCODE_O && ctrlDown && shiftDown && GEngine)
         {
@@ -8518,7 +9360,7 @@ void ProcessEvent(const SDL_Event& event)
                 is.enabled = true;
             GEngine->SetInteriorSkySettings(is);
             LOG_INFO(Core, "Interior sky reach view: {}", is.debug ? "ON (greyscale)" : "off (lit scene)");
-            return;
+            return false;
         }
         if (event.key.scancode == SDL_SCANCODE_B && ctrlDown && shiftDown && GEngine)
         {
@@ -8526,7 +9368,7 @@ void ProcessEvent(const SDL_Event& event)
             is.baked = !is.baked;
             GEngine->SetInteriorSkySettings(is);
             LOG_INFO(Core, "Interior sky BAKED volumes: {}", is.baked ? "ON" : "off");
-            return;
+            return false;
         }
         // Ctrl+Shift+W — cycle the WTR-003 water debug view (works without
         // opening the dev panel).  Wraps 0→1→…→36→0.
@@ -8536,10 +9378,43 @@ void ProcessEvent(const SDL_Event& event)
             ws.debugView = (ws.debugView + 1) % kWaterDebugViewCount;
             GEngine->SetWaterSettings(ws);
             LOG_INFO(Core, "Water debug view: [{}] {}", ws.debugView, kWaterDebugViews[ws.debugView]);
-            return;
+            return false;
         }
     }
+    return false;
 }
+
+namespace
+{
+// The desktop pointer while the panel is closed. imgui_impl_sdl3 calls SDL_ShowCursor() every
+// frame unless ImGuiConfigFlags_NoMouseCursorChange is set, so from the moment ImGui runs the OS
+// arrow was "visible" in SDL's eyes and only relative mouse mode kept it off the screen. Opening
+// the panel turns relative mode off (to free the pointer) and the per-frame ShowCursor meant
+// nothing put the hidden state back on close: the owner saw the arrow for the rest of the
+// session (2026-11-18). While the game holds the mouse, ImGui must not touch the OS cursor at
+// all and the overlay hides it explicitly; when the panel is up or the grab is released
+// (Conquest screens, --no-mouse-grab) ImGui manages it as before.
+bool PrepareDesktopCursor(bool panelVisible)
+{
+    ImGuiIO& io = ImGui::GetIO();
+    io.MouseDrawCursor = panelVisible;
+    const bool wanted = DesktopCursorWanted(panelVisible, GEngine && GEngine->IsMouseGrabbed());
+    if (wanted)
+        io.ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+    else
+        io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+    return wanted;
+}
+
+void FinishDesktopCursor(bool wanted)
+{
+    if (!wanted && SDL_CursorVisible())
+        SDL_HideCursor();
+    if (s_cursorLogCountdown > 0 && --s_cursorLogCountdown == 0)
+        LOG_INFO(Core, "DebugOverlay cursor [{} +60 frames]: grab={} {}", s_cursorLogTag,
+                 GEngine && GEngine->IsMouseGrabbed(), DescribeDesktopCursor(s_window));
+}
+} // namespace
 
 void NewFrame()
 {
@@ -8548,10 +9423,11 @@ void NewFrame()
     if (SuspendMultiplayerTools())
     {
         // Keep ImGui's backend lifecycle balanced without drawing any dev UI.
-        ImGui::GetIO().MouseDrawCursor = false;
+        const bool cursorWanted = PrepareDesktopCursor(false);
         if (s_backend == RenderBackend::OpenGL3)
             ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
+        FinishDesktopCursor(cursorWanted);
         ImGui::NewFrame();
         return;
     }
@@ -8580,13 +9456,15 @@ void NewFrame()
     // shown, the engine's UI cursor renders BEHIND ImGui (we composite ImGui
     // after the game render), so we draw our own cursor as part of ImGui's
     // drawlist to stay on top.  When hidden, fall back to the engine cursor.
-    ImGui::GetIO().MouseDrawCursor = s_visible;
+    const bool cursorWanted = PrepareDesktopCursor(s_visible);
     if (s_backend == RenderBackend::OpenGL3)
     {
         ImGui_ImplOpenGL3_NewFrame();
     }
     ImGui_ImplSDL3_NewFrame();
+    FinishDesktopCursor(cursorWanted);
     ImGui::NewFrame();
+    Poseidon::Dev::DrawAIEyeOverlay(); // AI-EYE: one bool test unless switched on in the AI tab
     if (!s_visible)
     {
         DrawZeusInteractionOverlay();
@@ -8599,6 +9477,18 @@ void NewFrame()
     // hands: without this the search could only ever be checked by a person.
     if (s_visible || Dev::PanelSearchPreseeded())
         DrawMainWindow();
+    Poseidon::Conquest::View::Frame();
+    if (Poseidon::Conquest::View::TakeStaleMouseRelease())
+    {
+        // A Conquest screen freed the mouse and its war ended without giving it back: re-grab,
+        // or, while the panel holds the pointer, make closing the panel re-grab.
+        const bool grab = !AppConfig::Instance().NoMouseGrab();
+        LOG_INFO(Core, "Conquest left the mouse released; restoring mouse grab={}", grab);
+        if (s_mouseReleasedByPanel)
+            s_savedMouseGrab = grab;
+        else if (GEngine)
+            GEngine->SetMouseGrab(grab);
+    }
     Poseidon::NpcChat::DrawOverlay(s_visible);
 }
 
@@ -8610,6 +9500,13 @@ void Render()
     if (!MultiplayerSession())
         Dev::OpDiag::RenderOverlay(); // DIAG-001: shot paths, labels, watched units (--diag-draw)
 #endif
+    // (from Open Malprave) what is sounding, where, how loud (Ctrl+Shift+F8), and the World tab's views
+    // (WorldDebugView.cpp). (integration) Neither is drawn in multiplayer: both would show enemies through walls.
+    if (!MultiplayerSession())
+    {
+        SoundOverlay::Draw();
+        WorldDebug::Draw();
+    }
     ImGui::Render();
     if (MultiplayerSession())
     {
@@ -8654,6 +9551,30 @@ void Render()
         }
     }
 
+    // Harness seed: POSEIDON_ZEUS_GUNBOAT_AHEAD=<mission seconds> presses "Spawn gun boat (PBR) ahead" once.
+    {
+        static const float gunBoatAt = []
+        {
+            const char* v = std::getenv("POSEIDON_ZEUS_GUNBOAT_AHEAD");
+            return v && *v ? static_cast<float>(std::atof(v)) : -1.0f;
+        }();
+        static bool gunBoatDone = false;
+        if (gunBoatAt >= 0.0f && !gunBoatDone && ZeusWorldAvailable() && Glob.time.toFloat() >= gunBoatAt)
+        {
+            gunBoatDone = true;
+            Defer(
+                []
+                {
+                    const char* east = std::getenv("POSEIDON_ZEUS_GUNBOAT_EAST");
+                    if (east && east[0] == '1')
+                        SpawnBoatAhead(kGunBoatEastClass, "Soviet gun boat", 6.0f, 2.5f, "");
+                    else
+                        SpawnBoatAhead(kGunBoatClass, "Gun boat", 6.0f, 2.5f, "");
+                    LOG_INFO(Core, "Zeus harness: {}", s_zeusStatus);
+                });
+        }
+    }
+
     // Harness seed: POSEIDON_ZEUS_WHALE_AHEAD=<mission seconds> presses "Spawn humpback whale ahead" once.
     {
         static const float whaleAt = []
@@ -8669,6 +9590,68 @@ void Render()
                 SpawnTidewaterWhaleAhead();
                 LOG_INFO(Core, "Zeus harness: {}", s_zeusStatus);
             });
+        }
+    }
+
+    // Harness seed POSEIDON_ZEUS_SHOW_LIST: the panel opens itself on the Zeus tab (not POSEIDON_PANEL_OPEN, which
+    // keeps it drawn for good and would cover the flight the air spawn hands over to)
+    {
+        // (re-asserted every frame: the mission start closes the panel after the world is up)
+        static bool tabRequested = false;
+        if (s_zeusShowPresetList && ZeusWorldAvailable() && !s_visible)
+        {
+            SetVisible(true);
+            if (!tabRequested)
+                Dev::RequestPanelTab("Zeus");
+            tabRequested = true;
+        }
+    }
+
+    // Harness seed: POSEIDON_ZEUS_AIR_SPAWN=<mission seconds> presses "Spawn in the air as pilot" once, with
+    // POSEIDON_ZEUS_AIR_CLASS (default OP_F16), POSEIDON_ZEUS_AIR_ALT and POSEIDON_ZEUS_AIR_SPEED.
+    {
+        static const float airAt = []
+        {
+            const char* v = std::getenv("POSEIDON_ZEUS_AIR_SPAWN");
+            return v && *v ? static_cast<float>(std::atof(v)) : -1.0f;
+        }();
+        static bool airDone = false;
+        if (airAt >= 0.0f && !airDone && ZeusWorldAvailable() && Glob.time.toFloat() >= airAt)
+        {
+            airDone = true;
+            s_zeusShowPresetList = false;
+            Defer(
+                []
+                {
+                    const char* cls = std::getenv("POSEIDON_ZEUS_AIR_CLASS");
+                    const char* alt = std::getenv("POSEIDON_ZEUS_AIR_ALT");
+                    const char* speed = std::getenv("POSEIDON_ZEUS_AIR_SPEED");
+                    snprintf(s_zeusClassName, sizeof(s_zeusClassName), "%s", cls && *cls ? cls : kZeusJetClass);
+                    if (alt && *alt)
+                        s_zeusAirAltitude = static_cast<float>(std::atof(alt));
+                    if (speed && *speed)
+                        s_zeusAirSpeed = static_cast<float>(std::atof(speed));
+                    SpawnZeusAirAsPilot(true);
+                    LOG_INFO(Core, "Zeus harness: {}", s_zeusStatus);
+                });
+        }
+        // the evidence a few seconds on: is the player still at the controls, still flying?
+        static int airChecks = 0;
+        if (airDone && airChecks < 3 && Glob.time.toFloat() >= airAt + 3.0f * static_cast<float>(airChecks + 1))
+        {
+            ++airChecks;
+            Person* player = GWorld ? GWorld->GetRealPlayer() : nullptr;
+            AIUnit* unit = player ? player->Brain() : nullptr;
+            Transport* in = unit ? unit->GetVehicleIn() : nullptr;
+            if (in && GLandscape)
+            {
+                const Vector3 p = in->Position();
+                LOG_INFO(Core, "Zeus harness air check {}: {} pilot={} at [{:.0f} {:.0f}] {:.0f} m above ground, {:.0f} m/s",
+                         airChecks, (const char*)in->GetType()->GetName(), in->DriverBrain() == unit ? 1 : 0, p.X(), p.Z(),
+                         p.Y() - GLandscape->SurfaceYAboveWater(p.X(), p.Z()), in->Speed().Size());
+            }
+            else
+                LOG_INFO(Core, "Zeus harness air check {}: the player is in no vehicle", airChecks);
         }
     }
 
@@ -8694,8 +9677,19 @@ void SetVisible(bool v)
 {
     if (v && (!AppConfig::Instance().DevMode() || MultiplayerSession()))
         v = false;
+    const bool changed = s_visible != v;
+    if (changed && s_initialized)
+        LOG_INFO(Core, "DebugOverlay cursor [before {}]: grab={} {}", v ? "open" : "close",
+                 GEngine && GEngine->IsMouseGrabbed(), DescribeDesktopCursor(s_window));
     s_visible = v;
     ApplyDevPanelMouseState();
+    if (changed && s_initialized)
+    {
+        LOG_INFO(Core, "DebugOverlay cursor [after {}]: grab={} {}", v ? "open" : "close",
+                 GEngine && GEngine->IsMouseGrabbed(), DescribeDesktopCursor(s_window));
+        s_cursorLogTag = v ? "open" : "close";
+        s_cursorLogCountdown = 60;
+    }
 }
 void ToggleVisible()
 {
@@ -8704,6 +9698,11 @@ void ToggleVisible()
 void SelectShadowsTab()
 {
     s_selectShadowsTab = true;
+}
+
+void SelectWorldTab()
+{
+    s_selectWorldTab = true;
 }
 void SelectMemoryTab()
 {
@@ -8725,6 +9724,8 @@ bool WantsKeyboard()
 {
     if (MultiplayerSession())
         return false;
+    if (s_initialized && Poseidon::Conquest::View::WantsKeyboard())
+        return true;
     if (s_initialized && Poseidon::NpcChat::WantsKeyboard())
         return true;
     if (!s_initialized || (!s_visible && !s_zeusConsumeKeyboardEvent))
@@ -8747,7 +9748,7 @@ bool WantsMouse()
         return false;
     if (!s_initialized)
         return false;
-    if (s_zeusConsumeMouseEvent)
+    if (s_zeusConsumeMouseEvent || Poseidon::Conquest::View::WantsMouse())
         return true;
     if (!s_visible)
         return false;

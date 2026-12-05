@@ -145,3 +145,22 @@ TEST_CASE("Dev panel help text is searchable, not just labels", "[dev][panel]")
     CHECK(raw.size() <= 8);
     CHECK(LinesContaining(panel, "Dev::PanelHelp(").size() > 200);
 }
+
+TEST_CASE("Foliage tab is sectioned and carries the tree version switch", "[dev][panel]")
+{
+    // Owner, 2026-11-08: the Foliage tab's controls in collapsible sections like the Weather tab's,
+    // with the tree versions exchangeable from a Trees section. The switch is restart-applied
+    // (TreeSets.hpp says why), so the panel must say so.
+    const std::filesystem::path overlay = RepoFile("engine/Poseidon/Dev/Debug/DebugOverlay.cpp");
+    REQUIRE(std::filesystem::is_regular_file(overlay));
+    const std::string src = ReadTextFile(overlay);
+    const size_t tab = src.find("void DrawFoliageTab()");
+    REQUIRE(tab != std::string::npos);
+    const size_t end = src.find("\nvoid ", tab + 1);
+    const std::string body = src.substr(tab, end == std::string::npos ? std::string::npos : end - tab);
+    CHECK(body.find("FoliageSection(\"Trees: version and bark\", true)") != std::string::npos);
+    CHECK(body.find("FoliageSection(\"Leaf lighting") != std::string::npos);
+    CHECK(body.find("FoliageSection(\"Canopy normals") != std::string::npos);
+    CHECK(src.find("Dev::BeginCombo(\"Tree version\"") != std::string::npos);
+    CHECK(src.find("applies after a game restart") != std::string::npos);
+}

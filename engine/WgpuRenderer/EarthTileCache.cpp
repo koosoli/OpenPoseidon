@@ -1,18 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "EarthTileCache.hpp"
+#include "RendererOwnerCheck.hpp" // thread-role check on direct wgr_* calls
 #include "EarthIslands.hpp"
 
+#include <atomic>
 #include <Poseidon/World/Terrain/EarthProviders.hpp>
 #include <Poseidon/Foundation/Framework/Log.hpp>
-#include <stb_dxt.h> // implemented in Poseidon (Graphics/Textures/Bc3Encoder.cpp)
 #include <stb_image.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <set>
+#include <string>
+
+static_assert(Poseidon::EarthTileCache::SlotTexels == Poseidon::EarthBc::SlotTexels &&
+                  Poseidon::EarthTileCache::Border == Poseidon::EarthBc::Border &&
+                  Poseidon::EarthTileCache::TileTexels == Poseidon::EarthBc::TileTexels &&
+                  Poseidon::EarthTileCache::Mips == Poseidon::EarthBc::Mips,
+              "the slot layout is EarthBc's");
 
 namespace Poseidon
 {
@@ -37,6 +46,73 @@ double TexelMetres(int level, double latitude)
 }
 } // namespace
 
+bool EarthTileCache::FetchQueue()
+{
+    // On by default (2026-11-20). Read every pass, so triSetEnv "POSEIDON_EARTH_FETCH_QUEUE=0" A/Bs it in one launch.
+    const char* v = std::getenv("POSEIDON_EARTH_FETCH_QUEUE");
+    return !(v && v[0] == '0');
+}
+
+namespace
+{
+// The Whole World menu's Ground choice (providers.cfg), set when the tile cache is built; the environment overrides.
+std::atomic<bool> gConfigMaterialGround{true};
+std::atomic<float> gConfigMaterialTint{0.0f};
+// WW-GROUND-AUTO: the camera's height above the ground at the last View (the render thread reads it every frame)
+std::atomic<float> gCameraAboveGround{0.0f};
+float EnvMetres(const char* name, float fallback)
+{
+    const char* v = std::getenv(name);
+    const float f = v && *v ? float(std::atof(v)) : fallback;
+    return std::isfinite(f) && f >= 0.0f ? f : fallback;
+}
+} // namespace
+
+void EarthTileCache::SetGroundChoice(const std::string& groundId)
+{
+    gConfigMaterialGround = EarthProviders::GroundIsMaterial(groundId);
+    gConfigMaterialTint = EarthProviders::GroundTint(groundId);
+}
+
+bool EarthTileCache::MaterialGround()
+{
+    const char* v = std::getenv("WGR_EARTH_MATERIAL_GROUND");
+    return v && *v ? v[0] != '0' : gConfigMaterialGround.load();
+}
+
+float EarthTileCache::MaterialTint()
+{
+    const char* v = std::getenv("WGR_EARTH_MATERIAL_TINT");
+    return v && *v ? std::clamp(float(std::atof(v)), 0.0f, 1.0f) : gConfigMaterialTint.load();
+}
+
+bool EarthTileCache::GroundAuto()
+{
+    if (!MaterialGround())
+        return false; // the photograph everywhere already
+    const char* v = std::getenv("WGR_EARTH_GROUND_AUTO");
+    return !(v && *v) || v[0] != '0';
+}
+
+float EarthTileCache::AutoLow()
+{
+    return EnvMetres("WGR_EARTH_GROUND_AUTO_LOW", 50.0f);
+}
+
+float EarthTileCache::AutoHigh()
+{
+    return std::max(EnvMetres("WGR_EARTH_GROUND_AUTO_HIGH", 100.0f), AutoLow() + 1.0f);
+}
+
+float EarthTileCache::PhotoShare()
+{
+    if (!GroundAuto())
+        return 0.0f;
+    const float lo = AutoLow(), hi = AutoHigh();
+    const float t = std::clamp((gCameraAboveGround.load() - lo) / (hi - lo), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
 bool EarthTileCache::Enabled()
 {
     // On by default since 2026-10-24 (close-up A/B over Lisbon: equal or sharper at 15-700 m, no BC1 blocking;
@@ -50,7 +126,9 @@ bool EarthTileCache::Enabled()
 
 EarthTileCache::EarthTileCache(WgrRenderer* renderer, const std::filesystem::path& cache) : _renderer(renderer)
 {
-    _tiles = std::make_unique<EarthImageryTiles>(cache, EarthProviders::Load(cache).Imagery());
+    const auto providers = EarthProviders::Load(cache);
+    SetGroundChoice(providers.groundId);
+    _tiles = std::make_unique<EarthImageryTiles>(cache, providers.Imagery(), "tile pyramid");
     if (!_tiles->Enabled())
     {
         LOG_INFO(Graphics, "Earth tiles: no imagery provider configured; the window atlases stay in use");
@@ -61,9 +139,9 @@ EarthTileCache::EarthTileCache(WgrRenderer* renderer, const std::filesystem::pat
     for (int m = 0; m < Mips; ++m)
         bytes += size_t(AtlasSize >> m) * size_t(AtlasSize >> m) / 2; // BC1: 8 bytes per 4x4 block
     const std::vector<uint8_t> zeros(bytes, 0);
-    _atlas = wgr_texture_create(_renderer, AtlasSize, AtlasSize, WGR_TEXTURE_BC1, Mips, 0, zeros.data(), uint32_t(zeros.size()));
+    _atlas = wgr_texture_create(WGR_OWNED(_renderer), AtlasSize, AtlasSize, WGR_TEXTURE_BC1, Mips, 0, zeros.data(), uint32_t(zeros.size()));
     const std::vector<uint8_t> lookup(size_t(LookupWidth) * LookupRows * 4, 0);
-    _lookup = wgr_texture_create(_renderer, LookupWidth, LookupRows, WGR_TEXTURE_RGBA8, 1, 0, lookup.data(),
+    _lookup = wgr_texture_create(WGR_OWNED(_renderer), LookupWidth, LookupRows, WGR_TEXTURE_RGBA8, 1, 0, lookup.data(),
                                  uint32_t(lookup.size()));
     if (!_atlas || !_lookup)
     {
@@ -80,10 +158,22 @@ EarthTileCache::EarthTileCache(WgrRenderer* renderer, const std::filesystem::pat
                     "GoogleMapsCompatible_Level8/{z}/{y}/{x}.png";
         night.attribution = "NASA Earth Observatory / GIBS: Black Marble 2016";
         night.maxZoom = 8;
-        _night = std::make_unique<EarthImageryTiles>(cache, night);
+        _night = std::make_unique<EarthImageryTiles>(cache, night, "night lights");
     }
     for (int i = 0; i < NightTiles; ++i)
         _fineQueued[i][0] = _fineQueued[i][1] = _fineInstalled[i][0] = _fineInstalled[i][1] = -1;
+    // Encoded slots on disk (EarthBcCache.hpp): a later session skips the decode and the encode of every tile whose
+    // source bytes are unchanged. POSEIDON_EARTH_BC_CACHE=0: off.
+    if (EarthBc::DiskCache::Enabled())
+        if (const auto root = EarthBc::DiskCache::DefaultRoot(); !root.empty())
+        {
+            const auto& imagery = _tiles->Source();
+            const uint64_t cap = EarthBc::DiskCache::DefaultCap();
+            _bc = std::make_unique<EarthBc::DiskCache>(root, imagery.id + "|" + imagery.url, cap);
+            if (_night)
+                _nightBc = std::make_unique<EarthBc::DiskCache>(root, _night->Source().id + "|" + _night->Source().url, cap);
+            LOG_INFO(Graphics, "Earth tiles: BC1 slot cache {} (cap {} MB)", _bc->Directory().string(), cap >> 20);
+        }
     _slotKey.assign(Slots, Key{-1, 0, 0});
     _slotUse.assign(Slots, 0);
     _thread = std::thread([this] { Run(); });
@@ -97,21 +187,31 @@ EarthTileCache::~EarthTileCache()
     _wake.notify_all();
     if (_thread.joinable())
         _thread.join();
+    if (_tiles)
+        _tiles->StopQueue(); // its arrival callback reaches _mutex and _wake: stop it while they are alive
     if (_renderer)
     {
         if (_atlas)
-            wgr_texture_destroy(_renderer, _atlas);
+            wgr_texture_destroy(WGR_OWNED(_renderer), _atlas);
         if (_lookup)
-            wgr_texture_destroy(_renderer, _lookup);
+            wgr_texture_destroy(WGR_OWNED(_renderer), _lookup);
     }
 }
 
-void EarthTileCache::View(double latitude, double longitude, double heightAboveGround, double pixelAngle)
+void EarthTileCache::View(double latitude, double longitude, double heightAboveGround, double pixelAngle, bool lead,
+                          double leadLatitude, double leadLongitude)
 {
     if (!std::isfinite(latitude) || !std::isfinite(longitude))
         return;
+    if (!std::isfinite(leadLatitude) || !std::isfinite(leadLongitude))
+        lead = false;
+    if (std::isfinite(heightAboveGround))
+        gCameraAboveGround = float(heightAboveGround);
     _lastLatitude = latitude;
     _lastLongitude = longitude;
+    if (_firstView == std::chrono::steady_clock::time_point{})
+        _firstView = std::chrono::steady_clock::now();
+    ProbeView(latitude, longitude, std::max(heightAboveGround, 1.0), std::clamp(pixelAngle, 1e-5, 0.01));
     std::lock_guard lock(_mutex);
     // Re-plan when the camera has moved by a few metres or changed height noticeably: the plan is cheap,
     // but the worker should not spin.
@@ -124,6 +224,9 @@ void EarthTileCache::View(double latitude, double longitude, double heightAboveG
     _view.longitude = longitude;
     _view.height = h;
     _view.pixelAngle = std::clamp(pixelAngle, 1e-5, 0.01);
+    _view.lead = lead;
+    _view.leadLatitude = leadLatitude;
+    _view.leadLongitude = leadLongitude;
     ++_view.version;
     _wake.notify_all();
 }
@@ -147,12 +250,21 @@ void EarthTileCache::WindowOrigin(int level, double latitude, double longitude, 
 // level the tiles near enough for one of their texels to span no more than a pixel -- the screen-space
 // error rule -- within the level's 16x16 lookup window. The per-level radius is ~3 tiles at the ground and
 // shrinks with height, so each level's set lies inside its parent's.
-std::vector<EarthTileCache::Key> EarthTileCache::Plan(const ViewState& v) const
+std::vector<EarthTileCache::Key> EarthTileCache::Plan(const ViewState& v)
 {
     std::vector<Key> keys;
     double mx, my;
     Mercator(v.latitude, v.longitude, mx, my);
-    for (int level = 0; level <= MaxZoom; ++level)
+    // EARTH-MATERIAL-GROUND round 4: with the pure material ground nothing below the globe's coarse levels shows the
+    // photograph, so none of it is downloaded (the cold start's imagery downloads were most of its time)
+    const int maxZoom = PhotoWanted() ? MaxZoom : PhotoFreeMaxZoom;
+    // WW-GROUND-AUTO: below AutoLow nothing shows the photograph, but it must be there the moment the camera climbs:
+    // the plan is the one for AutoLow's height (the levels the blend's first metres read), not the ground's finest
+    ViewState planView = v;
+    if (GroundAuto() && MaterialTint() <= 0.0f)
+        planView.height = std::max(planView.height, double(AutoLow()));
+    const ViewState& vp = planView;
+    for (int level = 0; level <= maxZoom; ++level)
     {
         const int n = 1 << level;
         if (level <= 3)
@@ -164,9 +276,9 @@ std::vector<EarthTileCache::Key> EarthTileCache::Plan(const ViewState& v) const
         }
         const double texel = TexelMetres(level, v.latitude);
         const double reach = texel / v.pixelAngle; // distance at which a texel spans one pixel
-        if (reach <= v.height)
+        if (reach <= vp.height)
             break; // and every finer level too
-        const double radiusTiles = std::sqrt(reach * reach - v.height * v.height) / (texel * TileTexels) + 0.75;
+        const double radiusTiles = std::sqrt(reach * reach - vp.height * vp.height) / (texel * TileTexels) + 0.75;
         int ox, oy;
         WindowOrigin(level, v.latitude, v.longitude, ox, oy);
         const double cx = mx * n, cy = my * n;
@@ -190,6 +302,29 @@ std::vector<EarthTileCache::Key> EarthTileCache::Plan(const ViewState& v) const
     }
     if (keys.size() > size_t(TileSlots - 32))
         keys.resize(TileSlots - 32); // finest last: they are the ones dropped
+    // Prefetch along the motion (EarthMotionLead): within each level, nearest the lead point first. After the cut
+    // above, which is by distance from the camera, so the lead changes the order of the fetches and nothing else.
+    if (v.lead)
+    {
+        double lx, ly;
+        Mercator(v.leadLatitude, v.leadLongitude, lx, ly);
+        for (size_t begin = 0; begin < keys.size();)
+        {
+            const int level = std::get<0>(keys[begin]);
+            size_t end = begin;
+            while (end < keys.size() && std::get<0>(keys[end]) == level)
+                ++end;
+            const int n = 1 << level;
+            const double cx = lx * n, cy = ly * n;
+            const auto distance = [&](const Key& k) {
+                const double ddx = std::fmod(std::get<1>(k) + 0.5 - cx + 1.5 * n, double(n)) - 0.5 * n;
+                return std::hypot(ddx, std::get<2>(k) + 0.5 - cy);
+            };
+            std::stable_sort(keys.begin() + std::ptrdiff_t(begin), keys.begin() + std::ptrdiff_t(end),
+                             [&](const Key& a, const Key& b) { return distance(a) < distance(b); });
+            begin = end;
+        }
+    }
     return keys;
 }
 
@@ -255,54 +390,34 @@ void EarthTileCache::ApplyIslands(int z, int x, int y, std::vector<uint8_t>& rgb
     }
 }
 
-// One mip level of a slot (size x size RGBA) as BC1 blocks.
-std::vector<uint8_t> EarthTileCache::EncodeMip(const std::vector<uint8_t>& rgba, int size)
-{
-    const int blocks = size / 4;
-    std::vector<uint8_t> out(size_t(blocks) * blocks * 8);
-    uint8_t block[64];
-    for (int by = 0; by < blocks; ++by)
-        for (int bx = 0; bx < blocks; ++bx)
-        {
-            for (int y = 0; y < 4; ++y)
-                std::memcpy(block + y * 16, &rgba[(size_t(by * 4 + y) * size + bx * 4) * 4], 16);
-            stb_compress_dxt_block(&out[(size_t(by) * blocks + bx) * 8], block, 0, STB_DXT_NORMAL);
-        }
-    return out;
-}
-
-// 256 texels with an 8-texel border of their own edge, then 2 box-filtered levels, as BC1.
 void EarthTileCache::EncodeSlot(const std::vector<uint8_t>& tile, int size, Op& op)
 {
-    std::vector<uint8_t> level0(size_t(SlotTexels) * SlotTexels * 4);
-    for (int ty = 0; ty < SlotTexels; ++ty)
-        for (int tx = 0; tx < SlotTexels; ++tx)
-        {
-            const int sx = std::clamp((tx - Border) * size / TileTexels, 0, size - 1);
-            const int sy = std::clamp((ty - Border) * size / TileTexels, 0, size - 1);
-            std::memcpy(&level0[(size_t(ty) * SlotTexels + tx) * 4], &tile[(size_t(sy) * size + sx) * 4], 4);
-            level0[(size_t(ty) * SlotTexels + tx) * 4 + 3] = 255;
-        }
-    std::vector<uint8_t> current = std::move(level0);
-    for (int m = 0; m < Mips; ++m)
-    {
-        const int s = SlotTexels >> m;
-        op.mips[m] = EncodeMip(current, s);
-        if (m + 1 < Mips)
-        {
-            const int h = s / 2;
-            std::vector<uint8_t> next(size_t(h) * h * 4);
-            for (int yy = 0; yy < h; ++yy)
-                for (int xx = 0; xx < h; ++xx)
-                    for (int c = 0; c < 4; ++c)
-                    {
-                        const auto at = [&](int px, int py) { return int(current[(size_t(py) * s + px) * 4 + c]); };
-                        next[(size_t(yy) * h + xx) * 4 + c] =
-                            uint8_t((at(2 * xx, 2 * yy) + at(2 * xx + 1, 2 * yy) + at(2 * xx, 2 * yy + 1) + at(2 * xx + 1, 2 * yy + 1) + 2) / 4);
-                    }
-            current = std::move(next);
-        }
-    }
+    const auto start = std::chrono::steady_clock::now();
+    EarthBc::EncodeSlot(tile, size, op.mips);
+    _encodeMicros += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+    ++_encoded;
+}
+
+bool EarthTileCache::FromDisk(EarthImageryTiles& source, EarthBc::DiskCache* cache, int z, int x, int y, Op& op)
+{
+    uint64_t hash = 0, length = 0;
+    if (!cache || !cache->Has(z, x, y) || !source.DiskSource(z, x, y, hash, length) || !cache->Load(z, x, y, hash, length, op.mips))
+        return false;
+    ++_bcHits;
+    return true;
+}
+
+bool EarthTileCache::TakeAndEncode(EarthImageryTiles& source, EarthBc::DiskCache* cache, int z, int x, int y, Op& op)
+{
+    std::vector<uint8_t> tile;
+    int size = 0;
+    uint64_t hash = 0, length = 0;
+    if (!source.TakeTile(z, x, y, tile, size, hash, length))
+        return false;
+    EncodeSlot(tile, size, op);
+    if (cache && length > 0 && cache->Store(z, x, y, hash, length, op.mips))
+        ++_bcStores;
+    return true;
 }
 
 bool EarthTileCache::LoadNight()
@@ -316,25 +431,37 @@ bool EarthTileCache::LoadNight()
             missing.emplace_back(NightLevel, i % n, i / n);
     if (missing.empty())
         return true;
-    _night->FetchTiles(missing, [this] { return _stop.load(); }, true);
+    const size_t asked = missing.size();
     unsigned loaded = 0;
-    for (const auto& [z, x, y] : missing)
+    const auto queue = [&](int x, int y, Op& op)
     {
-        std::vector<uint8_t> tile;
-        int size = 0;
-        if (!_night->TakeTile(z, x, y, tile, size))
-            continue;
-        Op op;
-        EncodeSlot(tile, size, op);
         op.slot = NightBase + y * n + x;
         op.key = Key{-2, x, y}; // not a pyramid tile: no lookup entry
         _nightLoaded[y * n + x] = true;
         ++loaded;
         std::lock_guard lock(_mutex);
         _ops.push_back(std::move(op));
+    };
+    // the BC cache first; only the rest are fetched and encoded
+    std::vector<std::tuple<int, int, int>> fetch;
+    for (const auto& [z, x, y] : missing)
+    {
+        Op op;
+        if (FromDisk(*_night, _nightBc.get(), z, x, y, op))
+            queue(x, y, op);
+        else
+            fetch.emplace_back(z, x, y);
     }
-    LOG_INFO(Graphics, "Earth tiles: {} of {} night-light tiles loaded", loaded, missing.size());
-    return loaded == missing.size();
+    if (!fetch.empty())
+        _night->FetchTiles(fetch, FetchSignals{[this] { return _stop.load(); }, {}}, true);
+    for (const auto& [z, x, y] : fetch)
+    {
+        Op op;
+        if (TakeAndEncode(*_night, _nightBc.get(), z, x, y, op))
+            queue(x, y, op);
+    }
+    LOG_INFO(Graphics, "Earth tiles: {} of {} night-light tiles loaded", loaded, asked);
+    return loaded == asked;
 }
 
 bool EarthTileCache::LoadNightFine(double latitude, double longitude)
@@ -357,17 +484,10 @@ bool EarthTileCache::LoadNightFine(double latitude, double longitude)
         }
     if (missing.empty())
         return true;
-    _night->FetchTiles(missing, [this] { return _stop.load(); }, true);
     size_t loaded = 0;
-    for (const auto& [z, x, y] : missing)
+    const auto queue = [&](int x, int y, Op& op)
     {
-        std::vector<uint8_t> tile;
-        int size = 0;
-        if (!_night->TakeTile(z, x, y, tile, size))
-            continue;
         const int s = (y % w) * w + x % w;
-        Op op;
-        EncodeSlot(tile, size, op);
         op.slot = NightFineBase + s;
         op.key = Key{-3, x, y};
         _fineQueued[s][0] = x;
@@ -375,6 +495,23 @@ bool EarthTileCache::LoadNightFine(double latitude, double longitude)
         ++loaded;
         std::lock_guard lock(_mutex);
         _ops.push_back(std::move(op));
+    };
+    std::vector<std::tuple<int, int, int>> fetch;
+    for (const auto& [z, x, y] : missing)
+    {
+        Op op;
+        if (FromDisk(*_night, _nightBc.get(), z, x, y, op))
+            queue(x, y, op);
+        else
+            fetch.emplace_back(z, x, y);
+    }
+    if (!fetch.empty())
+        _night->FetchTiles(fetch, FetchSignals{[this] { return _stop.load(); }, {}}, true);
+    for (const auto& [z, x, y] : fetch)
+    {
+        Op op;
+        if (TakeAndEncode(*_night, _nightBc.get(), z, x, y, op))
+            queue(x, y, op);
     }
     return loaded == missing.size();
 }
@@ -401,14 +538,36 @@ void EarthTileCache::Run()
         std::memcpy(image.sea, image.rgba.data(), 4);
         _islands.push_back(std::move(image));
     }
+    if (_bc)
+        if (const uint64_t removed = _bc->Trim())
+            LOG_INFO(Graphics, "Earth tiles: BC1 slot cache trimmed by {} MB (least recently used)", removed >> 20);
     uint64_t planned = 0;
     std::vector<Key> plan;
+    std::vector<Key> queued; // what the download queue was last given
+    bool queuing = false;
     std::set<Key> wanted;
     bool night = false, fine = false;
+    bool photo = PhotoWanted(); // (a flip of the material ground's switches replans at once)
+    auto photoFlipAt = std::chrono::steady_clock::now();
+    uint64_t photoFlipArrivals = 0;
+    bool photoFlipOpen = false;
     auto nightRetry = std::chrono::steady_clock::now(), fineRetry = nightRetry;
     int fineTile[2] = {-1, -1};
+    auto statsAt = std::chrono::steady_clock::now();
+    unsigned statsEncoded = 0, statsHits = 0;
     while (!_stop)
     {
+        // What the BC cache saves, in the log every 10 s while anything changes.
+        if (std::chrono::steady_clock::now() - statsAt > std::chrono::seconds(10) &&
+            (_encoded.load() != statsEncoded || _bcHits.load() != statsHits))
+        {
+            statsAt = std::chrono::steady_clock::now();
+            statsEncoded = _encoded.load();
+            statsHits = _bcHits.load();
+            LOG_INFO(Graphics, "Earth tiles: EncodeSlot {:.0f} ms over {} slots ({:.2f} ms each); BC1 cache {} hits, {} stored",
+                     _encodeMicros.load() / 1000.0, statsEncoded, statsEncoded ? _encodeMicros.load() / 1000.0 / statsEncoded : 0.0,
+                     statsHits, _bcStores.load());
+        }
         // After the first plan's coarse tiles (the globe), and again every half minute while any are missing.
         if (!night && planned && std::chrono::steady_clock::now() >= nightRetry)
         {
@@ -438,16 +597,27 @@ void EarthTileCache::Run()
         ViewState view;
         {
             std::unique_lock lock(_mutex);
-            _wake.wait_for(lock, std::chrono::milliseconds(250), [&] { return _stop.load() || _view.version != planned; });
+            _wake.wait_for(lock, std::chrono::milliseconds(250),
+                           [&] { return _stop.load() || _view.version != planned || _landed; });
             if (_stop)
                 return;
+            _landed = false;
             view = _view;
         }
         if (!view.version)
             continue;
         const bool replanned = view.version != planned;
         planned = view.version;
-        if (replanned || plan.empty())
+        const bool photoNow = PhotoWanted();
+        const bool photoFlipped = photoNow != photo;
+        photo = photoNow;
+        if (photoFlipped)
+        {
+            photoFlipAt = std::chrono::steady_clock::now();
+            photoFlipArrivals = _tiles->Snapshot().arrivals;
+            photoFlipOpen = true;
+        }
+        if (replanned || plan.empty() || photoFlipped)
         {
             plan = Plan(view);
             wanted = std::set<Key>(plan.begin(), plan.end());
@@ -456,79 +626,222 @@ void EarthTileCache::Run()
                 if (auto it = _slotOf.find(key); it != _slotOf.end())
                     _slotUse[size_t(it->second)] = _useClock;
         }
+        // Two signals, and the difference is the whole point (FetchSignals): shutting down must abort a
+        // transfer under way, the camera having moved must not. The view version changes every ~1 m of
+        // movement at low altitude, and aborting on it threw every tile in flight away uncached, to be
+        // downloaded from scratch on the next plan -- in a vehicle, forever.
+        const auto stopping = [this] { return _stop.load(); };
         const auto superseded = [&] {
             std::lock_guard lock(_mutex);
             return _stop.load() || _view.version != planned;
         };
         // Level by level, coarse first, so a parent is in the atlas before its children are asked for.
         bool full = false;
-        for (size_t begin = 0; begin < plan.size() && !full && !superseded();)
+        // A free slot, else the least recently wanted one that is not wanted now (its eviction queued). -1: none.
+        const auto claimSlot = [&]() -> int
+        {
+            int slot = -1;
+            for (int s = 0; s < TileSlots && slot < 0; ++s)
+                if (std::get<0>(_slotKey[size_t(s)]) < 0)
+                    slot = s;
+            if (slot < 0)
+            {
+                uint64_t oldest = ~uint64_t(0);
+                for (int s = 0; s < TileSlots; ++s)
+                    if (!wanted.count(_slotKey[size_t(s)]) && _slotUse[size_t(s)] < oldest)
+                        oldest = _slotUse[size_t(s)], slot = s;
+                if (slot < 0)
+                {
+                    full = true;
+                    return -1;
+                }
+                Op evict;
+                evict.evict = true;
+                evict.slot = slot;
+                evict.key = _slotKey[size_t(slot)];
+                _slotOf.erase(evict.key);
+                std::lock_guard lock(_mutex);
+                _ops.push_back(std::move(evict));
+            }
+            return slot;
+        };
+        const auto commit = [&](const Key& key, int slot, Op& op)
+        {
+            op.slot = slot;
+            op.key = key;
+            _slotKey[size_t(slot)] = key;
+            _slotUse[size_t(slot)] = _useClock;
+            _slotOf[key] = slot;
+            std::lock_guard lock(_mutex);
+            _ops.push_back(std::move(op));
+        };
+        // One ready tile into its slot. Called as tiles land (the drain callback below) and once more after
+        // the level's fetch returns, so the slowest tile of a level no longer holds back the ones already in.
+        const auto installReady = [&](const Key& key)
+        {
+            if (_slotOf.count(key))
+                return; // already placed by an earlier drain or the BC cache
+            const auto [z, x, y] = key;
+            Op op;
+            if (!OverIsland(z, x, y))
+            {
+                std::vector<uint8_t> tile;
+                int size = 0;
+                uint64_t hash = 0, length = 0;
+                if (!_tiles->TakeTile(z, x, y, tile, size, hash, length))
+                    return; // not here yet: the shader keeps showing the nearest loaded ancestor meanwhile
+                const int slot = claimSlot();
+                if (slot < 0)
+                    return;
+                EncodeSlot(tile, size, op);
+                if (_bc && length > 0 && _bc->Store(z, x, y, hash, length, op.mips))
+                {
+                    ++_bcStores;
+                    _bcAbsent.erase(key);
+                }
+                commit(key, slot, op);
+                return;
+            }
+            // Islands are drawn into their tiles (ApplyIslands), so these never go through the BC cache.
+            std::vector<uint8_t> tile;
+            int size = 0;
+            if (!_tiles->TakeTile(z, x, y, tile, size))
+            {
+                if (!_tiles->Failed(z, x, y))
+                    return;
+                // no provider tile over the island's sea: the island image over the sea's colour
+                size = TileTexels;
+                tile.assign(size_t(size) * size * 4, 0);
+                for (size_t i = 0; i < tile.size(); i += 4)
+                    std::memcpy(&tile[i], _islands.front().sea, 4);
+            }
+            ApplyIslands(z, x, y, tile, size);
+            const int slot = claimSlot();
+            if (slot < 0)
+                return;
+            EncodeSlot(tile, size, op);
+            commit(key, slot, op);
+        };
+        // The download queue (EarthImageryTiles::Want): one pass places what is ready -- the BC cache's slots, then
+        // the tiles that have landed -- and hands the rest of the plan, in plan order (coarse first, each level nearest
+        // the lead point), to downloads that keep running across plans. Nothing here waits on the network, so a plan
+        // superseded every few metres no longer tears the pool down.
+        const bool queue = FetchQueue();
+        if (queue)
+        {
+            for (size_t i = 0; i < plan.size() && !full; ++i)
+            {
+                const Key& key = plan[i];
+                const auto [kz, kx, ky] = key;
+                if (_slotOf.count(key))
+                    continue;
+                if (_bc && !_bcAbsent.count(key) && !OverIsland(kz, kx, ky))
+                {
+                    if (!_bc->Has(kz, kx, ky))
+                        _bcAbsent.insert(key);
+                    else if (Op op; FromDisk(*_tiles, _bc.get(), kz, kx, ky, op))
+                    {
+                        if (const int slot = claimSlot(); slot >= 0)
+                            commit(key, slot, op);
+                        continue;
+                    }
+                }
+                installReady(key);
+            }
+            std::vector<std::tuple<int, int, int>> missing;
+            for (const auto& key : plan)
+            {
+                const auto [kz, kx, ky] = key;
+                if (!_slotOf.count(key) && !_tiles->Failed(kz, kx, ky))
+                    missing.push_back(key);
+            }
+            if (missing != queued || !queuing)
+            {
+                queued = missing;
+                queuing = true;
+                _tiles->Want(std::move(missing), [this] {
+                    {
+                        std::lock_guard lock(_mutex);
+                        _landed = true;
+                    }
+                    _wake.notify_all();
+                });
+            }
+        }
+        else if (queuing)
+        {
+            _tiles->Want({}, {}); // back to FetchTiles (POSEIDON_EARTH_FETCH_QUEUE=0 at run time): the queue idles
+            queued.clear();
+            queuing = false;
+        }
+        for (size_t begin = 0; !queue && begin < plan.size() && !full && !superseded();)
         {
             const int level = std::get<0>(plan[begin]);
             size_t end = begin;
-            std::vector<std::tuple<int, int, int>> missing;
             while (end < plan.size() && std::get<0>(plan[end]) == level)
-            {
-                const auto [kz, kx, ky] = plan[end];
-                if (!_slotOf.count(plan[end]) && (!_tiles->Failed(kz, kx, ky) || OverIsland(kz, kx, ky)))
-                    missing.push_back(plan[end]);
                 ++end;
-            }
-            if (!missing.empty())
-                _tiles->FetchTiles(missing, superseded, true);
-            for (const auto& key : missing)
-            {
-                const auto [z, x, y] = key;
-                std::vector<uint8_t> tile;
-                int size = 0;
-                const bool island = OverIsland(z, x, y);
-                if (!_tiles->TakeTile(z, x, y, tile, size))
+            // The level's tiles already encoded on disk (EarthBcCache.hpp), straight into their slots: no fetch, no
+            // decode, no encode. Only for the very source bytes a fetch would decode now, so nothing drawn changes.
+            if (_bc)
+                for (size_t i = begin; i < end && !full; ++i)
                 {
-                    if (!island || !_tiles->Failed(z, x, y))
+                    const Key& key = plan[i];
+                    const auto [kz, kx, ky] = key;
+                    if (_slotOf.count(key) || _bcAbsent.count(key) || OverIsland(kz, kx, ky))
                         continue;
-                    // no provider tile over the island's sea: the island image over the sea's colour
-                    size = TileTexels;
-                    tile.assign(size_t(size) * size * 4, 0);
-                    for (size_t i = 0; i < tile.size(); i += 4)
-                        std::memcpy(&tile[i], _islands.front().sea, 4);
-                }
-                if (island)
-                    ApplyIslands(z, x, y, tile, size);
-                // a free slot, else the least recently wanted one that is not wanted now
-                int slot = -1;
-                for (int s = 0; s < TileSlots && slot < 0; ++s)
-                    if (std::get<0>(_slotKey[size_t(s)]) < 0)
-                        slot = s;
-                Op op;
-                if (slot < 0)
-                {
-                    uint64_t oldest = ~uint64_t(0);
-                    for (int s = 0; s < TileSlots; ++s)
-                        if (!wanted.count(_slotKey[size_t(s)]) && _slotUse[size_t(s)] < oldest)
-                            oldest = _slotUse[size_t(s)], slot = s;
-                    if (slot < 0)
+                    if (!_bc->Has(kz, kx, ky))
                     {
-                        full = true;
-                        break;
+                        _bcAbsent.insert(key);
+                        continue;
                     }
-                    Op evict;
-                    evict.evict = true;
-                    evict.slot = slot;
-                    evict.key = _slotKey[size_t(slot)];
-                    _slotOf.erase(evict.key);
-                    std::lock_guard lock(_mutex);
-                    _ops.push_back(std::move(evict));
+                    Op op;
+                    if (!FromDisk(*_tiles, _bc.get(), kz, kx, ky, op))
+                        continue;
+                    if (const int slot = claimSlot(); slot >= 0)
+                        commit(key, slot, op);
                 }
-                EncodeSlot(tile, size, op);
-                op.slot = slot;
-                op.key = key;
-                _slotKey[size_t(slot)] = key;
-                _slotUse[size_t(slot)] = _useClock;
-                _slotOf[key] = slot;
-                std::lock_guard lock(_mutex);
-                _ops.push_back(std::move(op));
+            std::vector<std::tuple<int, int, int>> missing;
+            for (size_t i = begin; i < end; ++i)
+            {
+                const auto [kz, kx, ky] = plan[i];
+                if (!_slotOf.count(plan[i]) && (!_tiles->Failed(kz, kx, ky) || OverIsland(kz, kx, ky)))
+                    missing.push_back(plan[i]);
             }
+            // Runs on this thread between its own downloads, so each tile is bordered, BC1-encoded and
+            // queued for the atlas the moment it lands. A tile that takes seconds (a retried handshake) now
+            // delays only itself.
+            const auto drainLevel = [&]
+            {
+                for (const auto& key : missing)
+                {
+                    if (full)
+                        return;
+                    installReady(key);
+                }
+            };
+            if (!missing.empty())
+                _tiles->FetchTiles(missing, FetchSignals{stopping, superseded}, true, drainLevel);
+            drainLevel(); // whatever the pool finished after this thread's last pass
             begin = end;
+        }
+        // Every tile of the plan placed (or known to be missing at the provider): the main thread logs the load time
+        // once the queue has drained into the atlas.
+        if (!full && !superseded() &&
+            std::all_of(plan.begin(), plan.end(), [&](const Key& k) {
+                const auto [kz, kx, ky] = k;
+                return _slotOf.count(k) || (_tiles->Failed(kz, kx, ky) && !OverIsland(kz, kx, ky));
+            }))
+        {
+            _planDone = planned;
+            // (the photograph switched on or off: how long its plan took to load, and its downloads -- a cold start's
+            // imagery cost, measured inside one launch)
+            if (photoFlipOpen)
+            {
+                photoFlipOpen = false;
+                LOG_INFO(Graphics, "Earth tiles: plan loaded {:.2f} s after the photograph was {} ({} tiles, {} downloads)",
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - photoFlipAt).count(),
+                         photo ? "wanted" : "dropped", plan.size(), _tiles->Snapshot().arrivals - photoFlipArrivals);
+            }
         }
     }
 }
@@ -551,7 +864,10 @@ void EarthTileCache::Install()
             if (op.evict)
             {
                 if (auto it = _installed.find(op.key); it != _installed.end() && it->second == op.slot)
+                {
                     _installed.erase(it);
+                    _installedAt.erase(op.key);
+                }
             }
             else
             {
@@ -559,11 +875,15 @@ void EarthTileCache::Install()
                 for (int m = 0; m < Mips; ++m)
                 {
                     const uint32_t s = uint32_t(SlotTexels >> m);
-                    wgr_texture_update_region(_renderer, _atlas, uint32_t(m), uint32_t(sx) * s, uint32_t(sy) * s, s, s,
+                    wgr_texture_update_region(WGR_OWNED(_renderer), _atlas, uint32_t(m), uint32_t(sx) * s, uint32_t(sy) * s, s, s,
                                               op.mips[m].data(), uint32_t(op.mips[m].size()));
                 }
                 if (std::get<0>(op.key) >= 0)
+                {
                     _installed[op.key] = op.slot;
+                    if (!_probeTag.empty())
+                        _installedAt[op.key] = std::chrono::steady_clock::now();
+                }
                 else if (std::get<0>(op.key) == -3)
                 {
                     _fineInstalled[op.slot - NightFineBase][0] = std::get<1>(op.key);
@@ -619,10 +939,133 @@ void EarthTileCache::Install()
                 p[1] = uint8_t(_fineInstalled[i][1]);
                 p[3] = 255;
             }
-        wgr_texture_update(_renderer, _lookup, table.data(), uint32_t(table.size()));
+        wgr_texture_update(WGR_OWNED(_renderer), _lookup, table.data(), uint32_t(table.size()));
     }
     _stats.resident = unsigned(_installed.size());
     _stats.uploadedThisFrame = unsigned(uploaded);
     _stats.queued = unsigned(queued);
+    // The first view's imagery load time: from the first View() until its whole plan is in the atlas.
+    if (!_loadLogged && queued == 0 && _planDone.load() != 0 && _firstView != std::chrono::steady_clock::time_point{})
+    {
+        _loadLogged = true;
+        LOG_INFO(Graphics,
+                 "Earth tiles: first view loaded in {:.2f} s ({} tiles resident; EncodeSlot {:.0f} ms over {} slots, BC1 cache {} hits, {} stored; "
+                 "{} downloads; photograph {})",
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - _firstView).count(), _installed.size(),
+                 _encodeMicros.load() / 1000.0, _encoded.load(), _bcHits.load(), _bcStores.load(),
+                 _tiles ? _tiles->Snapshot().arrivals : 0, PhotoWanted() ? "wanted" : "not wanted (material ground, zoom 0..5 only)");
+    }
+    ProbeInstall();
+}
+
+// POSEIDON_EARTH_TILE_PROBE=<tag> (a measurement, off by default): every 0.25 s a probe is dropped at the point under
+// the camera, and its delay is how long after that moment the tile the plan wants there at the finest level arrived
+// in the atlas (negative: it was there before the camera). Fast flight with the motion lead should pull it down.
+// Changing the tag (triSetEnv) closes the previous tag's tally, so one run can A/B several legs.
+void EarthTileCache::ProbeView(double latitude, double longitude, double height, double pixelAngle)
+{
+    const char* v = std::getenv("POSEIDON_EARTH_TILE_PROBE");
+    const std::string tag = v ? v : "";
+    if (tag != _probeTag)
+    {
+        if (!_probeTag.empty())
+            ProbeReport(true);
+        _probeTag = tag;
+        _probeArrivals = _tiles ? _tiles->Snapshot().arrivals : 0;
+        _probeBegan = std::chrono::steady_clock::now();
+        _probes.clear();
+        _probeDelays.clear();
+        _installedAt.clear();
+        const auto now = std::chrono::steady_clock::now();
+        for (const auto& entry : _installed)
+            _installedAt[entry.first] = now - std::chrono::hours(1); // resident before the tally: long ready
+        _probeLast = _probeLog = now;
+    }
+    if (_probeTag.empty() || !_tiles)
+        return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - _probeLast < std::chrono::milliseconds(250))
+        return;
+    _probeLast = now;
+    // only while moving: a camera standing still would bury the flight's probes under ready ones
+    const double moved = std::hypot((latitude - _probeAt[0]) * 111000.0,
+                                    (longitude - _probeAt[1]) * 111000.0 * std::cos(latitude * Pi / 180.0));
+    if (moved < 20.0)
+        return;
+    _probeAt[0] = latitude;
+    _probeAt[1] = longitude;
+    // the finest level Plan wants under the camera: the last whose texel still spans a pixel at this height
+    const int top = std::min(MaxZoom, _tiles->Source().maxZoom);
+    int level = 3;
+    for (int l = 4; l <= top; ++l)
+        if (TexelMetres(l, latitude) / pixelAngle > height)
+            level = l;
+        else
+            break;
+    // the finest level and the five coarser ones: in fast flight the finest may never arrive at all, and the
+    // levels just above it are where the order of the fetches shows
+    for (int l = std::max(4, level - 5); l <= level; ++l)
+        _probes.push_back({latitude, longitude, l, now});
+}
+
+void EarthTileCache::ProbeInstall()
+{
+    if (_probeTag.empty())
+        return;
+    const auto now = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < _probes.size();)
+    {
+        const Probe& p = _probes[i];
+        double mx, my;
+        Mercator(p.latitude, p.longitude, mx, my);
+        const int n = 1 << p.level;
+        const Key key{p.level, std::min(int(mx * n), n - 1), std::min(int(my * n), n - 1)};
+        const auto it = _installedAt.find(key);
+        double delay = 0;
+        if (it != _installedAt.end())
+            delay = std::max(std::chrono::duration<double>(it->second - p.at).count(), -10.0);
+        else if (now - p.at > std::chrono::seconds(30))
+            delay = 30.0; // censored: never arrived
+        else
+        {
+            ++i;
+            continue;
+        }
+        _probeDelays[p.level].push_back(delay);
+        _probes[i] = _probes.back();
+        _probes.pop_back();
+    }
+    if (now - _probeLog > std::chrono::seconds(5))
+    {
+        _probeLog = now;
+        ProbeReport(false);
+    }
+}
+
+void EarthTileCache::ProbeReport(bool final)
+{
+    // per level, finest first: how many probes, how many sharp on arrival, and the median / p75 lateness (30 s:
+    // never arrived)
+    std::string text;
+    for (auto it = _probeDelays.rbegin(); it != _probeDelays.rend(); ++it)
+    {
+        std::vector<double> d = it->second;
+        if (d.empty())
+            continue;
+        std::sort(d.begin(), d.end());
+        const auto at = [&](double q) { return d[std::min(d.size() - 1, size_t(q * double(d.size() - 1) + 0.5))]; };
+        const size_t ready = size_t(std::count_if(d.begin(), d.end(), [](double x) { return x <= 0.0; }));
+        char part[160];
+        std::snprintf(part, sizeof(part), " | z%d n=%zu sharp=%.0f%% median=%.2f p75=%.2f", it->first, d.size(),
+                      100.0 * double(ready) / double(d.size()), at(0.5), at(0.75));
+        text += part;
+    }
+    // and how many tiles the pool downloaded meanwhile: the queue's A/B (POSEIDON_EARTH_FETCH_QUEUE) is about this
+    const uint64_t downloads = _tiles ? _tiles->Snapshot().arrivals - _probeArrivals : 0;
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - _probeBegan).count();
+    if (!text.empty())
+        LOG_INFO(Graphics, "Earth tile probe [{}]{}:{} | pending {} | downloads {} in {:.1f} s ({:.1f}/s, queue {})", _probeTag,
+                 final ? " FINAL" : "", text, _probes.size(), downloads, seconds, seconds > 0 ? double(downloads) / seconds : 0.0,
+                 FetchQueue() ? "on" : "off");
 }
 } // namespace Poseidon

@@ -1,0 +1,5 @@
+; Tunnel-Test (OP Tunnel-Kit): der Spieler und drei KI-Soldaten (a1, a2, a3) stehen nordoestlich der Teststelle
+; oestlich des Everon-Flugplatzes (4870, 11305). Das Tunnelnetz baut der Testlauf (go.ps1) ueber den Harness auf.
+{_x setCaptive true} forEach [player, a1, a2, a3]
+showCinemaBorder false
+exit

@@ -1,0 +1,32 @@
+# ROAD-WAYS proof sidecar for Everon (worlds\eden.wrp), around the Morton village centre.
+# Format: docs/road-ways.md. Loaded by scripts/Capture-RoadWays.ps1 through POSEIDON_ROAD_WAYS_FILE.
+#
+# 100  village lane (sil25 donor, 6 m): west field -> past the well -> between the tall house and
+#      the trees -> junction J (node 5) -> second junction (node 6) -> curving north-east to the
+#      upper stock road.
+# 101  asphalt branch (asf25 donor, 7 m) from J east, a gentle curve down to the lower stock road.
+# 102  dirt spur (ces25 donor, 4.5 m) from node 6 north through the 9 m gap between two houses,
+#      where no stock road piece fits.
+node 1  5020 3936
+node 2  5050 3934
+node 3  5075 3940
+node 4  5092 3945
+node 5  5115 3948
+node 6  5134 3955
+node 7  5150 3966
+node 8  5161 3980
+node 9  5172 3995
+node 10 5184 4012
+
+node 20 5140 3941
+node 21 5165 3937
+node 22 5185 3933
+
+node 30 5131 3972
+node 31 5127 3990
+node 32 5126 4002
+node 33 5126 4014
+
+way 100 6   donor=o\road\sil25.p3d 1 2 3 4 5 6 7 8 9 10
+way 101 7   donor=o\road\asf25.p3d 5 20 21 22
+way 102 4.5 donor=o\road\ces25.p3d 6 30 31 32 33

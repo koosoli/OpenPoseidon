@@ -37,6 +37,8 @@ const char* SttProviderName(SttProvider p)
         case SttProvider::Custom: return "Custom (OpenAI-compatible)";
         case SttProvider::ElevenLabs: return "ElevenLabs Scribe";
         case SttProvider::Gemini: return "Google Gemini (AI Studio key, free tier)";
+        case SttProvider::Azure: return "Microsoft Azure AI Speech (key + region, free tier)";
+        case SttProvider::OpenRouter: return "OpenRouter (an audio model, the OpenRouter key)";
         default: return "?";
     }
 }
@@ -52,6 +54,9 @@ const char* TtsProviderName(TtsProvider p)
         case TtsProvider::Custom: return "Custom (OpenAI-compatible)";
         case TtsProvider::ElevenLabs: return "ElevenLabs";
         case TtsProvider::Gemini: return "Google Gemini voices (AI Studio key, free tier)";
+        case TtsProvider::Azure: return "Microsoft Azure AI Speech (key + region, free tier)";
+        case TtsProvider::OpenRouter: return "OpenRouter (an audio model, the OpenRouter key)";
+        case TtsProvider::LocalParadee: return "Paradee voice (free, offline, on this PC)";
         default: return "?";
     }
 }
@@ -80,6 +85,19 @@ const char* SttKeySlot(SttProvider p)
         case SttProvider::Custom: return "custom-stt";
         case SttProvider::ElevenLabs: return "elevenlabs";
         case SttProvider::Gemini: return "gemini";
+        case SttProvider::Azure: return "azure-speech";
+        case SttProvider::OpenRouter: return "openrouter";
+        default: return "";
+    }
+}
+
+const char* RadioVoiceName(RadioVoice v)
+{
+    switch (v)
+    {
+        case RadioVoice::Paradee: return "Paradee: Puck (free, offline)";
+        case RadioVoice::NpcChat: return "The voices set below";
+        case RadioVoice::Windows: return "Windows voices";
         default: return "";
     }
 }
@@ -93,6 +111,8 @@ const char* TtsKeySlot(TtsProvider p)
         case TtsProvider::Custom: return "custom-tts";
         case TtsProvider::ElevenLabs: return "elevenlabs";
         case TtsProvider::Gemini: return "gemini";
+        case TtsProvider::Azure: return "azure-speech";
+        case TtsProvider::OpenRouter: return "openrouter";
         default: return "";
     }
 }
@@ -106,6 +126,7 @@ const char* KeySlotEnvVar(const std::string& slot)
     if (slot == "google") return "GOOGLE_API_KEY";
     if (slot == "groq") return "GROQ_API_KEY";
     if (slot == "elevenlabs") return "ELEVENLABS_API_KEY";
+    if (slot == "azure-speech") return "AZURE_SPEECH_KEY";
     return nullptr;
 }
 
@@ -146,6 +167,7 @@ std::string DefaultSttModel(SttProvider p)
         case SttProvider::Custom: return "whisper-1";
         case SttProvider::ElevenLabs: return "scribe_v1";
         case SttProvider::Gemini: return "gemini-3.5-flash-lite"; // 2.5-flash: "no longer available to new users"
+        case SttProvider::OpenRouter: return "google/gemini-2.5-flash"; // hears audio, cheap; the list is the API's
         default: return "";
     }
 }
@@ -160,6 +182,8 @@ std::string DefaultSttBaseUrl(SttProvider p)
         case SttProvider::Custom: return "http://localhost:8000/v1"; // speaches; 8080 is llama-server's
         case SttProvider::ElevenLabs: return "https://api.elevenlabs.io/v1";
         case SttProvider::Gemini: return "https://generativelanguage.googleapis.com/v1beta";
+        case SttProvider::Azure: return "westeurope"; // the Speech resource's region, or a full endpoint
+        case SttProvider::OpenRouter: return "https://openrouter.ai/api/v1";
         default: return "";
     }
 }
@@ -172,6 +196,7 @@ std::string DefaultTtsModel(TtsProvider p)
         case TtsProvider::Custom: return "kokoro";
         case TtsProvider::ElevenLabs: return "eleven_flash_v2_5";
         case TtsProvider::Gemini: return "gemini-3.8-flash-tts";
+        case TtsProvider::OpenRouter: return "openai/gpt-4o-audio-preview"; // speaks; the list is the API's
         default: return "";
     }
 }
@@ -185,6 +210,8 @@ std::string DefaultTtsBaseUrl(TtsProvider p)
         case TtsProvider::Custom: return "http://localhost:8880/v1";
         case TtsProvider::ElevenLabs: return "https://api.elevenlabs.io/v1";
         case TtsProvider::Gemini: return "https://generativelanguage.googleapis.com/v1beta";
+        case TtsProvider::Azure: return "westeurope"; // the Speech resource's region, or a full endpoint
+        case TtsProvider::OpenRouter: return "https://openrouter.ai/api/v1";
         default: return "";
     }
 }
@@ -204,6 +231,15 @@ std::string DefaultTtsVoices(TtsProvider p)
         // ElevenLabs: none fixed. Free accounts may not use library voices over the API (HTTP 402), so the
         // squad speaks with the account's own voices from the loaded list (male first).
         case TtsProvider::ElevenLabs: return "";
+        // OpenRouter's audio models speak with OpenAI's voices
+        case TtsProvider::OpenRouter: return "onyx,echo,fable,ash,verse,alloy";
+        // Paradee speaks one American man; the squads tell themselves apart by pace (NpcChat.cpp Speak)
+        case TtsProvider::LocalParadee: return "am_puck";
+        // Azure neural voices, men's: American, British and Australian
+        case TtsProvider::Azure:
+            return "en-US-GuyNeural,en-US-DavisNeural,en-US-TonyNeural,en-US-JasonNeural,en-US-BrandonNeural,"
+                   "en-US-ChristopherNeural,en-US-EricNeural,en-US-RogerNeural,en-US-SteffanNeural,en-US-AndrewNeural,"
+                   "en-US-BrianNeural,en-GB-RyanNeural";
         default: return ""; // Windows: every installed voice
     }
 }
@@ -228,7 +264,39 @@ std::string Settings::EffectiveSttModel() const { return sttModel.empty() ? Defa
 std::string Settings::EffectiveSttBaseUrl() const { return sttBaseUrl.empty() ? DefaultSttBaseUrl(stt) : sttBaseUrl; }
 std::string Settings::EffectiveTtsModel() const { return ttsModel.empty() ? DefaultTtsModel(tts) : ttsModel; }
 std::string Settings::EffectiveTtsBaseUrl() const { return ttsBaseUrl.empty() ? DefaultTtsBaseUrl(tts) : ttsBaseUrl; }
-std::string Settings::EffectiveTtsVoices() const { return ttsVoices.empty() ? DefaultTtsVoices(tts) : ttsVoices; }
+std::string Settings::EffectiveTtsVoices() const
+{
+    if (ttsVoices.empty())
+        return DefaultTtsVoices(tts);
+    if (tts != TtsProvider::Gemini)
+        return ttsVoices;
+    // A pool picked for another provider (ElevenLabs voice ids, say) holds no Gemini voice: Google refuses
+    // every line and the squad speaks with Windows voices. Keep only Gemini's own prebuilt voices.
+    static const char* const gemini[] = {
+        "Zephyr", "Puck", "Charon", "Kore", "Fenrir", "Leda", "Orus", "Aoede", "Callirrhoe", "Autonoe",
+        "Enceladus", "Iapetus", "Umbriel", "Algieba", "Despina", "Erinome", "Algenib", "Rasalgethi", "Laomedeia",
+        "Achernar", "Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Achird", "Zubenelgenubi", "Vindemiatrix",
+        "Sadachbia", "Sadaltager", "Sulafat"};
+    std::string kept, item;
+    const auto take = [&]()
+    {
+        while (!item.empty() && item.front() == ' ')
+            item.erase(item.begin());
+        while (!item.empty() && item.back() == ' ')
+            item.pop_back();
+        for (const char* name : gemini)
+            if (_stricmp(item.c_str(), name) == 0)
+                kept += (kept.empty() ? "" : ",") + std::string(name);
+        item.clear();
+    };
+    for (char c : ttsVoices)
+        if (c == ',')
+            take();
+        else
+            item += c;
+    take();
+    return kept.empty() ? DefaultTtsVoices(tts) : kept;
+}
 const char* ToneName(int tone)
 {
     switch (tone)
@@ -370,7 +438,7 @@ void ReadEnum(const cJSON* root, const char* name, E& out)
 std::string SettingsToJson(const Settings& s)
 {
     cJSON* root = cJSON_CreateObject();
-    cJSON_AddNumberToObject(root, "version", 4);
+    cJSON_AddNumberToObject(root, "version", 5);
     cJSON_AddBoolToObject(root, "enabled", s.enabled);
     cJSON_AddNumberToObject(root, "llm", static_cast<int>(s.llm));
     cJSON_AddStringToObject(root, "llmModel", s.llmModel.c_str());
@@ -394,9 +462,11 @@ std::string SettingsToJson(const Settings& s)
     cJSON_AddStringToObject(root, "ttsModel", s.ttsModel.c_str());
     cJSON_AddStringToObject(root, "ttsBaseUrl", s.ttsBaseUrl.c_str());
     cJSON_AddStringToObject(root, "ttsVoices", s.ttsVoices.c_str());
+    cJSON_AddStringToObject(root, "windowsVoice", s.windowsVoice.c_str());
     cJSON_AddStringToObject(root, "ttsLanguage", s.ttsLanguage.c_str());
     cJSON_AddNumberToObject(root, "ttsVolume", s.ttsVolume);
     cJSON_AddBoolToObject(root, "ttsRadioWhenFar", s.ttsRadioWhenFar);
+    cJSON_AddNumberToObject(root, "radioVoice", static_cast<int>(s.radioVoice));
     cJSON_AddBoolToObject(root, "muteGameVoices", s.muteGameVoices);
     cJSON_AddBoolToObject(root, "logTraffic", s.logTraffic);
     cJSON_AddNumberToObject(root, "chatKey", s.chatKey);
@@ -459,9 +529,13 @@ bool SettingsFromJson(const std::string& json, Settings& s)
     ReadString(root, "ttsModel", s.ttsModel);
     ReadString(root, "ttsBaseUrl", s.ttsBaseUrl);
     ReadString(root, "ttsVoices", s.ttsVoices);
+    ReadString(root, "windowsVoice", s.windowsVoice);
     ReadString(root, "ttsLanguage", s.ttsLanguage);
     ReadFloat(root, "ttsVolume", s.ttsVolume);
     ReadBool(root, "ttsRadioWhenFar", s.ttsRadioWhenFar);
+    ReadEnum(root, "radioVoice", s.radioVoice);
+    if (s.radioVoice < RadioVoice::Paradee || s.radioVoice >= RadioVoice::Count)
+        s.radioVoice = RadioVoice::Paradee;
     ReadBool(root, "muteGameVoices", s.muteGameVoices);
     ReadBool(root, "logTraffic", s.logTraffic);
     ReadInt(root, "chatKey", s.chatKey);
@@ -477,6 +551,8 @@ bool SettingsFromJson(const std::string& json, Settings& s)
         s.muteGameVoices = true; // v3: the game's own radio voices are muted by default under NPC voices
     if (version < 4 && s.talkKey == 77)
         s.talkKey = 57; // v4: hold Caps Lock to talk (was End)
+    if (version < 5 && s.talkKey == 57)
+        s.talkKey = 24; // v5: hold U (Caps Lock is the game's voice-over-net key)
     ReadBool(root, "rememberKeys", s.rememberKeys);
     ReadEnum(root, "squadVoicesProvider", s.squadVoicesProvider);
     if (const cJSON* voices = cJSON_GetObjectItemCaseSensitive(root, "squadVoices"); cJSON_IsObject(voices))

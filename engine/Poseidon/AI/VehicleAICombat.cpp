@@ -1,7 +1,9 @@
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/Dev/Diag/OpDiag.hpp> // DIAG-001 hooks, empty unless POSEIDON_DIAG
+#include <Poseidon/AI/AISight.hpp>
 #include <Poseidon/AI/AIDangerList.hpp> // AI-XRAY-004: typed dangers
 #include <Poseidon/AI/VehicleAI.hpp>
+#include <Poseidon/World/Entities/Weapons/A3ShotLayers.hpp>
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
 #include <Poseidon/Graphics/Rendering/Effects/MuzzleBurst.hpp>
 #include <algorithm>
@@ -13,6 +15,7 @@
 #include <Poseidon/World/Terrain/Landscape.hpp>
 #include <Poseidon/World/Entities/Weapons/Shots.hpp>
 #include <Poseidon/World/Entities/Weapons/RecoilTuning.hpp>
+#include <Poseidon/World/Entities/Weapons/FireCadence.hpp>
 #include <Poseidon/Input/InputSubsystem.hpp>
 #include <Poseidon/Audio/Core/WaveLifecycle.hpp>
 #include <float.h>
@@ -58,6 +61,7 @@
 #include <Poseidon/Game/Commands/GameStateExt.hpp>
 #include <Poseidon/Foundation/Strings/Mbcs.hpp>
 #include <Poseidon/World/Entities/Weapons/Ballistics.hpp>
+#include <Poseidon/World/Entities/Vehicles/Ground/VehicleSmoke.hpp>
 
 extern void SDLGamepad_PlayRamp(float beg, float end, float dur);
 
@@ -444,6 +448,7 @@ void EntityAI::Destroy(EntityAI* killer, float overkill, float minExp, float max
 #endif
     if (IsLocal())
     {
+        Arma1Compat::LogArmaDeath(this, killer); // Arma 2/3 test runs only
         OnEvent(EEKilled, killer);
         GStats.OnVehicleDestroyed(this, killer);
         GetNetworkManager().OnVehicleDestroyed(this, killer);
@@ -587,14 +592,14 @@ bool EntityAI::ReloadMagazineTimed(int s, int m, bool afterAnimation)
         return false;
     }
 
-    if (magazine->_type->_modes.Size() != muzzle->_nModes)
+    if (muzzle->_a3Modes.Size() > 0 ? magazine->_type->_modes.Size() == 0 : magazine->_type->_modes.Size() != muzzle->_nModes)
     {
         LOG_ERROR(AI, "Error: Reload magazine {} into {} {}", (const char*)magazine->_type->GetName(),
                   (const char*)slot._weapon->GetName(), (const char*)muzzle->GetName());
         return false;
     }
 
-    if (slot._mode < 0 || slot._mode >= magazine->_type->_modes.Size())
+    if (!muzzle->Mode(magazine->_type, slot._mode))
     {
         return false;
     }
@@ -608,7 +613,7 @@ bool EntityAI::ReloadMagazineTimed(int s, int m, bool afterAnimation)
     // prepare magazine
     magazine->_reloadMagazine =
         afterAnimation ? 0 : muzzle->_magazineReloadTime * GetInvAbility() * GRandGen.PlusMinus(1, 0.2);
-    const WeaponModeType* mode = magazine->_type->_modes[slot._mode];
+    const WeaponModeType* mode = muzzle->Mode(magazine->_type, slot._mode);
 
     // vary reload time depending on skill in range 0..2
 
@@ -752,6 +757,8 @@ void EntityAI::PlayReloadMagazineSound(int weapon, const MuzzleType* muzzle)
             GSoundScene->AddSound(wave);
             _reloadMagazineSound = wave;
         }
+        if (A3SoundLog())
+            LOG_INFO(Audio, "A3RELOAD {} vol={:.4f}", (const char*)pars.name, pars.vol);
     }
 }
 
@@ -791,6 +798,8 @@ void EntityAI::PlayEmptyMagazineSound(int weapon)
         _weaponFiredTime[weapon] = Glob.time;
         IWave* newWave =
             GSoundScene->OpenAndPlayOnce(sound.name, GetWeaponSoundPos(this, weapon), GetHierachyParent() ? WorldSpeed() : Speed(), volume, freq);
+        if (A3SoundLog())
+            LOG_INFO(Audio, "A3DRY {} vol={:.4f}", (const char*)sound.name, volume);
         if (newWave)
         {
             GSoundScene->SimulateSpeedOfSound(newWave);
@@ -923,10 +932,13 @@ void EntityAI::SimulateWeaponActivity(float deltaT, SimulationImportance prec)
                     saturateMax(magazine->_reloadMagazine, 0);
                 }
             }
-            else if (magazine->_reload > 0)
+            else if (magazine->_reload > -FireCadence::MaxCatchUpSeconds)
             {
+                // Runs on below zero: how far is how long the round has been due, which the shot keeps (FireCadence).
+                const bool counting = magazine->_reload > 0;
                 magazine->_reload -= deltaT;
-                if (magazine->_reload <= muzzle->_reloadSoundDuration && !_reloadSound)
+                saturateMax(magazine->_reload, -FireCadence::MaxCatchUpSeconds);
+                if (counting && magazine->_reload <= muzzle->_reloadSoundDuration && !_reloadSound)
                 {
                     // make sound when reloaded
                     const SoundPars& pars = muzzle->_reloadSound;
@@ -942,7 +954,6 @@ void EntityAI::SimulateWeaponActivity(float deltaT, SimulationImportance prec)
                             _reloadSound = wave;
                         }
                     }
-                    saturateMax(magazine->_reload, 0);
                 }
             }
         }
@@ -1453,7 +1464,7 @@ void EntityAI::Simulate(float deltaT, SimulationImportance prec)
     probe.Mark(1);
 
     // simulate flag
-    Texture* texture = GetFlagTexture();
+    Texture* texture = GetShownFlagTexture();
     if (texture)
     {
         Shape* sShape = _shape->LevelOpaque(0);
@@ -1683,6 +1694,8 @@ void EntityAI::Animate(int level)
     {
         type->_backLights.Hide(_shape, level);
     }
+    // VEH-LAMP-GLOW: the lamp glass itself glows while the light (L) is on, for every vehicle.
+    type->_backLights.SetLampLit(_shape, level, _pilotLight);
 
     // reflectors
     for (int i = 0; i < _reflectors.Size(); i++)
@@ -1697,24 +1710,10 @@ void EntityAI::Animate(int level)
         {
             info.selection.Hide(_shape, level);
         }
+        info.selection.SetLampLit(_shape, level, on); // VEH-LAMP-GLOW
     }
 
-    // hidden selections
-    for (int i = 0; i < type->_hiddenSelections.Size(); i++)
-    {
-        if (_hiddenSelectionsTextures[i])
-        {
-            type->_hiddenSelections[i].Unhide(_shape, level);
-            type->_hiddenSelections[i].SetTexture(_shape, level, _hiddenSelectionsTextures[i]);
-            if (i < _hiddenSelectionsMaterials.Size() && _hiddenSelectionsMaterials[i])
-                type->_hiddenSelections[i].SetMaterial(_shape, level, _hiddenSelectionsMaterials[i],
-                                                       _hiddenSelectionsSavedMaterials);
-        }
-        else
-        {
-            type->_hiddenSelections[i].Hide(_shape, level);
-        }
-    }
+    AnimateHiddenSelections(level);
 
     // reload animations
     if (_currentWeapon >= 0 && _currentWeapon < NMagazineSlots())
@@ -1762,15 +1761,51 @@ void EntityAI::Deanimate(int level)
     type->_sectorSign.SetTexture(_shape, level, nullptr);
     type->_clan.SetTexture(_shape, level, nullptr);
 
-    // hidden selections
+    DeanimateHiddenSelections(level);
+
+    base::Deanimate(level);
+}
+
+bool EntityAI::HasHiddenSelections() const
+{
+    return GetType()->_hiddenSelections.Size() > 0;
+}
+
+void EntityAI::AnimateHiddenSelections(int level)
+{
+    const EntityAIType* type = GetType();
+    for (int i = 0; i < type->_hiddenSelections.Size() && i < _hiddenSelectionsTextures.Size(); i++)
+    {
+        if (_hiddenSelectionsTextures[i])
+        {
+            type->_hiddenSelections[i].Unhide(_shape, level);
+            type->_hiddenSelections[i].SetTexture(_shape, level, _hiddenSelectionsTextures[i]);
+            if (i < _hiddenSelectionsMaterials.Size() && _hiddenSelectionsMaterials[i])
+                type->_hiddenSelections[i].SetMaterial(_shape, level, _hiddenSelectionsMaterials[i],
+                                                       _hiddenSelectionsSavedMaterials);
+            else
+                // MAT-LEGACY-RVMAT-SKINNED: the new texture brings its own CfgTextureToMaterial .rvmat
+                // (an addon eye switched by setObjectTexture glows with ray_auge_an, not with the
+                // material of whatever texture the model was saved with).
+                type->_hiddenSelections[i].SyncTextureRvMaterial(_shape, level, _hiddenSelectionsTextures[i],
+                                                                 _hiddenSelectionsSavedMaterials);
+        }
+        else
+        {
+            type->_hiddenSelections[i].Hide(_shape, level);
+        }
+    }
+}
+
+void EntityAI::DeanimateHiddenSelections(int level)
+{
+    const EntityAIType* type = GetType();
     for (int i = 0; i < type->_hiddenSelections.Size(); i++)
     {
         type->_hiddenSelections[i].Unhide(_shape, level);
     }
     // The shape is shared: give the next instance its sections' own materials back.
     AnimationSection::RestoreMaterials(_shape, level, _hiddenSelectionsSavedMaterials);
-
-    base::Deanimate(level);
 }
 
 // --arma1 diagnostic: why a gunner of an Arma 1 vehicle (generated A1x_ class) holds fire --
@@ -2350,10 +2385,20 @@ bool EntityAI::FireMissile(int weapon, Vector3Par offset, Vector3Par direction, 
         return true;
     }
 
+    bool incomingSent = false;
     if (target && target->IsEventHandler(EEIncomingMissile))
     {
         target->OnEvent(EEIncomingMissile, type->GetName(), this);
-        GetNetworkManager().OnIncomingMissile(target, type->GetName(), this);
+        if (target->HasScriptEventHandler(EEIncomingMissile)) // (not for the diag event log alone)
+        {
+            GetNetworkManager().OnIncomingMissile(target, type->GetName(), this);
+            incomingSent = true;
+        }
+    }
+    // WP4: the target's AI throws flares at a heat seeker, smoke at a guided missile (VehicleSmoke.cpp)
+    if (target && type)
+    {
+        NotifyIncomingMissile(target, type, this, incomingSent);
     }
 
     Entity* shot = NewShot(this, type, target);
@@ -2440,6 +2485,24 @@ bool EntityAI::FireShell(int weapon, Vector3Par offset, Vector3Par direction, Ta
     float randomX = (gaussX - 1) * mode->_dispersion;
     float randomY = (gaussY - 1) * mode->_dispersion;
 
+    // AI-RANGE (AI_SIGHT_ENV): an AI crew lays an unguided shell by a range estimate; the 2001 code aimed it
+    // perfectly and left only the barrel's dispersion, so a still tank at 1.4 km died to the first round.
+    if (!QIsManual() && target && AISight::EnvEnabled())
+    {
+        float ex = 0, ey = 0;
+        for (int c = gausPassNum; --c >= 0;)
+        {
+            ex += GRandGen.RandomValue();
+            ey += GRandGen.RandomValue();
+        }
+        // a sum of 4 uniforms, centred, has sigma 0.289 after the 2/4 scaling
+        ex = (ex * (2.0f / gausPassNum) - 1) * (1.0f / 0.289f);
+        ey = (ey * (2.0f / gausPassNum) - 1) * (1.0f / 0.289f);
+        const float sigma = AISight::ShellAimSigma(target->Position().Distance(Position()));
+        randomX += ex * sigma * 0.5f;
+        randomY += ey * sigma;
+    }
+
     if (QIsManual())
     {
         // IF_FADE block removed - was always dead code with _DISABLE_CRC_PROTECTION=1
@@ -2449,7 +2512,7 @@ bool EntityAI::FireShell(int weapon, Vector3Par offset, Vector3Par direction, Ta
     shot->DirectionModelToWorld(dir, dir);
     shot->SetOrient(dir, shot->DirectionUp());
     // final speed and position
-    shot->SetSpeed(_speed + shot->Direction() * aInfo->_initSpeed);
+    shot->SetSpeed(_speed + shot->Direction() * SlotInitSpeed(aInfo, GetMagazineSlot(weapon)._muzzle));
     shot->SetPosition(PositionModelToWorld(offset));
     GLOB_WORLD->AddFastVehicle(shot);
 
@@ -2489,11 +2552,11 @@ bool EntityAI::FireMGun(int weapon, Vector3Par offset, Vector3Par direction, Tar
         return false;
     }
     const MagazineType* aInfo = magazine->_type;
-    if (!aInfo || slot._mode < 0 || slot._mode >= aInfo->_modes.Size())
+    const WeaponModeType* mode = aInfo ? SlotMode(aInfo, slot._muzzle, slot._mode) : nullptr;
+    if (!mode)
     {
         return false;
     }
-    const WeaponModeType* mode = aInfo->_modes[slot._mode];
     const AmmoType* type = mode->_ammo;
     if (!type)
     {
@@ -2554,9 +2617,14 @@ bool EntityAI::FireMGun(int weapon, Vector3Par offset, Vector3Par direction, Tar
     shell->SetOrient(dir, shell->DirectionUp());
     // final speed and position
     const Vector3 shotPosition = attached ? shotFrame.FastTransform(offset) : PositionModelToWorld(offset);
-    shell->SetSpeed((attached ? AttachedPointSpeed(shotPosition) : _speed) + dir * aInfo->_initSpeed);
+    shell->SetSpeed((attached ? AttachedPointSpeed(shotPosition) : _speed) + dir * info.InitSpeed(aInfo));
     shell->SetPosition(shotPosition);
     GLOB_WORLD->AddFastVehicle(shell);
+    // (OP) the shot's momentum back on the vehicle firing it (config opRecoil, N s a shot): the A-10's cannon slows it
+    if (aInfo->_opRecoil > 0 && !attached)
+    {
+        AddImpulseNetAware(-dir.Normalized() * aInfo->_opRecoil, VZero);
+    }
 
     if (GWorld->GetMode() == GModeNetware)
     {
@@ -2783,13 +2851,16 @@ void EntityAI::FireWeaponEffects(int weapon, const Magazine* magazine, EntityAI*
     const WeaponModeType* mode = nullptr;
     bool continuous = muzzle ? muzzle->_soundContinuous : false;
     bool noSound = false;
-    if (mType && slot._mode >= 0 && slot._mode < mType->_modes.Size())
+    if (mType && (mode = SlotMode(mType, muzzle, slot._mode)) != nullptr)
     {
-        mode = mType->_modes[slot._mode];
         // An Arma 2/3 weapon's own shot is one round, played for every round of a burst
         // (Arma 2: soundBurst=0); a CWA burst mode's sound is the whole burst, played once.
         const bool ownShot = muzzle && muzzle->_shotSound.name.GetLength() > 0;
         sound = ownShot ? &muzzle->_shotSound : &mode->_sound;
+        // Arma 3: through a silencer its silenced shot (the snds rifles and any muzzle device with
+        // soundTypeIndex=1 sounded unsuppressed)
+        if (ownShot && muzzle->_shotSoundSilenced.name.GetLength() > 0 && A3WeaponSilenced(slot._weapon))
+            sound = &muzzle->_shotSoundSilenced;
         continuous = ownShot ? false : mode->_soundContinuous;
         // sound only on first shot in burst
         if (magazine->_burstLeft > 0 && !ownShot)
@@ -2797,7 +2868,29 @@ void EntityAI::FireWeaponEffects(int weapon, const Magazine* magazine, EntityAI*
             noSound = true;
         }
     }
+    // an Arma round's sound plays for every round, each its own voice: the M16A4's burst
+    // sounded like one shot, the M249's and the M2's belts like a restarted or looped single
+    // round (owner, 2026-10-27)
+    const bool perRound =
+        muzzle && muzzle->_shotPerRound && (sound == &muzzle->_shotSound || sound == &muzzle->_shotSoundSilenced);
+    if (perRound)
+    {
+        noSound = false;
+        continuous = false;
+    }
 
+    // Arma 3: the round as all its layers (close, mid, distant, tails by the land around the gun)
+    // instead of the one close-shot file
+    if (perRound && !noSound)
+    {
+        const bool silenced = sound == &muzzle->_shotSoundSilenced;
+        const A3ShotLayers* layers = silenced ? muzzle->_a3LayersSilenced.get() : muzzle->_a3Layers.get();
+        if (layers)
+        {
+            PlayA3ShotLayers(*layers, GetWeaponSoundPos(this, weapon), GetHierachyParent() ? WorldSpeed() : Speed());
+            noSound = true;
+        }
+    }
     // play sound
     if (sound->name.GetLength() > 0 && !noSound)
     {
@@ -2806,8 +2899,8 @@ void EntityAI::FireWeaponEffects(int weapon, const Magazine* magazine, EntityAI*
         float freq = sound->freq * rndFreq;
         _weaponFired.Access(weapon);     // playing sound of the weapon
         _weaponFiredTime.Access(weapon); // playing sound of the weapon
-        IWave* wave = _weaponFired[weapon];
-        if (WeaponSoundCacheStale(wave))
+        IWave* wave = perRound ? nullptr : _weaponFired[weapon];
+        if (!perRound && WeaponSoundCacheStale(wave))
         {
             _weaponFired[weapon] = nullptr;
             wave = nullptr;
@@ -2894,6 +2987,14 @@ void EntityAI::FireWeaponEffects(int weapon, const Magazine* magazine, EntityAI*
     }
 
     RStringB recoilName = mode->_recoilName;
+    // an Arma 2 weapon kicks with its own curve, single or automatic, not its CWA magazine's
+    if (const MuzzleType* muzzle = GetMagazineSlot(weapon)._muzzle)
+    {
+        const bool automatic = mode->_autoFire || mode->_burst > 1;
+        const RStringB& own = automatic && muzzle->_a2RecoilAuto.GetLength() > 0 ? muzzle->_a2RecoilAuto : muzzle->_a2Recoil;
+        if (own.GetLength() > 0)
+            recoilName = own;
+    }
     Ref<RecoilFunction> recoil = RecoilFunctions.New(recoilName);
     StartRecoil(recoil, GetRecoilFactor());
 
@@ -2911,6 +3012,13 @@ void EntityAI::FireWeaponEffects(int weapon, const Magazine* magazine, EntityAI*
         arguments.Add(muzzleName);
         arguments.Add(modeName);
         arguments.Add(ammoName);
+        // Arma 2/3 add magazine, projectile and gunner (_this select 5..7). The subclass has created the round before
+        // the base FireWeapon calls these effects, so _lastShot is this shot. Arma 3 missions track it (Showcase_Infantry
+        // waits for its mortar round to land). Older scripts read only 0..4 and are not affected.
+        arguments.Add(RString(magazine && magazine->_type ? magazine->_type->GetName() : RString("")));
+        arguments.Add(GameValueExt(static_cast<Object*>(_lastShot.GetLink())));
+        AIUnit* gunnerUnit = GunnerUnit();
+        arguments.Add(GameValueExt(gunnerUnit ? dyn_cast<Object>(gunnerUnit->GetPerson()) : nullptr));
         OnEvent(EEFired, value);
     }
 }
@@ -2939,9 +3047,9 @@ bool EntityAI::FireWeapon(int weapon, TargetType* target)
     const MagazineType* type = magazine ? magazine->_type : nullptr;
     if (magazine)
     {
-        if (type && slot._mode >= 0 && slot._mode < type->_modes.Size())
+        if (type)
         {
-            mode = type->_modes[slot._mode];
+            mode = SlotMode(type, slot._muzzle, slot._mode);
         }
     }
 
@@ -2953,7 +3061,12 @@ bool EntityAI::FireWeapon(int weapon, TargetType* target)
         saturateMin(magazine->_burstLeft, magazine->_ammo / mode->_mult);
     }
 
-    if (magazine->_burstLeft == 1 || mode->_burst == 0)
+    // Arma 3: a weapon fires at its own rate whoever holds the trigger; the AI's skill decides when it
+    // pulls it (aiRateOfFire), not how fast the bolt cycles (measured 05.12.: AI MX at 307/min, twice
+    // its 625/min reloadTime, from GetInvAbility() of about 2)
+    const MuzzleType* firedMuzzle = GetMagazineSlot(weapon)._muzzle;
+    const bool arma3Rate = firedMuzzle && firedMuzzle->_a3Modes.Size() > 0;
+    if (!arma3Rate && (magazine->_burstLeft == 1 || mode->_burst == 0))
     {
         AIUnit* unit = GunnerUnit();
         if (!unit)
@@ -2961,11 +3074,14 @@ bool EntityAI::FireWeapon(int weapon, TargetType* target)
             unit = CommanderUnit();
         }
         float invAbility = unit ? unit->GetInvAbility() : 1 / DeadAbility;
-        magazine->_reload = mode->_reloadTime * invAbility * GRandGen.PlusMinus(1, 0.1);
+        magazine->_reload = FireCadence::ReloadAfterShot(mode->_reloadTime * invAbility * GRandGen.PlusMinus(1, 0.1),
+                                                         magazine->_reload, FireCadence::FrameSeconds());
     }
     else
     {
-        magazine->_reload = mode->_reloadTime;
+        // the time the round was already due is kept, so the rate of fire does not depend on the frame rate
+        magazine->_reload =
+            FireCadence::ReloadAfterShot(mode->_reloadTime, magazine->_reload, FireCadence::FrameSeconds());
     }
 
     magazine->_burstLeft--; // count shots in burst

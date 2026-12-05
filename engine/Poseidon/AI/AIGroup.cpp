@@ -661,7 +661,13 @@ TMError AIGroup::TransferMsg(NetworkMessageContext& ctx)
                     TMCHECK(ctx.IdxTransfer(indices->waypointIndex, newIndex))
                     if (newIndex != oldIndex)
                     {
-                        ApplyEffects(this, oldIndex);
+                        // Waypoints travel only in the group's create message, so one added
+                        // later by addWaypoint is unknown here - nothing to apply (it was an
+                        // AI_ERROR on every step; VBS1 Remastered 4bb3e58).
+                        if (oldIndex >= 0 && oldIndex < NWaypoints())
+                        {
+                            ApplyEffects(this, oldIndex);
+                        }
                         oldIndex = newIndex;
                     }
                 }
@@ -1661,6 +1667,9 @@ void AIGroup::SendCommand(Command& cmd, bool channelCenter)
     QueueGroupCommand(radio, new RadioMessageCommand(this, list, cmd, true, transmit), GetCenter()->GetLanguage());
 }
 
+// RADIO-FOREIGN (AIGroupImpl.cpp): a command another group put on a shared channel
+bool SkipForeignRadioCommand(RadioMessageCommand* msgCmd, const AIGroup* self, bool channelCenter);
+
 void AIGroup::SendCommand(Command& cmd, PackedBoolArray list, bool channelCenter)
 {
     cmd._id = _nextCmdId++;
@@ -1714,7 +1723,10 @@ void AIGroup::SendCommand(Command& cmd, PackedBoolArray list, bool channelCenter
                 {
                     AI_ERROR(dynamic_cast<RadioMessageCommand*>(msg));
                     RadioMessageCommand* msgCmd = static_cast<RadioMessageCommand*>(msg);
-                    AI_ERROR(msgCmd->GetFrom() == this);
+                    if (SkipForeignRadioCommand(msgCmd, this, channelCenter)) // RADIO-FOREIGN (AIGroupImpl.cpp)
+                    {
+                        continue;
+                    }
                     if (msgCmd->GetCmdMessage() == Command::GetIn && msgCmd->IsTo(unit))
                     {
                         msgCmd->DeleteTo(unit);

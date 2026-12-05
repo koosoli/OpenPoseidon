@@ -1,0 +1,13 @@
+version=11;
+class Mission
+{
+ randomSeed=1234;
+ class Intel { year=1985; month=6; day=21; hour=12; minute=0; startWeather=0; forecastWeather=0; startFog=0; forecastFog=0; };
+ class Groups { items=2;
+ class Item0 { side="WEST"; class Vehicles { items=1; class Item0 { position[]={1000,0,1000}; id=0; side="WEST"; vehicle="SoldierWB"; player="PLAYER COMMANDER"; leader=1; skill=1; text="sightPlayer"; init="this setCaptive true; this allowDamage false"; }; }; };
+ class Item1 { side="EAST"; class Vehicles { items=1; class Item0 { position[]={1100,0,1000}; id=1; side="EAST"; vehicle="SoldierEB"; leader=1; skill=1; text="sightEastAnchor"; init="this disableAI ""MOVE"""; }; }; };
+ };
+};
+class Intro { randomSeed=1; class Intel {}; };
+class OutroWin { randomSeed=2; class Intel {}; };
+class OutroLoose { randomSeed=3; class Intel {}; };

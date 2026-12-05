@@ -34,7 +34,8 @@ namespace DebugOverlay
     // OverlayTexture*) instead of imgui_impl_opengl3. Used by EngineWgpu.
     void InitForEngine(SDL_Window* window);
 
-    void ProcessEvent(const SDL_Event& event);
+    // true: the event was the overlay's own (Ctrl+Shift+F8, the sound overlay) and must not reach the game
+    bool ProcessEvent(const SDL_Event& event);
 
     // Fire an in-process content re-mount through the exact deferred path the MODS-tab
     // "Reload" button uses: the action is queued and drained inside DebugOverlay::Render()
@@ -54,6 +55,9 @@ namespace DebugOverlay
     // Used by the dev-panel shadow test so a screenshot captures the tab's
     // contents deterministically (ImGui otherwise keeps the last-clicked tab).
     void SelectShadowsTab();
+
+    // the same for the "World" tab (WorldDebugView: geometry, walkable, paths, unit info)
+    void SelectWorldTab();
 
     // Same, for the "Memory" tab (process heap + per-subsystem residency).
     void SelectMemoryTab();

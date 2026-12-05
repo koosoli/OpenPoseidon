@@ -31,6 +31,7 @@
 // that Arma 3 loads only with -mod=contact) run only in Contact's missions.
 
 #include <Poseidon/World/Simulation/DynamicSimulation.hpp>
+#include <Poseidon/Game/Scripting/ScriptGame.hpp>
 #include <Poseidon/Game/Commands/GameStateExt.hpp>
 #include <Poseidon/Game/Commands/GameStateExtCommon.hpp>
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
@@ -45,6 +46,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -279,7 +281,7 @@ bool Compile(const Function& fn, GameValue& value)
 // GameState::s_resolveGlobal: a function the first time a script names it.
 bool ResolveFunction(const char* lowerName, GameValue& value)
 {
-    if (Arma1Compat::Generation() != 3 || !lowerName || !strstr(lowerName, "_fnc_"))
+    if (ScriptDialectGame() != 3 || !lowerName || !strstr(lowerName, "_fnc_"))
         return false;
     Library& lib = CurrentLibrary();
     std::string key = lowerName;
@@ -325,6 +327,9 @@ bool IsContactMission()
 void Arma3InstallFunctionLibrary()
 {
     GameState::s_resolveGlobal = &ResolveFunction;
+    // Arma 3 reserves command names: WarlordsEnoch's `default {...}` stopped parsing once a
+    // global variable named "default" existed.
+    GameState::s_commandsBeforeVariables = [] { return ScriptDialectGame() == 3; };
 }
 
 namespace
@@ -377,7 +382,7 @@ bool Arma3ResolveUiVariable(const char* lowerName, GameValue& value)
 void Arma3MissionStart()
 {
     GameState* gs = GWorld ? GWorld->GetGameState() : nullptr;
-    if (!gs || Arma1Compat::Generation() != 3)
+    if (!gs || ScriptDialectGame() != 3)
         return;
     Arma3Rsc::SetHudShown(true);
     DynSim::Reset();
@@ -421,18 +426,29 @@ void Arma3MissionStart()
     if (MissionFileExists("init.sqf"))
         steps.push_back("[] execVM 'init.sqf'");
 
+    const char* initWait = std::getenv("OP_A3_INIT_WAIT");
+    const bool waitForEventScripts = initWait && initWait[0] == '1';
     std::string script = "[] spawn {";
     for (const std::string& step : steps)
     {
         // a step that is itself a mission script (execVM) is waited for as well; what a function
         // spawns is not: BIS_fnc_initModules hands back a script that waits for the mission to run,
-        // and init.sqf (which writes the briefing's diary) runs before it does
+        // and init.sqf (which writes the briefing's diary) runs before it does.
+        // The init event scripts (initServer/initPlayerLocal/initPlayerServer) run alongside the
+        // rest in Arma 3, so they are waited for only while they run straight through: one that is
+        // still waiting after a second (Combined Arms' initPlayerLocal waits for the insertion
+        // helicopter to touch down) must not hold back the postInit functions and init.sqf, or the
+        // mission's flow never starts. OP_A3_INIT_WAIT=1 waits for them to finish, as before.
         std::string quoted;
         for (char c : step)
             quoted += c == '"' ? std::string("\"\"") : std::string(1, c);
         const bool waits = step.find("execVM") != std::string::npos;
-        script += "private _h = [] spawn {private _r = call compile \"" + quoted + "\"; " +
-                  (waits ? "if (!isNil '_r') then {if (typeName _r == 'SCALAR') then {waitUntil {scriptDone _r}}}" : "") +
+        const bool eventScript = waits && step.find("'init.sqf'") == std::string::npos && !waitForEventScripts;
+        const char* until = eventScript ? "scriptDone _r || diag_tickTime > _t0 + 1" : "scriptDone _r";
+        script += "private _h = [] spawn {private _t0 = diag_tickTime; private _r = call compile \"" + quoted + "\"; " +
+                  (waits ? std::string("if (!isNil '_r') then {if (typeName _r == 'SCALAR') then {waitUntil {") + until +
+                               "}}}"
+                         : std::string()) +
                   "}; waitUntil {scriptDone _h}; ";
     }
     script += "}";

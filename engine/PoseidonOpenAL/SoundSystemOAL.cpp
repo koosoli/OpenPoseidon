@@ -1,9 +1,11 @@
 #include <Poseidon/Foundation/Common/Global.hpp>
+#include <Poseidon/Foundation/Threads/ThreadRole.hpp> // thread-role checks (VBS1R c600e3d)
 #include <PoseidonOpenAL/SoundSystemOAL.hpp>
 #include <PoseidonOpenAL/WaveOAL.hpp>
 #include <PoseidonOpenAL/EFXPresets.hpp>
 #include <Poseidon/Audio/Streaming/WaveLoaders.hpp>
 #include <Poseidon/Audio/Streaming/WaveStream.hpp>
+#include <Poseidon/Audio/Shared/AudioMath.hpp>
 #include <Poseidon/Audio/Shared/DX8Reference.hpp>
 #include <Poseidon/Audio/Core/WaveLifecycle.hpp>
 #include <Poseidon/Audio/AudioFactory.hpp>
@@ -177,6 +179,15 @@ SoundSystemOAL::SoundSystemOAL() : _efxBlend(std::make_unique<EfxBlendState>())
 
 SoundSystemOAL::~SoundSystemOAL()
 {
+    // Finish the worker decodes that use this system, then free here what they
+    // handed back - while the AL context, the pump and _audioMutex are alive.
+    if (Audio::AudioRacefixEnabled())
+    {
+        if (int n = _tasks.WaitIdle())
+            LOG_INFO(Audio, "waited for {} audio decode task(s) before teardown", n);
+        _tasks.Drain();
+    }
+
     // Join the streaming-pump thread before tearing anything down: it issues AL
     // calls against _context and walks _waves, so it must be gone before the
     // context/device are destroyed and before the waves are stopped/cleared.
@@ -228,6 +239,10 @@ bool SoundSystemOAL::Init()
 
     // Check EFX extension availability (DX8 parity: soundDX8.cpp:2108-2114)
     _canEAX = alcIsExtensionPresent(static_cast<ALCdevice*>(_device), "ALC_EXT_EFX") == ALC_TRUE;
+    // OpenAL plays a stereo buffer unspatialised (no distance, no pan) unless the source asks for
+    // AL_SOFT_source_spatialize. 86 stock sounds are stereo - footsteps, every soldier's shout and
+    // scream - so they were heard at full level anywhere (VBS1 Remastered 95fae09).
+    _canSpatializeStereo = alIsExtensionPresent("AL_SOFT_source_spatialize") == AL_TRUE;
     LOG_INFO(Audio, "EFX extension: {}", _canEAX ? "available" : "not available");
 
     // HRTF capability (roadmap 1.4). Probe only; the persisted mode is applied by
@@ -352,6 +367,7 @@ void SoundSystemOAL::UnregisterWave(WaveOAL* wave)
 
 float SoundSystemOAL::GetWaveDuration(const char* filename)
 {
+    POSEIDON_ASSERT_MAIN(); // thread-role check (VBS1R c600e3d)
     // SoundLoadFile dispatches by extension (.ogg/.wav, else .wss); WSSLoadFile alone returned
     // null for .ogg, so any OGG duration query (speech/dialog clips, soundLength) read as 0.
     WaveStream* s = SoundLoadFile(filename);
@@ -368,6 +384,7 @@ float SoundSystemOAL::GetWaveDuration(const char* filename)
 
 IWave* SoundSystemOAL::CreateEmptyWave(float duration)
 {
+    POSEIDON_ASSERT_MAIN(); // thread-role check (VBS1R c600e3d)
     return new WaveOAL(this, duration);
 }
 
@@ -396,6 +413,7 @@ IWave* SoundSystemOAL::CreateWaveFromMemory(const void* data, size_t size, const
 
 void SoundSystemOAL::SetListener(Vector3Par pos, Vector3Par vel, Vector3Par dir, Vector3Par up)
 {
+    POSEIDON_ASSERT_MAIN(); // thread-role check (VBS1R c600e3d)
     _listenerPos = pos;
     _listenerVel = vel;
     _listenerDir = dir;
@@ -412,6 +430,8 @@ void SoundSystemOAL::SetListener(Vector3Par pos, Vector3Par vel, Vector3Par dir,
 
 void SoundSystemOAL::Commit()
 {
+    _tasks.Drain(); // last references the decode workers handed back (main thread)
+
     if (!_soundReady)
         return;
 
@@ -439,6 +459,32 @@ void SoundSystemOAL::Commit()
     }
 
     ProcessPreview();
+
+    // Voices being taken away fade on the wall clock (a paused or slowed game still must not
+    // leave them hanging); finished ones stop (VBS1 Remastered 7aa1038).
+    {
+        const double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        float dt = _lastCommitTime > 0 ? static_cast<float>(t - _lastCommitTime) : 0.0f;
+        if (dt < 0.0f || dt > 0.25f)
+            dt = 0.25f;
+        _lastCommitTime = t;
+        for (auto* wave : _waves)
+        {
+            if (wave && wave->IsFading())
+                wave->AdvanceFade(dt);
+        }
+    }
+
+    // WGR_AUDIO_AIR_LOSS: the air between source and listener changes as either moves; the gain
+    // only reaches OpenAL when it moved by more than a percent (ApplyVolume).
+    if (AudioMath::AirLossEnabled())
+    {
+        for (auto* wave : _waves)
+        {
+            if (wave && wave->_playing && wave->_is3D)
+                wave->ApplyVolume();
+        }
+    }
     // Reverb transitions ease toward their target here, once per frame; costs one bool
     // load when the environment is settled.
     TickEnvironmentBlend();
@@ -1201,6 +1247,10 @@ bool SoundSystemOAL::SwitchOutputDevice(const char* name)
 
     // EAX availability tracks the new device.
     _canEAX = alcIsExtensionPresent(static_cast<ALCdevice*>(_device), "ALC_EXT_EFX") == ALC_TRUE;
+    // OpenAL plays a stereo buffer unspatialised (no distance, no pan) unless the source asks for
+    // AL_SOFT_source_spatialize. 86 stock sounds are stereo - footsteps, every soldier's shout and
+    // scream - so they were heard at full level anywhere (VBS1 Remastered 95fae09).
+    _canSpatializeStereo = alIsExtensionPresent("AL_SOFT_source_spatialize") == AL_TRUE;
     // HRTF capability and the reset entry point track the new device too; re-apply
     // the persisted mode so a forced On/Off follows the user across devices.
     ProbeHrtf();
@@ -1336,11 +1386,21 @@ void SoundSystemOAL::UpdateMixer()
     }
 }
 
+void SoundSystemOAL::SetDeafen(float deaf)
+{
+    // a blast close by: the whole output down by up to 14 dB, recovering as BlastWaves eases it back
+    const float d = std::isfinite(deaf) ? std::clamp(deaf, 0.0f, 1.0f) : 0.0f;
+    if (std::fabs(d - _deafen) < 1e-3f)
+        return;
+    _deafen = d;
+    ApplyListenerGain();
+}
+
 void SoundSystemOAL::ApplyListenerGain()
 {
     float maxRawVol = (std::max)({_waveVolume, _speechVolume, _cdVolume});
     _listenerGain = _outputActive ? DX8::listenerGain(maxRawVol) : 0.f;
-    alListenerf(AL_GAIN, _listenerGain);
+    alListenerf(AL_GAIN, _listenerGain * (1.0f - 0.8f * std::clamp(_deafen, 0.0f, 1.0f)));
 }
 
 static bool PreviewAdvance(IWave* wave, float deltaT)
@@ -1722,6 +1782,31 @@ void SoundSystemOAL::ProcessPreview()
         _previewEffect.Free();
         _previewMusic.Free();
     }
+}
+
+void SoundSystemOAL::DiagSounds(std::vector<DiagSound>& out, Vector3& listener)
+{
+    std::lock_guard<std::recursive_mutex> lk(_audioMutex);
+    listener = _listenerPos;
+    for (WaveOAL* wave : _waves)
+    {
+        if (!wave || !wave->DiagIsPlaying() || wave->IsMuted())
+            continue;
+        DiagSound s;
+        s.id = wave;
+        s.name = wave->Name();
+        s.is3D = wave->Get3D();
+        s.pos = wave->GetPosition();
+        s.kind = wave->GetKind();
+        s.peak = wave->DiagLevel(_listenerPos);
+        out.push_back(s);
+    }
+}
+
+float SoundSystemOAL::DiagMasterGain() const
+{
+    // what Commit sets as the listener gain (the runtime-loaded OpenAL table has no alGetListenerf)
+    return _listenerGain * (1.0f - 0.8f * std::clamp(_deafen, 0.0f, 1.0f));
 }
 
 IAudioSystem* CreateSoundSystemOAL()

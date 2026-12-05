@@ -1,4 +1,5 @@
 #include <PoseidonSteamAudio/Mixer.hpp>
+#include <Poseidon/Audio/Shared/AudioMath.hpp>
 
 #include <Poseidon/Foundation/Logging/Logging.hpp>
 
@@ -816,7 +817,9 @@ void Mixer::MixVoiceFrame(MixVoice& v, float* sendBuf)
         v._effectsFailed = !effects;
     }
 
-    const float att = InverseDistanceClamped(dist, p.refDist, p.maxDist, p.rolloff);
+    // WGR_AUDIO_AIR_LOSS: broadband air loss on top of the distance law (1 when off); the
+    // high-frequency share is Steam Audio's air absorption below.
+    const float att = InverseDistanceClamped(dist, p.refDist, p.maxDist, p.rolloff) * AudioMath::AirGain(dist);
     const float g1 = std::min(p.gain, 1.f) * att;
     const float g0 = v._lastGain < 0.f ? g1 : v._lastGain;
     const float dg = (g1 - g0) / kFrameSize;

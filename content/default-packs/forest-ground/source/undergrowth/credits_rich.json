@@ -1,0 +1,74 @@
+{
+ "rich_shrubs": [
+  {
+   "name": "Periwinkle Plant",
+   "source": "https://polyhaven.com/a/periwinkle_plant",
+   "licence": "CC0 1.0"
+  },
+  {
+   "name": "Leaf Set 024",
+   "source": "https://ambientcg.com/view?id=LeafSet024",
+   "licence": "CC0 1.0"
+  },
+  {
+   "name": "Leaf Set 009",
+   "source": "https://ambientcg.com/view?id=LeafSet009",
+   "licence": "CC0 1.0"
+  },
+  {
+   "name": "Leaf Set 022",
+   "source": "https://ambientcg.com/view?id=LeafSet022",
+   "licence": "CC0 1.0"
+  }
+ ],
+ "rich_herbs": [
+  {
+   "name": "Shrub Sorrel 01",
+   "source": "https://polyhaven.com/a/shrub_sorrel_01",
+   "licence": "CC0 1.0"
+  },
+  {
+   "name": "Celandine 01",
+   "source": "https://polyhaven.com/a/celandine_01",
+   "licence": "CC0 1.0"
+  },
+  {
+   "name": "Periwinkle Plant",
+   "source": "https://polyhaven.com/a/periwinkle_plant",
+   "licence": "CC0 1.0"
+  }
+ ],
+ "rich_grass": [
+  {
+   "name": "Grass Medium 02",
+   "source": "https://polyhaven.com/a/grass_medium_02",
+   "licence": "CC0 1.0"
+  }
+ ],
+ "rich_spruce": [
+  {
+   "name": "drawn (OpenPoseidon, GPL)",
+   "source": "convert_undergrowth_rich.py",
+   "licence": "GPL-3.0"
+  }
+ ],
+ "rich_fungi": [
+  {
+   "name": "drawn (OpenPoseidon, GPL)",
+   "source": "convert_undergrowth_rich.py",
+   "licence": "GPL-3.0"
+  }
+ ],
+ "rich_drift": [
+  {
+   "name": "Scattered Leaves 003",
+   "source": "https://ambientcg.com/view?id=ScatteredLeaves003",
+   "licence": "CC0 1.0"
+  },
+  {
+   "name": "Scattered Leaves 008",
+   "source": "https://ambientcg.com/view?id=ScatteredLeaves008",
+   "licence": "CC0 1.0"
+  }
+ ]
+}

@@ -33,7 +33,7 @@ fn view_transport_domain(far:f32,cam:&WgrCamera,settings:&WgrLayeredFog,height:&
 // Keep actual light metadata (including shadow slots) and reject malformed input
 // before it reaches a compute shader. The cap bounds the cost per fog participant;
 // prioritize incident-energy bounds so the nearby player's torch survives a town.
-fn local_lights(lights: &[WgrLight], camera: [f32;4], far: f32) -> Vec<WgrLight> {
+pub(crate) fn local_lights(lights: &[WgrLight], camera: [f32;4], far: f32) -> Vec<WgrLight> {
     if !camera.iter().all(|v|v.is_finite()) || !far.is_finite() || far<=0.0 {return Vec::new();}
     let eye=glam::Vec3::from_array([camera[0],camera[1],camera[2]]);
     let mut candidates=Vec::new();
@@ -42,14 +42,18 @@ fn local_lights(lights: &[WgrLight], camera: [f32;4], far: f32) -> Vec<WgrLight>
         let energy=input.diffuse[..3].iter().copied().fold(0.0f32,f32::max);
         if input.pos[3]<=0.0 || input.pos[3]>10000.0 || energy<=0.0 || energy>1e6 || input.dir[3].abs()>26.0 || input.diffuse[..3].iter().any(|v|*v<0.0) {continue;}
         let mut light=*input;
-        let multiplier=if light.dir[3]<0.5 && light.dir[0]>0.0 {light.dir[0]}else{10.0};
+        // TUNNEL-LIGHT: a spot's own reach multiplier rides in the length of its axis (> 1.01).
+        let axis_len=(light.dir[0]*light.dir[0]+light.dir[1]*light.dir[1]+light.dir[2]*light.dir[2]).sqrt();
+        let multiplier=if light.dir[3]<0.5 {if light.dir[0]>0.0 {light.dir[0]}else{10.0}} else if axis_len>1.01 {axis_len} else {10.0};
         let reach=light.pos[3]*multiplier;
         let position=glam::Vec3::from_array([light.pos[0],light.pos[1],light.pos[2]]);
         let distance=position.distance(eye);
         if !reach.is_finite() || reach<=0.0 || reach>100000.0 || !distance.is_finite() || distance>far+reach {continue;}
         if light.dir[3]>0.5 {
             let direction=glam::Vec3::from_array([light.dir[0],light.dir[1],light.dir[2]]).normalize_or_zero();
-            if direction.length_squared()<0.5 || light.diffuse[3]<0.0 || light.diffuse[3]>1.0 || light.ambient[3]<0.0 {continue;}
+            // TUNNEL-LIGHT: a negative ambient.w only flags the Unreal falloff; the fog wants the shape.
+            light.ambient[3]=light.ambient[3].abs();
+            if direction.length_squared()<0.5 || light.diffuse[3]<0.0 || light.diffuse[3]>1.0 {continue;}
             light.dir[..3].copy_from_slice(&direction.to_array());
         }
         let score=energy*(light.pos[3]/distance.max(light.pos[3])).powi(2);

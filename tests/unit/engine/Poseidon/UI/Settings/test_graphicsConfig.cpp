@@ -7,6 +7,7 @@
 
 #include <Poseidon/UI/Settings/GraphicsConfig.hpp>
 #include <Poseidon/UI/Settings/GraphicsApply.hpp>
+#include <Poseidon/World/Model/TreeSets.hpp>
 
 #include <filesystem>
 #include <fstream>
@@ -292,6 +293,66 @@ TEST_CASE("GraphicsConfig: Save then Load round-trips every field", "[Settings][
     CHECK(dst.gamma == src.gamma);
 }
 
+// The dev panel's Foliage tab persists the tree version and the forest-floor / bark switches here,
+// and GameApplication seeds them into the environment at boot (TreeSets::EnvFor). -1 = no override.
+TEST_CASE("GraphicsConfig: the Foliage tab's restart switches round-trip", "[Settings][GraphicsConfig][dev]")
+{
+    GraphicsConfig fresh;
+    CHECK(fresh.treeSet == -1);
+    CHECK(fresh.forestGround == -1);
+    CHECK(fresh.barkPom == -1);
+
+    const std::string path = TmpPath("treeset.cfg");
+    std::filesystem::remove(path);
+    GraphicsConfig src;
+    src.treeSet = Poseidon::TreeSets::kForestBlocks;
+    src.forestGround = 0;
+    src.undergrowth = 1;
+    src.fabForest = 0;
+    src.barkPom = 0;
+    src.groveSingles = 0;
+    REQUIRE(src.Save(path));
+    GraphicsConfig dst;
+    REQUIRE(dst.Load(path));
+    CHECK(dst.treeSet == Poseidon::TreeSets::kForestBlocks);
+    CHECK(dst.forestGround == 0);
+    CHECK(dst.undergrowth == 1);
+    CHECK(dst.fabForest == 0);
+    CHECK(dst.barkPom == 0);
+    CHECK(dst.groveSingles == 0);
+    CHECK(fresh.groveSingles == -1);
+}
+
+TEST_CASE("TreeSets: every version pins a consistent environment", "[Settings][dev][trees]")
+{
+    using namespace Poseidon::TreeSets;
+    EnvPin pins[4];
+    CHECK(EnvFor(kPackDefault, pins) == 0);
+    CHECK(EnvFor(kCount, pins) == 0);
+    for (int set = 0; set < kCount; ++set)
+    {
+        INFO("set " << set << " " << Label(set));
+        const int n = EnvFor(set, pins);
+        REQUIRE(n > 0);
+        REQUIRE(n <= 4);
+        // the environment a set pins must read back as that set
+        const auto value = [&](const char* name, bool fallback) {
+            for (int i = 0; i < n; ++i)
+                if (std::string(pins[i].name) == name)
+                    return pins[i].value[0] == '1';
+            return fallback;
+        };
+        const bool redirectsOff = [&] {
+            for (int i = 0; i < n; ++i)
+                if (std::string(pins[i].name) == "OP_HEDGES")
+                    return pins[i].value[0] == '0';
+            return false;
+        }();
+        CHECK(FromFlags(redirectsOff, value("OP_TREES", true), value("OP_FOREST_TREES", false),
+                        value("OP_FAB_TREES", false), value("OP_GROVE_TREES", true)) == set);
+    }
+}
+
 TEST_CASE("GraphicsConfig: Load on missing file returns false, leaves instance untouched", "[Settings][GraphicsConfig]")
 {
     const std::string path = TmpPath("nope.cfg");
@@ -480,5 +541,188 @@ TEST_CASE("GraphicsConfig: Allowed FPS cap values pass through unchanged", "[Set
         c.fpsCap = allowed;
         c.Normalize(env);
         CHECK(c.fpsCap == allowed);
+    }
+}
+
+// REFLECT-001 R.5: the reflections tier.
+TEST_CASE("GraphicsConfig: a reflections tier round-trips and joins the preset bundles", "[Settings][GraphicsConfig]")
+{
+    const std::string path = (std::filesystem::temp_directory_path() / "poseidon_reflect_cfg.cfg").string();
+    std::filesystem::remove(path);
+
+    GraphicsConfig saved;
+    saved.reflectionQuality = GraphicsConfig::TierMedium;
+    REQUIRE(saved.Save(path));
+    GraphicsConfig loaded;
+    REQUIRE(loaded.Load(path));
+    CHECK(loaded.reflectionQuality == GraphicsConfig::TierMedium);
+    std::filesystem::remove(path);
+
+    GraphicsConfig c;
+    c.ApplyPresetToTiers(GraphicsConfig::PresetLow);
+    CHECK(c.reflectionQuality == GraphicsConfig::TierLow);
+    c.ApplyPresetToTiers(GraphicsConfig::PresetUltra);
+    CHECK(c.reflectionQuality == GraphicsConfig::TierUltra);
+    c.reflectionQuality = GraphicsConfig::TierOff;
+    CHECK(c.DerivePresetFromTiers() == GraphicsConfig::PresetCustom);
+}
+
+TEST_CASE("GraphicsConfig: a file without the reflections key takes its preset's value", "[Settings][GraphicsConfig]")
+{
+    const std::string path = (std::filesystem::temp_directory_path() / "poseidon_reflect_old_cfg.cfg").string();
+    std::filesystem::remove(path);
+    {
+        // Written before the row existed: a High preset, no reflectionQuality key.
+        std::ofstream f(path);
+        f << "qualityPreset=2;\nversion=3;\n";
+    }
+    GraphicsConfig loaded;
+    REQUIRE(loaded.Load(path));
+    CHECK(loaded.qualityPreset == GraphicsConfig::PresetHigh);
+    CHECK(loaded.reflectionQuality == GraphicsConfig::TierHigh);
+    std::filesystem::remove(path);
+}
+
+// PERF-EFFECTS: the screen-effects tier (Low or High).
+TEST_CASE("GraphicsConfig: the effects tier round-trips, joins the preset bundles and accepts only Low/High",
+          "[Settings][GraphicsConfig]")
+{
+    const std::string path = (std::filesystem::temp_directory_path() / "poseidon_effects_cfg.cfg").string();
+    std::filesystem::remove(path);
+
+    GraphicsConfig saved;
+    saved.effectsQuality = GraphicsConfig::TierLow;
+    REQUIRE(saved.Save(path));
+    GraphicsConfig loaded;
+    REQUIRE(loaded.Load(path));
+    CHECK(loaded.effectsQuality == GraphicsConfig::TierLow);
+    std::filesystem::remove(path);
+
+    GraphicsConfig c;
+    CHECK(c.effectsQuality == GraphicsConfig::TierHigh);
+    c.ApplyPresetToTiers(GraphicsConfig::PresetLow);
+    CHECK(c.effectsQuality == GraphicsConfig::TierLow);
+    CHECK(c.DerivePresetFromTiers() == GraphicsConfig::PresetLow);
+    c.ApplyPresetToTiers(GraphicsConfig::PresetMedium);
+    CHECK(c.effectsQuality == GraphicsConfig::TierHigh);
+    c.ApplyPresetToTiers(GraphicsConfig::PresetUltra);
+    CHECK(c.effectsQuality == GraphicsConfig::TierHigh);
+    c.effectsQuality = GraphicsConfig::TierLow;
+    CHECK(c.DerivePresetFromTiers() == GraphicsConfig::PresetCustom);
+
+    c.effectsQuality = GraphicsConfig::TierMedium;
+    FakeEnvironment env;
+    c.Normalize(env);
+    CHECK(c.effectsQuality == GraphicsConfig::TierHigh);
+}
+
+TEST_CASE("GraphicsConfig: a file without the effects key takes its preset's value", "[Settings][GraphicsConfig]")
+{
+    const std::string path = (std::filesystem::temp_directory_path() / "poseidon_effects_old_cfg.cfg").string();
+    std::filesystem::remove(path);
+    {
+        // Written before the row existed: the laptop's Low profile, no effectsQuality key.
+        std::ofstream f(path);
+        f << "qualityPreset=0;\nversion=3;\n";
+    }
+    GraphicsConfig loaded;
+    REQUIRE(loaded.Load(path));
+    CHECK(loaded.qualityPreset == GraphicsConfig::PresetLow);
+    CHECK(loaded.effectsQuality == GraphicsConfig::TierLow);
+    std::filesystem::remove(path);
+}
+
+// DOF-GAMEPLAY: Cinematic by default (owner 2026-11-18), persisted, out-of-range values fall back to
+// the default, not in the presets.
+TEST_CASE("GraphicsConfig: depth of field defaults to cinematic and round-trips", "[Settings][GraphicsConfig]")
+{
+    const std::string path = (std::filesystem::temp_directory_path() / "poseidon_dof_cfg.cfg").string();
+    std::filesystem::remove(path);
+    GraphicsConfig c;
+    CHECK(c.depthOfField == 2);
+    c.LoadDefaults();
+    CHECK(c.depthOfField == 2);
+    c.depthOfField = 1;
+    REQUIRE(c.Save(path));
+    GraphicsConfig loaded;
+    REQUIRE(loaded.Load(path));
+    CHECK(loaded.depthOfField == 1);
+    std::filesystem::remove(path);
+    loaded.ApplyPresetToTiers(GraphicsConfig::PresetLow);
+    CHECK(loaded.depthOfField == 1);
+    loaded.depthOfField = 7;
+    FakeEnvironment env;
+    loaded.Normalize(env);
+    CHECK(loaded.depthOfField == 2);
+}
+
+// v4: a v3 file's Off is the old default (Save writes every key), so it becomes Cinematic; a v3
+// Subtle was chosen and stays; from v4 on a saved Off is honoured; a file without the key gets 2.
+TEST_CASE("GraphicsConfig: Migrate to v4 makes cinematic depth of field the default", "[Settings][GraphicsConfig]")
+{
+    {
+        GraphicsConfig c;
+        c.version = 3;
+        c.depthOfField = 0;
+        c.grassQuality = GraphicsConfig::TierOff;
+        REQUIRE(c.Migrate(60));
+        CHECK(c.depthOfField == 2);
+        CHECK(c.grassQuality == GraphicsConfig::TierOff); // v3 tiers are not touched
+        CHECK(c.version == GraphicsConfig::kVersion);
+    }
+    {
+        GraphicsConfig c;
+        c.version = 3;
+        c.depthOfField = 1;
+        REQUIRE(c.Migrate(60));
+        CHECK(c.depthOfField == 1);
+    }
+    {
+        GraphicsConfig c;
+        c.version = GraphicsConfig::kVersion;
+        c.depthOfField = 0;
+        CHECK_FALSE(c.Migrate(60));
+        CHECK(c.depthOfField == 0);
+    }
+    {
+        const std::string path = (std::filesystem::temp_directory_path() / "poseidon_dof_nokey.cfg").string();
+        {
+            std::ofstream f(path);
+            f << "version=3;" << std::endl;
+        }
+        GraphicsConfig loaded;
+        REQUIRE(loaded.Load(path));
+        CHECK(loaded.depthOfField == 2);
+        std::filesystem::remove(path);
+    }
+}
+
+// UMBAU-E1: what the Shadow Quality row costs once POSEIDON_SHADOW_TIERS=1 gives it a meaning.
+TEST_CASE("GraphicsApply: the shadow tiers keep the shipped look from High up and only get cheaper below",
+          "[Settings][GraphicsConfig]")
+{
+    using Poseidon::ShadowCostForTier;
+    // The Options row's highest label is High: High and Ultra must both be today's picture.
+    for (const auto tier : {GraphicsConfig::TierHigh, GraphicsConfig::TierUltra})
+    {
+        CHECK(ShadowCostForTier(tier).distanceScale == 1.0f);
+        CHECK(ShadowCostForTier(tier).resolution == 2048);
+    }
+    // Off never reaches the tuning (the scene switches shadows off): shipped values, like any unknown tier.
+    CHECK(ShadowCostForTier(GraphicsConfig::TierOff).distanceScale == 1.0f);
+    CHECK(ShadowCostForTier(GraphicsConfig::TierExtreme).distanceScale == 1.0f);
+    // Below High the reach only shrinks and the map never grows.
+    const auto medium = ShadowCostForTier(GraphicsConfig::TierMedium);
+    const auto low = ShadowCostForTier(GraphicsConfig::TierLow);
+    CHECK(medium.distanceScale < 1.0f);
+    CHECK(low.distanceScale < medium.distanceScale);
+    CHECK(low.distanceScale > 0.0f);
+    CHECK(low.resolution <= medium.resolution);
+    CHECK(medium.resolution <= 2048);
+    // Sizes the renderer's Shadows tab offers.
+    for (const auto tier : {GraphicsConfig::TierLow, GraphicsConfig::TierMedium, GraphicsConfig::TierHigh})
+    {
+        const int r = ShadowCostForTier(tier).resolution;
+        CHECK((r == 512 || r == 1024 || r == 2048 || r == 4096));
     }
 }

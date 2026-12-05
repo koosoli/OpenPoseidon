@@ -1,0 +1,14 @@
+{
+  "api": 1,
+  "comment": "ROOF-RELIEF (2026-11-24): the retail roof textures with their original albedo (2x resample) plus a height and normal map derived from their own tile outlines (bake_retail_roof_relief.py). Bohemia-derived, APL-SA: built from the owner's retail install into @OP_RetailHD only (Build-RetailHDPack.ps1), never committed as pixels. Entries say pom: true so the object parallax with its sun self-shadow runs on them.",
+  "sets": [
+    {"source": "data\\tasky_p.pac", "sourceArchive": "Dta\\Data.pbo", "name": "relief_tasky_p"},
+    {"source": "data\\tasky_p90.pac", "sourceArchive": "Dta\\Data.pbo", "name": "relief_tasky_p90"},
+    {"source": "data\\tasky_tmavsi.pac", "sourceArchive": "Dta\\Data.pbo", "name": "relief_tasky_tmavsi"},
+    {"source": "data\\tasky_tmavsi90.pac", "sourceArchive": "Dta\\Data.pbo", "name": "relief_tasky_tmavsi90"},
+    {"source": "data\\tasky_hnus.pac", "sourceArchive": "Dta\\Data.pbo", "name": "relief_tasky_hnus"},
+    {"source": "data\\tasky_hnus90.pac", "sourceArchive": "Dta\\Data.pbo", "name": "relief_tasky_hnus90"},
+    {"source": "o\\hous\\strecha_tasky.pac", "sourceArchive": "AddOns\\O.pbo", "name": "relief_strecha_tasky"},
+    {"source": "data\\kostel_strecha.pac", "sourceArchive": "Dta\\Data.pbo", "name": "relief_kostel_strecha"}
+  ]
+}

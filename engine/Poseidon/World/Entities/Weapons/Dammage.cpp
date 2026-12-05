@@ -1,9 +1,12 @@
 #include <Poseidon/World/Effects/BuildingBreach.hpp>
+#include <Poseidon/World/Entities/Vehicles/CrashLog.hpp> // VEH-CRASH diagnostic
+#include <Poseidon/World/Entities/Vehicles/Transport.hpp>
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/Dev/Diag/OpDiag.hpp> // DIAG-001 hooks, empty unless POSEIDON_DIAG
 
 #include <Poseidon/World/Scene/Object.hpp>
 #include <Poseidon/World/Entities/Weapons/Shots.hpp>
+#include <Poseidon/World/Entities/Vehicles/Armor/VehicleArmor.hpp> // armour
 #include <Poseidon/Core/Global.hpp>
 #include <Poseidon/Core/Config/UserConfig.hpp>
 #include <Poseidon/Graphics/Core/Engine.hpp> // GEngine (GPU-driven retained-scene drop on destruction)
@@ -124,6 +127,11 @@ void Object::IndirectDammage(Shot* shot, EntityAI* owner, Vector3Par pos, float 
     {
         return;
     }
+    val *= VehicleArmor::DamageFactor(this, shot); // armour: what the plate let through of this hit
+    if (val <= 0)
+    {
+        return;
+    }
     if ((ObjectType)_type == Temporary)
     {
         return;
@@ -132,7 +140,7 @@ void Object::IndirectDammage(Shot* shot, EntityAI* owner, Vector3Par pos, float 
     {
         return;
     }
-    if (GetDestructType() == DestructNo)
+    if (GetDestructType() == DestructNo && !TakesPartDamage()) // FOREST-DESTRUCT: a forest block's trees
     {
         return;
     }
@@ -154,6 +162,11 @@ void Object::DirectDammage(Shot* shot, EntityAI* owner, Vector3Par pos, float va
     {
         return;
     }
+    val *= VehicleArmor::DamageFactor(this, shot); // armour: what the plate let through of this hit
+    if (val <= 0)
+    {
+        return;
+    }
     if ((ObjectType)_type == Temporary)
     {
         return;
@@ -162,7 +175,7 @@ void Object::DirectDammage(Shot* shot, EntityAI* owner, Vector3Par pos, float va
     {
         return;
     }
-    if (GetDestructType() == DestructNo)
+    if (GetDestructType() == DestructNo && !TakesPartDamage()) // FOREST-DESTRUCT: a forest block's trees
     {
         return;
     }
@@ -222,6 +235,13 @@ void Object::LocalDammage(Shot* shot, EntityAI* owner, Vector3Par modelPos, floa
         Dev::OpDiag::DamageScope diagHit(this, owner, static_cast<const char*>(name), PositionModelToWorld(modelPos), val,
                                          valRange);
 #endif
+        if (CrashLog::Enabled() && dyn_cast<Transport, Object>(this))
+        {
+            if (shot)
+                CrashLog::Shot(*this, owner, static_cast<const char*>(name), val, valRange);
+            else
+                CrashLog::Unshot(*this, owner, val, valRange);
+        }
         // process dammage
         DoDammage(owner, modelPos, val, valRange, name);
         if (GetNetworkId().creator == 1)
@@ -506,6 +526,8 @@ void Object::SetDestroyed(float anim)
     // flip had already happened, SceneObjectRemoved never ran, and the retained renderer
     // kept drawing the intact house over the CPU-side collapse: two direct 120 mm hits
     // took the Everon hospoda to total 1.35 and nothing changed on screen.
+    if (_isDestroyed && !wasDestroyed)
+        VehicleArmor::OnDestroyed(this); // armour: "target destroyed" for the crew that penetrated it
     if ((_isDestroyed && !wasDestroyed) || (phase > 0 && oldPhase == 0))
     {
         _destroyedVisualPending = true;
@@ -751,6 +773,12 @@ bool Object::MustBeSaved() const
         return true;
     }
     if (_dammage && _dammage->MustBeSaved())
+    {
+        return true;
+    }
+    // A map object a mission hid (hideObject) keeps its identity: object streaming may then
+    // release its drawing but not the object, so it is still hidden when the camera returns.
+    if (_scriptHidden)
     {
         return true;
     }

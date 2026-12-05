@@ -19,11 +19,14 @@ struct SapiVoiceInfo
     std::string name;
     std::string gender; // "Male" / "Female" / ""
     bool english = false;
+    bool us = false; // American English (LCID 409)
 };
 /// Classic and OneCore voices with gender and language.
 std::vector<SapiVoiceInfo> SapiVoiceList();
 /// `voice`: a description substring from SapiVoices() (empty = system default).
 /// `rate`: -10..10.
+/// `pitch`: -10..10, 0 as the voice is (a woman's voice deepened for a soldier when no man's English voice is
+/// installed).
 bool SapiSpeakToWav(const std::string& text, const std::string& voice, int rate, std::string& wav,
-                    std::string& error);
+                    std::string& error, int pitch = 0);
 } // namespace Poseidon::NpcChat

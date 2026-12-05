@@ -1,0 +1,106 @@
+; FOOTPRINT-POM A/B (scripts/Capture-FootprintPom.ps1). Everon at 16:30 (owner 2026-11-19: "make an image where I
+; can see the parallax mapping better"): a low sun from the west, across north-south ruts and prints. On the
+; airfield grass a crewed M1 and three walkers go north; on the field nearest the centre (6225 5925) a crewed
+; M113 drives north, south and north again beside them (six belts of ruts, the first older than the 60 s
+; legacy decal: the dent lives 10 min). Then freefly poses 1-3 m above the ground, along and across; at each
+; the prints are switched OFF (triRenderTune footprint_pom 0: no dent, the legacy decal at full strength =
+; before) and ON (dent + faint decal), a frame of each kept. TUNE_MARK lines bound the GPU_TRACE windows.
+player setPos [4700, 3900, 0]
+_k = 0
+~6
+skipTime 5.5
+~1
+; --- grass: walkers north along x 5016 / 5018.5 and 5021, the M1 north along x 5010
+w1 setPos [5016, 4040, 0]
+w2 setPos [5018.5, 4038, 0]
+w3 setPos [5021, 4036, 0]
+~0.5
+w1 doMove [5016, 4095, 0]
+w2 doMove [5018.5, 4095, 0]
+w3 doMove [5021, 4095, 0]
+tank1 doMove [5010, 4100, 0]
+_t = 0
+#drive1
+~0.5
+_t = _t + 1
+? ((getPos tank1) select 1) < 4090 && _t < 60 : goto "drive1"
+~3
+_r = triRenderTune ["pos_tank1x", (getPos tank1) select 0]
+_r = triRenderTune ["pos_tank1z", (getPos tank1) select 1]
+_r = triRenderTune ["pos_w1z", (getPos w1) select 1]
+_pass = "dusk"
+_poses = [["g_ruts_across", 5003, 4066, 1.2, 90, -16], ["g_ruts_along", 5010.6, 4044, 1.0, 0, -13], ["g_boots_across", 5012.5, 4068, 1.0, 90, -17]]
+_next = "field"
+goto "shoot"
+
+#field
+; --- the field: walkers north along x 6240 / 6242.5 / 6245; the M113 north along x 6230, back south along
+; 6234, north again along 6226
+w1 setPos [6240, 5895, 0]
+w2 setPos [6242.5, 5893, 0]
+w3 setPos [6245, 5891, 0]
+~0.5
+w1 doMove [6240, 5950, 0]
+w2 doMove [6242.5, 5950, 0]
+w3 doMove [6245, 5950, 0]
+apc1 doMove [6230, 5958, 0]
+_t = 0
+#drive2
+~0.5
+_t = _t + 1
+? ((getPos apc1) select 1) < 5950 && _t < 60 : goto "drive2"
+apc1 doMove [6234, 5885, 0]
+_t = 0
+#drive3
+~0.5
+_t = _t + 1
+? ((getPos apc1) select 1) > 5893 && _t < 60 : goto "drive3"
+apc1 doMove [6226, 5958, 0]
+_t = 0
+#drive4
+~0.5
+_t = _t + 1
+? ((getPos apc1) select 1) < 5950 && _t < 60 : goto "drive4"
+~3
+_r = triRenderTune ["pos_apc1x", (getPos apc1) select 0]
+_r = triRenderTune ["pos_apc1z", (getPos apc1) select 1]
+_r = triRenderTune ["pos_w1z", (getPos w1) select 1]
+_poses = [["f_ruts_across", 6219, 5922, 1.2, 90, -16], ["f_ruts_along", 6230.4, 5889, 1.0, 0, -13], ["f_many", 6216, 5918, 3.0, 90, -32], ["f_boots_across", 6236.5, 5922, 1.0, 90, -15], ["f_boots_along", 6241.2, 5890, 1.0, 0, -15]]
+_next = "done"
+goto "shoot"
+
+#shoot
+; park the walkers away from the poses (their bodies and shadows off the prints)
+w1 setPos [4730, 3880, 0]
+w2 setPos [4735, 3880, 0]
+w3 setPos [4740, 3880, 0]
+~0.5
+w1 doMove [4730, 3880, 0]
+w2 doMove [4735, 3880, 0]
+w3 doMove [4740, 3880, 0]
+_i = 0
+#pose
+_p = _poses select _i
+_x = _p select 1
+_z = _p select 2
+_c = triFreeFlyPose format ["[%1,%2,%3] az %4 el %5", _x, _z, (triTerrainHeight [_x, _z]) + (_p select 3), _p select 4, _p select 5]
+player setPos [4700, 3900, 0]
+_k = _k + 1
+_r = triRenderTune ["mark_pose", _k]
+_r = triRenderTune ["footprint_pom", 0]
+; a track decal re-reads its alpha every 3 s (its simulation step): hold each state 4 s
+~4
+triScreenshot format ["%1_%2_off", _pass, _p select 0]
+~1
+_r = triRenderTune ["footprint_pom", 1]
+~4
+triScreenshot format ["%1_%2_on", _pass, _p select 0]
+~1
+_i = _i + 1
+? _i < count _poses : goto "pose"
+goto _next
+
+#done
+_r = triRenderTune ["mark_pose", 99]
+~1
+triEndTest

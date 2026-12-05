@@ -3,6 +3,7 @@
 #include <Poseidon/Core/Config/CombatAssistSettings.hpp>
 #include <Poseidon/UI/InGame/CombatAssistMath.hpp>
 #include <Poseidon/World/Entities/Infantry/SoldierOld.hpp>
+#include <Poseidon/World/Entities/Vehicles/Misc/Ship.hpp>
 #include <Poseidon/World/Weather/WindModel.hpp>
 #include <Poseidon/World/Entities/Weapons/GrenadeFuse.hpp>
 #include <Poseidon/World/World.hpp>
@@ -10,6 +11,7 @@
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
 #include <Poseidon/Input/InputSubsystem.hpp>
 #include <Poseidon/UI/InGame/InGameUIImpl.hpp>
+#include <Poseidon/UI/InGame/InteractPrompt.hpp>
 #include <Poseidon/UI/Controls/CursorLayout.hpp>
 #include <Poseidon/UI/LayoutCanvas.hpp>
 #include <Poseidon/Graphics/Core/Engine.hpp>
@@ -1213,6 +1215,33 @@ void InGameUI::DrawHUD(const Camera& camera, EntityAI* vehicle, CameraType cam)
 
     DrawCombatAssists(camera, vehicle);
 
+    // (OP) a warship's helm laying her battery (Ship::HelmGunsInput): where the rounds will fall, how far and how long
+    // they fly, and whether a turret bears on it loaded (owner, 2026-10-28: "indicator on the cursor shows where we
+    // shoot")
+    if (Ship* ship = dyn_cast<Ship>(vehicle); ship && unit == ship->PilotUnit() && !GWorld->HasMap())
+    {
+        Vector3 aim;
+        float range = 0, flight = 0;
+        bool ready = false;
+        float loading = 0;
+        if (ship->HelmGunnery(aim, range, flight, ready, loading))
+        {
+            char state[32];
+            if (ready)
+                snprintf(state, sizeof(state), "FIRE");
+            else if (loading >= 0.5f)
+                snprintf(state, sizeof(state), "loading %.0f s", loading); // (the next turret that bears)
+            else
+                snprintf(state, sizeof(state), "laying");
+            char buffer[128];
+            snprintf(buffer, sizeof(buffer), "%s  %.0f m, splash %.0f s", state, range, flight);
+            CursorTexts texts;
+            texts.Add(buffer, 0);
+            const PackedColor mark(ready ? Color(1.0f, 0.35f, 0.2f, 0.95f) : Color(1.0f, 0.85f, 0.4f, 0.8f));
+            DrawCursor(camera, vehicle, aim - camera.Position(), 25.0f, _iconMission, actW, actH, mark, false, texts);
+        }
+    }
+
     bool isMap = GWorld->HasMap();
     AIUnit* commanderUnit = vehicle->CommanderUnit();
     if (!commanderUnit)
@@ -1258,6 +1287,7 @@ void InGameUI::DrawHUD(const Camera& camera, EntityAI* vehicle, CameraType cam)
     if (_showCursors && !GWorld->GetPlayerSuspended())
     {
         _actions.OnDraw();
+        InteractPrompt::Draw(*this, camera, unit);
     }
 
     // TD cheat

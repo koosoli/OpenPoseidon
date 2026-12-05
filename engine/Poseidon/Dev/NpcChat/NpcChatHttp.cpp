@@ -70,7 +70,12 @@ HttpResponse HttpSend(const HttpRequest& request, const std::atomic<bool>* cance
     }
     else
     {
-        headers = curl_slist_append(headers, "Content-Type: application/json");
+        // JSON unless the request names its own type (Azure: SSML, a WAV clip)
+        bool typed = false;
+        for (const auto& [name, value] : request.headers)
+            typed = typed || name == "Content-Type";
+        if (!typed)
+            headers = curl_slist_append(headers, "Content-Type: application/json");
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, request.body.data());
         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(request.body.size()));
     }

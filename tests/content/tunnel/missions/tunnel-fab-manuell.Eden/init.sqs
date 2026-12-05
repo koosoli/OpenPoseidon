@@ -1,0 +1,25 @@
+; Fab-Tunnel (Demo-Karte des Fab-Pakets Underground Tunnel) zum Selberspielen. Erzeugt von make_fab_manual_mission.py.
+{_x setCaptive true} forEach [player, a1, a2, a3]
+fbSX = 6400
+fbSY = 5600
+fbPr = "HeliHEmpty" createVehicle [6400, 5600, 0]
+fbPr setPos [6400, 5600, 0]
+fbH = (getPosASL fbPr) select 2
+deleteVehicle fbPr
+fbLampsOn = true
+OP_FAB_TEILE = []
+OP_FAB_FERTIG = false
+OP_TK_LAMPS = []
+showCinemaBorder false
+player addAction ["Nebel staerker (+0,1)", "nebel_plus.sqs"]
+player addAction ["Nebel schwaecher (-0,1)", "nebel_minus.sqs"]
+[6400, 5600, fbH] exec "\op_tunfab\aufbau.sqs"
+hint "Die Fab-Tunnelanlage wird aufgebaut (einige Sekunden, die Teile erscheinen nacheinander). Danach stehst du im Bahntunnel."
+#warte
+~3
+?(!OP_FAB_FERTIG): goto "warte"
+~3
+player setPosASL [6445.6, 5598.8, fbH + (-45.946)]
+player setDir 270
+hint "Anlage steht. Funk 0-0-: 1 du in den Bahntunnel, 2 in die Halle, 3 in den Ziegelgang, 4 nach oben an den Schacht, 5 KI zu dir, 6 KI durch den Bahntunnel, 7 KI in die Halle, 8 Leuchten an/aus, 9 in den Aufzug, 0 an die lange Leiter. Leitern: am Fuss oder oben das Aktionsmenue. Aufzug: im Korb Aufzug fahren, an der Tuer Aufzug rufen. Nebel: Aktionsmenue Nebel staerker/schwaecher (0 = aus)."
+exit

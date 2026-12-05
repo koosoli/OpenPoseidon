@@ -4,6 +4,7 @@
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/Core/Config/EngineConfig.hpp>
 #include <Poseidon/AI/VehicleAI.hpp>
+#include <Poseidon/AI/AISight.hpp>
 #include <Poseidon/World/Terrain/Visibility.hpp>
 #include <Poseidon/AI/AI.hpp>
 #include <Poseidon/Core/Global.hpp>
@@ -64,6 +65,7 @@ void SensorUpdate::Init()
     time = TIME_MIN;
     lastVisible = TIMESEC_MIN;
     vis8 = 0;
+    size8 = 0;
 }
 
 RString SensorUpdate::DiagText() const
@@ -403,6 +405,16 @@ int SensorList::UpdateCell(SensorRowID r, SensorColID c)
 
         // sophisticated check (4D: 3D + time)
         float dirty = toMoved + fromMoved + timeMoved * 0.1;
+        // AI-SIGHT (AI_FOLIAGE_VIS): going prone hardly moves a man's position, so the 2001
+        // cell kept seeing him standing for up to 20 s. A stance change is a dirty cell.
+        int size8 = 0;
+        const bool foliage = AISight::FoliageEnabled();
+        if (foliage)
+        {
+            size8 = toInt(to->VisibleSize() * 64);
+            saturate(size8, 0, 255);
+            dirty += abs(size8 - int(info.size8)) * (8.0f / 64);
+        }
         if (dirty < unimportance)
         {
             return 0;
@@ -410,12 +422,32 @@ int SensorList::UpdateCell(SensorRowID r, SensorColID c)
 
         // check from/to camera/aiming positions
         float visibility = GLOB_LAND->Visible(from, to);
+        // AI-SIGHT (AI_FOLIAGE_VIS): grass and lying snow the renderer draws on the line.
+        if (foliage && visibility > 0.02f)
+        {
+            visibility *= AISight::FoliageFactor(from, to);
+        }
+        info.size8 = (unsigned char)size8;
 
         info.SetVisibility(visibility);
         info.rowPos = fromPosition;
         info.colPos = to->Position();
         info.time = Glob.time;
-        if (visibility > 0.02f)
+        // AI-SIGHT (AI_SIGHT_ENV): "seen now" -- the clock the fire memory runs on -- also needs light and
+        // clear air; vis8 stays the geometric answer (CalcVisibility applies fog and dark to it already).
+        float seen = visibility;
+        if (seen > 0.02f && AISight::EnvEnabled() &&
+            fromPosition.Distance2(to->Position()) > Square(AISight::MaxSightRange(to)))
+        {
+            seen = 0; // beyond the farthest an eye picks him out: no "seen now", so no firing at his position
+        }
+        if (seen > 0.02f && AISight::EnvEnabled())
+        {
+            Person* person = fromUnit->GetPerson();
+            const bool nv = (person && person->IsNVEnabled() && person->IsNVWanted()) || from->GetType()->GetNightVision();
+            seen *= AISight::EnvSightFactor(from, to, nv);
+        }
+        if (seen > 0.02f)
         {
             info.SetLastVisible(Glob.time);
         }
@@ -550,6 +582,10 @@ void SensorList::CheckPos()
 int SensorList::SmartUpdateAll()
 {
     CheckPos();
+    if (AISight::FoliageEnabled() || AISight::EnvEnabled())
+    {
+        AISight::ReportStats(Glob.time.toFloat());
+    }
     int sum = 0;
     // CWR fork: raised from 4/4 (tuned for 2001 CPUs) so line of sight
     // refreshes quickly even with hundreds of units

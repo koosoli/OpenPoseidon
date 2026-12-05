@@ -4,6 +4,7 @@
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/AI/AI.hpp>
+#include <Poseidon/AI/Path/CostLog.hpp>
 #include <Poseidon/UI/Locale/Stringtable/CodepageTranscode.hpp>
 #include <Poseidon/AI/AIRadio.hpp>
 #include <Poseidon/Core/Global.hpp>
@@ -22,6 +23,7 @@
 #include <Poseidon/Game/OperMap.hpp>
 
 #include <Poseidon/World/Entities/Vehicles/House.hpp>
+#include <Poseidon/AI/Path/HouseLink.hpp>
 #include <Poseidon/Network/Network.hpp>
 #include <Poseidon/World/Entities/Infantry/MoveActions.hpp>
 
@@ -31,6 +33,7 @@
 #include <Poseidon/Foundation/Time/Time.hpp>
 #include <cmath>
 #include <utility>
+#include <vector>
 #include <Poseidon/Foundation/Common/FltOpts.hpp>
 #include <Poseidon/Foundation/Containers/Array.hpp>
 #include <Poseidon/Foundation/Containers/StaticArray.hpp>
@@ -46,6 +49,8 @@
 
 #include <Poseidon/AI/Path/AIDefs.hpp>
 #include <Poseidon/AI/Path/SimplePathAdmission.hpp>
+#include <cmath>
+#include <cstdlib>
 #pragma warning(disable : 4355)
 
 namespace Poseidon
@@ -179,6 +184,15 @@ void AILocker::LockPosition(Vector3Val pos, float radius, bool soldier, float si
             for (i = 0; i < roadList.Size(); i++)
             {
                 RoadLink* item = roadList[i];
+                // Legacy P3D road pieces were long enough for one locked
+                // section to represent a blocked road. Procedural links are
+                // only ~2 metres: a parked car would lock several consecutive
+                // links and disconnect the whole road graph, making cars
+                // report their movement orders as unreachable ("Negative").
+                // Terrain-cell locks and vehicle collision avoidance still
+                // handle occupied positions; keep the path graph traversable.
+                if (item->IsWay())
+                    continue;
                 if (item->IsInside(pos, size))
                 {
                     item->Lock();
@@ -493,6 +507,14 @@ void AIUnit::Load(const ParamEntry& cls)
             info._face = a2Face;
         }
         soldier->SetFace(info._face);
+        // and glasses of his kind (most wear none: USMC_Glasses weighs None 825 against 175)
+        if (const RString a2Glasses = Arma1Compat::Arma2RandomGlasses(
+                soldier->GetType()->GetName(), soldier->GetShape() ? soldier->GetShape()->GetName() : "",
+                static_cast<uint32_t>(std::hash<std::string>{}(std::string((const char*)info._name) + "|glasses")));
+            a2Glasses.GetLength() > 0)
+        {
+            info._glasses = a2Glasses;
+        }
         soldier->SetGlasses(info._glasses);
         info._speaker = cls >> "speaker";
         info._pitch = cls >> "pitch";
@@ -1062,11 +1084,13 @@ AIUnit* AIUnit::CreateObject(NetworkMessageContext& ctx)
     subgrp->AddUnit(unit);
 
     // temporary select leader (avoid diag output)
-    if (!grp->Leader())
+    // Leader() self-heals, so it never reported a missing leader and a client's copy of a
+    // group never elected one; ask HasLeader() as the server-side sites do (VBS1 Remastered 4bb3e58).
+    if (!grp->HasLeader())
     {
         grp->GetCenter()->SelectLeader(grp);
     }
-    if (!subgrp->Leader())
+    if (!subgrp->HasLeader())
     {
         subgrp->SelectLeader();
     }
@@ -1846,8 +1870,23 @@ void AIUnit::CopyPath(const IAIPathPlanner& planner)
     _path.SetSearchTime(Glob.time);
 }
 
+// MrDudeX-Ai-Path V4: the building whose path is NEAREST to pos, not the first one within 2.5 m in object-grid order --
+// where two buildings meet (tunnel pieces, a bunker next to its trench) the first one found was arbitrary.
+// POSEIDON_AI_INSIDE_NEAREST=0 restores the first match.
+static bool InsideNearestEnabled()
+{
+    static const bool on = [] {
+        const char* e = std::getenv("POSEIDON_AI_INSIDE_NEAREST");
+        return !(e && *e == '0');
+    }();
+    return on;
+}
+
 static const IPaths* InsideBuilding(Vector3Val pos)
 {
+    const bool nearestWins = InsideNearestEnabled();
+    const IPaths* best = nullptr;
+    float bestDist2 = Square(2.5);
     int xMin, xMax, zMin, zMax;
     ObjRadiusRectangle(xMin, xMax, zMin, zMax, pos, pos, 50);
     int x, z;
@@ -1888,12 +1927,21 @@ static const IPaths* InsideBuilding(Vector3Val pos)
                 int nearestIndex = building->FindNearestPoint(pos, nearest, Square(2.5));
                 if (nearestIndex >= 0)
                 {
-                    return building;
+                    if (!nearestWins)
+                    {
+                        return building;
+                    }
+                    const float d2 = nearest.Distance2(pos);
+                    if (!best || d2 < bestDist2)
+                    {
+                        best = building;
+                        bestDist2 = d2;
+                    }
                 }
             }
         }
     }
-    return nullptr;
+    return best;
 }
 
 // Malprave terrainHole3: script positions are relative to the terrain, so "doMove [x, y, 0]" into a cellar under a
@@ -1905,6 +1953,18 @@ static const IPaths* InsideBuilding(Vector3Val pos)
 static const IPaths* InsideBuildingHole(Vector3& pos)
 {
     if (!GLandscape->InTerrainHole(pos.X(), pos.Z()))
+    {
+        return nullptr;
+    }
+    // MrDudeX-Ai-Path V6: over a HIDDEN hole (a cave or tunnel under drawn terrain) a target on the terrain is on the
+    // terrain: the ground there holds and is walked on. Only targets below it, or in a drawn opening, go down.
+    // POSEIDON_AI_HIDDEN_HOLE_SURFACE=0 restores the old rule (every target over any hole goes down).
+    static const bool hiddenSurface = [] {
+        const char* e = std::getenv("POSEIDON_AI_HIDDEN_HOLE_SURFACE");
+        return !(e && *e == '0');
+    }();
+    if (hiddenSurface && !GLandscape->InDrawnTerrainHole(pos.X(), pos.Z()) &&
+        pos.Y() > GLandscape->SurfaceY(pos.X(), pos.Z()) - 0.5f)
     {
         return nullptr;
     }
@@ -2040,14 +2100,33 @@ bool AIUnit::CreatePath(Vector3Val from, Vector3Val to)
         }
         else
         {
+            // MrDudeX-Ai-Path V1/V3: linked buildings, and buildings whose exits all lie under the terrain
+            if (CreateLinkedHousePath(from, toHole, fromBuilding, toBuilding))
+            {
+                return true;
+            }
             return CreateNoRoadPath(from, toHole, fromBuilding, toBuilding);
         }
     }
-    if (!GetVehicle()->IsCautious() && CreateRoadPath(from, to))
+    // OP_A2_PATHLOG=1: which kind of path the unit got, and the speed its costs imply (elek2:
+    // Chernarus cars at 44 km/h -- no road path?).
+    static const bool pathLog = [] {
+        const char* e = std::getenv("OP_A2_PATHLOG");
+        return e && *e == '1';
+    }();
+    const bool cautious = GetVehicle()->IsCautious();
+    const bool road = !cautious && CreateRoadPath(from, to);
+    const bool ok = road || CreateNoRoadPath(from, to);
+    if (pathLog && ok && _path.Size() >= 2)
     {
-        return true;
+        const float d = sqrtf((_path[_path.Size() - 1]._pos - _path[0]._pos).SquareSizeXZ());
+        const float c = _path[_path.Size() - 1]._cost;
+        LOG_INFO(AI, "A2 path {}: {} n={} {:.0f} m implied {:.0f} km/h", (const char*)GetDebugName(),
+                 cautious ? "cautious" : road ? "ROAD" : "operative", _path.Size(), d, c > 0 ? 3.6f * d / c : 0.f);
     }
-    return CreateNoRoadPath(from, to);
+    if (ok && CostLogEnabled()) // OP_A2_COSTLOG=1: the operative path item by item
+        LogOperativePathCosts(*this, _path);
+    return ok;
 }
 
 bool AIUnit::CheckEmpty(Vector3Par pos)
@@ -2159,7 +2238,7 @@ bool AIUnit::CreateNoRoadPath(Vector3Val from, Vector3Val pos, const IPaths* fro
             veh->PerformLock();
             return false; // no point
         }
-        fromBuildingToPos = fromBuilding->FindNearestExit(pos, fromOutside);
+        fromBuildingToPos = HouseLink::FindNearestExit(fromBuilding, pos, fromOutside); // V3: surface exits first
         if (fromBuildingToPos < 0)
         {
             LOG_DEBUG(AI, "Unit {}: From building exit not found", (const char*)GetDebugName());
@@ -2180,7 +2259,7 @@ bool AIUnit::CreateNoRoadPath(Vector3Val from, Vector3Val pos, const IPaths* fro
             veh->PerformLock();
             return false; // no point
         }
-        toBuildingFromPos = toBuilding->FindNearestExit(from, toOutside);
+        toBuildingFromPos = HouseLink::FindNearestExit(toBuilding, from, toOutside); // V3: surface exits first
         if (toBuildingFromPos < 0)
         {
             LOG_DEBUG(AI, "Unit {}: To building exit not found", (const char*)GetDebugName());
@@ -2388,7 +2467,12 @@ PrefixPostfix:
     }
 
     /**/
-    _path[0]._pos = GLandscape->PointOnSurface(from[0], combatHeight, from[2]);
+    // MrDudeX-Ai-Path V3: a start inside a building under the terrain stays where it is (it was lifted to the surface
+    // above the man, and the first leg of the path then ran up through the earth)
+    if (!(fromBuilding && HouseLink::SkipBuriedExits() && HouseLink::IsBuried(from - Vector3(0, combatHeight, 0))))
+    {
+        _path[0]._pos = GLandscape->PointOnSurface(from[0], combatHeight, from[2]);
+    }
 
     if (!map.IsAlternateGoal())
     {
@@ -2419,6 +2503,77 @@ bool AIUnit::CreateRoadPath(Vector3Val from, Vector3Val to)
     RoadPathArray roadPath; // StaticArray
     static StaticStorage<Vector3> vectorStorage;
     roadPath.SetStorage(vectorStorage.Init(128));
+
+    // Generated ways are a centerline graph. The legacy SearchPath call
+    // allows the driver's physical position/waypoint to be several metres
+    // to one side and can then fail (or choose an unrelated nearby road),
+    // silently falling back to terrain A*. For an explicitly procedural
+    // strategic route, project entry/exit onto the SAME way graph and
+    // retain every routed connection as an operative steering point.
+    if (_planner && _planner->IsUsingWayRoute() && GRoadNet->HasWays())
+    {
+        // Local goals in the 18 m strategic plan are *not* mission
+        // destinations. If Path::End stops at one of these intermediate
+        // goals, LeaderPathPilot reports StepCompleted early. Search to the
+        // actual final waypoint instead, preserving road bends end-to-end.
+        Vector3 finalTarget = to;
+        const int nPlan = _planner->GetPlanSize();
+        if (nPlan > 0)
+            _planner->GetPlanPosition(nPlan - 1, finalTarget);
+        Vector3 entry, exit;
+        if (GRoadNet->GetNearestWayPoint(from, 12.f, entry) &&
+            GRoadNet->GetNearestWayPoint(finalTarget, 35.f, exit) &&
+            (entry - exit).SquareSizeXZ() > Square(3.f))
+        {
+            roadPath.Clear();
+            if (GRoadNet->SearchPath(entry, exit, roadPath, 1.f) && roadPath.Size() >= 2)
+            {
+                // Six-metre steering points retain curved roads without
+                // forcing the pilot to scan thousands of 2 m links every
+                // simulation tick. Strategic sampling remains 18 m.
+                std::vector<Vector3> sampled;
+                RoadNet::SampleWayRoute(roadPath, sampled, 6.f);
+                std::vector<Vector3> drive;
+                drive.reserve(sampled.size() + 4);
+                auto appendPoint = [&drive](Vector3Val p)
+                {
+                    if (drive.empty() || (drive.back() - p).SquareSizeXZ() > Square(0.2f))
+                        drive.push_back(p);
+                };
+                appendPoint(from);
+                appendPoint(entry);
+                for (const Vector3& point : sampled)
+                    appendPoint(point);
+                appendPoint(exit);
+                appendPoint(finalTarget);
+                if (drive.size() >= 2)
+                {
+                    veh->PerformLock();
+                    _path.Resize(static_cast<int>(drive.size()));
+                    int maxIndex = -1;
+                    for (int i = 0; i < static_cast<int>(drive.size()); ++i)
+                    {
+                        Vector3 p = GLandscape->PointOnSurface(drive[i].X(), combatHeight, drive[i].Z());
+                        _path[i]._pos = p;
+                        _path[i]._cost = 0.f;
+                        if (maxIndex < 0 && i > 1 &&
+                            (p - from).SquareSizeXZ() >= Square(DIST_MAX_OPER))
+                            maxIndex = i;
+                    }
+                    veh->FillPathCost(_path);
+                    _path.SetOperIndex(1);
+                    _path.SetMaxIndex(maxIndex < 0 || _lastPlan
+                        ? _path.Size() : maxIndex);
+                    _path.SetOnRoad(true);
+                    LOG_DEBUG(AI, "{}: following procedural way centerline, {} steering points",
+                              (const char*)GetDebugName(), drive.size());
+                    return true;
+                }
+            }
+            LOG_DEBUG(AI, "{}: local procedural road path failed ({:.1f},{:.1f}) to ({:.1f},{:.1f})",
+                      (const char*)GetDebugName(), entry.X(), entry.Z(), exit.X(), exit.Z());
+        }
+    }
 
     if (!GRoadNet->SearchPath(from, to, roadPath, 1.25 * precision))
     {

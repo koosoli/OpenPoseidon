@@ -1,0 +1,45 @@
+version=11;
+// The AI-car-against-a-wall test ground (fix/ai-car-wall-stuck, 2026-11-07): Everon's Morton, WEST's HQ in Conquest,
+// where the owner saw jeeps nosed into a house wall that never got free. Only the player is placed, captive and
+// invulnerable, south-west of the town; scripts/Test-CarWallStuck.ps1 creates each jeep and its crew through the
+// harness (nose to a wall, a move order beyond the house) and logs where it gets to.
+class Mission
+{
+	randomSeed=1985;
+	class Intel
+	{
+		startWeather=0.0;
+		forecastWeather=0.0;
+		startFog=0;
+		forecastFog=0;
+		year=1985;
+		month=6;
+		day=21;
+		hour=11;
+		minute=0;
+	};
+	class Groups
+	{
+		items=1;
+		class Item0
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={5060,0,3880};
+					azimut=45;
+					id=0;
+					side="WEST";
+					vehicle="SoldierWB";
+					player="PLAYER COMMANDER";
+					leader=1;
+					skill=1;
+					init="this setCaptive true; this allowDammage false";
+				};
+			};
+		};
+	};
+};

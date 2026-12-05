@@ -1,0 +1,88 @@
+; Showcase: infantry under mortars and an air attack at golden hour (generate_showcase.py assault). Three squads run
+; west across the open field; mortars fall among them and two A-10s strafe them. Each round the living go back to the
+; start and run again. The camera: in front of the running men at the grass, beside a runner, round a squad, in a
+; runner's eyes as the shells land, looking up at an A-10's dive, behind it on its run, a crane over the field.
+showCinemaBorder false
+[] exec "noborder.sqs"
+enableRadio false
+camUseNVG false
+setViewDistance 2500
+_cam = "camera" camCreate [4900, 11180, 2]
+_cam cameraEffect ["internal", "back"]
+_cam camSetFov 0.7
+_cam camCommit 0
+titleCut ["", "BLACK IN", 3]
+#round
+; every squad back at the start line, running west
+_k = 0
+{_g = _x; _j = 0; {if (alive _x) then {_x setPos [5070 + 6 * (_j mod 4) + 30 * _k, 11140 + 40 * _k + 5 * (_j / 4), 0]; _x setDir 270; _x doMove [4620, 11140 + 40 * _k + (random 20)]}; _j = _j + 1} forEach (units _g); _g setBehaviour "AWARE"; _g setSpeedMode "FULL"; _g setCombatMode "BLUE"; _k = _k + 1} forEach [g1, g2, g3]
+_r = (units g2) select 0
+{if (alive _x) then {_r = _x}} forEach (units g2)
+~1
+
+; at the grass in front of them as they come, the first mortars among them
+_cam camSetFov 0.7
+_cam camSetPos [4930, 11190, 1.5]
+_cam camSetTarget [5040, 11180, 1.5]
+_cam camCommit 0
+~2.5
+[[5010, 11120], [4980, 11240], 8, 0.5, 25, "MortarShell"] exec "barrage.sqs"
+~8
+
+; beside a runner
+[_cam, _r, [4, 2, 1.4], [0, 0, 1.2], 6] exec "follow.sqs"
+~1.5
+[[4980, 11130], [4950, 11230], 6, 0.6, 20, "MortarShell"] exec "barrage.sqs"
+~4.5
+
+; round the running squad
+[_cam, _r, [14, 10], [3, 6], 200, -120, 7, 1] exec "orbit.sqs"
+~1
+[[4960, 11130], [4930, 11230], 6, 0.5, 20, "MortarShell"] exec "barrage.sqs"
+~6
+
+; in a runner's eyes as the shells land round him
+_cam cameraEffect ["terminate", "back"]
+_r switchCamera "INTERNAL"
+~0.5
+[[4945, 11150], [4915, 11210], 6, 0.5, 18, "MortarShell"] exec "barrage.sqs"
+~7
+_cam cameraEffect ["internal", "back"]
+camUseNVG false
+
+; looking up at an A-10's dive, its run walking towards the camera
+[s1, [4900, 11180], 270, "Shell73"] exec "strafe.sqs"
+_cam camSetFov 0.6
+_cam camSetPos [4850, 11205, 1.2]
+_cam camSetTarget s1
+_cam camCommit 0
+~10.5
+
+; behind the second A-10 on its run
+[s2, [4880, 11160], 250, "Shell73"] exec "strafe.sqs"
+~0.2
+[_cam, s2, [6, -40, 8], [0, 60, -10], 10] exec "follow.sqs"
+~10
+
+; a crane up over the field, the mortars across it
+_cam camSetFov 0.7
+_cam camSetPos [4860, 11100, 3]
+_cam camSetTarget [4930, 11180, 0]
+_cam camCommit 0
+~0.1
+[[4960, 11100], [4870, 11260], 16, 0.35, 35, "MortarShell"] exec "barrage.sqs"
+_cam camSetPos [4800, 11040, 65]
+_cam camCommit 11
+~11
+
+; across the field after it, low: the craters, the fallen
+_cam camSetFov 0.75
+_cam camSetPos [5030, 11120, 1.5]
+_cam camSetTarget [4980, 11180, 0]
+_cam camCommit 0
+~0.1
+_cam camSetPos [4880, 11150, 2.0]
+_cam camSetTarget [4840, 11220, 0]
+_cam camCommit 11
+~11
+goto "round"

@@ -3274,7 +3274,15 @@ NativeInstallTexturePrep DecodeNativeInstallTextureKeys(const std::vector<std::s
                      if (loaded && store.PutDdsPrepared(keys[i], std::move(source), options, generation))
                          ++prepared;
                      else
+                     {
                          ++failed;
+                         // ROAD-PHASES: which ones the pool could not hand over, and why -- each is
+                         // decoded on the main thread later. A few per process.
+                         static std::atomic<int> reported{0};
+                         if (reported.fetch_add(1) < 12)
+                             LOG_INFO(World, "Native install texture not prepared ({}): {}",
+                                      loaded ? "store refused" : "decode failed", keys[i]);
+                     }
                  }
                  catch (...)
                  {

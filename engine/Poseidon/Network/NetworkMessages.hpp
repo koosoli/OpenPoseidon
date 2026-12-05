@@ -248,6 +248,23 @@ DECLARE_NET_MESSAGE(GroupSynchronization,GROUP_SYNC_MSG)
 	XX(float, rain, NDTFloat, NCTNone, DEFVALUE(float, 0), DOC_MSG("Rain density 0..1"), IdxTransfer)
 
 DECLARE_NET_MESSAGE(DateTimeWeather,DATE_TIME_WEATHER_MSG)
+// Vehicle armour: the verdict of a round against a vehicle's armour, from the machine the round is local on
+// to every other (World/Entities/Vehicles/Armor/VehicleArmor.hpp): the round's copies fly on from a ricochet
+// (they wait at the plate for it), each machine shows the effects, the vehicle's owner keeps a penetration
+// for the spall.  Also carries a module / crew / fire event (outcome AOModule).  Not kept for late joiners.
+#define ARMOR_HIT_MSG(XX) \
+	XX(OLink<Object>, target, NDTRef, NCTNone, DEFVALUENULL, DOC_MSG("The vehicle struck"), IdxTransferRef) \
+	XX(OLink<Object>, shot, NDTRef, NCTNone, DEFVALUENULL, DOC_MSG("The round"), IdxTransferRef) \
+	XX(OLink<Object>, shooter, NDTRef, NCTNone, DEFVALUENULL, DOC_MSG("Who fired it"), IdxTransferRef) \
+	XX(RString, ammo, NDTString, NCTNone, DEFVALUE(RString, ""), DOC_MSG("The round's CfgAmmo class"), IdxTransfer) \
+	XX(int, info, NDTInteger, NCTNone, DEFVALUE(int, 0), DOC_MSG("Outcome, kind, zone, flags"), IdxTransfer) \
+	XX(Vector3, pos, NDTVector, NCTNone, DEFVALUE(Vector3, VZero), DOC_MSG("Where it struck (world)"), IdxTransfer) \
+	XX(Vector3, vel, NDTVector, NCTNone, DEFVALUE(Vector3, VZero), DOC_MSG("Its velocity at the plate"), IdxTransfer) \
+	XX(Vector3, out, NDTVector, NCTNone, DEFVALUE(Vector3, VZero), DOC_MSG("A ricochet's new velocity / the plate's normal"), IdxTransfer) \
+	XX(float, eff, NDTFloat, NCTNone, DEFVALUE(float, 0), DOC_MSG("Effective thickness, mm"), IdxTransfer) \
+	XX(float, pen, NDTFloat, NCTNone, DEFVALUE(float, 0), DOC_MSG("Penetration, mm"), IdxTransfer)
+
+DECLARE_NET_MESSAGE(ArmorHit,ARMOR_HIT_MSG)
 
 #define DET_ACT_MSG(XX) \
 	XX(OLink<Detector>, detector, NDTRef, NCTNone, DEFVALUENULL, DOC_MSG("Detector"), IdxTransferRef) \

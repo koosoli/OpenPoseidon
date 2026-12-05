@@ -3,6 +3,8 @@
 #include <Poseidon/Graphics/Textures/TextureBank.hpp>
 #include <Poseidon/Graphics/Dummy/TextureDummy.hpp>
 #include <Poseidon/Foundation/Containers/Array.hpp>
+#include <functional>
+#include <string>
 
 namespace Poseidon
 {
@@ -12,6 +14,15 @@ class TextBankDummy : public AbstractTextBank
     LLinkArray<TextureDummy> _texture;
 
   public:
+    // Where a texture's FILE is, for a tool whose models name textures by their in-game path
+    // ("op_tunfab\\m12.paa") while the files lie loose somewhere else (PoseidonTools `model convert
+    // --texroot`). The texture keeps its logical name; only its headers are read from the answer.
+    // Empty answer: the name itself, as before. Without the headers a converted model loses its
+    // IsAlpha/IsTransparent face flags, and its alpha faces are no longer sorted last.
+    using SourceResolver = std::function<std::string(const char* logicalName)>;
+    static void SetSourceResolver(SourceResolver resolver);
+    static std::string ResolveSource(const char* logicalName);
+
     TextBankDummy();
     ~TextBankDummy() override;
 

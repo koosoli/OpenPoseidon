@@ -1,0 +1,12 @@
+# Columnar conifer for GROVE-SINGLES: OFP's str_pinie on Malden is drawn as a tall dark column (a cypress), not an
+# umbrella pine; the juniper preset scaled to 16 m was a thin pole with tufts. Many short, steep limbs from the
+# ground up, dense needles, a narrow profile.
+# Base species: solstice-cwa-jalovec.
+height 16.00
+trunk radius=0.200 flare=0.2 gnarl=0.03
+crown profile 0.75 0.95 1 0.9 0.7 0.35
+bark fir_bark
+level per_metre=12 span=0.03..0.99 angle=35..20 length=0.14 taper=0.3 radius=0.45 upturn=0.6 droop=0 gnarl=0.1 whorl=0
+level per_metre=9 span=0.05..0.97 angle=40..40 length=0.35 taper=0.3 radius=0.5 upturn=0.3 droop=0 gnarl=0.2 whorl=0
+terminal on
+leaves fir_needles per_metre=70 length=0.12..0.2 width=0.2 variants=0.4,0.3,0.2,0.1 normals=0.4

@@ -1,3 +1,4 @@
+#include <Poseidon/Game/Compat/Arma1Compat.hpp>
 #include <Poseidon/Game/Scripting/Scripts.hpp>
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/AI/AI.hpp>
@@ -24,6 +25,8 @@
 #include <Poseidon/Game/Commands/GameStateExt.hpp>
 #include <Poseidon/Network/Network.hpp>
 #include <float.h>
+#include <cstdlib>
+#include <map>
 #include <string.h>
 #include <Poseidon/Foundation/Common/FltOpts.hpp>
 #include <Poseidon/Foundation/Containers/Array.hpp>
@@ -612,6 +615,39 @@ static bool CheckArcadeMove(AIGroupContext* context, ArcadeFSMStates next)
         }
         else
         {
+            // OP_A3_WPDIAG=1: every 5 s per group, why a move waypoint is not done yet -- Showcase_Combined_Arms'
+            // squad stood on its last waypoint and never went on to the next (2026-11-24). Diagnosis only.
+            static const bool wpDiag = [] {
+                const char* v = std::getenv("OP_A3_WPDIAG");
+                return v && v[0] == '1';
+            }();
+            if (wpDiag)
+            {
+                static std::map<const AIGroup*, float> last;
+                float& t = last[group];
+                if (Glob.time.toFloat() - t >= 5.0f || Glob.time.toFloat() < t)
+                {
+                    t = Glob.time.toFloat();
+                    AISubgroup* sub = group->MainSubgroup();
+                    const Command* cmd = sub ? sub->GetCommand() : nullptr;
+                    int nSub = 0;
+                    for (int i = 0; i < MAX_UNITS_PER_GROUP; i++)
+                    {
+                        AIUnit* u = group->UnitWithID(i + 1);
+                        if (u && u->GetSubgroup() != sub)
+                            nSub++;
+                    }
+                    LOG_INFO(AI,
+                             "A3 wp {}: wp={} playerGroup={} radioDone={} subCmd={} msg={} cmdDest=({:.0f},{:.0f}) "
+                             "dest=({:.0f},{:.0f}) leader=({:.0f},{:.0f}) unitsOutsideMainSub={} leaderState={} radio: {}",
+                             (const char*)group->GetDebugName(), context->_fsm->Var(0), group->IsPlayerGroup(),
+                             group->GetRadio().Done(), cmd != nullptr, cmd ? (int)cmd->_message : -1,
+                             cmd ? cmd->_destination.X() : 0.0f, cmd ? cmd->_destination.Z() : 0.0f,
+                             mission->_destination.X(), mission->_destination.Z(), leader->Position().X(),
+                             leader->Position().Z(), nSub, (int)leader->GetState(),
+                             (const char*)group->GetRadio().DiagState());
+                }
+            }
             AIUnit* vehicleCommander = leader->GetVehicle()->CommanderUnit();
             if (vehicleCommander && vehicleCommander->GetGroup() == group)
             {
@@ -681,7 +717,17 @@ void ApplyEffects(AIGroup* group, int index)
     }
     gstate->VarSet("this", GameValueExt(leaderVeh), true);
     gstate->VarSet("thisList", thisList, true);
-    gstate->Execute(wInfo.expActiv);
+    {
+        // Arma 3 runs a waypoint's statement in a scope of its own: "private _group = group this"
+        // (BIS_fnc_ambientFlyby) is "local variable in global space" without one
+        GameVarSpace local;
+        const bool scoped = Poseidon::Arma1Compat::Generation() >= 3;
+        if (scoped)
+            gstate->BeginContext(&local);
+        gstate->Execute(wInfo.expActiv);
+        if (scoped)
+            gstate->EndContext();
+    }
     GameValue result = gstate->Evaluate(effects.condition);
     if (result.GetType() == GameObject)
     {
@@ -993,6 +1039,8 @@ static void CheckArcadeMoveMove(AIGroupContext* context)
 
 // Scripted waypoint
 
+Script* CreateExecVMScript(const RString& name, GameValuePar args); // Scripts.cpp
+
 static void ArcadeScripted(AIGroupContext* context)
 {
     STATE_PREFIX
@@ -1051,7 +1099,12 @@ static void ArcadeScripted(AIGroupContext* context)
         }
     }
 
-    Script* script = new Script(nameScript, GameValue(arguments));
+    // Arma 2/3 waypoint scripts are SQF (Contact's fn_wpPatrol: #include, #define, params):
+    // run as execVM runs them, not by the SQS interpreter
+    const char* ext = nameScript.GetLength() >= 4 ? nameScript.Data() + nameScript.GetLength() - 4 : "";
+    Script* script = Arma1Compat::Generation() >= 2 && stricmp(ext, ".sqf") == 0
+                         ? CreateExecVMScript(nameScript, GameValue(arguments))
+                         : new Script(nameScript, GameValue(arguments));
     group->SetScript(script);
 }
 
@@ -1890,7 +1943,7 @@ void ProcessJoinGroups(AIGroup* from, AIGroup* to)
     }
     else
     {
-        if (!from->Leader())
+        if (!from->HasLeader())
         {
             from->GetCenter()->SelectLeader(from);
         }
@@ -1906,7 +1959,7 @@ void ProcessJoinGroups(AIGroup* from, AIGroup* to)
 
     // select leader
     AICenter* center = to->GetCenter();
-    if (!to->Leader())
+    if (!to->HasLeader())
     {
         center->SelectLeader(to);
     }

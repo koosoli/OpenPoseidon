@@ -123,6 +123,14 @@ bool Arma3IsAnimal(const RString& className)
     return cls && A3IsAnyOf(cls, {"Animal", "Animal_Base_F"});
 }
 
+bool Arma3WalksAsMan(const RString& className)
+{
+    if (Generation() != 3)
+        return false;
+    const ParamEntry* cls = FindConfigClass("CfgVehicles", className.Data());
+    return cls && A3IsAnyOf(cls, {"Animal_Base_F"}) && !A3IsAnyOf(cls, {"Fish_Base_F", "Turtle_F"});
+}
+
 RString Arma3VehicleCarrier(const RString& className)
 {
     if (Generation() != 3)
@@ -158,19 +166,28 @@ RString Arma3VehicleCarrier(const RString& className)
             return east ? FirstCwa({"T80", "T72"}) : west ? FirstCwa({"M1Abrams", "M60"}) : FirstCwa({"T72", "T55"});
         return east ? FirstCwa({"BMP", "T72"}) : FirstCwa({"M113", "M2A2"});
     }
+    // An armed wheeled APC (Marid, Gorgon) needs a carrier with a gunner: CWA's BRDM has none, and
+    // they drove unarmed (audit 2026-12-01). The BMP carries the cannon east and independent.
+    const bool armed = Arma3VehicleArmed(className);
     if (A3IsKindOf(cls, "Wheeled_APC_F") || named({"wheeled_apc", "apc_wheeled", "afv_wheeled"}))
+    {
+        if (armed)
+            return west ? FirstCwa({"M113", "M2A2"}) : FirstCwa({"BMP", "BMP2", "M113"});
         return east ? FirstCwa({"BRDM", "BMP"}) : west ? FirstCwa({"M113", "M2A2"}) : FirstCwa({"BRDM", "M113"});
+    }
     if (A3IsKindOf(cls, "Truck_F") || named({"truck"}))
         return east || guer ? FirstCwa({"Ural", "Truck5t"}) : FirstCwa({"Truck5t", "Ural"});
     if (A3IsAnyOf(cls, {"Quadbike_01_base_F", "Kart_01_Base_F"}))
         return FirstCwa({"Kolo", "Skoda"});
     if (A3IsKindOf(cls, "Car"))
     {
-        const bool armed = named({"hmg", "gmg", "_armed", "_mg", "_at"});
+        // armed by its config, not its name: the Stomper RCWS, the Jeep LMG and the Qilin's minigun
+        // named none of hmg/gmg/_armed/_mg/_at. An armed car rides CWA's JeepMG, the one with a
+        // gunner: east went to the unarmed UAZ as CWA has no UAZMG, and the Ifrit HMG drove unarmed.
         if (side == 3)
             return named({"van", "truck"}) ? FirstCwa({"Truck5t", "Skoda"}) : FirstCwa({"Skoda", "SkodaBlue"});
         if (armed)
-            return east ? FirstCwa({"UAZMG", "UAZ", "JeepMG"}) : FirstCwa({"JeepMG", "HMMWV", "Jeep"});
+            return east ? FirstCwa({"UAZMG", "JeepMG", "UAZ"}) : FirstCwa({"JeepMG", "HMMWV", "Jeep"});
         return east ? FirstCwa({"UAZ"}) : west ? FirstCwa({"HMMWV", "Jeep"}) : FirstCwa({"GJeep", "Jeep"});
     }
     if (A3IsKindOf(cls, "Helicopter"))
@@ -323,7 +340,7 @@ std::string Arma3EngineSound(const ParamEntry& vehicle, bool helicopter)
 // The shot of an Arma 3 weapon as one file: its first fire mode's sound class (sounds[]:
 // StandardSound) -- the first sample of its first soundSetShot[] set, else its begin1[] --
 // or the mode's own sound[]. Empty when the install has none of it.
-std::string Arma3WeaponShotSound(const ParamEntry& weapon)
+std::string Arma3WeaponShotSound(const ParamEntry& weapon, int soundIndex)
 {
     const ParamEntry* modes = weapon.FindEntry("modes");
     const ParamEntry* mode = &weapon;
@@ -335,10 +352,13 @@ std::string Arma3WeaponShotSound(const ParamEntry& weapon)
                 mode = m;
     }
     std::vector<const ParamEntry*> candidates;
-    if (const ParamEntry* sounds = mode->FindEntry("sounds"); sounds && sounds->IsArray() && sounds->GetSize() > 0)
-        if (const ParamEntry* s = mode->FindEntry((const char*)(*sounds)[0].GetValue()); s && s->IsClass())
+    if (const ParamEntry* sounds = mode->FindEntry("sounds"); sounds && sounds->IsArray() && sounds->GetSize() > soundIndex)
+        if (const ParamEntry* s = mode->FindEntry((const char*)(*sounds)[soundIndex].GetValue()); s && s->IsClass())
             candidates.push_back(s);
-    candidates.push_back(mode);
+    if (soundIndex > 0 && candidates.empty())
+        return std::string(); // no silenced sound: the caller keeps the standard one
+    if (soundIndex == 0)
+        candidates.push_back(mode);
     for (const ParamEntry* c : candidates)
     {
         if (const ParamEntry* sets = c->FindEntry("soundSetShot"); sets && sets->IsArray())
@@ -351,6 +371,82 @@ std::string Arma3WeaponShotSound(const ParamEntry& weapon)
                     return f;
     }
     return std::string();
+}
+
+// What an Arma 3 weapon wears on its slots, from its LinkedItems (the optic, pointer, muzzle
+// device and bipod a preset such as arifle_MX_ACO_pointer_F carries), as config array text:
+// "proxy","model","item",... -- the slot's proxy in the weapon model (WeaponSlotsInfo >> slot >>
+// linkProxy, e.g. "\a3\data_f\proxies\weapon_slots\top"; by the slot's name when the class
+// names none), the item's model and the item's class. Empty when it wears nothing this install has.
+std::string Arma3WeaponAttachments(const ParamEntry& weapon)
+{
+    const ParamEntry* linked = weapon.FindEntry("LinkedItems");
+    if (!linked || !linked->IsClass())
+        return std::string();
+    const ParamEntry* slots = weapon.FindEntry("WeaponSlotsInfo");
+    std::string out;
+    for (int i = 0; i < linked->GetEntryCount(); i++)
+    {
+        const ParamEntry& link = linked->GetEntry(i);
+        if (!link.IsClass())
+            continue;
+        const std::string slot = StringEntry(link, "slot");
+        const std::string item = StringEntry(link, "item");
+        if (slot.empty() || item.empty())
+            continue;
+        std::string proxy;
+        if (const ParamEntry* s = slots && slots->IsClass() ? slots->FindEntry(slot.c_str()) : nullptr; s && s->IsClass())
+            proxy = StringEntry(*s, "linkProxy");
+        if (proxy.empty())
+        {
+            const std::string l = Lower(slot);
+            proxy = l.find("cows") != std::string::npos      ? "\\a3\\data_f\\proxies\\weapon_slots\\top"
+                    : l.find("pointer") != std::string::npos ? "\\a3\\data_f\\proxies\\weapon_slots\\side"
+                    : l.find("muzzle") != std::string::npos  ? "\\a3\\data_f\\proxies\\weapon_slots\\muzzle"
+                    : l.find("under") != std::string::npos   ? "\\a3\\data_f\\proxies\\weapon_slots\\underbarrel"
+                                                             : std::string();
+        }
+        const ParamEntry* itemClass = FindConfigClass("CfgWeapons", item.c_str());
+        std::string model = itemClass && itemClass->IsClass() ? StringEntry(*itemClass, "model") : std::string();
+        if (proxy.empty() || model.empty() || model == "\\")
+            continue;
+        std::string file = model[0] == '\\' ? model.substr(1) : model;
+        if (file.size() < 4 || Lower(file.substr(file.size() - 4)) != ".p3d")
+            file += ".p3d";
+        if (!QIFStreamB::FileExist(file.c_str()))
+            continue;
+        if (!out.empty())
+            out += ",";
+        out += "\"" + proxy + "\",\"" + model + "\",\"" + item + "\"";
+    }
+    return out;
+}
+
+// An Arma 3 weapon item (optic, muzzle device, pointer or flashlight, bipod) as a script puts it
+// on a weapon: the slot proxy it goes to, by its ItemInfo >> type (201 top, 101 muzzle, 301
+// side, 302 underbarrel), as the tail "weapon_slots\\top", and its model. False for anything else.
+bool Arma3ItemAttachment(const RString& item, std::string& proxyTail, std::string& model)
+{
+    const ParamEntry* cls = FindConfigClass("CfgWeapons", item.Data());
+    const ParamEntry* info = cls && cls->IsClass() ? cls->FindEntry("ItemInfo") : nullptr;
+    const ParamEntry* type = info && info->IsClass() ? info->FindEntry("type") : nullptr;
+    if (!type || type->IsClass() || type->IsArray())
+        return false;
+    switch ((int)*type)
+    {
+    case 101: proxyTail = "weapon_slots\\muzzle"; break;
+    case 201: proxyTail = "weapon_slots\\top"; break;
+    case 301: proxyTail = "weapon_slots\\side"; break;
+    case 302: proxyTail = "weapon_slots\\underbarrel"; break;
+    default: return false;
+    }
+    model = StringEntry(*cls, "model");
+    if (model.empty() || model == "\\")
+        return false;
+    std::string file = model[0] == '\\' ? model.substr(1) : model;
+    if (file.size() < 4 || Lower(file.substr(file.size() - 4)) != ".p3d")
+        file += ".p3d";
+    return QIFStreamB::FileExist(file.c_str());
 }
 
 // A sound array of an Arma 2 config ({file, volume, pitch[, distance]}) as the three values
@@ -399,6 +495,11 @@ std::string Arma2WeaponShot(const ParamEntry& weapon)
 // names one slot per place, so each slot takes the set closest to it -- birds over forest
 // and meadow by day, crickets on the meadow and the quiet forest by night, the high wind
 // on hills. Empty when the install has none of the candidates (the world's own loop stays).
+std::string Arma3SoundFile(const std::string& path)
+{
+    return ExistingSoundFile(path);
+}
+
 std::string Arma3EnvSound(int slot, bool night)
 {
     if (Generation() != 3 || slot < 0 || slot > 4)

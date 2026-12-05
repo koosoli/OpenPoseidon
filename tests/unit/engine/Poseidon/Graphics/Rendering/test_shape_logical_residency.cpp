@@ -312,7 +312,15 @@ TEST_CASE("Logical proxy loads inherit CPU ownership across banks and promote ea
 {
     LogicalLoadEngine engine;
     RenderingGuard guard(&engine);
+#ifdef _WIN32
     const auto path = std::filesystem::temp_directory_path() / "poseidonlogicalproxy.p3d";
+#else
+    // A proxy names a model path, and GetShapeName treats a leading '/' as an archive root (it drops
+    // it); an absolute POSIX temp path therefore never resolves. A relative path with a folder is
+    // taken as it is, so the fixture goes beside the working directory here.
+    std::filesystem::create_directories("poseidonlogicalproxy_dir");
+    const auto path = std::filesystem::path("poseidonlogicalproxy_dir") / "poseidonlogicalproxy.p3d";
+#endif
     std::filesystem::copy_file(GET_FIXTURE("mlod/p3dm_geometry_mass.p3d"), path,
                                std::filesystem::copy_options::overwrite_existing);
     struct RemoveFixture
@@ -508,4 +516,35 @@ TEST_CASE("An intact object admission does not rebuild an already visual shape",
     bank.EnsureVisualRendering(shape);
     object->PrepareDestroyedVisualRendering();
     REQUIRE(engine.vertexBufferCalls == 1);
+}
+
+// GETREADY-001: a world loaded after another one (main menu intro -> mission island) built every
+// new shape's direct-path buffers one by one, before the retained renderer had registered it. On
+// the owner's Everon that was 1.8 GB of duplicate pool geometry, the vertex pool doubled past the
+// 4 GiB buffer limit, and the mission sat on a black "Get ready". A second world load must defer
+// the buffers to its mission start's OptimizeAll, exactly like the first world does.
+TEST_CASE("A second world load defers shape buffers to the bulk pass", "[ShapeBank][getready]")
+{
+    LogicalLoadEngine engine;
+    RenderingGuard guard(&engine);
+    ShapeBank bank;
+
+    bank.OptimizeAll(); // the first world's mission start (the menu intro)
+    REQUIRE(bank.BulkOptimizeDone());
+    bank.BeginWorldLoad(); // World::SwitchLandscape to the mission island
+    REQUIRE_FALSE(bank.BulkOptimizeDone());
+    {
+        ShapeBank::WorldModelScope world(bank);
+        bank.NewFromModel("second_world_box.p3d", false, true, BoxModel(), nullptr);
+    }
+    REQUIRE(engine.vertexBufferCalls == 0); // no own copy while the world loads
+    bank.OptimizeAll(); // World::InitVehicles
+    REQUIRE(engine.vertexBufferCalls == 1);
+
+    // After the window a late shape is optimized on its own again.
+    {
+        ShapeBank::WorldModelScope world(bank);
+        bank.NewFromModel("late_box.p3d", false, true, BoxModel(), nullptr);
+    }
+    REQUIRE(engine.vertexBufferCalls == 2);
 }

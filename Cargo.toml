@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "engine/GroveGen",
     "engine/Trident",
     "engine/WgpuRenderer/rust",
     "mserver/Archive",
@@ -8,6 +9,17 @@ members = [
     "mserver/Client",
     "mserver/MasterService",
 ]
+# The vendored wgpu-hal below is a path dependency inside the workspace directory;
+# without this it would become a workspace member, and `cargo test --workspace`,
+# `cargo fmt --all` and clippy would run over the foreign crate.
+exclude = ["thirdparty/wgpu-hal-30.0.1-poolfix", "engine/GroveGen/vendor"]
+
+# Open Poseidon patch (remove with wgpu 31; upstream gfx-rs/wgpu#10124, issue #9845):
+# wgpu-hal 30.0.1 creates a Vulkan descriptor pool with poolSizeCount = 0 for the empty
+# bind group layout of Device::new, which older drivers (Intel igvk64) crash on.
+# See thirdparty/wgpu-hal-30.0.1-poolfix/PIN.txt.
+[patch.crates-io]
+wgpu-hal = { path = "thirdparty/wgpu-hal-30.0.1-poolfix" }
 
 [profile.dbg]
 inherits = "dev"

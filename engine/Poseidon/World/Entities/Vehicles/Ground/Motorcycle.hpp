@@ -8,6 +8,7 @@
 #include <Poseidon/World/Simulation/Animation/RtAnimation.hpp>
 
 #include <Poseidon/World/Entities/Infantry/Wounds.hpp>
+#include <Poseidon/World/Entities/Vehicles/Ground/GroundUnstick.hpp>
 
 namespace Poseidon
 {
@@ -95,6 +96,7 @@ class Motorcycle: public TankOrCar
 	
 	float _reverseTimeLeft; // force reverse state
 	float _forwardTimeLeft; // force forward state
+	GroundUnstick _unstick; // getting free of a wall the pilot only backs off from for one tick (as Car)
 
 	TrackOptimized _track;
 	

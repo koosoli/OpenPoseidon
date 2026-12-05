@@ -420,9 +420,8 @@ impl MudSystem {
         if !self.active() {
             return;
         }
-        let now = Instant::now();
-        let dt = self.last.map_or(1.0 / 60.0, |l| (now - l).as_secs_f32()).clamp(1.0 / 240.0, 1.0 / 30.0);
-        self.last = Some(now);
+        // VFX-VIDEO: real time, or the capture's pinned game-time step (frame_clock.rs)
+        let dt = crate::frame_clock::frame_dt(&mut self.last, 1.0 / 60.0).clamp(1.0 / 240.0, 1.0 / 30.0);
         self.clock += dt;
         if !self.initialised {
             // every slot free (age -1)

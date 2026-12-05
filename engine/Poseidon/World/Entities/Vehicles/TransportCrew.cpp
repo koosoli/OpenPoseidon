@@ -177,6 +177,13 @@ bool Transport::QCanIBeIn(Person* who) const
 
 RString Transport::GetActionName(const UIAction& action)
 {
+    {
+        RString smokeName;
+        if (_countermeasures && _countermeasures->ActionName(action, smokeName))
+        {
+            return smokeName;
+        }
+    }
     switch (action.type)
     {
         case ATMoveToDriver:
@@ -326,6 +333,10 @@ void Transport::ChangePosition(UIActionType type, Person* soldier)
 
 void Transport::PerformAction(const UIAction& action, AIUnit* unit)
 {
+    if (_countermeasures && _countermeasures->PerformAction(action, unit))
+    {
+        return;
+    }
     switch (action.type)
     {
         case ATMoveToDriver:
@@ -385,6 +396,10 @@ void Transport::GetActions(UIActions& actions, AIUnit* unit, bool now)
     if (!unit)
     {
         return;
+    }
+    if (_countermeasures)
+    {
+        _countermeasures->GetActions(actions, unit);
     }
 
     if (unit->IsFreeSoldier())
@@ -970,6 +985,18 @@ Vector3 Transport::GetStopPosition() const
 void Transport::GetOutAny(const Matrix4& outPos, Person* soldier, bool sound, const char* name)
 {
     PoseidonAssert(soldier);
+    {
+        // OP_A2_GETOUTLOG=1: every way out of a vehicle passes here (diagnostic only)
+        static const bool on = [] {
+            const char* e = std::getenv("OP_A2_GETOUTLOG");
+            return e && *e == '1';
+        }();
+        if (on && soldier)
+        {
+            LOG_INFO(World, "GetOut: {} is put out of {} ({}) t={:.1f}", (const char*)soldier->GetDebugName(),
+                     (const char*)GetDebugName(), name ? name : "-", Glob.time.toFloat());
+        }
+    }
 
     DoAssert(GWorld->ValidateOutVehicle(soldier));
     DoAssert(ValidateCrew(soldier));

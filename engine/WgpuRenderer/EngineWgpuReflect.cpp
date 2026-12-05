@@ -11,6 +11,9 @@
 //                         1 class, 2 roughness, 3 F0/metal, 4 clear coat, 5 source,
 //                         6 specular map (SMDI level / gloss / bound),
 //                         7 screen-space reflection (hit colour x confidence, dark blue = none)
+//   WGR_WINDOW_GLASS=1    building window panes (ReflectMaterial::IsBuildingGlass) reflect the
+//                         street and the sky like glass. With or without WGR_REFLECT; on its
+//                         own every other section keeps zero lanes.
 //
 // Addons may declare their own surfaces (owner decision 1); CWA 1.99 ignores the class:
 //
@@ -29,6 +32,7 @@
 
 #include "EngineWgpuReflect.hpp"
 #include "ReflectMaterial.hpp"
+#include "TextureWgpu.hpp"
 
 #include <Poseidon/AI/EntityAI.hpp>
 #include <Poseidon/Foundation/Framework/Log.hpp>
@@ -36,6 +40,7 @@
 #include <Poseidon/Graphics/Rendering/Lighting/Material.hpp>
 #include <Poseidon/Graphics/Textures/TextureBank.hpp>
 #include <Poseidon/IO/ParamFileExt.hpp>
+#include <Poseidon/World/Entities/Vehicles/House.hpp>
 #include <Poseidon/World/Entities/Vehicles/Transport.hpp>
 
 #include <algorithm>
@@ -129,7 +134,7 @@ struct CacheKey
 {
     const void* texture;
     uint64_t material;
-    uint32_t context; // bit 0 vehicle, bit 1 military
+    uint32_t context; // bit 0 vehicle, bit 1 military, bit 2 building
     bool operator==(const CacheKey&) const = default;
 };
 
@@ -151,20 +156,69 @@ struct CacheValue
 
 } // namespace
 
+namespace
+{
+// -1 = no environment pin; else the pinned level.
+int EnvReflectionLevel()
+{
+    static const int pinned = []
+    {
+        const char* q = std::getenv("WGR_REFLECT_QUALITY");
+        if (q && *q)
+            return std::clamp(std::atoi(q), 0, 4);
+        const char* r = std::getenv("WGR_REFLECT");
+        const char* d = std::getenv("WGR_REFLECT_DEBUG");
+        if ((r && *r && std::atoi(r) != 0) || (d && *d && std::atoi(d) != 0))
+            return 4;
+        if (r && *r)
+            return 0; // WGR_REFLECT=0: off whatever the options say
+        return -1;
+    }();
+    return pinned;
+}
+
+// What the options asked for; Off until the graphics config is applied.
+std::atomic<int> gReflectionOptionLevel{0};
+} // namespace
+
+void SetReflectionQualityLevel(int level)
+{
+    gReflectionOptionLevel.store(std::clamp(level, 0, 4), std::memory_order_relaxed);
+}
+
+int ReflectionQualityLevel()
+{
+    const int pinned = EnvReflectionLevel();
+    return pinned >= 0 ? pinned : gReflectionOptionLevel.load(std::memory_order_relaxed);
+}
+
 bool ReflectLanesEnabled()
 {
-    static const bool on = EnvInt("WGR_REFLECT") != 0 || EnvInt("WGR_REFLECT_DEBUG") != 0;
+    return ReflectionQualityLevel() > 0;
+}
+
+bool WindowGlassEnabled()
+{
+    // On by default since 2026-11-04 (WindowGlass.cpp, same switch); WGR_WINDOW_GLASS=0 = off.
+    static const bool on = []
+    {
+        const char* v = std::getenv("WGR_WINDOW_GLASS");
+        return !(v && *v && std::atoi(v) == 0);
+    }();
     return on;
 }
 
 void FillReflectLanes(WgrDraw3D& d, const Object* owner, const Texture* texture, const TexMaterial* material)
 {
-    if (!ReflectLanesEnabled())
+    const bool reflectAll = ReflectLanesEnabled();
+    const bool windowGlass = WindowGlassEnabled();
+    if (!reflectAll && !windowGlass)
         return;
     static const int debugView = std::clamp(EnvInt("WGR_REFLECT_DEBUG"), 0, 7);
 
     bool isVehicle = false;
     bool military = false;
+    bool isBuilding = false;
     if (owner)
     {
         if (const auto* transport = dyn_cast<const Transport>(owner))
@@ -201,10 +255,17 @@ void FillReflectLanes(WgrDraw3D& d, const Object* owner, const Texture* texture,
                 military = known->second.second;
             }
         }
+        // A configured building (House.hpp) or any object the map itself places (the WRP's
+        // static Primary objects, whatever config class they have).
+        else if (dyn_cast<const Building>(owner) || owner->GetType() == Primary)
+        {
+            isBuilding = true;
+        }
     }
 
     const char* textureName = texture ? texture->Name() : nullptr;
-    const CacheKey key{texture, material ? material->Serial() : 0u, uint32_t(isVehicle) | uint32_t(military) << 1};
+    const CacheKey key{texture, material ? material->Serial() : 0u,
+                       uint32_t(isVehicle) | uint32_t(military) << 1 | uint32_t(isBuilding) << 2};
     // Per thread, so the draw path takes no lock; a section classified on two threads
     // is classified twice, to the same answer.
     thread_local std::unordered_map<CacheKey, CacheValue, CacheKeyHash> cache;
@@ -224,6 +285,20 @@ void FillReflectLanes(WgrDraw3D& d, const Object* owner, const Texture* texture,
         }
         in.isVehicle = isVehicle;
         in.military = military;
+        in.reflectAll = reflectAll;
+        in.windowGlass = windowGlass;
+        in.isBuilding = isBuilding;
+        if (windowGlass && isBuilding && texture)
+        {
+            // The draw path has asked GetAlphaClass already to route the section (blend or not),
+            // so this reads the cached histogram; it scans the top mip only on a first sight.
+            auto* wgpuTexture = static_cast<TextureWgpu*>(const_cast<Texture*>(texture));
+            in.alphaBlend = wgpuTexture->GetAlphaClass() == AlphaStats::Blend;
+            const AlphaStats& alpha = wgpuTexture->AlphaStatsView();
+            in.alphaMin = alpha.aMin;
+            in.alphaPctClear = float(alpha.pctClear);
+            in.alphaPctOpaque = float(alpha.pctOpaque);
+        }
         if (!in.texture.empty())
         {
             const auto& table = DeclaredTable();
@@ -255,10 +330,12 @@ void FillReflectLanes(WgrDraw3D& d, const Object* owner, const Texture* texture,
                     side = int(type->GetTypicalSide());
                 }
             LOG_INFO(Graphics,
-                     "REFLECT class={} src={} r={:.2f} f0={:.2f} metal={:.1f} coat={:.1f} veh={} mil={} side={} env={} "
-                     "ps='{}' spec={:.2f}/{:.0f} type='{}' owner='{}' tex='{}' mat='{}'",
+                     "REFLECT class={} src={} r={:.2f} f0={:.2f} metal={:.1f} coat={:.1f} veh={} mil={} bld={} side={} "
+                     "env={} alpha={}/min{}/clear{:.0f}/opaque{:.0f} ps='{}' spec={:.2f}/{:.0f} type='{}' owner='{}' "
+                     "tex='{}' mat='{}'",
                      int(c.cls), int(c.source), c.roughness, c.f0, c.metal, c.clearCoat, int(isVehicle), int(military),
-                     side, int(in.hasEnvMap), std::string(in.pixelShader), in.specular, in.specularPower, typeName,
+                     int(isBuilding), side, int(in.hasEnvMap), in.alphaBlend ? "blend" : "-", in.alphaMin,
+                     in.alphaPctClear, in.alphaPctOpaque, std::string(in.pixelShader), in.specular, in.specularPower, typeName,
                      owner ? owner->GetDebugName().Data() : "-", std::string(in.texture), std::string(in.material));
         }
     }

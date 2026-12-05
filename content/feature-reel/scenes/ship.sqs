@@ -1,0 +1,143 @@
+; Showcase: the battleships firing at golden hour (generate_showcase.py ship; owner, 2026-11-01: "dont use conquest mode,
+; just port the assets over", "i want one of our high poly ships from sketchup", "show it also from a perspektive where
+; the canon is not hidden behind the canon smoke", "add to that scene the smaller ofp military gun boats also joining the
+; fire fight"). The USS New Jersey (OP_NewJersey, the Sketchfab model of the battleship pack) on the sea east of the
+; airfield -- found from the runway eastwards, 900 m past the shore: she draws 9 m -- heading north, broadside to the
+; coast, her guns ordered onto it with shipBarrage (Ship::ScriptBarrage), again each time round; the Kirov (OP_Kirov)
+; further out to the north doing the same; three of OFP's own gunboats (BoatW, the PBR) running up and down close
+; inshore, their gunners firing on East soldiers on the beach. The camera: round her from the sea, the turrets training,
+; her guns side on from ahead of her bow as they fire (the smoke blows away from the camera, to the shore), a crane over
+; her deck, behind a gunboat on its run, through its gunner's sight, the shells landing ashore close enough to shake,
+; low on the water as the boats go by with her firing behind them, from her bow.
+; _at: a point in an object's frame [right, ahead] at a height above the ground (the model's centre is 1.5-3 m up)
+_at = {_atp = (_this select 0) modelToWorld [_this select 1, _this select 2, 0]; [_atp select 0, _atp select 1, _this select 3]}
+showCinemaBorder false
+[] exec "noborder.sqs"
+enableRadio false
+camUseNVG false
+setViewDistance 4000
+_wx = 4800
+#sea
+_wx = _wx + 50
+? !(surfaceIsWater [_wx, 10950]) && _wx < 9000 : goto "sea"
+_shore = _wx
+_sx = _shore + 900
+_sy = 10950
+bs = "OP_NewJersey" createVehicle [_sx, _sy, 0]
+bs setDir 0
+bs setPos [_sx, _sy, 0]
+bk = "OP_Kirov" createVehicle [_sx + 450, _sy + 600, 0]
+bk setDir 340
+bk setPos [_sx + 450, _sy + 600, 0]
+; the gunboats, 260 m off the beach, their crews (the mission's group "crews") aboard
+_bx = _shore + 260
+b1 = "BoatW" createVehicle [_bx, 10860, 0]
+b2 = "BoatW" createVehicle [_bx + 40, 10950, 0]
+b3 = "BoatW" createVehicle [_bx + 20, 11040, 0]
+_u = units crews
+(_u select 0) moveInDriver b1
+(_u select 1) moveInGunner b1
+(_u select 2) moveInDriver b2
+(_u select 3) moveInGunner b2
+(_u select 4) moveInDriver b3
+(_u select 5) moveInGunner b3
+{_x allowDammage false; _x setDir 0} forEach [b1, b2, b3]
+; the East soldiers on the beach, 40-110 m inland of the waterline
+_k = 0
+{_x setPos [_shore - 40 - 12 * (_k mod 6), 10900 + 25 * (_k / 6) + 8 * (_k mod 3), 0]; _x setDir 90; _x setUnitPos "MIDDLE"; doStop _x; _k = _k + 1} forEach (units shoreg)
+[b1, _bx, 10820, 11080] exec "patrol.sqs"
+[b2, _bx + 40, 10800, 11100] exec "patrol.sqs"
+[b3, _bx + 20, 10840, 11060] exec "patrol.sqs"
+; the shore the battleships shell: 450 m inland of the waterline, a little along it each time
+_tx = _shore - 450
+_ty = 10950
+_cam = "camera" camCreate [_sx - 250, _sy - 200, 10]
+_cam cameraEffect ["internal", "back"]
+_cam camSetFov 0.7
+_cam camSetTarget bs
+_cam camCommit 0
+titleCut ["", "BLACK IN", 3]
+~4
+_n = 0
+#shots
+_ty = 10950 + 120 * ((_n mod 3) - 1)
+_n = _n + 1
+{_x setVehicleAmmo 1} forEach [b1, b2, b3]
+{_s = _x; {_s reveal _x} forEach (units shoreg)} forEach (units crews)
+_f = bs shipBarrage [_tx, _ty, 9]
+_f = bk shipBarrage [_tx - 60, _ty + 400, 6]
+
+; round her from the sea, low
+[_cam, bs, [240, 200], [8, 14], 140, 70, 8, 12] exec "orbit.sqs"
+~8
+
+; the turrets training round, from the shore's side
+_cam camSetPos [_sx - 150, _sy + 60, 12]
+_cam camSetTarget ([bs, 0, 30, 14] call _at)
+_cam camCommit 0
+~5
+
+; her guns side on as they fire: from ahead of her bow on the shore side, looking back along her; the smoke blows to
+; the shore, away from the camera, and the barrels stay in sight
+_cam camSetFov 0.55
+_cam camSetPos ([bs, -55, 165, 20] call _at)
+_cam camSetTarget ([bs, -4, 35, 14] call _at)
+_cam camCommit 0
+~0.1
+_cam camSetPos ([bs, -48, 150, 24] call _at)
+_cam camCommit 10
+~10
+_cam camSetFov 0.7
+
+; a crane up over her deck
+_cam camSetPos ([bs, 0, -115, 22] call _at)
+_cam camSetTarget ([bs, 0, 20, 10] call _at)
+_cam camCommit 0
+~0.1
+_cam camSetPos ([bs, -10, -40, 90] call _at)
+_cam camSetTarget ([bs, 0, 30, 0] call _at)
+_cam camCommit 7
+~7
+
+; behind a gunboat on its run along the beach, the battleships beyond
+[_cam, b2, [6, -16, 4], [0, 25, 1], 7] exec "follow.sqs"
+~7
+; through its gunner's sight
+_cam cameraEffect ["terminate", "back"]
+(gunner b1) switchCamera "GUNNER"
+~5
+_cam cameraEffect ["internal", "back"]
+camUseNVG false
+
+; ashore, the shells landing, from the north (the low sun to the side, not in the lens): close enough to shake
+_f = bs shipBarrage [_tx, _ty, 9]
+_cam camSetPos [_tx + 40, _ty + 230, 7]
+_cam camSetTarget [_tx, _ty, 6]
+_cam camCommit 0
+~12
+
+; low on the water as the boats go by, the New Jersey firing behind them
+_f = bs shipBarrage [_tx, _ty + 120, 9]
+_cam camSetPos [_bx - 40, 10950, 3]
+_cam camSetTarget b2
+_cam camCommit 0
+~10
+
+; at the waterline, along her side
+_cam camSetPos ([bs, -40, -130, 5] call _at)
+_cam camSetTarget ([bs, 0, 40, 8] call _at)
+_cam camCommit 0
+~0.1
+_cam camSetPos ([bs, -40, -20, 5] call _at)
+_cam camCommit 7
+~7
+
+; from her bow, looking back down her length
+_cam camSetPos ([bs, 14, 130, 20] call _at)
+_cam camSetTarget ([bs, 0, 0, 15] call _at)
+_cam camCommit 0
+~0.1
+_cam camSetPos ([bs, -14, 120, 24] call _at)
+_cam camCommit 7
+~7
+goto "shots"

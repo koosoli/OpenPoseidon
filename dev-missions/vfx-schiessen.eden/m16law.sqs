@@ -1,0 +1,15 @@
+; VFX-Testmission: Ausruestung M16 + LAW
+_u = _this select 1
+removeAllWeapons _u
+_u addMagazine "M16"
+_u addMagazine "M16"
+_u addMagazine "M16"
+_u addMagazine "M16"
+_u addWeapon "M16"
+_u addMagazine "LAWLauncher"
+_u addMagazine "LAWLauncher"
+_u addWeapon "LAWLauncher"
+_u addMagazine "HandGrenade"
+_u addMagazine "HandGrenade"
+_u selectWeapon "M16"
+exit

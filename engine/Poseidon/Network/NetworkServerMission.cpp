@@ -309,6 +309,7 @@ void NetworkServer::InitMission(bool cadetMode)
 
     // clear JIP message queue from previous mission
     _jipMessages.Resize(0);
+    _jipStaticDammage.Resize(0);
 
     // extern RString GetBaseDirectory();
     _missionHeader.estimatedEndTime = TIME_MIN;
@@ -571,6 +572,7 @@ void NetworkServer::InitMission(bool cadetMode)
                 {
                     role.unit = j;
                     role.vehicle = uInfo.vehicle;
+                    role.description = uInfo.description;
                     VehicleType* type = dynamic_cast<VehicleType*>(VehicleTypes.New(uInfo.vehicle));
                     if (type && type->HasCommander())
                     {
@@ -587,6 +589,7 @@ void NetworkServer::InitMission(bool cadetMode)
                 case APPlayerDriver:
                     role.unit = j;
                     role.vehicle = uInfo.vehicle;
+                    role.description = uInfo.description;
                     role.position = PRPDriver;
                     role.leader = false;
                     _playerRoles.Add(role);
@@ -594,6 +597,7 @@ void NetworkServer::InitMission(bool cadetMode)
                 case APPlayerGunner:
                     role.unit = j;
                     role.vehicle = uInfo.vehicle;
+                    role.description = uInfo.description;
                     role.position = PRPGunner;
                     role.leader = false;
                     _playerRoles.Add(role);
@@ -601,6 +605,7 @@ void NetworkServer::InitMission(bool cadetMode)
                 case APPlayableC:
                     role.unit = j;
                     role.vehicle = uInfo.vehicle;
+                    role.description = uInfo.description;
                     role.position = PRPCommander;
                     role.leader = uInfo.leader;
                     _playerRoles.Add(role);
@@ -608,6 +613,7 @@ void NetworkServer::InitMission(bool cadetMode)
                 case APPlayableD:
                     role.unit = j;
                     role.vehicle = uInfo.vehicle;
+                    role.description = uInfo.description;
                     role.position = PRPDriver;
                     role.leader = false;
                     _playerRoles.Add(role);
@@ -615,6 +621,7 @@ void NetworkServer::InitMission(bool cadetMode)
                 case APPlayableG:
                     role.unit = j;
                     role.vehicle = uInfo.vehicle;
+                    role.description = uInfo.description;
                     role.position = PRPGunner;
                     role.leader = false;
                     _playerRoles.Add(role);
@@ -622,6 +629,7 @@ void NetworkServer::InitMission(bool cadetMode)
                 case APPlayableCD:
                     role.unit = j;
                     role.vehicle = uInfo.vehicle;
+                    role.description = uInfo.description;
                     role.position = PRPCommander;
                     role.leader = uInfo.leader;
                     _playerRoles.Add(role);
@@ -632,6 +640,7 @@ void NetworkServer::InitMission(bool cadetMode)
                 case APPlayableCG:
                     role.unit = j;
                     role.vehicle = uInfo.vehicle;
+                    role.description = uInfo.description;
                     role.position = PRPCommander;
                     role.leader = uInfo.leader;
                     _playerRoles.Add(role);
@@ -642,6 +651,7 @@ void NetworkServer::InitMission(bool cadetMode)
                 case APPlayableDG:
                     role.unit = j;
                     role.vehicle = uInfo.vehicle;
+                    role.description = uInfo.description;
                     role.position = PRPDriver;
                     role.leader = false;
                     _playerRoles.Add(role);
@@ -653,6 +663,7 @@ void NetworkServer::InitMission(bool cadetMode)
                     {
                         role.unit = j;
                         role.vehicle = uInfo.vehicle;
+                        role.description = uInfo.description;
                         VehicleType* type = dynamic_cast<VehicleType*>(VehicleTypes.New(uInfo.vehicle));
                         NET_ERROR(type);
                         if (type->HasCommander())
@@ -1093,6 +1104,20 @@ void NetworkServer::SendWorldState(int dpnid)
                 NetworkComponent::SendMsg(dpnid, info.current[cls].message, info.current[cls].type, NMFGuaranteed);
             }
         }
+    }
+
+    // Static map objects' damage (trees felled, forest trees felled, houses hit), in the order it happened:
+    // static objects are no network objects, so nothing above carries it.
+    for (int i = 0; i < _jipStaticDammage.Size(); i++)
+    {
+        if (_jipStaticDammage[i].msg)
+        {
+            NetworkComponent::SendMsg(dpnid, _jipStaticDammage[i].msg, _jipStaticDammage[i].type, NMFGuaranteed);
+        }
+    }
+    if (_jipStaticDammage.Size() > 0)
+    {
+        LOG_INFO(Network, "JIP: {} static-object damage messages to player {}", _jipStaticDammage.Size(), dpnid);
     }
 
     // Send JIP init messages (publicVariable history, filtered remoteExec, etc.)

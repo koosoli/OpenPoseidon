@@ -1,0 +1,935 @@
+; Tunnel-Film: Kamera, Darsteller, Ton (make_tunnel_film.py, MrDudeX). ERZEUGT -- nicht von Hand aendern.
+; Zwei Grenzen der Engine bestimmen den Aufbau (gemessen film4-film6, 13.11.):
+;  * jeder Soldat unter der Erde kostet die Simulation ~1,5-2 ms je Schritt -> hoechstens sieben Mann unten
+;  * ein Marschbefehl an der Anlage laesst das Spiel 2-40 s stehen (Wegsuche) -> es gibt genau einen (die Streife),
+;    und der faellt in die Schwarzblende; alle anderen Darsteller stehen, die Bewegung kommt von der Kamera
+; ---- Darsteller unter die Erde (alles im Schwarzbild) ----
+h1 setPosASL [6398.8, 5606.0, fbH + (-46.05)]
+h1 setDir 200
+p1 setPosASL [6461.2, 5598.5, fbH + (-45.98)]
+p1 setDir 270
+p2 setPosASL [6464.2, 5598.5, fbH + (-45.96)]
+p2 setDir 270
+e2 setPosASL [6402.2, 5604.5, fbH + (-46.05)]
+e2 setDir 33
+e2 disableAI "MOVE"
+c1 setPosASL [6441.7, 5614.0, fbH + (-45.17)]
+c1 setDir 270
+w1 setPosASL [6379.2, 5599.0, fbH + (-45.92)]
+w1 setDir 90
+_q = getPosASL OP_FAB_AUFZUG
+e1 setPosASL [_q select 0, _q select 1, (_q select 2) + 1.22]
+e1 setDir 200
+e1 disableAI "MOVE"
+~1
+; ---- Vorspann: Titel auf Schwarz, Musik, die Fahrzeuge rollen an ----
+playSound "filmMusik"
+titleText ["U N T E R G R U N D", "PLAIN", 2]
+tr doMove [6417.2, 5542, 0]
+jp doMove [6408.2, 5549, 0]
+heli doMove [5537.2, 5960, 0]
+playSound "filmWind"
+; der Korb steht nach dem Aufbau unten: mit den beiden Mann hinauffahren, sie fahren im Film wieder hinab
+[OP_FAB_AUFZUG, e1, 0] exec "\op_tunfab\aufzug.sqs"
+~5
+FILM_Z = time
+FILM_T = 0
+; ---- 1: Totale im Gegenlicht, die Kolonne kommt von Sueden, der Hubschrauber zieht darueber ----
+_cam = "camera" camCreate [6461.2, 5528, 3]
+_cam cameraEffect ["internal", "back"]
+_cam camSetPos [6461.2, 5528, 3]
+_cam camSetTarget [6400.0, 5590, 2]
+_cam camSetFov 0.75
+_cam camCommit 0
+@camCommitted _cam
+_cam camSetPos [6452.2, 5536, 10.5]
+_cam camSetFov 0.62
+_cam camCommit 10
+cutText ["", "BLACK IN", 3]
+~4
+titleText ["", "PLAIN", 1]
+~5
+; ---- 2: Lkw und Jeep fahren vor ----
+playSound "filmWind"
+_cam camSetPos [6430.7, 5547, 1.7]
+_cam camSetTarget tr
+_cam camSetFov 0.55
+_cam camCommit 0
+@camCommitted _cam
+_cam camSetPos [6429.2, 5543, 2.0]
+_cam camCommit 16
+_w = 0
+#anfahrt
+~0.5
+_w = _w + 0.5
+_q = getPos tr
+?(_w < 14 && ((((_q select 0) - 6417.2) ^ 2 + ((_q select 1) - 5542) ^ 2) > 64) && (_w < 3 || (speed tr) > 1)): goto "anfahrt"
+~1
+; ---- 3: der Trupp sitzt ab (naeher, von schraeg hinten) ----
+{unassignVehicle _x} forEach [s1, s2, s3]
+[s1, s2, s3] orderGetIn false
+_q = getPos tr
+_cam camSetPos [(_q select 0) + 5.5, (_q select 1) - 7.5, 1.5]
+_cam camSetTarget tr
+_cam camSetFov 0.5
+_cam camCommit 0
+@camCommitted _cam
+_cam camSetPos [(_q select 0) + 3.5, (_q select 1) - 9.5, 1.9]
+_cam camCommit 9
+playSound "filmWind"
+~8.5
+; ---- 4: Kran ueber den Schachtrand, Blick in die Tiefe ----
+_cam camSetPos [6400.2, 5576.5, 5]
+_cam camSetTarget [6400.2, 5600, -12]
+_cam camSetFov 0.7
+_cam camCommit 0
+@camCommitted _cam
+_cam camSetPos [6400.2, 5588.5, 9.5]
+_cam camSetTarget [6400.2, 5603, -46]
+_cam camCommit 10
+~8.5
+cutText ["", "BLACK OUT", 1.2]
+~1.3
+; ---- im Schwarzbild: der einzige Marschbefehl des Films (die Streife im Bahntunnel) ----
+(group p1) setFormation "COLUMN"
+p1 doMove [6436.2, 5600.0, -46.07]
+p2 doMove [6439.2, 5600.0, -46.09]
+~0.5
+; ---- 5: der Aufzug faehrt hinab -- die Kamera faehrt neben dem Korb mit ----
+playSound "filmTunnel"
+playSound "filmAufzug"
+[OP_FAB_AUFZUG, e1, 0] exec "\op_tunfab\aufzug.sqs"
+_cam camSetPos [6394.7, 5600.5, -45.0]
+_cam camSetTarget OP_FAB_AUFZUG
+_cam camSetFov 0.7
+_cam camCommit 0
+@camCommitted _cam
+_cam camSetPos [6396.4, 5601.8, -44.9]
+_cam camCommit 8
+cutText ["", "BLACK IN", 1.5]
+~7.5
+_cam camSetFov 0.75
+_q = getPosASL OP_FAB_AUFZUG
+_cam camSetPos [(_q select 0) - 2.3, (_q select 1) - 2.9, ((_q select 2) - fbH) + 2.0]
+_cam camSetTarget e1
+_cam camCommit 0
+@camCommitted _cam
+_te = time + 9.5
+#mitfahrt
+_q = getPosASL OP_FAB_AUFZUG
+_cam camSetPos [(_q select 0) - 2.3, (_q select 1) - 2.9, ((_q select 2) - fbH) + 2.0]
+_cam camCommit 0
+e1 setPosASL [_q select 0, _q select 1, (_q select 2) + 1.22]
+~0.01
+?(time < _te): goto "mitfahrt"
+; ---- 6: Halle, langsame Fahrt quer ----
+_cam camSetPos [6390.7, 5592.5, -44.6]
+_cam camSetTarget [6404.2, 5604, -43.5]
+_cam camSetFov 0.65
+_cam camCommit 0
+@camCommitted _cam
+_cam camSetPos [6397.2, 5590.2, -44.2]
+_cam camSetTarget [6407.2, 5605, -43.0]
+_cam camCommit 12
+~5
+playSound "filmTunnel"
+~7.5
+; ---- 7: Bahntunnel (Fab-Bild 23), die Streife kommt entgegen ----
+_cam camSetPos [6423.2, 5600.1, -43.0]
+_cam camSetTarget [6459.2, 5599.4, -47.0]
+_cam camSetFov 0.84
+_cam camCommit 0
+@camCommitted _cam
+_cam camSetPos [6427.7, 5599.9, -44.0]
+_cam camSetFov 0.72
+_cam camCommit 14
+~13.5
+; ---- 8: Kamerafahrt den Bahntunnel entlang, in den Ziegelgang und durch ihn bis in die Mitte der Halle ----
+playSound "filmTunnel"
+_cam camSetPos [6475.2, 5600.3, -44.66]
+_cam camSetTarget [6470.25, 5599.59, -44.7]
+_cam camSetFov 0.7
+_cam camCommit 0
+@camCommitted _cam
+_cam camSetPos [6475.1, 5600.29, -44.66]
+_cam camSetTarget [6470.15, 5599.58, -44.7]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6474.85, 5600.25, -44.66]
+_cam camSetTarget [6469.9, 5599.56, -44.71]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6474.57, 5600.21, -44.65]
+_cam camSetTarget [6469.61, 5599.53, -44.72]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6474.25, 5600.16, -44.65]
+_cam camSetTarget [6469.3, 5599.51, -44.72]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6473.9, 5600.1, -44.64]
+_cam camSetTarget [6468.94, 5599.48, -44.71]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6473.51, 5600.04, -44.62]
+_cam camSetTarget [6468.54, 5599.47, -44.7]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6473.07, 5599.97, -44.57]
+_cam camSetTarget [6468.1, 5599.45, -44.7]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6472.58, 5599.9, -44.51]
+_cam camSetTarget [6467.61, 5599.44, -44.71]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6472.04, 5599.82, -44.47]
+_cam camSetTarget [6467.06, 5599.44, -44.73]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6471.44, 5599.74, -44.45]
+_cam camSetTarget [6466.45, 5599.44, -44.74]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6470.77, 5599.65, -44.45]
+_cam camSetTarget [6465.78, 5599.45, -44.75]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6470.09, 5599.58, -44.45]
+_cam camSetTarget [6465.1, 5599.47, -44.73]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6469.42, 5599.52, -44.47]
+_cam camSetTarget [6464.42, 5599.48, -44.73]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6468.75, 5599.47, -44.46]
+_cam camSetTarget [6463.75, 5599.49, -44.76]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6468.07, 5599.45, -44.44]
+_cam camSetTarget [6463.07, 5599.5, -44.79]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6467.39, 5599.44, -44.47]
+_cam camSetTarget [6462.4, 5599.5, -44.8]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6466.71, 5599.44, -44.48]
+_cam camSetTarget [6461.71, 5599.51, -44.78]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6466.03, 5599.45, -44.5]
+_cam camSetTarget [6461.03, 5599.51, -44.73]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6465.34, 5599.46, -44.49]
+_cam camSetTarget [6460.34, 5599.51, -44.66]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6464.64, 5599.48, -44.48]
+_cam camSetTarget [6459.64, 5599.52, -44.64]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6463.94, 5599.49, -44.5]
+_cam camSetTarget [6458.94, 5599.53, -44.63]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6463.24, 5599.5, -44.53]
+_cam camSetTarget [6458.24, 5599.55, -44.64]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6462.55, 5599.5, -44.55]
+_cam camSetTarget [6457.55, 5599.58, -44.68]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6461.85, 5599.51, -44.54]
+_cam camSetTarget [6456.85, 5599.62, -44.68]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6461.15, 5599.51, -44.49]
+_cam camSetTarget [6456.16, 5599.68, -44.7]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6460.45, 5599.51, -44.42]
+_cam camSetTarget [6455.46, 5599.74, -44.75]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6459.76, 5599.52, -44.39]
+_cam camSetTarget [6454.77, 5599.82, -44.77]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6459.07, 5599.53, -44.38]
+_cam camSetTarget [6454.08, 5599.89, -44.78]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6458.38, 5599.55, -44.39]
+_cam camSetTarget [6453.4, 5599.97, -44.76]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6457.7, 5599.57, -44.42]
+_cam camSetTarget [6452.72, 5600.05, -44.75]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6457.01, 5599.61, -44.43]
+_cam camSetTarget [6452.04, 5600.12, -44.78]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6456.33, 5599.66, -44.44]
+_cam camSetTarget [6451.36, 5600.19, -44.79]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6455.65, 5599.72, -44.5]
+_cam camSetTarget [6450.68, 5600.24, -44.79]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6454.97, 5599.8, -44.51]
+_cam camSetTarget [6449.99, 5600.29, -44.79]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6454.28, 5599.87, -44.53]
+_cam camSetTarget [6449.3, 5600.34, -44.73]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6453.59, 5599.95, -44.52]
+_cam camSetTarget [6448.61, 5600.38, -44.68]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6452.89, 5600.03, -44.5]
+_cam camSetTarget [6447.91, 5600.43, -44.67]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6452.2, 5600.11, -44.52]
+_cam camSetTarget [6447.22, 5600.47, -44.66]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6451.52, 5600.17, -44.55]
+_cam camSetTarget [6446.53, 5600.51, -44.67]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6450.83, 5600.23, -44.54]
+_cam camSetTarget [6445.84, 5600.56, -44.69]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6450.14, 5600.28, -44.54]
+_cam camSetTarget [6445.15, 5600.6, -44.69]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6449.45, 5600.33, -44.49]
+_cam camSetTarget [6444.46, 5600.66, -44.66]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6448.76, 5600.37, -44.43]
+_cam camSetTarget [6443.77, 5600.72, -44.67]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6448.06, 5600.42, -44.41]
+_cam camSetTarget [6443.07, 5600.78, -44.68]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6447.36, 5600.46, -44.42]
+_cam camSetTarget [6442.38, 5600.84, -44.66]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6446.66, 5600.5, -44.41]
+_cam camSetTarget [6441.68, 5600.9, -44.67]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6445.97, 5600.55, -44.43]
+_cam camSetTarget [6440.99, 5600.95, -44.65]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6445.28, 5600.59, -44.44]
+_cam camSetTarget [6440.29, 5601.0, -44.67]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6444.58, 5600.65, -44.41]
+_cam camSetTarget [6439.6, 5601.03, -44.71]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6443.89, 5600.71, -44.42]
+_cam camSetTarget [6438.9, 5601.05, -44.72]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6443.2, 5600.77, -44.43]
+_cam camSetTarget [6438.21, 5601.07, -44.71]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6442.5, 5600.83, -44.42]
+_cam camSetTarget [6437.51, 5601.08, -44.66]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6441.81, 5600.89, -44.42]
+_cam camSetTarget [6436.81, 5601.09, -44.59]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6441.12, 5600.94, -44.4]
+_cam camSetTarget [6436.12, 5601.1, -44.57]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6440.43, 5600.99, -44.42]
+_cam camSetTarget [6435.43, 5601.1, -44.59]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6439.75, 5601.02, -44.44]
+_cam camSetTarget [6434.75, 5601.1, -44.58]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6439.06, 5601.05, -44.47]
+_cam camSetTarget [6434.06, 5601.08, -44.61]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6438.37, 5601.07, -44.47]
+_cam camSetTarget [6433.37, 5601.06, -44.63]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6437.68, 5601.08, -44.43]
+_cam camSetTarget [6432.68, 5601.04, -44.65]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6436.99, 5601.09, -44.35]
+_cam camSetTarget [6431.99, 5601.01, -44.71]
+_cam camCommit 0.25
+~0.25
+playSound "filmTunnel"
+_cam camSetPos [6436.3, 5601.1, -44.32]
+_cam camSetTarget [6431.3, 5601.0, -44.76]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6435.6, 5601.1, -44.33]
+_cam camSetTarget [6430.61, 5601.0, -44.78]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6434.91, 5601.1, -44.33]
+_cam camSetTarget [6429.91, 5601.01, -44.78]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6434.22, 5601.09, -44.35]
+_cam camSetTarget [6429.24, 5601.15, -44.71]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6433.53, 5601.07, -44.38]
+_cam camSetTarget [6428.65, 5601.5, -44.59]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6432.84, 5601.04, -44.4]
+_cam camSetTarget [6428.3, 5602.08, -44.46]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6432.14, 5601.02, -44.45]
+_cam camSetTarget [6428.28, 5602.78, -44.3]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6431.46, 5601.0, -44.5]
+_cam camSetTarget [6428.37, 5603.45, -44.15]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6430.82, 5601.0, -44.51]
+_cam camSetTarget [6428.51, 5604.08, -44.06]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6430.24, 5601.0, -44.54]
+_cam camSetTarget [6428.63, 5604.65, -44.03]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6429.73, 5601.03, -44.51]
+_cam camSetTarget [6428.73, 5605.14, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6429.31, 5601.13, -44.47]
+_cam camSetTarget [6428.78, 5605.57, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.96, 5601.28, -44.41]
+_cam camSetTarget [6428.8, 5605.96, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.67, 5601.48, -44.35]
+_cam camSetTarget [6428.81, 5606.31, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.45, 5601.72, -44.29]
+_cam camSetTarget [6428.81, 5606.64, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.31, 5602.02, -44.23]
+_cam camSetTarget [6428.81, 5606.97, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.27, 5602.37, -44.14]
+_cam camSetTarget [6428.81, 5607.32, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.28, 5602.75, -44.06]
+_cam camSetTarget [6428.81, 5607.7, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.32, 5603.18, -43.97]
+_cam camSetTarget [6428.81, 5608.13, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.42, 5603.67, -43.86]
+_cam camSetTarget [6428.81, 5608.63, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.55, 5604.23, -43.8]
+_cam camSetTarget [6428.8, 5609.21, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.67, 5604.88, -43.77]
+_cam camSetTarget [6428.8, 5609.87, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.78, 5605.55, -43.77]
+_cam camSetTarget [6428.8, 5610.55, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.81, 5606.21, -43.77]
+_cam camSetTarget [6428.8, 5611.21, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.81, 5606.87, -43.77]
+_cam camSetTarget [6428.8, 5611.87, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.81, 5607.53, -43.77]
+_cam camSetTarget [6428.8, 5612.53, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.81, 5608.21, -43.77]
+_cam camSetTarget [6428.8, 5613.21, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.8, 5608.91, -43.77]
+_cam camSetTarget [6428.8, 5613.91, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.8, 5609.61, -43.77]
+_cam camSetTarget [6428.8, 5614.61, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.8, 5610.3, -43.77]
+_cam camSetTarget [6428.81, 5615.3, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.8, 5611.0, -43.77]
+_cam camSetTarget [6428.82, 5616.0, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.8, 5611.7, -43.77]
+_cam camSetTarget [6428.83, 5616.7, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.8, 5612.4, -43.77]
+_cam camSetTarget [6428.83, 5617.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.8, 5613.1, -43.77]
+_cam camSetTarget [6428.82, 5618.1, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.8, 5613.8, -43.77]
+_cam camSetTarget [6428.77, 5618.8, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.8, 5614.5, -43.77]
+_cam camSetTarget [6428.58, 5619.46, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.81, 5615.19, -43.77]
+_cam camSetTarget [6428.14, 5619.99, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.82, 5615.89, -43.77]
+_cam camSetTarget [6427.53, 5620.33, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.83, 5616.58, -43.77]
+_cam camSetTarget [6426.85, 5620.44, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.83, 5617.26, -43.77]
+_cam camSetTarget [6426.17, 5620.45, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.82, 5617.88, -43.77]
+_cam camSetTarget [6425.55, 5620.43, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.8, 5618.45, -43.77]
+_cam camSetTarget [6424.98, 5620.41, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.75, 5618.95, -43.77]
+_cam camSetTarget [6424.48, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.63, 5619.38, -43.77]
+_cam camSetTarget [6424.03, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.4, 5619.7, -43.77]
+_cam camSetTarget [6423.63, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6428.14, 5619.99, -43.77]
+_cam camSetTarget [6423.24, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6427.83, 5620.21, -43.77]
+_cam camSetTarget [6422.86, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6427.46, 5620.35, -43.77]
+_cam camSetTarget [6422.47, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6427.04, 5620.42, -43.77]
+_cam camSetTarget [6422.04, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6426.57, 5620.45, -43.77]
+_cam camSetTarget [6421.57, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6426.04, 5620.45, -43.77]
+_cam camSetTarget [6421.04, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6425.45, 5620.43, -43.77]
+_cam camSetTarget [6420.45, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6424.81, 5620.41, -43.77]
+_cam camSetTarget [6419.81, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6424.13, 5620.4, -43.77]
+_cam camSetTarget [6419.13, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6423.43, 5620.4, -43.77]
+_cam camSetTarget [6418.43, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6422.73, 5620.4, -43.77]
+_cam camSetTarget [6417.73, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6422.04, 5620.4, -43.77]
+_cam camSetTarget [6417.04, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6421.34, 5620.4, -43.77]
+_cam camSetTarget [6416.34, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6420.64, 5620.4, -43.77]
+_cam camSetTarget [6415.64, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6419.94, 5620.4, -43.77]
+_cam camSetTarget [6414.94, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+playSound "filmTunnel"
+_cam camSetPos [6419.24, 5620.4, -43.77]
+_cam camSetTarget [6414.24, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6418.54, 5620.4, -43.77]
+_cam camSetTarget [6413.54, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6417.84, 5620.4, -43.77]
+_cam camSetTarget [6412.84, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6417.14, 5620.4, -43.77]
+_cam camSetTarget [6412.14, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6416.44, 5620.4, -43.77]
+_cam camSetTarget [6411.44, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6415.74, 5620.4, -43.77]
+_cam camSetTarget [6410.74, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6415.04, 5620.4, -43.77]
+_cam camSetTarget [6410.04, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6414.34, 5620.4, -43.77]
+_cam camSetTarget [6409.34, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6413.64, 5620.4, -43.77]
+_cam camSetTarget [6408.64, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6412.94, 5620.4, -43.77]
+_cam camSetTarget [6407.94, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6412.24, 5620.4, -43.77]
+_cam camSetTarget [6407.24, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6411.54, 5620.4, -43.77]
+_cam camSetTarget [6406.54, 5620.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6410.84, 5620.4, -43.77]
+_cam camSetTarget [6405.84, 5620.39, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6410.14, 5620.4, -43.77]
+_cam camSetTarget [6405.14, 5620.39, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6409.44, 5620.4, -43.77]
+_cam camSetTarget [6404.44, 5620.39, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6408.74, 5620.4, -43.77]
+_cam camSetTarget [6403.74, 5620.43, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6408.04, 5620.4, -43.77]
+_cam camSetTarget [6403.04, 5620.5, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6407.34, 5620.4, -43.77]
+_cam camSetTarget [6402.35, 5620.58, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6406.64, 5620.4, -43.77]
+_cam camSetTarget [6401.66, 5620.68, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6405.94, 5620.39, -43.77]
+_cam camSetTarget [6400.97, 5620.8, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6405.26, 5620.39, -43.77]
+_cam camSetTarget [6400.29, 5620.73, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6404.58, 5620.39, -43.77]
+_cam camSetTarget [6399.74, 5620.35, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6403.9, 5620.42, -43.77]
+_cam camSetTarget [6399.52, 5619.73, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6403.24, 5620.47, -43.77]
+_cam camSetTarget [6399.51, 5619.06, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6402.56, 5620.56, -43.77]
+_cam camSetTarget [6399.7, 5618.41, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6401.9, 5620.64, -43.77]
+_cam camSetTarget [6399.83, 5617.76, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6401.33, 5620.74, -43.77]
+_cam camSetTarget [6399.88, 5617.18, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6400.86, 5620.81, -43.77]
+_cam camSetTarget [6399.89, 5616.7, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6400.48, 5620.78, -43.77]
+_cam camSetTarget [6399.9, 5616.32, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6400.16, 5620.68, -43.77]
+_cam camSetTarget [6399.91, 5615.99, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.91, 5620.53, -43.77]
+_cam camSetTarget [6399.91, 5615.69, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.71, 5620.32, -43.77]
+_cam camSetTarget [6399.91, 5615.4, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.59, 5620.06, -43.77]
+_cam camSetTarget [6399.9, 5615.11, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.52, 5619.76, -43.77]
+_cam camSetTarget [6399.9, 5614.81, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.5, 5619.43, -43.77]
+_cam camSetTarget [6399.9, 5614.47, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.52, 5619.04, -43.77]
+_cam camSetTarget [6399.9, 5614.08, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.64, 5618.6, -43.77]
+_cam camSetTarget [6399.9, 5613.63, -44.02]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.79, 5618.07, -43.77]
+_cam camSetTarget [6399.9, 5613.08, -44.03]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.86, 5617.43, -43.77]
+_cam camSetTarget [6399.9, 5612.44, -44.05]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.89, 5616.74, -43.77]
+_cam camSetTarget [6399.9, 5611.74, -44.08]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.91, 5616.08, -43.77]
+_cam camSetTarget [6399.9, 5611.08, -44.09]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.91, 5615.41, -43.77]
+_cam camSetTarget [6399.9, 5610.41, -44.11]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5614.73, -43.77]
+_cam camSetTarget [6399.9, 5609.73, -44.27]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5614.04, -43.77]
+_cam camSetTarget [6399.9, 5609.04, -44.44]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5613.34, -43.78]
+_cam camSetTarget [6399.9, 5608.34, -44.63]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5612.64, -43.79]
+_cam camSetTarget [6399.9, 5607.64, -44.85]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5611.94, -43.82]
+_cam camSetTarget [6399.9, 5606.94, -44.93]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5611.24, -43.84]
+_cam camSetTarget [6399.9, 5606.24, -44.93]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5610.54, -43.86]
+_cam camSetTarget [6399.9, 5605.54, -44.93]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5609.84, -43.99]
+_cam camSetTarget [6399.9, 5604.84, -44.93]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5609.14, -44.17]
+_cam camSetTarget [6399.9, 5604.14, -44.93]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5608.44, -44.35]
+_cam camSetTarget [6399.9, 5603.44, -44.93]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5607.74, -44.57]
+_cam camSetTarget [6399.9, 5602.74, -44.93]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5607.11, -44.68]
+_cam camSetTarget [6399.9, 5602.11, -44.93]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5606.55, -44.68]
+_cam camSetTarget [6399.9, 5601.55, -44.93]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5606.04, -44.68]
+_cam camSetTarget [6399.9, 5601.04, -44.93]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5605.58, -44.68]
+_cam camSetTarget [6399.9, 5600.58, -44.93]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5605.16, -44.68]
+_cam camSetTarget [6399.9, 5600.16, -44.93]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5604.79, -44.68]
+_cam camSetTarget [6399.9, 5599.79, -44.93]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5604.46, -44.68]
+_cam camSetTarget [6399.9, 5599.46, -44.93]
+_cam camCommit 0.25
+~0.25
+playSound "filmTunnel"
+_cam camSetPos [6399.9, 5604.16, -44.68]
+_cam camSetTarget [6399.9, 5599.16, -44.93]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5603.89, -44.68]
+_cam camSetTarget [6399.9, 5598.89, -44.93]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5603.64, -44.68]
+_cam camSetTarget [6399.9, 5598.64, -44.93]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5603.42, -44.68]
+_cam camSetTarget [6399.9, 5598.42, -44.93]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5603.23, -44.68]
+_cam camSetTarget [6399.9, 5598.23, -44.93]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5603.05, -44.68]
+_cam camSetTarget [6399.9, 5598.05, -44.93]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5602.89, -44.68]
+_cam camSetTarget [6399.9, 5597.89, -44.93]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5602.75, -44.68]
+_cam camSetTarget [6399.9, 5597.75, -44.93]
+_cam camCommit 0.25
+~0.25
+_cam camSetPos [6399.9, 5602.62, -44.68]
+_cam camSetTarget [6399.9, 5597.62, -44.93]
+_cam camCommit 0.25
+~0.25
+; Fahrt: 112 m in 48 s
+; Ankunft in der Hallenmitte: langsam den Schacht hinaufsehen
+fbZiel = "HeliHEmpty" createVehicle [6400.0, 5596.5, 0]
+fbZiel setPosASL [6400.0, 5596.5, fbH - 4]
+_cam camSetTarget fbZiel
+_cam camSetFov 0.8
+_cam camCommit 14
+~5
+cutText ["", "BLACK OUT", 3.5]
+~4
+titleText ["U N T E R G R U N D\n\nFab-Asset Underground Tunnel von MacKenzie Shirk\nin Open Poseidon", "PLAIN", 2]
+~7
+; ---- danach: selbst umsehen ----
+_cam cameraEffect ["terminate", "back"]
+camDestroy _cam
+showCinemaBorder false
+pl setPosASL [6482.8, 5598.8, fbH + (-45.09)]
+pl setDir 270
+titleText ["", "PLAIN", 1]
+cutText ["", "BLACK IN", 3]
+FILM_FERTIG = true
+hint "Der Film ist zu Ende. Du stehst im Bahntunnel und kannst dich umsehen."
+exit

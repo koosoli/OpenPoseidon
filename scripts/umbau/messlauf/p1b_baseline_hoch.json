@@ -1,0 +1,43 @@
+{
+ "name": "p1b_baseline_hoch",
+ "build": "bin_33c7807",
+ "expectCommit": "33c7807",
+ "reps": 2,
+ "resolutions": [
+  "2560x1080",
+  "5120x1440"
+ ],
+ "scenes": [
+  {
+   "id": "gm",
+   "mission": "EveronGefechtMess.eden",
+   "timeout": 220
+  },
+  {
+   "id": "ef",
+   "mission": "EveronFlug.eden",
+   "timeout": 220
+  },
+  {
+   "id": "ma",
+   "mission": "MaldenFlug.abel",
+   "timeout": 220
+  },
+  {
+   "id": "bs",
+   "mission": "BigShellFlug.Intro",
+   "timeout": 260,
+   "mod": "@MGS2_BigShell_Original"
+  }
+ ],
+ "commonEnv": {
+  "POSEIDON_FPS_CAP": "0",
+  "POSEIDON_VSYNC": "0",
+  "WGR_FRAME_STATS": "1"
+ },
+ "arms": [
+  {
+   "id": "basis"
+  }
+ ]
+}

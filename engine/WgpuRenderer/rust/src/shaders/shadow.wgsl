@@ -58,11 +58,18 @@ fn contact_filter(uv: vec2<f32>, layer: i32, reference: f32,
     if (slope <= 0.0) {
         return contact_reconstruct(uv, layer, reference, gradient);
     }
-    let budget = frame.shadow.cam_fwd.w > 1.5 || force_budget;
+    // SUN-PCSS (2026-11-08, WGR_SUN_PCSS=1 -> contact mode 3): the full 16-tap disk on near
+    // receivers (lod 0), the blocker search bounded to the tallest crown that can matter (40 m,
+    // so the same sixteen taps sample the window 2.5x denser and thin leaf cards are not jumped),
+    // and the wide-penumbra refinement from 3 texels instead of 6. The source radius itself
+    // (sun_dir.w = tan) is set by the CPU side: WGR_SUN_PCSS_DEG, default 0.53.
+    let v2 = frame.shadow.cam_fwd.w > 2.5;
+    let budget = (frame.shadow.cam_fwd.w > 1.5 && !v2) || force_budget;
     let taps = select(16u, 8u, budget);
     let stride = select(1u, 2u, budget);
     let size = vec2<i32>(textureDimensions(shadow_map));
-    let search_uv = 100.0 * slope * world_to_uv;
+    let search_metres = select(100.0, 40.0, v2);
+    let search_uv = search_metres * slope * world_to_uv;
     var separation = 0.0;
     var blockers = 0.0;
     // Centre included even in the cheap mode so contact casters are not skipped.
@@ -113,6 +120,25 @@ fn contact_filter(uv: vec2<f32>, layer: i32, reference: f32,
                                  reference + clamp(dot(offset, gradient), -0.02, 0.02), gradient);
         }
         sample_count = 16u;
+    }
+    // LIGHT-SOFT (2026-11-04): a cloud-diffused sun is a larger source, so the penumbra can span
+    // many texels. Sixteen fixed taps then print sixteen offset copies of the caster's edge into
+    // it (banding). Wide AND mixed footprints get sixteen more taps on a golden-angle (Vogel)
+    // spiral interleaved with the reference disk -- deterministic, no per-pixel noise (most
+    // players run without a temporal resolve to average noise away), and only where the
+    // penumbra is both wide and actually partial.
+    if (radius_texels > select(6.0, 3.0, v2) && lit > 0.0 && lit < f32(sample_count)) {
+        for (var i = 0u; i < 16u; i++) {
+            let fi = f32(i) + 0.5;
+            let a = fi * 2.3999632 + 0.7;
+            let offset = sqrt(fi / 16.0) * vec2<f32>(cos(a), sin(a)) * radius;
+            // One hardware-filtered compare per tap (review 05.11.: plane_compare is four loads,
+            // 64 per wide-penumbra pixel). The tap is already offset along the receiver plane;
+            // inside a penumbra this wide the per-texel plane correction is below the noise.
+            lit += textureSampleCompareLevel(shadow_map, shadow_samp, uv + offset, layer,
+                                             reference + clamp(dot(offset, gradient), -0.02, 0.02));
+        }
+        sample_count += 16u;
     }
     let filtered = lit / f32(sample_count);
     if (radius_texels < 1.5) {
@@ -324,6 +350,52 @@ fn shadow_strength_lod(world_pos: vec3<f32>, normal_ws: vec3<f32>, fog: f32,
     let last_split = frame.shadow.splits[n_cascades - 1];
     let fade = clamp((last_split - eye_depth) / max(frame.shadow.ctl.z, 0.001), 0.0, 1.0);
     return (1.0 - lit) * fade * clamp(fog, 0.0, 1.0);
+}
+
+// PERF-GRASS-SHADOW: the cheap cascade lookup for grass (WGR_GRASS_SHADOW=cheap). Grass is thin,
+// moving and many layers deep, so the full receiver filter (its blocker search, cascade blend band
+// and receiver-plane solve) buys nothing visible on it; measured ~2.9 ms on a dense meadow (RTX 2070
+// Super, 1440p). One cascade (no blend band), the same normal offset and constant bias as the full
+// filter, and ONE hardware-filtered compare (the comparison sampler's bilinear 2x2). Temporal AA
+// softens the edge over a few frames. As csm_occlusion_point below, plus the normal offset.
+fn shadow_strength_cheap(world_pos: vec3<f32>, normal_ws: vec3<f32>) -> f32 {
+    let n_cascades = i32(frame.shadow.ctl.x);
+    if (n_cascades <= 0) {
+        return 0.0;
+    }
+    let omni_n = i32(frame.shadow.ctl.y);
+    let eye_depth = dot(world_pos, frame.shadow.cam_fwd.xyz);
+    let dist3d = length(world_pos);
+    var ci = n_cascades;
+    for (var i = 0; i < 4; i++) {
+        if (i >= n_cascades) {
+            break;
+        }
+        if (select(eye_depth, dist3d, i < omni_n) <= frame.shadow.splits[i]) {
+            ci = i;
+            break;
+        }
+    }
+    if (ci >= n_cascades) {
+        return 0.0;
+    }
+    let cos_t = dot(normal_ws, -frame.shadow.sun_dir.xyz);
+    let sin_t = sqrt(max(0.0, 1.0 - cos_t * cos_t));
+    let vp = frame.shadow.cascade_vp[ci];
+    let sx = max(length(vec3<f32>(vp[0][0], vp[1][0], vp[2][0])), 1e-6);
+    let texel_world = 2.0 * frame.shadow.ctlb.x / sx;
+    let offset = frame.shadow.ctlb.z * 2.0 * texel_world * sin_t;
+    let cp = vp * vec4<f32>(world_pos + normal_ws * offset, 1.0);
+    let sc = cp.xyz / cp.w;
+    let suv = vec2<f32>(sc.x * 0.5 + 0.5, 0.5 - sc.y * 0.5);
+    if (!(suv.x > 0.0 && suv.x < 1.0 && suv.y > 0.0 && suv.y < 1.0 && sc.z > 0.0 && sc.z < 1.0)) {
+        return 0.0;
+    }
+    let bias = frame.shadow.ctl.w * f32(ci + 1) * f32(ci + 1);
+    let lit = textureSampleCompareLevel(shadow_map, shadow_samp, suv, ci, sc.z - bias);
+    let last_split = frame.shadow.splits[n_cascades - 1];
+    let fade = clamp((last_split - eye_depth) / max(frame.shadow.ctl.z, 0.001), 0.0, 1.0);
+    return (1.0 - lit) * fade;
 }
 
 // The sun's occlusion [0,1] by the cascade map at a camera-relative point in the AIR: one

@@ -27,6 +27,41 @@ pub const FACES: u32 = 6;
 /// them, which costs about half a megabyte and removes a class of mistake.
 pub const SLABS: u32 = 9;
 pub const BATCHES: u32 = 8;
+/// How far past its anchored cell (fraction of a spacing) the camera must go before the volume
+/// re-centres on that axis. See `origin_with_hysteresis`.
+pub const ORIGIN_SLACK: f32 = 0.25;
+
+/// `WGR_GI_ORIGIN_HYSTERESIS=0` re-snaps the origin every frame as before (A/B only). Polled per
+/// frame so one launch can time both.
+fn origin_hysteresis_off() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static LAST: AtomicU8 = AtomicU8::new(2);
+    let off = std::env::var("WGR_GI_ORIGIN_HYSTERESIS").as_deref() == Ok("0");
+    if LAST.swap(off as u8, Ordering::Relaxed) != off as u8 {
+        eprintln!("[wgr] GI origin hysteresis {}", if off { "OFF (WGR_GI_ORIGIN_HYSTERESIS=0)" } else { "on" });
+    }
+    off
+}
+
+#[test]
+fn gi_origin_holds_on_a_cell_boundary_and_follows_a_real_move() {
+    let s = 2.5f32;
+    // x = 5060 is exactly a cell boundary: jitter either side must not move the origin.
+    let a = GiProbes::origin_for(glam::Vec3::new(5060.0 - 1e-3, 60.0, 6040.0), s);
+    let mut o = a;
+    for i in 0..100 {
+        let dx = if i % 2 == 0 { 2e-3 } else { -2e-3 };
+        o = GiProbes::origin_with_hysteresis(o, glam::Vec3::new(5060.0 + dx, 60.0, 6040.0), s);
+        assert_eq!(o, a);
+    }
+    // Walking on: it re-centres once the camera is a quarter cell past the boundary, and lands
+    // exactly where the plain snap would put it.
+    let far = glam::Vec3::new(5060.0 + 0.3 * s, 60.0, 6040.0);
+    assert_eq!(GiProbes::origin_with_hysteresis(o, far, s), GiProbes::origin_for(far, s));
+    // A teleport re-centres at once.
+    let tp = glam::Vec3::new(100.0, 10.0, 200.0);
+    assert_eq!(GiProbes::origin_with_hysteresis(o, tp, s), GiProbes::origin_for(tp, s));
+}
 /// Sun proxy resolution (square) and half-extent: 1024 over 96 m is 9.4 cm per texel.
 pub const RSM_RES: u32 = 1024;
 pub const RSM_EXTENT: f32 = 48.0;
@@ -76,6 +111,9 @@ struct GiParamsGpu {
     rsm_inv_vp: [f32; 16],
     rsm: [f32; 4],
     rsm_meta: [f32; 4],
+    vox_origin: [f32; 4],
+    vox_dims: [f32; 4],
+    vox_misc: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -144,6 +182,92 @@ impl GiSettings {
     }
 }
 
+/// REN-GI-013 multi-bounce: `WGR_GI_MULTIBOUNCE=1` (default off) lets the probes' ground and
+/// dome-roof hits read the volume's PREVIOUS answer, so light keeps bouncing over frames (see
+/// gi_probes.wgsl `gi_multibounce`). Returns (gain, clamp): the bounce is albedo x gain x the
+/// irradiance beyond the hit's own sky term, capped at clamp x max(sun, zenith sky).
+/// `WGR_GI_MULTIBOUNCE_GAIN` (0.8) and `WGR_GI_MULTIBOUNCE_CLAMP` (0.5) tune it.
+pub fn multibounce_by_env() -> Option<(f32, f32)> {
+    static MB: std::sync::OnceLock<Option<(f32, f32)>> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        if std::env::var("WGR_GI_MULTIBOUNCE").as_deref() != Ok("1") {
+            return None;
+        }
+        let f = |n: &str, d: f32| {
+            std::env::var(n).ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(d)
+        };
+        let (gain, clamp) = multibounce_sanitise(f("WGR_GI_MULTIBOUNCE_GAIN", 0.8), f("WGR_GI_MULTIBOUNCE_CLAMP", 0.5));
+        eprintln!("[wgr] REN-GI-013 multi-bounce: on, gain {gain}, clamp {clamp}");
+        Some((gain, clamp))
+    })
+}
+
+/// What this frame uses: `multibounce_by_env`, except that `WGR_GI_MULTIBOUNCE_AFTER_S=<s>` keeps
+/// it off for the first <s> seconds of the run and then turns it on -- an A/B in ONE launch
+/// (same streaming, same pose, same weather), for look captures. Not a shipping knob.
+pub fn multibounce_now() -> Option<(f32, f32)> {
+    let mb = multibounce_by_env()?;
+    static AFTER: std::sync::OnceLock<Option<(std::time::Instant, f32)>> = std::sync::OnceLock::new();
+    let after = AFTER.get_or_init(|| {
+        std::env::var("WGR_GI_MULTIBOUNCE_AFTER_S").ok().and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0).map(|s| (std::time::Instant::now(), s))
+    });
+    match after {
+        Some((t0, s)) if t0.elapsed().as_secs_f32() < *s => None,
+        _ => Some(mb),
+    }
+}
+
+/// The gain stays below 1 so gain x albedo < 1 for every albedo the voxel/ground stores can hold
+/// (they clamp to 0..1): that is what makes the bounce series converge, not the clamp.
+pub fn multibounce_sanitise(gain: f32, clamp: f32) -> (f32, f32) {
+    (gain.clamp(0.0, 0.95), clamp.clamp(0.0, 4.0))
+}
+
+/// CPU model of one probe in a closed box under the multi-bounce feedback, for the convergence
+/// test. `sky` is the first-bounce indirect irradiance/pi a hit already has, `sun` its direct
+/// term, `albedo` the albedo of every wall the rays hit, `alpha` the hysteresis. One step = one
+/// update of the probe, in the shader's order: hit radiance = albedo x (sun + sky) + bounce,
+/// bounce = min(albedo x gain x max(E_prev - sky, 0), clamp x reference); E = blend toward it
+/// (a closed box: every ray hits a wall, so E is the mean hit radiance).
+pub fn multibounce_model_step(e_prev: f32, sun: f32, sky: f32, albedo: f32, gain: f32, clamp: f32,
+                              reference: f32, alpha: f32) -> f32 {
+    let bounce = (albedo * gain * (e_prev - sky).max(0.0)).min(clamp * reference);
+    let gathered = albedo * (sun + sky) + bounce;
+    e_prev + (gathered - e_prev) * alpha
+}
+
+/// GI-PAR: the probe update with one workgroup per probe and its rays over the lanes (the DDGI
+/// layout) instead of one thread per probe. Same rays and formulas, only the float summation
+/// order differs; on by default, WGR_GI_PROBE_PAR=0 = the thread-per-probe entry point.
+pub fn probe_par_by_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WGR_GI_PROBE_PAR").as_deref() != Ok("0");
+        eprintln!("[wgr] GI-PAR probe update: {} (WGR_GI_PROBE_PAR=0 = thread per probe)",
+            if on { "workgroup per probe" } else { "thread per probe" });
+        on
+    })
+}
+
+/// GI-SKY-SHARE: shade() applies the room's sky occluders (baked interior sky volume, interior AO,
+/// terrain sky visibility) to the probes' SKY share only, not to the light their rays met on lit
+/// surfaces (lamps, fires, sunlit floors). The share is written by the GI-PAR update; with
+/// WGR_GI_PROBE_PAR=0 it stays 1, the old expression. Default on (owner 2026-11-28); WGR_GI_SKY_SHARE=0 turns it off.
+pub fn sky_share_by_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WGR_GI_SKY_SHARE").map_or(true, |v| v.trim() != "0"); // owner 2026-11-28: default on
+        eprintln!("[wgr] GI-SKY-SHARE: {} (WGR_GI_SKY_SHARE)", if on { "sky occluders act on the sky share" } else { "off" });
+        on
+    })
+}
+
+fn rsm_every_frame() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WGR_GI_RSM_EVERY_FRAME").as_deref() == Ok("1"))
+}
+
 /// `WGR_GI_RSM_ISO=1` — see the `rsm_meta` comment. Diagnostic, not a shipping path.
 fn rsm_iso() -> bool {
     static ISO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -166,8 +290,13 @@ pub struct GiProbes {
     params_buf: wgpu::Buffer,
     bind: wgpu::BindGroup,
     pipeline: wgpu::ComputePipeline,
+    /// GI-PAR: one workgroup per probe, the rays over its lanes (gi_probes.wgsl cs_gi_probes_par).
+    /// Used unless WGR_GI_PROBE_PAR=0.
+    pipeline_par: wgpu::ComputePipeline,
     origin: glam::Vec3,
     have_origin: bool,
+    /// The spacing the current origin was snapped with (a changed spacing re-snaps outright).
+    spacing_seen: f32,
     moved: bool,
     frame: u32,
     /// Bumped when the sampled texture is (re)created, so the camera bind group follows it.
@@ -193,6 +322,8 @@ pub struct GiProbes {
     rsm_rendered: std::cell::Cell<Option<(SkyVisView, u64)>>,
     rsm_epoch: std::cell::Cell<u64>,
     rsm_valid: std::cell::Cell<bool>,
+    /// REN-GI-011: the voxel scene the probe rays march (WGR_GI_VOXEL=1).
+    pub voxel: super::gi_voxel::GiVoxel,
 }
 
 impl GiProbes {
@@ -340,6 +471,17 @@ impl GiProbes {
             },
             count: None,
         };
+        let tex3d_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D3,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let voxel = super::gi_voxel::GiVoxel::new(device, composer, camera_layout, &rsm_depth_view, &rsm_normal_view);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("wgr_gi_layout"),
             entries: &[
@@ -386,6 +528,16 @@ impl GiProbes {
                     },
                     count: None,
                 },
+                // REN-GI-011: the voxel scene (radiance + opacity, sun radiance, sun-side normal).
+                tex3d_entry(7),
+                tex3d_entry(8),
+                tex3d_entry(9),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -420,6 +572,10 @@ impl GiProbes {
                     binding: 6,
                     resource: wgpu::BindingResource::TextureView(&dist_storage_view),
                 },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(voxel.amb_view()) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(voxel.sun_view()) },
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(voxel.nrm_view()) },
+                wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(&voxel.sampler) },
             ],
         });
         let module = crate::shaders::make_module(
@@ -442,6 +598,14 @@ impl GiProbes {
             compilation_options: Default::default(),
             cache: crate::pipeline_cache::get(&device),
         });
+        let pipeline_par = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("wgr_gi_probes_par"),
+            layout: Some(&pl),
+            module: &module,
+            entry_point: Some("cs_gi_probes_par"),
+            compilation_options: Default::default(),
+            cache: crate::pipeline_cache::get(&device),
+        });
         Self {
             settings: GiSettings::default(),
             view,
@@ -456,8 +620,10 @@ impl GiProbes {
             params_buf,
             bind,
             pipeline,
+            pipeline_par,
             origin: glam::Vec3::ZERO,
             have_origin: false,
+            spacing_seen: 0.0,
             moved: false,
             frame: 0,
             generation: 1,
@@ -474,11 +640,27 @@ impl GiProbes {
             rsm_rendered: std::cell::Cell::new(None),
             rsm_epoch: std::cell::Cell::new(0),
             rsm_valid: std::cell::Cell::new(false),
+            voxel,
         }
     }
 
     /// The volume's world origin for a camera position: the camera sits at probe column
     /// (NX/2, 2, NZ/2), snapped to whole spacings so the grid is world-anchored.
+    /// The origin with hysteresis: an axis re-snaps only once the camera is more than
+    /// ORIGIN_SLACK of a cell past the edge of the cell it is anchored to. Without it a camera
+    /// standing on a cell boundary (freefly at x = 5060 with 2.5 m spacing, or the player's own
+    /// sub-millimetre jitter) flips the origin between two cells every few frames, and every flip
+    /// moves the sun proxy's view and re-rasterises the voxel scene: measured 600 voxel rasters in
+    /// ~1100 frames at 11.7 ms each in a forest (2026-11-08). The volume reaches 14 cells past the
+    /// camera in x/z and 5 in y, so a quarter cell of lag changes no coverage.
+    fn origin_with_hysteresis(cur: glam::Vec3, cam: glam::Vec3, spacing: f32) -> glam::Vec3 {
+        let snapped = Self::origin_for(cam, spacing);
+        // The anchored cell's centre on each axis (camera column NX/2, row 2, NZ/2).
+        let centre = cur + glam::Vec3::new((NX / 2) as f32 + 0.5, 2.5, (NZ / 2) as f32 + 0.5) * spacing;
+        let keep = (cam - centre).abs().cmple(glam::Vec3::splat((0.5 + ORIGIN_SLACK) * spacing));
+        glam::Vec3::select(keep, cur, snapped)
+    }
+
     fn origin_for(cam: glam::Vec3, spacing: f32) -> glam::Vec3 {
         let snap = |v: f32| (v / spacing).floor() * spacing;
         glam::Vec3::new(
@@ -500,7 +682,12 @@ impl GiProbes {
         retry_unpublished: bool,
     ) -> (glam::Vec3, f32) {
         let s = self.settings;
-        let origin = Self::origin_for(cam_pos, s.spacing);
+        let origin = if self.have_origin && self.spacing_seen == s.spacing && !origin_hysteresis_off() {
+            Self::origin_with_hysteresis(self.origin, cam_pos, s.spacing)
+        } else {
+            Self::origin_for(cam_pos, s.spacing)
+        };
+        self.spacing_seen = s.spacing;
         self.moved = !self.have_origin || origin != self.origin;
         self.origin = origin;
         self.have_origin = true;
@@ -516,13 +703,19 @@ impl GiProbes {
             (to_sun.z * q).round() / q,
         )
         .normalize_or_zero();
-        let rsm_ok = s.rsm_samples > 0 && sun_q.y > 0.02 && s.enabled;
+        let sun_ok = s.rsm_samples > 0 && sun_q.y > 0.02 && s.enabled;
+        // GI-LOCAL: with the sun (and moon) below the horizon the sun proxy has nothing to say,
+        // but its pass is also what rasterises the voxel scene -- and at night that scene is
+        // where the lamps and fires inject. So the proxy stays eligible (drawn looking straight
+        // down, on the same budget), while `sun_ok` keeps its sun lighting off.
+        let rsm_ok = sun_ok
+            || (s.enabled && s.rsm_samples > 0 && self.voxel.enabled && super::gi_voxel::local_lights_by_env());
         self.rsm_eligible.set(rsm_ok);
         let mut rsm_settings = SkyVisSettings::default();
         rsm_settings.resolution = RSM_RES;
         rsm_settings.extent = RSM_EXTENT;
         rsm_settings.height = 300.0;
-        let dir = if rsm_ok { sun_q } else { glam::Vec3::Y };
+        let dir = if sun_ok { sun_q } else { glam::Vec3::Y };
         let view = sky_vis::build_view_for(centre, dir, &rsm_settings);
         self.rsm_view = view;
         self.rsm_epoch.set(epoch);
@@ -540,11 +733,19 @@ impl GiProbes {
             Some((_, e)) => e != epoch && self.frame % RSM_PERIOD == 0,
             None => true,
         };
+        // WGR_GI_RSM_EVERY_FRAME=1 (diagnostic): redraw the sun proxy -- and with REN-GI-011 the
+        // voxel raster -- every frame, so a timing run sees what one redraw costs.
+        let stale = stale || rsm_every_frame();
         self.rsm_refresh.set(rsm_refresh_requested(rsm_ok, view_moved, stale, retry_unpublished));
         if !rsm_ok {
             self.rsm_valid.set(false);
         }
 
+        // REN-GI-011: the voxel grid sits where the sun proxy does, and is lit through it.
+        let vox_origin = self.voxel.origin_for(centre, origin.y);
+        let rsm_sun_valid = self.rsm_valid.get() && sun_ok;
+        self.voxel.prepare(queue, vox_origin, view.view_proj, rsm_sun_valid, self.rsm_refresh.get());
+        let (vox_o, vox_d) = self.voxel.lanes();
         let inv = view.view_proj.inverse();
         let params = GiParamsGpu {
             origin: [origin.x, origin.y, origin.z, s.spacing],
@@ -555,8 +756,9 @@ impl GiProbes {
                 if self.moved { 1.0 } else { 0.0 },
                 // REN-GI-010: the indoor sky occlusion knob, read once per probe in cs_gi_probes.
                 s.indoor_sky,
-                0.0,
-                0.0,
+                // REN-GI-013: bounce gain (0 = multi-bounce off) and its clamp.
+                multibounce_now().map_or(0.0, |m| m.0),
+                multibounce_now().map_or(0.0, |m| m.1),
             ],
             rsm_vp: view.view_proj.to_cols_array(),
             rsm_inv_vp: inv.to_cols_array(),
@@ -564,7 +766,7 @@ impl GiProbes {
                 s.rsm_radius,
                 s.rsm_samples as f32,
                 s.rsm_gain,
-                if self.rsm_valid.get() { 1.0 } else { 0.0 },
+                if rsm_sun_valid { 1.0 } else { 0.0 },
             ],
             // .z is REN-GI-007's ablation: 1 spreads the sun bounce isotropically over the
             // ambient cube instead of by the direction it arrived from. It exists to answer
@@ -576,6 +778,9 @@ impl GiProbes {
                 if rsm_iso() { 1.0 } else { 0.0 },
                 self.settings.basis as f32,
             ],
+            vox_origin: vox_o,
+            vox_dims: vox_d,
+            vox_misc: [if super::gi_voxel::real_sun_by_env() { -1.0 } else { 1.0 }, 0.0, 0.0, 0.0],
         };
         queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
         (origin, s.spacing)
@@ -607,6 +812,12 @@ impl GiProbes {
         if !self.settings.enabled {
             return;
         }
+        // REN-GI-011: light the voxel scene and build its mips before the probes march it.
+        if self.voxel.enabled {
+            timers.begin(encoder, crate::gpu_timers::Region::GiVoxelLight);
+            self.voxel.dispatch(encoder, camera_bind, cam_off);
+            timers.end(encoder, crate::gpu_timers::Region::GiVoxelLight);
+        }
         timers.begin(encoder, crate::gpu_timers::Region::GiProbes);
         encoder.push_debug_group("wgr_gi_probes");
         {
@@ -614,12 +825,14 @@ impl GiProbes {
                 label: Some("wgr_gi_probes"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipeline);
+            let par = probe_par_by_env();
+            pass.set_pipeline(if par { &self.pipeline_par } else { &self.pipeline });
             pass.set_bind_group(0, camera_bind, &[cam_off]);
             pass.set_bind_group(1, conform_bind, &[]);
             pass.set_bind_group(2, &self.bind, &[]);
             let per_batch = (NX * NY * NZ).div_ceil(BATCHES);
-            pass.dispatch_workgroups(per_batch.div_ceil(64), 1, 1);
+            // GI-PAR: a workgroup per probe; the old entry point: a thread per probe.
+            pass.dispatch_workgroups(if par { per_batch } else { per_batch.div_ceil(64) }, 1, 1);
         }
         let whole = wgpu::Extent3d {
             width: NX,
@@ -643,10 +856,57 @@ impl GiProbes {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     // The probe compute shader through the real composer and a real device: naga's backend
     // runs at pipeline creation, which is where "Expression [n] is not cached" and its kin
     // surface -- a deploy used to be the first place that happened (2026-09-03).
+
+    // REN-GI-013: a probe in a closed box whose walls all have albedo `a`, lit through the
+    // walls' first-bounce terms (sun + sky), updated with the shipped hysteresis. With the
+    // multi-bounce feedback its irradiance must RISE above the first-bounce answer, then SETTLE
+    // at the geometric-series limit a(sun + sky(1 - g)) / (1 - a g), and never run away -- even
+    // for a pure white box (a = 1), where only gain < 1 keeps the series finite.
+    #[test]
+    fn gi_multibounce_converges_on_a_closed_white_box() {
+        let (gain, clamp) = super::multibounce_sanitise(0.8, 0.5);
+        let alpha = super::GiSettings::default().hysteresis;
+        for &(a, sun, sky) in &[(1.0f32, 1.0f32, 0.2f32), (0.9, 1.0, 0.2), (0.6, 1.0, 0.1), (0.3, 1.0, 0.2), (0.6, 0.0, 0.3), (1.0, 0.0, 0.0)] {
+            // reference = max(sun, zenith sky), as the shader's clamp reads it.
+            let reference = sun.max(sky).max(1e-6);
+            let first = a * (sun + sky);
+            let mut off = 0.0f32;
+            let mut on = 0.0f32;
+            let mut peak = 0.0f32;
+            let mut prev_on = 0.0f32;
+            for frame in 0..2000 {
+                off = super::multibounce_model_step(off, sun, sky, a, 0.0, clamp, reference, alpha);
+                on = super::multibounce_model_step(on, sun, sky, a, gain, clamp, reference, alpha);
+                assert!(on.is_finite());
+                assert!(on + 1e-5 >= prev_on, "a={a}: irradiance fell at frame {frame} ({prev_on} -> {on})");
+                prev_on = on;
+                peak = peak.max(on);
+            }
+            // Off converges to the first bounce exactly.
+            assert!((off - first).abs() < 1e-4, "a={a}: off {off} != first bounce {first}");
+            // On: the series limit, or the clamp's ceiling, whichever is lower.
+            let series = a * (sun + sky * (1.0 - gain)) / (1.0 - a * gain);
+            let ceiling = first + clamp * reference;
+            // A box dimmer than its own sky term has nothing beyond the first bounce to return
+            // (the shader only adds what exceeds the hit's sky term): it stays at the first bounce.
+            let limit = if first <= sky { first } else { series.min(ceiling) };
+            assert!((on - limit).abs() < 1e-3, "a={a}: on {on} != limit {limit}");
+            assert!(peak <= limit + 1e-3, "a={a}: overshoot {peak} > {limit}");
+            if first > sky {
+                assert!(on > first * 1.05, "a={a}: no extra bounce ({on} vs {first})");
+            }
+            // Settled: one more update moves it by under 1e-5.
+            let next = super::multibounce_model_step(on, sun, sky, a, gain, clamp, reference, alpha);
+            assert!((next - on).abs() < 1e-5);
+        }
+        // An out-of-range gain is pulled under 1, so even albedo 1 converges.
+        assert!(super::multibounce_sanitise(5.0, 100.0).0 < 1.0);
+    }
+
     #[test]
     fn gi_probe_pipeline_builds_on_a_real_device() {
         let Some((device, _queue)) = crate::gfx3d::cull::tests::headless() else {
@@ -762,7 +1022,7 @@ mod tests {
     // The shadow module reaches bind group 4 (the terrain conform group), so the shared
     // headless device (default limits, 4 groups) refuses its shader outright. This one asks
     // for the 5 the renderer asks for.
-    fn headless_five_groups() -> Option<(wgpu::Device, wgpu::Queue)> {
+    pub(crate) fn headless_five_groups() -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -789,6 +1049,57 @@ mod tests {
             ..Default::default()
         }))
         .ok()
+    }
+
+    // REN-GI-011: the voxel raster's vertex/fragment pair through naga's backend (atomics into a
+    // fragment-stage storage buffer, no colour target), with a layout derived from the shader.
+    #[test]
+    fn gi_voxel_raster_shader_survives_the_naga_backend() {
+        let Some((device, _queue)) = headless_five_groups() else {
+            return;
+        };
+        let mut composer = crate::shaders::build_composer();
+        let module = crate::shaders::make_module(
+            &device,
+            &mut composer,
+            "wgr_gpu_driven_voxel_test",
+            include_str!("gpu_driven_shadow.wgsl"),
+            "gfx3d/gpu_driven_shadow.wgsl",
+        );
+        let attrs =
+            wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Uint32];
+        let vbuffers = [Some(wgpu::VertexBufferLayout {
+            array_stride: super::super::BAKED_VERT_SIZE,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &attrs,
+        })];
+        let _ = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("wgr_gi_voxel_raster_test"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_gpu_voxel"),
+                compilation_options: Default::default(),
+                buffers: &vbuffers,
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: super::super::SHADOW_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_gpu_voxel"),
+                compilation_options: Default::default(),
+                targets: &[],
+            }),
+            multiview_mask: None,
+            cache: crate::pipeline_cache::get(&device),
+        });
     }
 
     #[test]

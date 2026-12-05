@@ -18,6 +18,8 @@
 #include <Poseidon/AI/AI.hpp>
 #include <Poseidon/World/Terrain/Landscape.hpp>
 #include <Poseidon/World/Terrain/Visibility.hpp>
+#include <Poseidon/AI/AISight.hpp>
+#include <Poseidon/World/Weather/SnowField.hpp>
 #include <cmath>
 #include <Poseidon/Foundation/Common/FltOpts.hpp>
 #include <Poseidon/Foundation/Containers/Array.hpp>
@@ -448,7 +450,7 @@ void TargetList::Manage(AIGroup* group)
                 irRange = 0;
             }
 
-            float maxDistance2 = Square(floatMax(irRange, TACTICAL_VISIBILITY));
+            float maxDistance2 = Square(floatMax(irRange, AISight::EnvEnabled() ? AISight::MaxSightRange(ai) : TACTICAL_VISIBILITY));
             if (dist2 < maxDistance2)
             {
                 canSee = true;
@@ -673,6 +675,12 @@ float EntityAI::CalcVisibility(EntityAI* ai, float dist2, float* audibility, boo
             vis = 0;
         }
         vis = 1 - GLOB_SCENE->TacticalFog8(dist2) * (1.0f / 255);
+        // AI-SIGHT (AI_SIGHT_ENV): the tactical range is the VIEW DISTANCE (50 km on a clear day here); nobody picks
+        // out a man at 4 km by eye. Radar/IR (the branch below) is not capped.
+        if (AISight::EnvEnabled() && dist2 > Square(AISight::MaxSightRange(ai)))
+        {
+            vis = 0;
+        }
     }
     else
     {
@@ -705,6 +713,14 @@ float EntityAI::CalcVisibility(EntityAI* ai, float dist2, float* audibility, boo
 
     vis *= sizeVis;
     vis *= landVis;
+
+    // AI-SIGHT (AI_SIGHT_ENV): the WGPU ground fog layer the player sees, at the snow-adjusted
+    // fog value, and the white-out of falling snow. The 2001 tactical fog is the scene's distance
+    // fog at the authored value only (rain is in it already: 350 m at full rain).
+    if (!irScan && AISight::EnvEnabled() && GLandscape && vis > 0)
+    {
+        vis *= AISight::ExtraFogTransmittance(CameraPosition(), ai->AimingPosition());
+    }
 
     if (audibility)
     {
@@ -953,13 +969,18 @@ void EntityAI::TrackTargets(TargetList& res, AIUnit* unit, int canSee, bool init
 
     const LightSun* sun = GScene->MainLight();
     float night = sun->NightEffect();
+    bool hasNV = false;
+    // AI-SIGHT (AI_SIGHT_ENV): darkness as the light level AT THE TARGET (sky, moon phase,
+    // overcast, his street lamp or fire) mapped to a sight range, instead of one night value
+    // for the whole map in which a full moon and a moonless night differ by 3 %.
+    const bool envSight = AISight::EnvEnabled() && night > 0;
     if (night > 0)
     {
         float dark = 1.02 - sun->Ambient().Brightness() - sun->Diffuse().Brightness();
         saturateMin(night, dark);
 
         Person* person = unit->GetPerson();
-        bool hasNV = (person->IsNVEnabled() && person->IsNVWanted() || GetType()->GetNightVision());
+        hasNV = (person->IsNVEnabled() && person->IsNVWanted() || GetType()->GetNightVision());
 
         if (hasNV)
         {
@@ -1115,6 +1136,17 @@ void EntityAI::TrackTargets(TargetList& res, AIUnit* unit, int canSee, bool init
         const bool peripheral = (canSee & CanSeeEye) && dist2 < Square(150.0f) && !radarContact && !laserContact;
 
         float nightAccCoef = 1 - night;
+        float darkness = 1;
+        if (envSight && !radarContact && !laserContact)
+        {
+            const float dist = dist2 > 0 ? dist2 * InvSqrt(dist2) : 0;
+            // The darkness factor is the share of a man the eye picks out at that light. The 2001 night model applies
+            // its night term TWICE -- to accuracy (nightAccCoef) and to spotability (lightCoef) -- so each gets the
+            // square root and the product is the factor once. Applied whole to both (first version) a full moon at
+            // 100 m gave 0.46^2 = 0.21 and a standing man in the open was never spotted in 25 s (2026-11-19 run).
+            darkness = std::sqrt(AISight::DarknessFactor(AISight::TargetLux(ai->AimingPosition()), dist, hasNV));
+            nightAccCoef = darkness;
+        }
         if (radarContact || laserContact)
         {
             visibleAccuracy *= GetType()->_sensitivity;
@@ -1216,6 +1248,12 @@ void EntityAI::TrackTargets(TargetList& res, AIUnit* unit, int canSee, bool init
             float nightSpotable = (aiType->GetSpotableNightLightsOff() * (1 - lightsOnOff) +
                                    aiType->GetSpotableNightLightsOn() * lightsOnOff);
             lightCoef = nightSpotable * night + (1 - night);
+            if (envSight)
+            {
+                // his own lights still give him away (spotableNightLightsOn), whatever the dark
+                lightCoef = darkness * (1 - lightsOnOff) +
+                            floatMax(darkness, aiType->GetSpotableNightLightsOn()) * lightsOnOff;
+            }
         }
         float delayCoef = 1;
         float hidden = ai->GetHidden(); // 1 = fully visible; lower = concealed
@@ -1721,13 +1759,14 @@ float VisibilityTracker::Value(const EntityAI* sensor, int weapon, float reserve
         {
             irRange = 0;
         }
-        float maxDistance2 = Square(floatMax(irRange, TACTICAL_VISIBILITY));
+        float maxDistance2 = Square(floatMax(irRange, AISight::EnvEnabled() ? AISight::MaxSightRange(ai) : TACTICAL_VISIBILITY));
         float visible = 0;
         const Vector3 sensorPosition = sensor->GetHierachyParent() ? sensor->WorldTransform().Position() : sensor->Position();
         if (sensorPosition.Distance2(ai->Position()) < maxDistance2)
         {
             Time lastVisTime = GWorld->VisibilityTime(sensor->CommanderUnit(), ai);
-            if (lastVisTime >= Glob.time - 30)
+            // AI-SIGHT: 30 s of firing at where he was last seen; AI_FOLIAGE_VIS cuts it to 6 s
+            if (lastVisTime >= Glob.time - AISight::FireMemorySeconds())
             {
                 Vector3 weaponPos;
                 if (weapon < 0)
@@ -1949,6 +1988,18 @@ bool EntityAI::WhatShootResult(FireResult& result, const Target& target, int wea
         }
     }
 
+    // AI-RANGE (AI_SIGHT_ENV): an unguided shell is aimed by eye and a range guess, so its config maxRange (1.5 km
+    // for the BMP's 73 mm, a first-shot kill on a tank at 1386 m on Malden, owner 2026-11-19) is not the range a crew
+    // opens fire at. Cap it at what the round flies in two seconds: BMP-1 Grom ~1300 m, a tank gun 2-3 km. Guided
+    // missiles, rockets and bullets keep their config ranges.
+    if (AISight::EnvEnabled() && aInfo->_simulation == AmmoShotShell && ammoInfo->_initSpeed >= 30)
+    {
+        const float cap = AISight::UnguidedShellRange(ammoInfo->_initSpeed, aInfo->GetName());
+        if (dist > cap)
+        {
+            return false;
+        }
+    }
     if (dist > aInfo->maxRange || dist < aInfo->minRange)
     {
 #if DIAG_SHOOT_RESULT

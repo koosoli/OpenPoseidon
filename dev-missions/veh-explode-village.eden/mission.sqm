@@ -1,0 +1,222 @@
+version=11;
+class Mission
+{
+    randomSeed=1234;
+    class Intel { year=1985; month=6; day=21; hour=11; minute=0; startWeather=0; forecastWeather=0; startFog=0; forecastFog=0; };
+    class Groups
+    {
+        items=11;
+        class Item0
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=1;
+                class Item0 { position[]={5600,0,6300}; azimut=0; id=0; side="WEST"; vehicle="SoldierWB"; player="PLAYER COMMANDER"; leader=1; skill=1; init="this allowDamage false;this setCaptive true;0 setOvercast 0;0 setRain 0;0 setFog 0;setViewDistance 3000;[] exec ""vehdiag.sqs"""; };
+            };
+        };
+        class Item1
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=3;
+                class Item0 { position[]={5277.3,0,5302.9}; azimut=90; id=1; side="WEST"; vehicle="Truck5t"; leader=1; skill=0.6; text="v0_0"; };
+                class Item1 { position[]={5285.3,0,5311.2}; azimut=90; id=2; side="WEST"; vehicle="Truck5t"; skill=0.6; text="v0_1"; };
+                class Item2 { position[]={5266.0,0,5351.4}; azimut=90; id=3; side="WEST"; vehicle="Jeep"; skill=0.6; text="v0_2"; };
+            };
+            class Waypoints
+            {
+                items=5;
+                class Item0 { position[]={4222.3,0,7732.4}; type="MOVE"; combat="SAFE"; formation="COLUMN"; speed="NORMAL"; };
+                class Item1 { position[]={5698.5,0,6027.7}; type="MOVE"; };
+                class Item2 { position[]={4752.4,0,6864.0}; type="MOVE"; };
+                class Item3 { position[]={5249.6,0,5259.2}; type="MOVE"; };
+                class Item4 { position[]={5249.6,0,5259.2}; type="CYCLE"; };
+            };
+        };
+        class Item2
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=3;
+                class Item0 { position[]={4860.9,0,6882.7}; azimut=90; id=4; side="WEST"; vehicle="Jeep"; leader=1; skill=0.6; text="v1_0"; };
+                class Item1 { position[]={4856.4,0,6872.8}; azimut=90; id=5; side="WEST"; vehicle="JeepMG"; skill=0.6; text="v1_1"; };
+                class Item2 { position[]={4886.7,0,6872.1}; azimut=90; id=6; side="WEST"; vehicle="Truck5tOpen"; skill=0.6; text="v1_2"; };
+            };
+            class Waypoints
+            {
+                items=5;
+                class Item0 { position[]={5163.9,0,3920.2}; type="MOVE"; combat="SAFE"; formation="COLUMN"; speed="NORMAL"; };
+                class Item1 { position[]={6248.8,0,5747.5}; type="MOVE"; };
+                class Item2 { position[]={5702.5,0,7083.5}; type="MOVE"; };
+                class Item3 { position[]={4752.4,0,6864.0}; type="MOVE"; };
+                class Item4 { position[]={4752.4,0,6864.0}; type="CYCLE"; };
+            };
+        };
+        class Item3
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=3;
+                class Item0 { position[]={5720.3,0,7091.9}; azimut=90; id=7; side="WEST"; vehicle="M113"; leader=1; skill=0.6; text="v2_0"; };
+                class Item1 { position[]={5738.7,0,7069.7}; azimut=90; id=8; side="WEST"; vehicle="Truck5t"; skill=0.6; text="v2_1"; };
+                class Item2 { position[]={5753.4,0,7066.6}; azimut=90; id=9; side="WEST"; vehicle="Jeep"; skill=0.6; text="v2_2"; };
+            };
+            class Waypoints
+            {
+                items=5;
+                class Item0 { position[]={6879.6,0,6642.2}; type="MOVE"; combat="SAFE"; formation="COLUMN"; speed="NORMAL"; };
+                class Item1 { position[]={7119.0,0,6226.1}; type="MOVE"; };
+                class Item2 { position[]={4222.3,0,7732.4}; type="MOVE"; };
+                class Item3 { position[]={5702.5,0,7083.5}; type="MOVE"; };
+                class Item4 { position[]={5702.5,0,7083.5}; type="CYCLE"; };
+            };
+        };
+        class Item4
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=3;
+                class Item0 { position[]={4174.7,0,7750.8}; azimut=90; id=10; side="WEST"; vehicle="Truck5tOpen"; leader=1; skill=0.6; text="v3_0"; };
+                class Item1 { position[]={4168.4,0,7772.6}; azimut=90; id=11; side="WEST"; vehicle="Jeep"; skill=0.6; text="v3_1"; };
+                class Item2 { position[]={4159.7,0,7794.6}; azimut=90; id=12; side="WEST"; vehicle="JeepMG"; skill=0.6; text="v3_2"; };
+            };
+            class Waypoints
+            {
+                items=5;
+                class Item0 { position[]={5698.5,0,6027.7}; type="MOVE"; combat="SAFE"; formation="COLUMN"; speed="NORMAL"; };
+                class Item1 { position[]={4734.9,0,9287.7}; type="MOVE"; };
+                class Item2 { position[]={5163.9,0,3920.2}; type="MOVE"; };
+                class Item3 { position[]={4222.3,0,7732.4}; type="MOVE"; };
+                class Item4 { position[]={4222.3,0,7732.4}; type="CYCLE"; };
+            };
+        };
+        class Item5
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=3;
+                class Item0 { position[]={5124.8,0,3866.7}; azimut=90; id=13; side="WEST"; vehicle="M1Abrams"; leader=1; skill=0.6; text="v4_0"; };
+                class Item1 { position[]={5163.9,0,3921.8}; azimut=90; id=14; side="WEST"; vehicle="M113"; skill=0.6; text="v4_1"; };
+                class Item2 { position[]={5028.3,0,3823.9}; azimut=90; id=15; side="WEST"; vehicle="Truck5t"; skill=0.6; text="v4_2"; };
+            };
+            class Waypoints
+            {
+                items=5;
+                class Item0 { position[]={6248.8,0,5747.5}; type="MOVE"; combat="SAFE"; formation="COLUMN"; speed="NORMAL"; };
+                class Item1 { position[]={5249.6,0,5259.2}; type="MOVE"; };
+                class Item2 { position[]={6879.6,0,6642.2}; type="MOVE"; };
+                class Item3 { position[]={5163.9,0,3920.2}; type="MOVE"; };
+                class Item4 { position[]={5163.9,0,3920.2}; type="CYCLE"; };
+            };
+        };
+        class Item6
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=3;
+                class Item0 { position[]={6780.3,0,6545.4}; azimut=90; id=16; side="WEST"; vehicle="Jeep"; leader=1; skill=0.6; text="v5_0"; };
+                class Item1 { position[]={6783.5,0,6531.8}; azimut=90; id=17; side="WEST"; vehicle="Jeep"; skill=0.6; text="v5_1"; };
+                class Item2 { position[]={6809.1,0,6539.4}; azimut=90; id=18; side="WEST"; vehicle="Truck5t"; skill=0.6; text="v5_2"; };
+            };
+            class Waypoints
+            {
+                items=5;
+                class Item0 { position[]={7119.0,0,6226.1}; type="MOVE"; combat="AWARE"; formation="COLUMN"; speed="NORMAL"; };
+                class Item1 { position[]={4752.4,0,6864.0}; type="MOVE"; };
+                class Item2 { position[]={5698.5,0,6027.7}; type="MOVE"; };
+                class Item3 { position[]={6879.6,0,6642.2}; type="MOVE"; };
+                class Item4 { position[]={6879.6,0,6642.2}; type="CYCLE"; };
+            };
+        };
+        class Item7
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=3;
+                class Item0 { position[]={5543.8,0,6077.4}; azimut=90; id=19; side="WEST"; vehicle="JeepMG"; leader=1; skill=0.6; text="v6_0"; };
+                class Item1 { position[]={5519.5,0,6096.1}; azimut=90; id=20; side="WEST"; vehicle="Truck5tOpen"; skill=0.6; text="v6_1"; };
+                class Item2 { position[]={5517.4,0,6105.9}; azimut=90; id=21; side="WEST"; vehicle="M60"; skill=0.6; text="v6_2"; };
+            };
+            class Waypoints
+            {
+                items=5;
+                class Item0 { position[]={4734.9,0,9287.7}; type="MOVE"; combat="AWARE"; formation="COLUMN"; speed="NORMAL"; };
+                class Item1 { position[]={5702.5,0,7083.5}; type="MOVE"; };
+                class Item2 { position[]={6248.8,0,5747.5}; type="MOVE"; };
+                class Item3 { position[]={5698.5,0,6027.7}; type="MOVE"; };
+                class Item4 { position[]={5698.5,0,6027.7}; type="CYCLE"; };
+            };
+        };
+        class Item8
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=3;
+                class Item0 { position[]={6100.1,0,5828.9}; azimut=90; id=22; side="WEST"; vehicle="Truck5t"; leader=1; skill=0.6; text="v7_0"; };
+                class Item1 { position[]={6082.1,0,5820.4}; azimut=90; id=23; side="WEST"; vehicle="Jeep"; skill=0.6; text="v7_1"; };
+                class Item2 { position[]={6071.2,0,5823.2}; azimut=90; id=24; side="WEST"; vehicle="M113"; skill=0.6; text="v7_2"; };
+            };
+            class Waypoints
+            {
+                items=5;
+                class Item0 { position[]={5249.6,0,5259.2}; type="MOVE"; combat="AWARE"; formation="COLUMN"; speed="NORMAL"; };
+                class Item1 { position[]={4222.3,0,7732.4}; type="MOVE"; };
+                class Item2 { position[]={7119.0,0,6226.1}; type="MOVE"; };
+                class Item3 { position[]={6248.8,0,5747.5}; type="MOVE"; };
+                class Item4 { position[]={6248.8,0,5747.5}; type="CYCLE"; };
+            };
+        };
+        class Item9
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=3;
+                class Item0 { position[]={7098.0,0,6029.2}; azimut=90; id=25; side="WEST"; vehicle="Jeep"; leader=1; skill=0.6; text="v8_0"; };
+                class Item1 { position[]={7065.3,0,6063.0}; azimut=90; id=26; side="WEST"; vehicle="Truck5t"; skill=0.6; text="v8_1"; };
+                class Item2 { position[]={7048.2,0,6038.1}; azimut=90; id=27; side="WEST"; vehicle="Truck5tOpen"; skill=0.6; text="v8_2"; };
+            };
+            class Waypoints
+            {
+                items=5;
+                class Item0 { position[]={4752.4,0,6864.0}; type="MOVE"; combat="AWARE"; formation="COLUMN"; speed="NORMAL"; };
+                class Item1 { position[]={5163.9,0,3920.2}; type="MOVE"; };
+                class Item2 { position[]={4734.9,0,9287.7}; type="MOVE"; };
+                class Item3 { position[]={7119.0,0,6226.1}; type="MOVE"; };
+                class Item4 { position[]={7119.0,0,6226.1}; type="CYCLE"; };
+            };
+        };
+        class Item10
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=3;
+                class Item0 { position[]={4790.3,0,9309.1}; azimut=90; id=28; side="WEST"; vehicle="JeepMG"; leader=1; skill=0.6; text="v9_0"; };
+                class Item1 { position[]={4813.6,0,9305.6}; azimut=90; id=29; side="WEST"; vehicle="Jeep"; skill=0.6; text="v9_1"; };
+                class Item2 { position[]={4805.1,0,9326.4}; azimut=90; id=30; side="WEST"; vehicle="Truck5t"; skill=0.6; text="v9_2"; };
+            };
+            class Waypoints
+            {
+                items=5;
+                class Item0 { position[]={5702.5,0,7083.5}; type="MOVE"; combat="AWARE"; formation="COLUMN"; speed="NORMAL"; };
+                class Item1 { position[]={6879.6,0,6642.2}; type="MOVE"; };
+                class Item2 { position[]={5249.6,0,5259.2}; type="MOVE"; };
+                class Item3 { position[]={4734.9,0,9287.7}; type="MOVE"; };
+                class Item4 { position[]={4734.9,0,9287.7}; type="CYCLE"; };
+            };
+        };
+    };
+};
+class Intro { randomSeed=1; class Intel {}; };
+class OutroWin { randomSeed=2; class Intel {}; };
+class OutroLoose { randomSeed=3; class Intel {}; };

@@ -529,8 +529,13 @@ TEST_CASE("physics stepped on a worker matches the main thread", "[physics][dete
     // Not vacuous: the perturbation IS live on the unconformed thread. Without
     // this, a build where the main thread happened to match the default would
     // pass the assertion above having tested nothing.
+#if defined(_WIN32)
+    // Windows starts every new thread in the default FP state, so the perturbation is live there.
+    // POSIX threads inherit the creating thread's FP environment (MXCSR included): on Linux a bare
+    // thread already flushes like the main thread and there is no divergence to show.
     CHECK(rawSentinel != mainSentinel);
     CHECK(rawSentinel != 0u);      // the unconformed thread keeps the subnormal
+#endif
     CHECK(mainSentinel == 0u);     // the flush-to-zero main thread does not
 #endif
 

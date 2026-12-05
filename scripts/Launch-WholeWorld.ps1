@@ -115,6 +115,8 @@ Global overview: NASA Blue Marble Next Generation, June 2004, NASA Earth Observa
 https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/base-map/
 https://www.nasa.gov/nasa-brand-center/images-and-media/
 Image is cached locally; no NASA endorsement. Overview is not worldwide gameplay.
+Optional roads/water/land use (POSEIDON_EARTH_CONTENT_VECTOR=1): OpenFreeMap vector tiles,
+https://openfreemap.org, (c) OpenStreetMap contributors, OpenMapTiles, OpenFreeMap; ODbL 1.0.
 '@)
 if ($PrepareOnly) { Write-Output $world; return }
 $imagery=Join-Path $CacheDirectory 'blue-marble-june-5400.jpg'
@@ -152,7 +154,7 @@ $settings = @{
     POSEIDON_WHOLE_WORLD='1'; POSEIDON_EARTH_LATITUDE=$Latitude.ToString('R',[Globalization.CultureInfo]::InvariantCulture);
     POSEIDON_EARTH_LONGITUDE=$Longitude.ToString('R',[Globalization.CultureInfo]::InvariantCulture);
     POSEIDON_EARTH_CACHE=$CacheDirectory; POSEIDON_EARTH_IMAGERY=$imagery;
-    WGR_GRASS='0'; WGR_TERRAIN_RESOURCE_REUSE='1';
+    WGR_TERRAIN_RESOURCE_REUSE='1'; # (no WGR_GRASS=0: the Earth grass stands on the near patch since 2026-10-11)
     POSEIDON_EARTH_BUILDINGS=$(if($CachedBuildings -or $ContentUrlTemplate){'1'}else{'0'});
     POSEIDON_EARTH_FEATURES=$(if($CachedFeatures -or $ContentUrlTemplate){'1'}else{'0'});
     POSEIDON_EARTH_CONTENT_URL=$ContentUrlTemplate;

@@ -1,0 +1,17 @@
+# Runde 2 (11.11.): der Dunst war es (Runde 1: dunst-aus = Bild da, look-aus allein = schwarz). Verdacht: der helle
+# Lichtschleier um die Lampen laesst die Belichtung zuklappen. Dazu Umgebungslicht der Lampen in echter Lampenfarbe.
+dunst0            WGR_TUNNEL_HAZE=0
+veil-0            WGR_TUNNEL_HAZE_VEIL=0
+veil-0.3          WGR_TUNNEL_HAZE_VEIL=0.3
+veil-1            WGR_TUNNEL_HAZE_VEIL=1
+sig-0.015-v0.3    WGR_TUNNEL_HAZE_SIGMA=0.015 WGR_TUNNEL_HAZE_VEIL=0.3
+amb-0.15          WGR_TUNNEL_HAZE=0 LAMP_AMB=0.15
+amb-0.3           WGR_TUNNEL_HAZE=0 LAMP_AMB=0.3
+# Lampen aus dem Unreal-Layout in ihrer Farbe, alte Reichweite (10x Kern): Umgebungslicht farbig
+weit              LIGHTS=lichter-weit.sqf WGR_TUNNEL_HAZE=0
+weit-amb0.1       LIGHTS=lichter-weit.sqf WGR_TUNNEL_HAZE=0 LAMP_AMB=0.1
+weit-amb0.2       LIGHTS=lichter-weit.sqf WGR_TUNNEL_HAZE=0 LAMP_AMB=0.2
+weit-amb0.3       LIGHTS=lichter-weit.sqf WGR_TUNNEL_HAZE=0 LAMP_AMB=0.3
+weit-amb0.2-dunst LIGHTS=lichter-weit.sqf LAMP_AMB=0.2 WGR_TUNNEL_HAZE_SIGMA=0.015 WGR_TUNNEL_HAZE_VEIL=0.3
+weit-amb0.2-kam   LIGHTS=lichter-weit.sqf WGR_TUNNEL_HAZE=0 LAMP_AMB=0.2 WGR_CAVE_VIGNETTE=0.35 WGR_CAVE_GRAIN=0.03
+weit-amb0.2-desat LIGHTS=lichter-weit.sqf WGR_TUNNEL_HAZE=0 LAMP_AMB=0.2 WGR_CAVE_DESAT=0.45

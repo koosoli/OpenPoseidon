@@ -1,6 +1,13 @@
+#include <Poseidon/UI/Editor/EditorScreen.hpp>
+#include <Poseidon/Game/Scripting/MissionDialect.hpp>
+#include <Evaluator/ScriptDialect.hpp>
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/Foundation/Platform/GamePaths.hpp>
+#include <cmath>
+#include <initializer_list>
 #include <Poseidon/UI/Map/UIMap.hpp>
+#include <Poseidon/UI/Map/EditorDialogs.hpp>
+#include <Poseidon/UI/Editor/EditorStyle.hpp>
 #include <Poseidon/Foundation/Common/Win.h>
 #include <SDL3/SDL_scancode.h>
 #include <SDL3/SDL_keycode.h>
@@ -35,6 +42,7 @@
 
 #include <Poseidon/Dev/Debug/DebugTrap.hpp>
 #include <Poseidon/UI/Locale/StringtableExt.hpp>
+#include <Poseidon/UI/Locale/Stringtable/Stringtable.hpp>
 
 #include <Poseidon/Foundation/Strings/Bstring.hpp>
 #include <filesystem>
@@ -438,10 +446,16 @@ void DisplayArcadeMap::OnButtonClicked(int idc)
             CreateChild(new DisplayTemplateLoad(this, true));
             return;
         case IDC_ARCMAP_SAVE:
-            CreateChild(new DisplayTemplateSave(this));
+            // the mission check first; its "Save anyway" opens the save dialog (OnChildDestroyed)
+            if (OpenMissionCheck(1))
+                CreateChild(new DisplayTemplateSave(this));
             return;
         case IDC_ARCMAP_INTEL:
-            CreateChild(new DisplayIntel(this, _currentTemplate->intel, _advanced));
+            // Menu switch P1-5: the mission's script language, shown and changeable with OP_SCRIPT_DIALECT=1
+            CreateChild(new DisplayIntel(this, _currentTemplate->intel, _advanced,
+                                         ScriptDialect::PerScript()
+                                             ? ::Poseidon::MissionDialect::EditorGame(_templateMission.scriptDialect)
+                                             : -1));
             return;
         case IDC_ARCMAP_CLEAR:
             CreateMsgBox(MB_BUTTON_OK | MB_BUTTON_CANCEL, LocalizeString(IDS_SURE), IDD_MSG_CLEARTEMPLATE);
@@ -454,86 +468,8 @@ void DisplayArcadeMap::OnButtonClicked(int idc)
             {
                 return;
             }
-            _running = true;
-            if (_currentTemplate->IsConsistent(this, _multiplayer))
-            {
-                _currentTemplate->ScanRequiredAddons();
-                if (_multiplayer)
-                {
-                    // save current version
-                    RString directory;
-                    char buffer[256];
-                    snprintf(buffer, sizeof(buffer), "%s", (const char*)GetMissionsDirectory());
-                    CreateDirectoryUtf8(buffer);
-                    strncat(buffer, Glob.header.filename, sizeof(buffer) - strlen(buffer) - 1);
-                    strncat(buffer, ".", sizeof(buffer) - strlen(buffer) - 1);
-                    strncat(buffer, Glob.header.worldname, sizeof(buffer) - strlen(buffer) - 1);
-                    directory = buffer;
-                    CreateDirectoryUtf8(directory);
-                    strncat(buffer, "\\mission.sqm", sizeof(buffer) - strlen(buffer) - 1);
-                    SaveTemplates(buffer);
-
-                    Exit(IDC_OK);
-                    return;
-                }
-
-                CurrentTemplate = *_currentTemplate;
-                _alwaysShow = false;
-
-                RString weapons = GetSaveDirectory() + RString("weapons.cfg");
-                ::DeleteFile(weapons);
-
-                GWorld->SwitchLandscape(GetWorldName(Glob.header.worldname));
-                GWorld->ActivateAddons(CurrentTemplate.addOns);
-                GWorld->InitGeneral(CurrentTemplate.intel);
-                if (_currentTemplate == &_templateMission)
-                {
-                    GStats.ClearAll();
-                    bool ok = GWorld->InitVehicles(GModeArcade, CurrentTemplate);
-
-                    if (ok)
-                    {
-                        RString weapons = GetSaveDirectory() + RString("weapons.cfg");
-                        ::DeleteFile(weapons);
-
-                        // remove continue.fps
-                        RString dir = GetSaveDirectory();
-                        RString save = dir + RString("continue.fps");
-                        ::DeleteFile(save);
-                        save = dir + RString("autosave.fps");
-                        ::DeleteFile(save);
-                        save = dir + RString("save.fps");
-                        ::DeleteFile(save);
-
-                        if ((InputSubsystem::Instance().IsKeyDown(SDL_SCANCODE_LSHIFT) ||
-                             InputSubsystem::Instance().IsKeyDown(SDL_SCANCODE_RSHIFT)) &&
-                            GetBriefingFile().GetLength() > 0)
-                        {
-                            CreateChild(new DisplayGetReady(this));
-                            _running = false;
-                            return;
-                        }
-                        CreateChild(new DisplayMission(this, true));
-                    }
-                    else
-                    {
-                        _alwaysShow = true;
-                    }
-                }
-                else
-                {
-                    bool ok = GWorld->InitVehicles(GModeIntro, CurrentTemplate);
-                    if (ok)
-                    {
-                        CreateChild(new DisplayIntro(this, DisplayIntro::noInit));
-                    }
-                    else
-                    {
-                        _alwaysShow = true;
-                    }
-                }
-            }
-            _running = false;
+            if (OpenMissionCheck(2))
+                StartPreview();
             return;
         case IDC_ARCMAP_CONTINUE:
             if (GWorld->GetMode() == GModeArcade)
@@ -561,6 +497,171 @@ void DisplayArcadeMap::OnButtonClicked(int idc)
             DisplayMapEditor::OnButtonClicked(idc);
             break;
     }
+}
+
+// ------------------------------------------------------------------ editor operations (EditorOps)
+
+void DisplayArcadeMap::ClearMapClicks()
+{
+    if (!_map)
+        return;
+    _map->_infoClick._type = signNone;
+    _map->_infoClickCandidate._type = signNone;
+    _map->_infoMove._type = signNone;
+    _map->_dragging = false;
+    _map->_selecting = false;
+}
+
+void DisplayArcadeMap::EditorCommit()
+{
+    ArcadeTemplate* t = _currentTemplate;
+    if (!t)
+        return;
+    if (_undo.Owner() != t)
+    {
+        _undo.Reset(*t, t); // the section changed (mission / intro / outros): a history of its own
+        return;
+    }
+    _undo.Commit(*t);
+}
+
+bool DisplayArcadeMap::EditorUndo(bool redo)
+{
+    ArcadeTemplate* t = _currentTemplate;
+    if (!t || _map && (_map->_dragging || _map->_selecting))
+        return false;
+    if (_undo.Owner() != t)
+        _undo.Reset(*t, t);
+    const bool done = redo ? _undo.Redo(*t) : _undo.Undo(*t);
+    if (!done)
+        return false;
+    ClearMapClicks();
+    ShowButtons();
+    return true;
+}
+
+void DisplayArcadeMap::OpenEditorTemplates(Vector3Par pos)
+{
+    if (!_currentTemplate)
+        return;
+    EditorCommit();
+    CreateChild(new DisplayEditorTemplates(this, _currentTemplate, pos));
+}
+
+bool DisplayArcadeMap::OpenMissionCheck(int after)
+{
+    if (!_currentTemplate)
+        return true;
+    // Save / Preview run the check only with the Extended editor style; the Classic style (the default)
+    // saves and previews at once, as the stock editor did. Ctrl+K (after == 0) checks in both.
+    if (after != 0 && !EditorStyle::Extended())
+        return true;
+    std::vector<EditorOps::Issue> issues;
+    // the check is about the mission; an intro or outro has no player to look for
+    if (_currentTemplate == &_templateMission)
+        EditorOps::CheckMission(*_currentTemplate, _multiplayer, issues);
+    if (after != 0 && issues.empty())
+        return true;
+    _afterCheck = after;
+    const char* label = after == 1   ? LocalizeStringWithFallback("STR_OP_EDN_CHK_SAVEANYWAY", "Save anyway")
+                        : after == 2 ? LocalizeStringWithFallback("STR_OP_EDN_CHK_PREVIEWANYWAY", "Preview anyway")
+                                     : "";
+    CreateChild(new DisplayEditorCheck(this, issues, label));
+    return false;
+}
+
+void DisplayArcadeMap::OpenEditorHelp()
+{
+    CreateChild(new DisplayEditorHelp(this));
+}
+
+void DisplayArcadeMap::StartPreview()
+{
+    if (_running)
+    {
+        return;
+    }
+    _running = true;
+    if (_currentTemplate->IsConsistent(this, _multiplayer))
+    {
+        _currentTemplate->ScanRequiredAddons();
+        if (_multiplayer)
+        {
+            // save current version
+            RString directory;
+            char buffer[256];
+            snprintf(buffer, sizeof(buffer), "%s", (const char*)GetMissionsDirectory());
+            CreateDirectoryUtf8(buffer);
+            strncat(buffer, Glob.header.filename, sizeof(buffer) - strlen(buffer) - 1);
+            strncat(buffer, ".", sizeof(buffer) - strlen(buffer) - 1);
+            strncat(buffer, Glob.header.worldname, sizeof(buffer) - strlen(buffer) - 1);
+            directory = buffer;
+            CreateDirectoryUtf8(directory);
+            strncat(buffer, "\\mission.sqm", sizeof(buffer) - strlen(buffer) - 1);
+            SaveTemplates(buffer);
+
+            Exit(IDC_OK);
+            return;
+        }
+
+        CurrentTemplate = *_currentTemplate;
+        _alwaysShow = false;
+
+        RString weapons = GetSaveDirectory() + RString("weapons.cfg");
+        ::DeleteFile(weapons);
+
+        GWorld->SwitchLandscape(GetWorldName(Glob.header.worldname));
+        GWorld->ActivateAddons(CurrentTemplate.addOns);
+        GWorld->InitGeneral(CurrentTemplate.intel);
+        if (_currentTemplate == &_templateMission)
+        {
+            GStats.ClearAll();
+            bool ok = GWorld->InitVehicles(GModeArcade, CurrentTemplate);
+
+            if (ok)
+            {
+                RString weapons = GetSaveDirectory() + RString("weapons.cfg");
+                ::DeleteFile(weapons);
+
+                // remove continue.fps
+                RString dir = GetSaveDirectory();
+                RString save = dir + RString("continue.fps");
+                ::DeleteFile(save);
+                save = dir + RString("autosave.fps");
+                ::DeleteFile(save);
+                save = dir + RString("save.fps");
+                ::DeleteFile(save);
+
+                if ((InputSubsystem::Instance().IsKeyDown(SDL_SCANCODE_LSHIFT) ||
+                     InputSubsystem::Instance().IsKeyDown(SDL_SCANCODE_RSHIFT)) &&
+                    GetBriefingFile().GetLength() > 0)
+                {
+                    CreateChild(new DisplayGetReady(this));
+                    _running = false;
+                    return;
+                }
+                CreateChild(new DisplayMission(this, true));
+            }
+            else
+            {
+                _alwaysShow = true;
+            }
+        }
+        else
+        {
+            bool ok = GWorld->InitVehicles(GModeIntro, CurrentTemplate);
+            if (ok)
+            {
+                CreateChild(new DisplayIntro(this, DisplayIntro::noInit));
+            }
+            else
+            {
+                _alwaysShow = true;
+            }
+        }
+    }
+    _running = false;
+    return;
 }
 
 void DisplayArcadeMap::UpdateIdsButton()
@@ -630,6 +731,31 @@ void DisplayArcadeMap::OnComboSelChanged(int idc, int curSel)
             break;
     }
     Display::OnComboSelChanged(idc, curSel);
+}
+
+void DisplayArcadeMap::OnDraw(EntityAI* vehicle, float alpha)
+{
+    if (EditorScreen::Enabled())
+        ParkStockControls();
+    DisplayMapEditor::OnDraw(vehicle, alpha);
+    EditorScreen::DrawAndSimulate(this, alpha); // the editor screen (POSEIDON_EDITOR=classic: none)
+}
+
+void DisplayArcadeMap::ParkStockControls()
+{
+    // off to the right of the window, visibility untouched: ShowButtons() keeps deciding which
+    // buttons are live (the screen reads it, e.g. Preview / Continue), and clicks never reach them
+    auto park = [](RefArray<Control>& list) {
+        for (int i = 0; i < list.Size(); i++)
+        {
+            Control* c = list[i];
+            if (!c || c->IDC() == IDC_MAP || c->X() >= 4.0f)
+                continue;
+            c->SetPos(c->X() + 8.0f, c->Y(), c->W(), c->H());
+        }
+    };
+    park(_controlsBackground);
+    park(_controlsForeground);
 }
 
 void DisplayArcadeMap::OnToolBoxSelChanged(int idc, int curSel)
@@ -1917,6 +2043,12 @@ void DisplayArcadeMap::OnSimulate(EntityAI* vehicle)
 {
     DisplayMapEditor::OnSimulate(vehicle);
     _map->ProcessCheats();
+    // undo: a step every few frames when the template changed (a fingerprint is a text save)
+    if (!Child() && !_map->_dragging && !_map->_selecting && ++_undoFrame >= 10)
+    {
+        _undoFrame = 0;
+        EditorCommit();
+    }
 #if _ENABLE_CHEATS
     if (InputSubsystem::Instance().GetCheat1ToDo(SDL_SCANCODE_Z) && _currentTemplate)
         ExportMission(*_currentTemplate, GetMissionDirectory() + RString("mission.sqf"));
@@ -1945,6 +2077,38 @@ void DisplayArcadeMap::OnChildDestroyed(int idd, int exit)
 {
     switch (idd)
     {
+        case IDD_EDITOR_TEMPLATES:
+        {
+            auto* display = dynamic_cast<DisplayEditorTemplates*>((ControlsContainer*)_child);
+            const bool placed = display && display->_placed;
+            DisplayMapEditor::OnChildDestroyed(idd, exit);
+            if (placed)
+            {
+                ClearMapClicks();
+                _currentTemplate->IsConsistent(this, _multiplayer);
+                ShowButtons();
+                EditorCommit();
+            }
+            return;
+        }
+        case IDD_EDITOR_CHECK:
+        {
+            auto* display = dynamic_cast<DisplayEditorCheck*>((ControlsContainer*)_child);
+            const Vector3 show = display ? display->_showPos : VZero;
+            const int after = _afterCheck;
+            _afterCheck = 0;
+            DisplayMapEditor::OnChildDestroyed(idd, exit);
+            if (exit == IDC_EDITOR_CHECK_SHOW && _map)
+                static_cast<CStaticMap*>(_map)->Center(show);
+            else if (exit == IDC_OK && after == 1)
+                CreateChild(new DisplayTemplateSave(this));
+            else if (exit == IDC_OK && after == 2)
+                StartPreview();
+            return;
+        }
+        case IDD_EDITOR_HELP:
+            DisplayMapEditor::OnChildDestroyed(idd, exit);
+            return;
         case IDD_INTEL_GETREADY:
         {
             DisplayMapEditor::OnChildDestroyed(idd, exit);
@@ -2228,6 +2392,9 @@ void DisplayArcadeMap::OnChildDestroyed(int idd, int exit)
                         {
                             Glob.header.playerSide = (TargetSide)uInfo->side;
                         }
+                        // another mission: its own undo history (a merge stays undoable)
+                        if (_currentTemplate)
+                            _undo.Reset(*_currentTemplate, _currentTemplate);
                     }
                     if (_map)
                     {
@@ -2246,6 +2413,19 @@ void DisplayArcadeMap::OnChildDestroyed(int idd, int exit)
                 DisplayIntel* display = dynamic_cast<DisplayIntel*>((ControlsContainer*)_child);
                 PoseidonAssert(display);
                 _currentTemplate->intel = display->_intel;
+                // A slider's value comes back a float step off (0.4 -> 0.399999976), so an OK with no
+                // change still rewrote mission.sqm; keep them to 0.001 as they are set. Ported from
+                // VBS1 Remastered (GPLv3) 1aee5ba.
+                for (float* v : {&_currentTemplate->intel.weather, &_currentTemplate->intel.fog,
+                                 &_currentTemplate->intel.weatherForecast, &_currentTemplate->intel.fogForecast})
+                {
+                    *v = std::round(*v * 1000.0f) / 1000.0f;
+                }
+                if (display->_scriptGame >= 0)
+                {
+                    _templateMission.scriptDialect = ::Poseidon::MissionDialect::Name(display->_scriptGame);
+                    ::Poseidon::MissionDialect::Apply(display->_scriptGame, "editor: Intel dialog");
+                }
             }
             DisplayMapEditor::OnChildDestroyed(idd, exit);
             break;

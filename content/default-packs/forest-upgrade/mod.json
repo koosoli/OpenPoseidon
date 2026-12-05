@@ -1,0 +1,6 @@
+{
+  "name": "OpenPoseidon Forest Upgrade",
+  "version": "0.1.0",
+  "defaultContentApi": "1",
+  "description": "Own trees for the stock tree models (W6, procedural PTREE-001). On by default since 2026-11-05; OP_TREES=0 keeps the stock trees."
+}

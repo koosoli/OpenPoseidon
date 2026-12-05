@@ -1,0 +1,513 @@
+{
+ "api": 1,
+ "comment": "BREAK-MAT-1: MrDudeX's correction list for the building materials (owner decision 2026-11-30: kept by MrDudeX, NOT handed to Oli; Oli's generated destruction-materials.json stays untouched and is only read). Wins over Oli's table, loses to an addon's own config (CfgVehicles opFracture, CfgOpMaterials fracture). Keys: texture or model path as the game names it (case and extension do not matter). textures: per texture; models: the whole model (every texture of it without its own entry); rules: extra name words tried before the engine's built-in NameRules (mode exact/prefix/infix). Classes: concrete, brick, brick_plastered, plaster, stone, tile, roof_tile, wood, glass, sheet_metal, steel, armor_steel, sandbag, earth, none (not a building material: marks only). Report of the textures not surely recognised: scripts/destruction/structure_material_report.py.",
+ "textures": {
+  "data\\5t_fuel1.pac": {
+   "class": "sheet_metal",
+   "why": "Fahrzeugwrack, Tank, Fass oder Zapfsaeule: Blech (Tabelle: none/low)"
+  },
+  "data\\5t_fuel2.pac": {
+   "class": "sheet_metal",
+   "why": "Fahrzeugwrack, Tank, Fass oder Zapfsaeule: Blech (Tabelle: none/low)"
+  },
+  "data\\benzinka_stojan.pac": {
+   "class": "sheet_metal",
+   "why": "Fahrzeugwrack, Tank, Fass oder Zapfsaeule: Blech (Tabelle: none/low)"
+  },
+  "data\\bocnice_maskl.pac": {
+   "class": "none",
+   "why": "Tarnnetz (maskovaci sit), kein Wandstoff; Olis Regel fand \"kov\" in mas-kov-aci (Audit 2.4)"
+  },
+  "data\\bocnice_maskr.pac": {
+   "class": "none",
+   "why": "Tarnnetz (maskovaci sit), kein Wandstoff; Olis Regel fand \"kov\" in mas-kov-aci (Audit 2.4)"
+  },
+  "data\\bozi_muka.paa": {
+   "class": "stone",
+   "why": "Grab, Wegkreuz/Marterl: Stein"
+  },
+  "data\\bozi_muka_sokl.pac": {
+   "class": "stone",
+   "why": "Grab, Wegkreuz/Marterl: Stein"
+  },
+  "data\\cihl_okno2sklobez.pac": {
+   "class": "brick",
+   "why": "Ziegelwand mit Fenster OHNE Glas (sklo bez); keine Glasflaeche"
+  },
+  "data\\delo_sum.pac": {
+   "class": "steel",
+   "why": "Geschuetz (delo, lafeta, lauf): massiver Stahl"
+  },
+  "data\\deska_stolu.pac": {
+   "class": "wood",
+   "why": "Tischplatte (deska stolu), vom Modell als Blech geerbt (Audit 2.4)"
+  },
+  "data\\dosky.pac": {
+   "class": "wood",
+   "why": "Bretter/Palette (prkynka, dosky, drv_trm, paletac): Holz"
+  },
+  "data\\dum_mesto_dlazdice.pac": {
+   "class": "tile",
+   "why": "dlazdice = Fliesen; die Tabelle hatte keine Fliesenklasse (Audit 2.4)"
+  },
+  "data\\dum_mesto_kachl.pac": {
+   "class": "tile",
+   "why": "Kachel/Fliese, nicht Dachziegel (Audit 2.4)"
+  },
+  "data\\fo_pytle_opak.pac": {
+   "class": "sandbag",
+   "why": "pytle = Saecke: Sandsackwand (Audit 2.4)"
+  },
+  "data\\fortress3_lod_back.paa": {
+   "class": "sandbag",
+   "why": "CWA \"Fortress\" = Sandsackstellung; am PC Bild pruefen"
+  },
+  "data\\fortress3_lod_front.paa": {
+   "class": "sandbag",
+   "why": "CWA \"Fortress\" = Sandsackstellung; am PC Bild pruefen"
+  },
+  "data\\fortress3_lod_side1.paa": {
+   "class": "sandbag",
+   "why": "CWA \"Fortress\" = Sandsackstellung; am PC Bild pruefen"
+  },
+  "data\\fortress3_lod_side2.paa": {
+   "class": "sandbag",
+   "why": "CWA \"Fortress\" = Sandsackstellung; am PC Bild pruefen"
+  },
+  "data\\fueltank_top2.pac": {
+   "class": "sheet_metal",
+   "why": "Fahrzeugwrack, Tank, Fass oder Zapfsaeule: Blech (Tabelle: none/low)"
+  },
+  "data\\garaz_back.pac": {
+   "class": "brick_plastered",
+   "why": "Garagenwand: Innenblatt 1,01 m hinter dem Aussenblatt (BuildingBreach.cpp, 2026-10-19), also Mauerwerk, kein Blech; am PC Bild pruefen"
+  },
+  "data\\garaz_front.pac": {
+   "class": "sheet_metal",
+   "why": "Garagentor: Blech; die Waende der Garage siehe garaz_back/side"
+  },
+  "data\\garaz_side.pac": {
+   "class": "brick_plastered",
+   "why": "Garagenwand: Innenblatt 1,01 m hinter dem Aussenblatt (BuildingBreach.cpp, 2026-10-19), also Mauerwerk, kein Blech; am PC Bild pruefen"
+  },
+  "data\\garaz_side2.pac": {
+   "class": "brick_plastered",
+   "why": "Garagenwand: Innenblatt 1,01 m hinter dem Aussenblatt (BuildingBreach.cpp, 2026-10-19), also Mauerwerk, kein Blech; am PC Bild pruefen"
+  },
+  "data\\hang_bordel_zem.paa": {
+   "class": "concrete",
+   "why": "Hangarboden (zem = Boden, olejflek = Oelfleck): Estrich, kein Blech"
+  },
+  "data\\hang_olejflek.paa": {
+   "class": "concrete",
+   "why": "Hangarboden (zem = Boden, olejflek = Oelfleck): Estrich, kein Blech"
+  },
+  "data\\hang_vedeni.paa": {
+   "class": "none",
+   "why": "Schild, Leuchtstoffroehre, Leitung im Hangar: kein Wandstoff"
+  },
+  "data\\hang_vedeni_dolu.paa": {
+   "class": "none",
+   "why": "Schild, Leuchtstoffroehre, Leitung im Hangar: kein Wandstoff"
+  },
+  "data\\hang_zarivka.paa": {
+   "class": "none",
+   "why": "Schild, Leuchtstoffroehre, Leitung im Hangar: kein Wandstoff"
+  },
+  "data\\hang_zarivka.pac": {
+   "class": "none",
+   "why": "Schild, Leuchtstoffroehre, Leitung im Hangar: kein Wandstoff"
+  },
+  "data\\hang_znak.paa": {
+   "class": "none",
+   "why": "Schild, Leuchtstoffroehre, Leitung im Hangar: kein Wandstoff"
+  },
+  "data\\helfenburg_hradbylod.pac": {
+   "class": "stone",
+   "why": "Burg Helfenburg: Turm und Mauer aus Stein"
+  },
+  "data\\helfenburk_vez_front.pac": {
+   "class": "stone",
+   "why": "Burg Helfenburg: Turm und Mauer aus Stein"
+  },
+  "data\\helfenburk_vez_lod.pac": {
+   "class": "stone",
+   "why": "Burg Helfenburg: Turm und Mauer aus Stein"
+  },
+  "data\\helfenburk_vez_side.pac": {
+   "class": "stone",
+   "why": "Burg Helfenburg: Turm und Mauer aus Stein"
+  },
+  "data\\hrobecek2.pac": {
+   "class": "stone",
+   "why": "Grab, Wegkreuz/Marterl: Stein"
+  },
+  "data\\hrobecek2_side.pac": {
+   "class": "stone",
+   "why": "Grab, Wegkreuz/Marterl: Stein"
+  },
+  "data\\hrobecek2_side2.pac": {
+   "class": "stone",
+   "why": "Grab, Wegkreuz/Marterl: Stein"
+  },
+  "data\\hrobecek2_side3.pac": {
+   "class": "stone",
+   "why": "Grab, Wegkreuz/Marterl: Stein"
+  },
+  "data\\jeept_darkopak.pac": {
+   "class": "sheet_metal",
+   "why": "Fahrzeugwrack, Tank, Fass oder Zapfsaeule: Blech (Tabelle: none/low)"
+  },
+  "data\\jeeptaf_back.pac": {
+   "class": "sheet_metal",
+   "why": "Fahrzeugwrack, Tank, Fass oder Zapfsaeule: Blech (Tabelle: none/low)"
+  },
+  "data\\jeeptaf_front.pac": {
+   "class": "sheet_metal",
+   "why": "Fahrzeugwrack, Tank, Fass oder Zapfsaeule: Blech (Tabelle: none/low)"
+  },
+  "data\\jeeptaf_kapota.pac": {
+   "class": "sheet_metal",
+   "why": "Fahrzeugwrack, Tank, Fass oder Zapfsaeule: Blech (Tabelle: none/low)"
+  },
+  "data\\jeeptaf_palubka.pac": {
+   "class": "sheet_metal",
+   "why": "Fahrzeugwrack, Tank, Fass oder Zapfsaeule: Blech (Tabelle: none/low)"
+  },
+  "data\\jeeptaf_podlaha.pac": {
+   "class": "sheet_metal",
+   "why": "Fahrzeugwrack, Tank, Fass oder Zapfsaeule: Blech (Tabelle: none/low)"
+  },
+  "data\\jeeptaf_side.pac": {
+   "class": "sheet_metal",
+   "why": "Fahrzeugwrack, Tank, Fass oder Zapfsaeule: Blech (Tabelle: none/low)"
+  },
+  "data\\jeeptaf_sidet.paa": {
+   "class": "sheet_metal",
+   "why": "Fahrzeugwrack, Tank, Fass oder Zapfsaeule: Blech (Tabelle: none/low)"
+  },
+  "data\\jezek_texture.pac": {
+   "class": "steel",
+   "why": "Tschechenigel sind Stahltraeger, nicht Beton (Audit 2.4)"
+  },
+  "data\\kasna_dno.pac": {
+   "class": "stone",
+   "why": "Brunnen (kasna): Naturstein"
+  },
+  "data\\kasna_in.pac": {
+   "class": "stone",
+   "why": "Brunnen (kasna): Naturstein"
+  },
+  "data\\kasna_rantl.pac": {
+   "class": "stone",
+   "why": "Brunnen (kasna): Naturstein"
+  },
+  "data\\kasna_schod.pac": {
+   "class": "stone",
+   "why": "Brunnen (kasna): Naturstein"
+  },
+  "data\\kasna_sidegif.pac": {
+   "class": "stone",
+   "why": "Brunnen (kasna): Naturstein"
+  },
+  "data\\kasna_sloupekbtr.pac": {
+   "class": "stone",
+   "why": "Brunnen (kasna): Naturstein"
+  },
+  "data\\kasna_sloupekgif.pac": {
+   "class": "stone",
+   "why": "Brunnen (kasna): Naturstein"
+  },
+  "data\\kovnavez_jehlan.pac": {
+   "class": "sheet_metal",
+   "why": "Blechspitze des Metallturms (kovnavez)"
+  },
+  "data\\krabice_front.pac": {
+   "class": "none",
+   "why": "Karton, Reifen: kein Wandstoff"
+  },
+  "data\\krabice_side.pac": {
+   "class": "none",
+   "why": "Karton, Reifen: kein Wandstoff"
+  },
+  "data\\krabice_up.pac": {
+   "class": "none",
+   "why": "Karton, Reifen: kein Wandstoff"
+  },
+  "data\\lafeta_f.pac": {
+   "class": "steel",
+   "why": "Geschuetz (delo, lafeta, lauf): massiver Stahl"
+  },
+  "data\\lafeta_noha_s.pac": {
+   "class": "steel",
+   "why": "Geschuetz (delo, lafeta, lauf): massiver Stahl"
+  },
+  "data\\lauf_s.pac": {
+   "class": "steel",
+   "why": "Geschuetz (delo, lafeta, lauf): massiver Stahl"
+  },
+  "data\\lauf_usti.pac": {
+   "class": "steel",
+   "why": "Geschuetz (delo, lafeta, lauf): massiver Stahl"
+  },
+  "data\\loze_laufu_s.pac": {
+   "class": "steel",
+   "why": "Geschuetz (delo, lafeta, lauf): massiver Stahl"
+  },
+  "data\\m1_passide_anim.01.pac": {
+   "class": "steel",
+   "why": "Panzerkette (pas): Stahl"
+  },
+  "data\\m60pas.pac": {
+   "class": "steel",
+   "why": "Panzerkette (pas): Stahl"
+  },
+  "data\\mask_l.pac": {
+   "class": "none",
+   "why": "Tarnnetz (maskovaci sit), kein Wandstoff; Olis Regel fand \"kov\" in mas-kov-aci (Audit 2.4)"
+  },
+  "data\\mask_r.pac": {
+   "class": "none",
+   "why": "Tarnnetz (maskovaci sit), kein Wandstoff; Olis Regel fand \"kov\" in mas-kov-aci (Audit 2.4)"
+  },
+  "data\\maskovaci_sit_new.paa": {
+   "class": "none",
+   "why": "Tarnnetz (maskovaci sit), kein Wandstoff; Olis Regel fand \"kov\" in mas-kov-aci (Audit 2.4)"
+  },
+  "data\\paletac_front.paa": {
+   "class": "wood",
+   "why": "Bretter/Palette (prkynka, dosky, drv_trm, paletac): Holz"
+  },
+  "data\\paletac_front.pac": {
+   "class": "wood",
+   "why": "Bretter/Palette (prkynka, dosky, drv_trm, paletac): Holz"
+  },
+  "data\\paletac_side.paa": {
+   "class": "wood",
+   "why": "Bretter/Palette (prkynka, dosky, drv_trm, paletac): Holz"
+  },
+  "data\\paletac_top.paa": {
+   "class": "wood",
+   "why": "Bretter/Palette (prkynka, dosky, drv_trm, paletac): Holz"
+  },
+  "data\\patnik_new.pac": {
+   "class": "concrete",
+   "why": "Prellstein/Leitpfosten (patnik): Beton"
+  },
+  "data\\piskovec.pac": {
+   "class": "stone",
+   "why": "piskovec = Sandstein; Olis Wortregel fand \"kov\" in pis-kov-ec (Audit 2.4)"
+  },
+  "data\\plechbud_strech.pac": {
+   "class": "sheet_metal",
+   "why": "Blechdach der Blechbude, nicht Dachziegel (Audit 2.3)"
+  },
+  "data\\plot_beton_01_side.pac": {
+   "class": "concrete",
+   "why": "Betonzaun; Olis Regel nahm \"plot\" (Zaun) vor \"beton\" (Audit 2.4)"
+  },
+  "data\\plot_beton_01_top.pac": {
+   "class": "concrete",
+   "why": "Betonzaun; Olis Regel nahm \"plot\" (Zaun) vor \"beton\" (Audit 2.4)"
+  },
+  "data\\plot_beton_02_side.pac": {
+   "class": "concrete",
+   "why": "Betonzaun; Olis Regel nahm \"plot\" (Zaun) vor \"beton\" (Audit 2.4)"
+  },
+  "data\\plot_beton_0301_side.pac": {
+   "class": "concrete",
+   "why": "Betonzaun; Olis Regel nahm \"plot\" (Zaun) vor \"beton\" (Audit 2.4)"
+  },
+  "data\\plot_beton_0302_side.pac": {
+   "class": "concrete",
+   "why": "Betonzaun; Olis Regel nahm \"plot\" (Zaun) vor \"beton\" (Audit 2.4)"
+  },
+  "data\\plot_beton_03_side.pac": {
+   "class": "concrete",
+   "why": "Betonzaun; Olis Regel nahm \"plot\" (Zaun) vor \"beton\" (Audit 2.4)"
+  },
+  "data\\plot_beton_03_top.pac": {
+   "class": "concrete",
+   "why": "Betonzaun; Olis Regel nahm \"plot\" (Zaun) vor \"beton\" (Audit 2.4)"
+  },
+  "data\\pneu_f.pac": {
+   "class": "none",
+   "why": "Karton, Reifen: kein Wandstoff"
+  },
+  "data\\pneu_s.paa": {
+   "class": "none",
+   "why": "Karton, Reifen: kein Wandstoff"
+  },
+  "data\\prkynka.pac": {
+   "class": "wood",
+   "why": "Bretter/Palette (prkynka, dosky, drv_trm, paletac): Holz"
+  },
+  "data\\prkynka_l.pac": {
+   "class": "wood",
+   "why": "Bretter/Palette (prkynka, dosky, drv_trm, paletac): Holz"
+  },
+  "data\\pytle_front.pac": {
+   "class": "sandbag",
+   "why": "pytle = Saecke: Sandsackwand (Audit 2.4)"
+  },
+  "data\\pytle_kosovo.pac": {
+   "class": "sandbag",
+   "why": "pytle = Saecke: Sandsackwand (Audit 2.4)"
+  },
+  "data\\pytle_kosovo2.pac": {
+   "class": "sandbag",
+   "why": "pytle = Saecke: Sandsackwand (Audit 2.4)"
+  },
+  "data\\pytle_opak.pac": {
+   "class": "sandbag",
+   "why": "pytle = Saecke: Sandsackwand (Audit 2.4)"
+  },
+  "data\\pytle_top.pac": {
+   "class": "sandbag",
+   "why": "pytle = Saecke: Sandsackwand (Audit 2.4)"
+  },
+  "data\\redbarel.pac": {
+   "class": "sheet_metal",
+   "why": "Fahrzeugwrack, Tank, Fass oder Zapfsaeule: Blech (Tabelle: none/low)"
+  },
+  "data\\redbarel_top.pac": {
+   "class": "sheet_metal",
+   "why": "Fahrzeugwrack, Tank, Fass oder Zapfsaeule: Blech (Tabelle: none/low)"
+  },
+  "data\\sand_fortress.pac": {
+   "class": "sandbag",
+   "why": "pytle = Saecke: Sandsackwand (Audit 2.4)"
+  },
+  "data\\skala_piskovec.pac": {
+   "class": "stone",
+   "why": "piskovec = Sandstein; Olis Wortregel fand \"kov\" in pis-kov-ec (Audit 2.4)"
+  },
+  "data\\skala_piskovec2.pac": {
+   "class": "stone",
+   "why": "piskovec = Sandstein; Olis Wortregel fand \"kov\" in pis-kov-ec (Audit 2.4)"
+  },
+  "data\\skala_piskovec3.pac": {
+   "class": "stone",
+   "why": "piskovec = Sandstein; Olis Wortregel fand \"kov\" in pis-kov-ec (Audit 2.4)"
+  },
+  "data\\stanice_draha_back01.pac": {
+   "class": "brick_plastered",
+   "why": "Bahnhofsgebaeude: verputztes Mauerwerk"
+  },
+  "data\\stanice_draha_side01.pac": {
+   "class": "brick_plastered",
+   "why": "Bahnhofsgebaeude: verputztes Mauerwerk"
+  },
+  "data\\stanice_draha_side02.pac": {
+   "class": "brick_plastered",
+   "why": "Bahnhofsgebaeude: verputztes Mauerwerk"
+  },
+  "data\\strazni_vez_noha_sid.pac": {
+   "class": "wood",
+   "why": "Wachturm (strazni vez) in CWA aus Holz; am PC pruefen"
+  },
+  "data\\strazni_vez_side_01.pac": {
+   "class": "wood",
+   "why": "Wachturm (strazni vez) in CWA aus Holz; am PC pruefen"
+  },
+  "data\\strazni_vez_sloupek_.pac": {
+   "class": "wood",
+   "why": "Wachturm (strazni vez) in CWA aus Holz; am PC pruefen"
+  },
+  "data\\strazni_vez_sprusle_.paa": {
+   "class": "wood",
+   "why": "Wachturm (strazni vez) in CWA aus Holz; am PC pruefen"
+  },
+  "data\\tank_m_02_frt.pac": {
+   "class": "armor_steel",
+   "why": "Panzerwrack als Kartenobjekt: Panzerstahl, nicht Blech"
+  },
+  "data\\tank_m_02_kanon.pac": {
+   "class": "armor_steel",
+   "why": "Panzerwrack als Kartenobjekt: Panzerstahl, nicht Blech"
+  },
+  "data\\tank_m_02_kanon_2.pac": {
+   "class": "armor_steel",
+   "why": "Panzerwrack als Kartenobjekt: Panzerstahl, nicht Blech"
+  },
+  "data\\tank_m_02_spod.pac": {
+   "class": "armor_steel",
+   "why": "Panzerwrack als Kartenobjekt: Panzerstahl, nicht Blech"
+  },
+  "data\\tank_m_02_top.pac": {
+   "class": "armor_steel",
+   "why": "Panzerwrack als Kartenobjekt: Panzerstahl, nicht Blech"
+  },
+  "data\\tank_m_02_vez_frt.pac": {
+   "class": "armor_steel",
+   "why": "Panzerwrack als Kartenobjekt: Panzerstahl, nicht Blech"
+  },
+  "data\\tank_m_02_vez_side.pac": {
+   "class": "armor_steel",
+   "why": "Panzerwrack als Kartenobjekt: Panzerstahl, nicht Blech"
+  },
+  "data\\tank_m_02_vez_top.pac": {
+   "class": "armor_steel",
+   "why": "Panzerwrack als Kartenobjekt: Panzerstahl, nicht Blech"
+  },
+  "data\\truck_cist_top.pac": {
+   "class": "sheet_metal",
+   "why": "Fahrzeugwrack, Tank, Fass oder Zapfsaeule: Blech (Tabelle: none/low)"
+  },
+  "o\\divk\\drv_trm.pac": {
+   "class": "wood",
+   "why": "Bretter/Palette (prkynka, dosky, drv_trm, paletac): Holz"
+  },
+  "o\\hous\\interier_dlazdicky.pac": {
+   "class": "tile",
+   "why": "dlazdice = Fliesen; die Tabelle hatte keine Fliesenklasse (Audit 2.4)"
+  },
+  "o\\hous\\kasna01.pac": {
+   "class": "stone",
+   "why": "Brunnen (kasna): Naturstein"
+  },
+  "o\\hous\\kasna01_dno.01.pac": {
+   "class": "stone",
+   "why": "Brunnen (kasna): Naturstein"
+  },
+  "o\\hous\\kasna01_dno.pac": {
+   "class": "stone",
+   "why": "Brunnen (kasna): Naturstein"
+  },
+  "o\\hous\\mriz.paa": {
+   "class": "steel",
+   "why": "Gitter (mriz): Stahl"
+  },
+  "o\\hous\\nabrezi01c.pac": {
+   "class": "stone",
+   "why": "Kaimauer (nabrezi): Stein"
+  },
+  "o\\hous\\vlnityplot02.pac": {
+   "class": "sheet_metal",
+   "why": "Wellblechzaun (vlnity plot), nicht Holz (Audit 2.3)"
+  },
+  "o\\hous\\vysfm_mriz.paa": {
+   "class": "steel",
+   "why": "Gitter (mriz): Stahl"
+  },
+  "o\\hous\\zaclona01.paa": {
+   "class": "none",
+   "why": "Vorhang (zaclona), kein Beton"
+  }
+ },
+ "models": {},
+ "rules": [
+  {
+   "word": "pytl",
+   "class": "sandbag",
+   "mode": "prefix",
+   "why": "pytel/pytle = Sack/Saecke"
+  },
+  {
+   "word": "vlnit",
+   "class": "sheet_metal",
+   "mode": "prefix",
+   "why": "vlnity = gewellt (Wellblech)"
+  }
+ ]
+}

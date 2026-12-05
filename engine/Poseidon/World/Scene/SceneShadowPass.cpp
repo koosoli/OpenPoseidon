@@ -10,6 +10,8 @@
 #include <Poseidon/Graphics/Rendering/Primitives/Poly.hpp>
 #include <Poseidon/Graphics/Shadow/ShadowMath.hpp>
 #include <Poseidon/Graphics/Shadow/ShadowCasterLod.hpp>
+#include <Poseidon/Graphics/Rendering/Shape/TreeWind.hpp>
+#include <Poseidon/World/MapTypes.hpp>
 
 #include <chrono>
 #include <cstring>
@@ -619,7 +621,22 @@ void Scene::RenderShadowMapDepthPassGpu(int nDraw)
         // frame here and the interpolated one in the colour pass, a vehicle's self-shadow
         // (a helicopter's fuselage over its own cockpit) moved by up to a tick of travel
         // against the receiver every frame -- the cockpit flicker reported on 3f64710a.
-        GEngine->AddShadowCaster(*s, obj->RenderTransform());
+        // an Arma 3 man in another uniform casts that body's shadow (Object::CastReplacedBodyShadow)
+        // VEG-SWAY-SHADOW for per-draw casters: publish the caster's foliage kind as Object::Draw does
+        // for its colour draw (same rule), so the depth shader sways the tree's shadow with the tree.
+        const float savedFoliageKind = GCurrentFoliageKind;
+        {
+            const MapType mt = oi->shape->GetMapType();
+            const bool isTree = mt == MapTree || mt == MapSmallTree || mt == MapForestBorder ||
+                                mt == MapForestTriangle || mt == MapForestSquare;
+            const bool isBush = mt == MapBush;
+            GCurrentFoliageKind = isTree ? 2.0f : (isBush ? 1.0f : 0.0f);
+            if ((mt == MapTree || mt == MapSmallTree) && IsNativeTreeWindModel(oi->shape->Name()))
+                GCurrentFoliageKind = 3.0f;
+        }
+        if (!obj->CastReplacedBodyShadow(geomLOD, obj->RenderTransform(), oi->distance2))
+            GEngine->AddShadowCaster(*s, obj->RenderTransform());
+        GCurrentFoliageKind = savedFoliageKind;
         GSkipGpuOwnedSections = prevSkip;
         if (animate)
         {

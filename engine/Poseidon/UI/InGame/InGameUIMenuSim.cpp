@@ -6,10 +6,12 @@
 #include <Poseidon/World/Entities/Infantry/SoldierOld.hpp>
 #include <Poseidon/Input/InputSubsystem.hpp>
 #include <Poseidon/UI/InGame/InGameUIImpl.hpp>
+#include <Poseidon/UI/InGame/InteractPrompt.hpp>
 #include <Poseidon/Graphics/Core/Engine.hpp>
 #include <Poseidon/World/Scene/Camera/Camera.hpp>
 #include <Poseidon/World/Terrain/Landscape.hpp>
 #include <Poseidon/World/Detection/Detector.hpp>
+#include <Poseidon/World/Entities/Weapons/FireCadence.hpp>
 #include <Poseidon/World/Entities/Vehicles/House.hpp>
 #include <Poseidon/IO/Streams/QBStream.hpp>
 #include <Poseidon/Network/Network.hpp>
@@ -73,6 +75,28 @@ namespace Poseidon
 // Forward declarations from inGameUI.cpp
 enum IDS : int;
 RString LocalizeString(IDS ids);
+
+// The player's trigger. A full-auto weapon whose shot interval is shorter than this frame owes more than
+// one round (FireCadence): it fires them now instead of being held to one round per frame.
+static void FireTrigger(EntityAI* vehicle, int weapon, TargetType* target)
+{
+    if (!vehicle->FireWeapon(weapon, target))
+    {
+        return;
+    }
+    const WeaponModeType* mode = vehicle->GetWeaponMode(weapon);
+    if (!mode || !mode->_autoFire)
+    {
+        return;
+    }
+    for (int shot = 1; shot < FireCadence::MaxShotsPerFrame && vehicle->GetWeaponLoaded(weapon); shot++)
+    {
+        if (!vehicle->FireWeapon(weapon, target))
+        {
+            break;
+        }
+    }
+}
 RString LocalizeString(int ids);
 RString LocalizeString(const char* str);
 RString Localize(RString str);
@@ -449,6 +473,7 @@ void InGameUI::SimulateHUD(const Camera& camera, EntityAI* vehicle, CameraType c
     if (!GWorld->Chat() && !GWorld->GetPlayerSuspended())
     {
         ProcessActions(unit);
+        InteractPrompt::Simulate(*this, camera, unit); // POSEIDON_INTERACT_PROMPT=1: F runs the main action
     }
 
     // focus may changed !!!
@@ -1012,7 +1037,7 @@ void InGameUI::SimulateHUD(const Camera& camera, EntityAI* vehicle, CameraType c
                     }
                     if (fire)
                     {
-                        vehicle->FireWeapon(weapon, _lockTarget.IdExact());
+                        FireTrigger(vehicle, weapon, _lockTarget.IdExact());
                         if (transport)
                         {
                             const WeaponModeType* mode = transport->GetWeaponMode(weapon);
@@ -1127,7 +1152,7 @@ void InGameUI::SimulateHUD(const Camera& camera, EntityAI* vehicle, CameraType c
                 }
                 if (fire)
                 {
-                    vehicle->FireWeapon(weapon, _lockTarget.IdExact());
+                    FireTrigger(vehicle, weapon, _lockTarget.IdExact());
                     if (transport)
                     {
                         const WeaponModeType* mode = transport->GetWeaponMode(weapon);
@@ -1378,7 +1403,7 @@ void InGameUI::SimulateHUD(const Camera& camera, EntityAI* vehicle, CameraType c
                 }
                 if (fire)
                 {
-                    vehicle->FireWeapon(weapon, _lockTarget.IdExact());
+                    FireTrigger(vehicle, weapon, _lockTarget.IdExact());
                     if (transport)
                     {
                         const WeaponModeType* mode = transport->GetWeaponMode(weapon);
@@ -1434,9 +1459,9 @@ void InGameUI::SimulateHUD(const Camera& camera, EntityAI* vehicle, CameraType c
             if (magazine)
             {
                 const MagazineType* type = magazine->_type;
-                if (type && slot._mode >= 0 && slot._mode < type->_modes.Size())
+                if (const WeaponModeType* mode = type ? SlotMode(type, slot._muzzle, slot._mode) : nullptr)
                 {
-                    ammo = type->_modes[slot._mode]->_ammo;
+                    ammo = mode->_ammo;
                 }
             }
 
@@ -1546,6 +1571,16 @@ void InGameUI::SimulateHUD(const Camera& camera, EntityAI* vehicle, CameraType c
 
     if (input.GetActionToDo(UANightVision))
     {
+        EntityAI* seatVehicle = unit && !unit->IsFreeSoldier() ? unit->GetVehicle() : nullptr;
+        if (seatVehicle && seatVehicle->GetType() && seatVehicle->GetType()->GetVisionModes().Any())
+        {
+            // a vehicle with optics modes: N cycles them (VisionModes.hpp)
+            const VisionModes::Step step = VisionModes::Cycle(seatVehicle->GetType()->GetVisionModes());
+            LOG_INFO(Core, "[vision] N in vehicle: {}", VisionModes::Name(step));
+            if (AbstractUI* ui = GWorld->UI())
+                ui->ShowHint(RString(VisionModes::Name(step)));
+            return;
+        }
         Person* person = unit->GetPerson();
         if (person->IsNVEnabled())
         {

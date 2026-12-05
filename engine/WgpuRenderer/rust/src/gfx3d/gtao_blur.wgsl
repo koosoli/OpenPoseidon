@@ -32,7 +32,13 @@ struct BlurParams {
 
 // Must match shaders/gbuffer.wgsl's oct_encode. Duplicated for the same reason gtao.wgsl
 // duplicates it: include_str! module, no naga_oil composer.
-fn oct_decode(e: vec2<f32>) -> vec3<f32> {
+fn oct_decode(e_in: vec2<f32>) -> vec3<f32> {
+    // REFLECT-001 R.6d: the object prepass marks surfaces that take screen-space reflections by
+    // moving x out of [-1, 1] (gbuffer.wgsl oct_mark); undone here so AO sees the plain normal.
+    var e = e_in;
+    if (abs(e.x) > 1.125) {
+        e.x = sign(e.x) * min((abs(e.x) - 1.25) / 0.75, 1.0);
+    }
     var v = vec3<f32>(e.xy, 1.0 - abs(e.x) - abs(e.y));
     if (v.z < 0.0) {
         let s = vec2<f32>(select(-1.0, 1.0, v.x >= 0.0), select(-1.0, 1.0, v.y >= 0.0));

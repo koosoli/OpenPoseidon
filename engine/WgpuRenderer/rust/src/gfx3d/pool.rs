@@ -108,6 +108,19 @@ fn grown_cap(cap: u32, n: u32) -> u32 {
     scaled.max(cap.saturating_add(n))
 }
 
+// GETREADY-001: the capacity a growth may actually ask for. No wgpu buffer may exceed the device's
+// max_buffer_size (4 GiB on the owner's RTX 3070); the doubling went 2167 -> 4334 MB, which came
+// back as an invalid buffer and blacked out every object for the rest of the session. Clamped to
+// the limit, or None when even `cap + n` (the least that serves the pending mesh) is over it.
+fn limited_cap(wanted: u32, cap: u32, n: u32, unit: u64, max_bytes: u64) -> Option<u32> {
+    let max_units = (max_bytes / unit).min(u64::from(u32::MAX));
+    let need = u64::from(cap) + u64::from(n);
+    if need > max_units {
+        return None;
+    }
+    Some(u64::from(wanted).min(max_units).max(need) as u32)
+}
+
 // Keep ordinary growth unchanged unless its old+new overlap crosses the soft
 // allocation budget. Required geometry still fits; pressure only reduces slack.
 fn pressure_cap(cap: u32, n: u32, ordinary: u32, unit_bytes: u64,
@@ -313,6 +326,11 @@ pub struct GeometryPool {
     // reservation made while VRAM is empty is not given back and re-grown under load.
     reserve_verts: u32,
     reserve_indices: u32,
+    // GETREADY-001: the smallest growth size (units) the device has refused, per buffer
+    // (u32::MAX = none). Later growths stay under it, and a mesh that cannot fit under it is
+    // refused at once, instead of every pending mesh retrying a multi-GB allocation that fails.
+    vrefused: u32,
+    irefused: u32,
 }
 
 impl GeometryPool {
@@ -370,6 +388,8 @@ impl GeometryPool {
             pressure_budget: 0,
             reserve_verts: 0,
             reserve_indices: 0,
+            vrefused: u32::MAX,
+            irefused: u32::MAX,
         }
     }
 
@@ -380,13 +400,18 @@ impl GeometryPool {
     /// world load, while VRAM is nearly empty, the same capacity costs a 17 MB overlap.
     pub fn reserve(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, vert_bytes: u64, index_bytes: u64) {
         let to_units = |bytes: u64, unit: u64| (bytes / unit).min(u64::from(u32::MAX)) as u32;
-        let verts = to_units(vert_bytes, VERT_SIZE);
-        let indices = to_units(index_bytes, INDEX_SIZE);
+        // GETREADY-001: never ask for more than one buffer may hold (see `limited_cap`).
+        let verts = to_units(vert_bytes.min(device.limits().max_buffer_size), VERT_SIZE);
+        let indices = to_units(index_bytes.min(device.limits().max_buffer_size), INDEX_SIZE);
         self.reserve_verts = verts;
         self.reserve_indices = indices;
         let mut grew = false;
         if verts > self.valloc.cap {
-            let new_buf = Self::make_vbuf(device, verts);
+            let Some(new_buf) = Self::try_make(device, true, verts) else {
+                self.reserve_verts = self.valloc.cap;
+                self.reserve_indices = self.ialloc.cap.min(indices);
+                return;
+            };
             Self::copy_prefix(device, queue, &self.vbuf, &new_buf,
                               u64::from(self.valloc.occupied_prefix_units()) * VERT_SIZE, "v");
             let old = std::mem::replace(&mut self.vbuf, new_buf);
@@ -395,13 +420,16 @@ impl GeometryPool {
             grew = true;
         }
         if indices > self.ialloc.cap {
-            let new_buf = Self::make_ibuf(device, indices);
-            Self::copy_prefix(device, queue, &self.ibuf, &new_buf,
-                              u64::from(self.ialloc.occupied_prefix_units()) * INDEX_SIZE, "i");
-            let old = std::mem::replace(&mut self.ibuf, new_buf);
-            self.retire(old);
-            self.ialloc.grow(indices);
-            grew = true;
+            if let Some(new_buf) = Self::try_make(device, false, indices) {
+                Self::copy_prefix(device, queue, &self.ibuf, &new_buf,
+                                  u64::from(self.ialloc.occupied_prefix_units()) * INDEX_SIZE, "i");
+                let old = std::mem::replace(&mut self.ibuf, new_buf);
+                self.retire(old);
+                self.ialloc.grow(indices);
+                grew = true;
+            } else {
+                self.reserve_indices = self.ialloc.cap;
+            }
         }
         if grew {
             self.epoch += 1;
@@ -409,6 +437,62 @@ impl GeometryPool {
         }
         pool_event(&format!("reserve vbuf {:.1}MB ibuf {:.1}MB (grew {})",
                             vert_bytes as f64 / 1048576.0, index_bytes as f64 / 1048576.0, grew));
+    }
+
+    /// GETREADY-001: make the buffer for a growth from `cap` to `wanted` units that must serve `n`
+    /// more. Tried at `wanted`, then at 1.25x (the reserved-pool step), then at `cap + n`; each size
+    /// the device refuses is remembered, so it is not asked for again. None = refuse this mesh.
+    /// Never at `cap + n` alone while a bigger step fits: a pool grown by one mesh at a time would
+    /// copy itself whole for every later mesh.
+    fn make_growth(&mut self, device: &wgpu::Device, vertex: bool, cap: u32, n: u32, wanted: u32)
+                   -> Option<(u32, wgpu::Buffer)> {
+        let least = cap.saturating_add(n);
+        let step = ((u64::from(cap) * 5).div_ceil(4).min(u64::from(u32::MAX)) as u32).max(least);
+        let refused = if vertex { self.vrefused } else { self.irefused };
+        let mut tried = u32::MAX;
+        for size in [wanted, step, least] {
+            let size = size.min(wanted);
+            if size >= refused || size >= tried {
+                continue;
+            }
+            tried = size;
+            if let Some(buf) = Self::try_make(device, vertex, size) {
+                return Some((size, buf));
+            }
+            if vertex { self.vrefused = self.vrefused.min(size) } else { self.irefused = self.irefused.min(size) }
+        }
+        None
+    }
+
+    /// GETREADY-001: a growth buffer, or None when the device refuses it. `create_buffer` does not
+    /// fail: an over-limit or out-of-memory request returns an INVALID buffer, and swapping that in
+    /// poisoned the whole pool -- every later write and draw was rejected ("Buffer with
+    /// 'wgr_geo_pool_vbuf' label is invalid"), no object drew again, and a mission started from the
+    /// menu sat on its black "Get ready" fade for good (owner, 2026-11-08: 2167 -> 4334 MB vertex
+    /// pool on Everon, over the 4 GiB max_buffer_size). The error is caught here instead, so the
+    /// caller keeps the old, valid buffer and refuses only the one allocation that does not fit.
+    fn try_make(device: &wgpu::Device, vertex: bool, units: u32) -> Option<wgpu::Buffer> {
+        let what = if vertex { "vbuf" } else { "ibuf" };
+        let bytes = u64::from(units) * if vertex { VERT_SIZE } else { INDEX_SIZE };
+        if bytes > device.limits().max_buffer_size {
+            pool_event(&format!("REFUSED {what} {:.1}MB over max_buffer_size", bytes as f64 / 1048576.0));
+            return None;
+        }
+        let vsize = GEO_POOL_VBUF_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+        let isize = GEO_POOL_IBUF_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+        let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let buf = if vertex { Self::make_vbuf(device, units) } else { Self::make_ibuf(device, units) };
+        let invalid = pollster::block_on(validation.pop());
+        let out_of_memory = pollster::block_on(oom.pop());
+        if let Some(err) = invalid.or(out_of_memory) {
+            pool_event(&format!("REFUSED {what} {:.1}MB: {err}", bytes as f64 / 1048576.0));
+            // make_* reported the refused size; the buffer in use is still the old one.
+            GEO_POOL_VBUF_BYTES.store(vsize, std::sync::atomic::Ordering::Relaxed);
+            GEO_POOL_IBUF_BYTES.store(isize, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        Some(buf)
     }
 
     // STORAGE on both: the vbuf is the compute skin-bake's rest-pose source, and a
@@ -428,7 +512,9 @@ impl GeometryPool {
             usage: wgpu::BufferUsages::VERTEX
                 | wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
+                | wgpu::BufferUsages::COPY_SRC
+                // HW-RT: BLAS builds read the pool in place; empty unless RT is active.
+                | crate::rt::blas_input_usage(),
             mapped_at_creation: false,
         })
     }
@@ -447,7 +533,9 @@ impl GeometryPool {
             usage: wgpu::BufferUsages::INDEX
                 | wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
+                | wgpu::BufferUsages::COPY_SRC
+                // HW-RT: BLAS builds read the pool in place; empty unless RT is active.
+                | crate::rt::blas_input_usage(),
             mapped_at_creation: false,
         })
     }
@@ -620,8 +708,13 @@ impl GeometryPool {
         if verts.is_empty() || indices.is_empty() {
             return None;
         }
-        let vbase = self.alloc_verts(device, queue, verts.len() as u32);
-        let ibase = self.alloc_indices(device, queue, indices.len() as u32);
+        // GETREADY-001: a refused growth refuses this mesh alone (handle 0, not drawn); the pool
+        // and every mesh already in it stay valid.
+        let vbase = self.alloc_verts(device, queue, verts.len() as u32)?;
+        let Some(ibase) = self.alloc_indices(device, queue, indices.len() as u32) else {
+            self.valloc.free(vbase, verts.len() as u32);
+            return None;
+        };
         // RFG-079: a write past the end of either buffer is reported here, once, with the
         // numbers. `wgr_geo_pool_ibuf` went INVALID at a write with the pool at 2 MB and no
         // growth or retire in between -- so the write itself is the suspect.
@@ -696,13 +789,17 @@ impl GeometryPool {
         result
     }
 
-    fn alloc_verts(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, n: u32) -> u32 {
+    fn alloc_verts(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, n: u32) -> Option<u32> {
         if let Some(o) = self.valloc.alloc(n) {
-            return o;
+            return Some(o);
         }
         let cap = self.valloc.cap;
-        let new_cap = self.growth_capacity(device, cap, n, VERT_SIZE);
-        let new_buf = Self::make_vbuf(device, new_cap);
+        let wanted = self.growth_capacity(device, cap, n, VERT_SIZE);
+        let Some(new_cap) = limited_cap(wanted, cap, n, VERT_SIZE, device.limits().max_buffer_size) else {
+            pool_event(&format!("REFUSED vbuf growth: {cap} + {n} units exceed max_buffer_size"));
+            return None;
+        };
+        let (new_cap, new_buf) = self.make_growth(device, true, cap, n, new_cap)?;
         Self::copy_prefix(
             device,
             queue,
@@ -717,16 +814,20 @@ impl GeometryPool {
         self.epoch += 1;
         // A growth is proof the working set is not shrinking; the hysteresis restarts.
         self.shrink_streak = 0;
-        self.valloc.alloc(n).expect("post-grow vertex alloc")
+        Some(self.valloc.alloc(n).expect("post-grow vertex alloc"))
     }
 
-    fn alloc_indices(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, n: u32) -> u32 {
+    fn alloc_indices(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, n: u32) -> Option<u32> {
         if let Some(o) = self.ialloc.alloc(n) {
-            return o;
+            return Some(o);
         }
         let cap = self.ialloc.cap;
-        let new_cap = self.growth_capacity(device, cap, n, INDEX_SIZE);
-        let new_buf = Self::make_ibuf(device, new_cap);
+        let wanted = self.growth_capacity(device, cap, n, INDEX_SIZE);
+        let Some(new_cap) = limited_cap(wanted, cap, n, INDEX_SIZE, device.limits().max_buffer_size) else {
+            pool_event(&format!("REFUSED ibuf growth: {cap} + {n} units exceed max_buffer_size"));
+            return None;
+        };
+        let (new_cap, new_buf) = self.make_growth(device, false, cap, n, new_cap)?;
         Self::copy_prefix(
             device,
             queue,
@@ -741,7 +842,7 @@ impl GeometryPool {
         self.epoch += 1;
         // A growth is proof the working set is not shrinking; the hysteresis restarts.
         self.shrink_streak = 0;
-        self.ialloc.alloc(n).expect("post-grow index alloc")
+        Some(self.ialloc.alloc(n).expect("post-grow index alloc"))
     }
 
     // Copy through the last possible live allocation, preserving offsets and all
@@ -1165,6 +1266,25 @@ mod tests {
                 "growth {cap} -> {grown} cannot serve {n} units"
             );
         }
+    }
+
+    // GETREADY-001: the owner's Everon pool doubled 2167 -> 4334 MB, past the 4 GiB buffer limit.
+    #[test]
+    fn growth_is_clamped_to_the_buffer_limit() {
+        const GIB4: u64 = u32::MAX as u64; // max_buffer_size on the owner's RTX 3070
+        let unit = super::VERT_SIZE;
+        let cap = (2167 * 1048576 / unit) as u32;
+        let wanted = grown_cap(cap, 1000);
+        assert!(u64::from(wanted) * unit > GIB4, "the doubling itself is over the limit");
+        let limited = super::limited_cap(wanted, cap, 1000, unit, GIB4).unwrap();
+        assert!(u64::from(limited) * unit <= GIB4);
+        assert!(limited >= cap + 1000, "still serves the pending mesh");
+        // Under the limit nothing changes.
+        assert_eq!(super::limited_cap(200, 100, 5, unit, GIB4), Some(200));
+        // When even cap + n cannot fit, the mesh is refused instead of the pool being poisoned.
+        let full = (GIB4 / unit) as u32;
+        assert_eq!(super::limited_cap(u32::MAX, full - 10, 11, unit, GIB4), None);
+        assert_eq!(super::limited_cap(u32::MAX, full - 10, 10, unit, GIB4), Some(full));
     }
 
     #[test]

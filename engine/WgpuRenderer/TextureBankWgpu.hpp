@@ -1,6 +1,7 @@
 #pragma once
 
 #include "TextureWgpu.hpp"
+#include "MaterialOverrideMerge.hpp"
 #include <Poseidon/Graphics/Textures/TextureBirthBeforeUse.hpp>
 
 #include <Poseidon/Graphics/Textures/TextureBank.hpp>
@@ -54,15 +55,8 @@ class TextureBankWgpu : public AbstractTextBank
         bool operator()(const RStringB& a, const RStringB& b) const noexcept { return a == b; }
     };
     std::unordered_map<RStringB, int, NameHash, NameEqual> _textureByName;
-    struct LegacyMaterial
-    {
-        std::string albedo;
-        std::string normal;
-        std::string sourceArchive;
-        std::string detailNormal;
-        float detailNormalMetres = 0.0f;
-    };
-    std::unordered_map<std::string, LegacyMaterial> _legacyMaterials;
+    using LegacyMaterial = Poseidon::MaterialOverride::Material;
+    Poseidon::MaterialOverride::Catalogue _legacyMaterials;
     bool _legacyMaterialsLoaded = false;
     int _detailTextureLoads = 0;
     int _releases = 0;
@@ -136,7 +130,14 @@ class TextureBankWgpu : public AbstractTextBank
     bool IsLoaded(RStringB name) const override { return Find(name) >= 0; }
     Ref<Texture> Load(RStringB name) override;
     std::string LegacyNormalPath(const char* name);
+    //! OFP-MATERIALS: the PBR side of a replacement entry, or nullptr (no entry, a user mod's texture, or a
+    //! failed albedo replacement -- same rules as LegacyNormalPath).
+    const LegacyMaterial* LegacyPbr(const char* name);
     Ref<Texture> LoadLegacyEnhancementNormal(const char* name);
+    //! OFP-BUILDINGS-V2: the catalogue entry replacing `name` marks its normal map's R as a parallax height.
+    bool LegacyMaterialHasPom(const char* name);
+    //! ... and is authored downslope along +v, to be turned per face to the world downslope (roofs).
+    bool LegacyMaterialAlignsDownslope(const char* name, float* rows = nullptr, float* metres = nullptr);
     Ref<Texture> LoadLegacyTerrainDetailNormal(const char* name, float& repeatsPerMetre);
     // TODO: real two-texture blend; for now load whichever source dominates.
     Ref<Texture> LoadInterpolated(RStringB n1, RStringB n2, float factor) override

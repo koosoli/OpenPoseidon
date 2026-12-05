@@ -11,6 +11,7 @@
 #include <Poseidon/Game/Chat.hpp>
 #include <Poseidon/UI/Settings/GameSettingsConfig.hpp>
 #include <Poseidon/UI/Options/GamePage.hpp>
+#include <Poseidon/UI/Editor/EditorStyle.hpp>
 #include <Poseidon/UI/Options/OptionsScrollList.hpp>
 #include <Poseidon/UI/Locale/Stringtable/Stringtable.hpp>
 #include <catch2/catch_approx.hpp>
@@ -73,11 +74,39 @@ void LoadMainMenuStringtable()
 }
 } // namespace
 
-TEST_CASE("GamePage: provider exposes 7 rows + close", "[UI][GamePage]")
+TEST_CASE("GamePage: provider exposes 7 rows, the Classic / Vanilla section + close", "[UI][GamePage]")
 {
     TestableGamePage page;
     auto& p = page.Provider();
-    CHECK(p.RowCount() == 8);
+    CHECK(p.RowCount() == 10);
+}
+
+TEST_CASE("GamePage: the mission editor row picks the editor style, Classic by default", "[UI][GamePage][EditorStyle]")
+{
+    const int before = EditorStyle::Setting();
+    LoadMainMenuStringtable(); // English
+
+    TestableGamePage page;
+    auto& p = page.Provider();
+    CHECK(p.RowKind(7) == OptionsScrollList::KindHeader);
+    CHECK(std::string(p.RowLabel(7)) == "Classic / Vanilla");
+    CHECK(std::string(p.RowLabel(8)) == "Mission editor");
+    CHECK(p.RowKind(8) == OptionsScrollList::KindStepper);
+    const auto row = p.RowFor(8);
+    REQUIRE(row.count == 2);
+    CHECK(std::string(row.options[0]) == "Classic (vanilla)");
+    CHECK(std::string(row.options[1]) == "Extended (VBS style)");
+
+    p.SetRowValue(8, EditorStyle::kExtended);
+    CHECK(EditorStyle::Setting() == EditorStyle::kExtended);
+    CHECK(p.RowValue(8) == 1);
+    p.SetRowValue(8, 7); // out of range: ignored
+    CHECK(EditorStyle::Setting() == EditorStyle::kExtended);
+    p.SetRowValue(8, EditorStyle::kClassic);
+    CHECK(EditorStyle::Setting() == EditorStyle::kClassic);
+    CHECK(p.RowValue(8) == 0);
+
+    EditorStyle::SetSetting(before);
 }
 
 TEST_CASE("GamePage: row labels include view-distance controls", "[UI][GamePage]")

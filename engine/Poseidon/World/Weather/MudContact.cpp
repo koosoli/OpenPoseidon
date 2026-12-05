@@ -13,7 +13,7 @@ namespace Poseidon
 static bool AdmitMudContact(const Landscape& land, Object& actor, Vector3Par foot, float tolerance)
 {
     auto& mud = GMud();
-    if (!mud.ContactActive() || !std::isfinite(foot.X()) || !std::isfinite(foot.Y()) ||
+    if (!mud.VisualContactActive() || !std::isfinite(foot.X()) || !std::isfinite(foot.Y()) ||
         !std::isfinite(foot.Z())) return false;
 
     // Native/A3 masks may mix soft and hard layers inside one palette tile.
@@ -83,7 +83,10 @@ bool StampMudWheelContact(const Landscape& land, Object& actor, Vector3Par point
     auto& mud = GMud();
     // A fresh pass already presses most of the way to the rut cap (MudFirstPassDepth);
     // every later wheel over the same rut presses it a little deeper, up to the cap.
-    const float base = std::min(profile.maxDepth, mud.ContactDepth() * profile.depthScale);
+    // Dust ruts (MudField::DustDepth): where the soil is drier than mud needs, the pass presses a shallow dust
+    // rut instead; the chunk is marked so it fades. Mud depth wins wherever it is the deeper.
+    const bool dust = mud.DustDepth() > mud.ContactDepth();
+    const float base = std::min(profile.maxDepth, mud.RutDepth() * profile.depthScale);
     const float cap = MudRutCap(profile.digMax, mud.ContactDepth(), base);
     const float stored = std::max(0.0f, -mud.HeightOffsetAt(point.X(), point.Z()));
     const float depth = MudRutPassDepth(stored, MudFirstPassDepth(base, cap), cap);
@@ -92,9 +95,11 @@ bool StampMudWheelContact(const Landscape& land, Object& actor, Vector3Par point
     const Vector3 dir = actor.Direction();
     const MudRutStamp rut = PlanMudRutStamp(point.X(), point.Z(), dir.X(), dir.Z(),
                                             MudWheelRutRadius(depth), depth);
+    mud.SetDustStamp(dust);
     bool changed = mud.Stamp(rut.x, rut.z, rut.radius, rut.depth, 0.8f);
     for (int k = 0; k < 2; ++k)
         changed = mud.Raise(rut.rimX[k], rut.rimZ[k], rut.rimRadius[k], rut.rimHeight[k]) || changed;
+    mud.SetDustStamp(false);
     static const bool trace = [] {
         const char* value = std::getenv("POSEIDON_MUD_TRACE");
         return value && value[0] == '1';
@@ -112,15 +117,18 @@ bool StampMudTrackContact(const Landscape& land, Object& actor, Vector3Par point
 {
     if (!profile.enabled || !AdmitMudWheelContact(land, actor, point)) return false;
     auto& mud = GMud();
-    const float base = std::min(profile.maxDepth, mud.ContactDepth() * profile.depthScale);
+    const bool dust = mud.DustDepth() > mud.ContactDepth();
+    const float base = std::min(profile.maxDepth, mud.RutDepth() * profile.depthScale);
     const float cap = MudRutCap(profile.digMax, mud.ContactDepth(), base);
     const float stored = std::max(0.0f, -mud.HeightOffsetAt(point.X(), point.Z()));
     const float depth = MudRutPassDepth(stored, MudFirstPassDepth(base, cap, 0.5f), cap);
     const Vector3 dir = actor.Direction();
     const MudTrackStamp t = PlanMudTrackStamp(point.X(), point.Z(), dir.X(), dir.Z(), halfWidth, depth);
     if (!t.valid) return true;
+    mud.SetDustStamp(dust);
     for (int k = 0; k < 3; ++k) mud.Stamp(t.x[k], t.z[k], t.radius, t.depth[k], 0.8f);
     for (int k = 0; k < 2; ++k) mud.Raise(t.rimX[k], t.rimZ[k], t.rimRadius[k], t.rimHeight[k]);
+    mud.SetDustStamp(false);
     return true;
 }
 
@@ -144,7 +152,7 @@ void DigMudTrack(Object& actor, Vector3Par point, float halfWidth, float depth, 
 
 bool MudCoatRenderLanes(const Object& vehicle, const MudCoat& coat, float& encoded, float& planeD, float& upPacked)
 {
-    if (std::max(coat.wheels, coat.body) < 0.01f) return false;
+    if (std::max({coat.wheels, coat.body, coat.dust}) < 0.01f) return false;
     encoded = EncodeMudCoat(coat);
     // Mud is measured along the vehicle's own up axis from its lowest point, so
     // the mud line rides with the body over slopes and bumps.

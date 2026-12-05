@@ -280,6 +280,10 @@ public:
 	void SetMimic(RStringB name);
 	void SetMimicMode(RStringB modeName);
 	RStringB GetMimicMode() const;
+	// The current face offsets of its mimic (CfgMimics >> States, blended in, plus the micro
+	// mimics' twitch), 0 lBrow 1 mBrow 2 rBrow 3 lMouth 4 mMouth 5 rMouth, in metres: x sideways,
+	// y up. An Arma 2 head moves its face bones by them.
+	Vector3 MimicOffset(int which) const;
 
 	void AttachWave(IWave *wave, float freq = 1.0f);
 	void SetRandomLip(bool set = true); 

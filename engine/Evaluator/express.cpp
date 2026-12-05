@@ -1,5 +1,7 @@
 
 #include <Evaluator/express.hpp>
+#include <Evaluator/ScriptDialect.hpp>
+#include <Poseidon/Foundation/Threads/ThreadRole.hpp> // thread-role checks (VBS1R c600e3d)
 #include <ctype.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -15,6 +17,24 @@
 #include <Poseidon/Foundation/platform.hpp>
 
 #include <Random/randomGen.hpp>
+#include <string>
+#include <unordered_set>
+
+namespace
+{
+bool CommandsBeforeVariables()
+{
+    return GameState::s_commandsBeforeVariables && GameState::s_commandsBeforeVariables();
+}
+
+// Names reported once each: a global variable that would have hidden a command.
+void ReportHiddenVariable(const char* name, const char* how)
+{
+    static std::unordered_set<std::string> reported;
+    if (reported.insert(name).second)
+        LOG_WARN(Core, "SQF: global variable '{}' has a command's name; the command is used ({})", name, how);
+}
+} // namespace
 
 #ifndef CHECK
 #define CHECK(command)         \
@@ -63,7 +83,9 @@ DEFINE_FAST_ALLOCATOR(GameDataNil)
 DEFINE_FAST_ALLOCATOR(GameDataScalar)
 DEFINE_FAST_ALLOCATOR(GameDataBool)
 DEFINE_FAST_ALLOCATOR(GameDataNothing)
+DEFINE_FAST_ALLOCATOR(GameDataNull)
 DEFINE_FAST_ALLOCATOR(GameDataString)
+DEFINE_FAST_ALLOCATOR(GameDataCode)
 DEFINE_FAST_ALLOCATOR(GameDataArray)
 DEFINE_FAST_ALLOCATOR(GameEvaluator)
 
@@ -210,9 +232,9 @@ GameValue GameState::Const() const
             space->VarGet(name, value);
             return value;
         }
-        if (_e->_checkOnly || IsNull(_vars[name]))
+        if (_e->_checkOnly || IsNull(_vars[name]) || (CommandsBeforeVariables() && _nulars.NotNull(VisibleNular(name))))
         {
-            const GameNular& o = _nulars[name];
+            const GameNular& o = VisibleNular(name);
             if (_nulars.NotNull(o))
             {
                 if (_e->_checkOnly)
@@ -779,13 +801,44 @@ static GameValue CallResult(const GameState* state, GameValue ret)
     return ret;
 }
 
+// SQF recursion without an end (BIS_fnc_getTurrets walking a turret config that leads back to
+// itself) overflows the native stack and takes the game down. Every call and forEach opens a
+// variable scope on the one before it: a call nested deeper than this is refused as an error.
+// The native stack is asked as well: unscheduled code runs on the main thread's 1 MB.
+constexpr int kMaxScopeDepth = 200;
+constexpr size_t kMinNativeStack = 256 * 1024;
+size_t NativeStackLeft(); // Validate.cpp (Windows: the current thread's or fiber's stack)
+static bool ScopeTooDeep(const GameState* state, const GameVarSpace& local)
+{
+    int depth = 0;
+    for (const GameVarSpace* s = &local; s && depth <= kMaxScopeDepth; s = s->_parent)
+        depth++;
+    if (depth <= kMaxScopeDepth && NativeStackLeft() >= kMinNativeStack)
+        return false;
+    static bool reported = false;
+    if (!reported)
+    {
+        reported = true;
+        LOG_WARN(Core, "SQF: a call nested too deep ({} scopes, {} KB of native stack left; endless recursion?) is refused",
+                 depth, NativeStackLeft() / 1024);
+    }
+    state->SetError(EvalGen);
+    return true;
+}
+
 static GameValue StringCall(const GameState* state, GameValuePar oper1, GameValuePar oper2)
 {
     GameVarSpace local(state->GetContext());
+    if (ScopeTooDeep(state, local))
+        return NOTHING;
     state->BeginContext(&local);
     state->VarSetLocal("_this", oper1, true);
     RString expression = oper2;
-    GameValue ret = state->EvaluateMultiple(expression);
+    GameValue ret;
+    {
+        RecordedDialectScope dialect(oper2); // code from another game's script runs by its rules
+        ret = state->EvaluateMultiple(expression);
+    }
     state->EndContext();
     return CallResult(state, ret);
 }
@@ -827,9 +880,15 @@ static GameValue StringLocal(const GameState* state, GameValuePar oper1)
 static GameValue StringCallNoArg(const GameState* state, GameValuePar oper1)
 {
     GameVarSpace local(state->GetContext());
+    if (ScopeTooDeep(state, local))
+        return NOTHING;
     state->BeginContext(&local);
     RString expression = oper1;
-    GameValue ret = state->EvaluateMultiple(expression);
+    GameValue ret;
+    {
+        RecordedDialectScope dialect(oper1); // code from another game's script runs by its rules
+        ret = state->EvaluateMultiple(expression);
+    }
     state->EndContext();
     return CallResult(state, ret);
 }
@@ -1090,7 +1149,11 @@ static GameValue ArrayThen(const GameState* state, GameValuePar oper1, GameValue
 static GameValue ParseSimpleArray(const GameState* state, GameValuePar oper1)
 {
     RString expression = oper1;
-    return state->Evaluate(expression);
+    // Arma 3 gives an empty array for text that is no array ("" from a missing extension)
+    GameValue value = state->Evaluate(expression);
+    if (value.GetType() != GameArray)
+        return state->CreateGameValue(GameArray);
+    return value;
 }
 
 static GameValue ListCountCond(const GameState* state, GameValuePar oper1, GameValuePar oper2)
@@ -1125,13 +1188,27 @@ static GameValue ListForEach(const GameState* state, GameValuePar oper1, GameVal
     state->BeginContext(&local);
     RString expression = oper1;
     const GameArrayType& array = oper2;
+    // Arma 3: forEach gives the value of the code's last run (`{if (c)} forEach a then {...}`
+    // in Escape from Tanoa); Operation Flashpoint's gives nothing.
+    GameValue last = NOTHING;
     for (int i = 0; i < array.Size(); i++)
     {
         const GameValue& val = array[i];
         // set local varible - will be deleted on EndContext
         state->VarSetLocal("_x", val, true);
         state->VarSetLocal("_forEachIndex", GameValue(static_cast<float>(i)), true);
-        const_cast<GameState*>(state)->Execute(expression);
+        if (GameState::s_codeValues)
+        {
+            // Arma 3: every run of the code is a scope of its own, so `private` and new locals
+            // start from nil again. Showcase_Infantry's `private ["_captive"]; if (captive _unit)
+            // then {_captive = true}` made every later unit captive while one run's value lived on.
+            GameVarSpace run(&local);
+            state->BeginContext(&run);
+            last = state->EvaluateMultiple(expression);
+            state->EndContext();
+        }
+        else
+            const_cast<GameState*>(state)->Execute(expression);
         if (state->GetLastError())
         {
             state->EndContext();
@@ -1139,7 +1216,7 @@ static GameValue ListForEach(const GameState* state, GameValuePar oper1, GameVal
         }
     }
     state->EndContext();
-    return NOTHING;
+    return last;
 }
 
 static GameValue ListIsIn(const GameState* state, GameValuePar oper1, GameValuePar oper2)
@@ -1326,6 +1403,8 @@ void GameState::TypeErrorOperator(const char* name, GameType left, GameType righ
     {
         for (int i = 0; i < operators.Size(); i++)
         {
+            if (!CommandVisible(operators[i]._games))
+                continue;
             leftE |= operators[i]._argType1;
             rightE |= operators[i]._argType2;
         }
@@ -1354,6 +1433,8 @@ void GameState::TypeErrorFunction(const char* name, GameType right) const
     {
         for (int i = 0; i < functions.Size(); i++)
         {
+            if (!CommandVisible(functions[i]._games))
+                continue;
             rightE |= functions[i]._argType;
         }
     }
@@ -1404,12 +1485,14 @@ void GameState::VyhCast(int Prio) const
                     // The parser already decided this is an operator (a variable of the
                     // same name -- an object called "spawn" -- cannot be meant here).
                     {
-                        const GameOperators& operators = _operators[oper2];
+                        const GameOperators& operators = VisibleOperators(oper2);
                         if (!_operators.IsNull(operators))
                         {
                             for (int i = 0; i < operators.Size(); i++)
                             {
                                 const GameOperator& o = operators[i];
+                                if (!CommandVisible(o._games))
+                                    continue;
                                 if (!(o._argType1 & _e->_stack[_e->SP - 2].GetType()))
                                 {
                                     continue;
@@ -1442,12 +1525,14 @@ void GameState::VyhCast(int Prio) const
                 else
                 {
                     GameType possible(0);
-                    const GameOperators& operators = _operators[oper2];
+                    const GameOperators& operators = VisibleOperators(oper2);
                     if (!_operators.IsNull(operators))
                     {
                         for (int i = 0; i < operators.Size(); i++)
                         {
                             const GameOperator& o = operators[i];
+                            if (!CommandVisible(o._games))
+                                continue;
                             if (!(o._argType1 & _e->_stack[_e->SP - 2].GetType()))
                             {
                                 continue;
@@ -1476,15 +1561,15 @@ void GameState::VyhCast(int Prio) const
                 {
                     const GameFunction* op = nullptr;
 
-                    if (IsNull(_vars[oper2]))
+                    if (IsNull(_vars[oper2]) || CommandsBeforeVariables())
                     {
-                        const GameFunctions& functions = _functions[oper2];
+                        const GameFunctions& functions = VisibleFunctions(oper2);
                         if (!_functions.IsNull(functions))
                         {
                             for (int i = 0; i < functions.Size(); i++)
                             {
                                 const GameFunction& f = functions[i];
-                                if (f._argType & _e->_stack[_e->SP - 1].GetType())
+                                if (CommandVisible(f._games) && (f._argType & _e->_stack[_e->SP - 1].GetType()))
                                 {
                                     op = &f;
                                     break;
@@ -1511,13 +1596,13 @@ void GameState::VyhCast(int Prio) const
                 else
                 {
                     GameType possible(0);
-                    const GameFunctions& functions = _functions[oper2];
+                    const GameFunctions& functions = VisibleFunctions(oper2);
                     if (!_functions.IsNull(functions))
                     {
                         for (int i = 0; i < functions.Size(); i++)
                         {
                             const GameFunction& f = functions[i];
-                            if (f._argType & _e->_stack[_e->SP - 1].GetType())
+                            if (CommandVisible(f._games) && (f._argType & _e->_stack[_e->SP - 1].GetType()))
                             {
                                 possible |= f._retType;
                             }
@@ -1708,17 +1793,22 @@ GameValue GameState::Vyhod() const
 
             if (_e->_checkOnly || IsNull(_vars[name]))
             {
-                functions = &_functions[name];
+                functions = &VisibleFunctions(name);
+            }
+            else if (CommandsBeforeVariables() && !_functions.IsNull(VisibleFunctions(name)))
+            {
+                ReportHiddenVariable(name, "read");
+                functions = &VisibleFunctions(name);
             }
         }
         else
         {
             RString name2(_e->_pos, 2);
-            functions = &_functions[name2];
+            functions = &VisibleFunctions(name2);
             if (_functions.IsNull(*functions))
             {
                 RString name1(_e->_pos, 1);
-                functions = &_functions[name1];
+                functions = &VisibleFunctions(name1);
             }
         }
         if (!functions || _functions.IsNull(*functions))
@@ -1892,7 +1982,7 @@ GameValue GameState::Vyhod() const
                         // cannot be meant: Arma 1 missions name objects "spawn" and
                         // still write `[] spawn {...}`. Only when no operator of that
                         // name exists is the name left unresolved, as before.
-                        operators = &_operators[name];
+                        operators = &VisibleOperators(name);
                         if (!_e->_checkOnly && !IsNull(_vars[name]) && _operators.IsNull(*operators))
                         {
                             operators = nullptr;
@@ -1901,11 +1991,11 @@ GameValue GameState::Vyhod() const
                     else
                     {
                         RString name2(_e->_pos, 2);
-                        operators = &_operators[name2];
+                        operators = &VisibleOperators(name2);
                         if (_operators.IsNull(*operators))
                         {
                             RString name1(_e->_pos, 1);
-                            operators = &_operators[name1];
+                            operators = &VisibleOperators(name1);
                         }
                     }
 
@@ -2113,6 +2203,8 @@ RString GameDataString::GetText() const
     return RString("\"") + _value + RString("\"");
 }
 
+GameDataCode::GameDataCode(GameStringType value) : GameDataString(value), _dialect(ScriptDialect::GameNow()) {}
+
 RString GameDataCode::GetText() const
 {
     return RString("{") + GetString() + RString("}");
@@ -2309,9 +2401,47 @@ void GameState::NewOperators(const GameOperator* f, int count)
     }
 }
 
+bool (*GameState::s_registrationFilter)(const char* name) = nullptr;
+
+namespace
+{
+uint8_t RegistrationGames(const char* name)
+{
+    return GameState::s_registrationGamesFor ? GameState::s_registrationGamesFor(name) : GameState::s_registrationGames;
+}
+} // namespace
+
+bool GameState::CommandVisible(uint8_t games)
+{
+    if ((games & 0x0F) == 0x0F || !ScriptDialect::PerScript())
+        return true;
+    return (games & (1u << ScriptDialect::Current().game)) != 0;
+}
+
+const GameNular& GameState::VisibleNular(const char* name) const
+{
+    const GameNular& o = _nulars[name];
+    return _nulars.NotNull(o) && !CommandVisible(o._games) ? GameNularsType::Null() : o;
+}
+
+const GameFunctions& GameState::VisibleFunctions(const char* name) const
+{
+    const GameFunctions& f = _functions[name];
+    return !_functions.IsNull(f) && !CommandVisible(f._games) ? GameFunctionsType::Null() : f;
+}
+
+const GameOperators& GameState::VisibleOperators(const char* name) const
+{
+    const GameOperators& o = _operators[name];
+    return !_operators.IsNull(o) && !CommandVisible(o._games) ? GameOperatorsType::Null() : o;
+}
+
 void GameState::NewNularOp(const GameNular& f)
 {
-    const GameNular& o = f;
+    if (s_registrationFilter && !s_registrationFilter((const char*)f._opName))
+        return;
+    GameNular o = f;
+    o._games = RegistrationGames(f._opName);
 
     GameNular& nt = _nulars[f._name];
     if (_nulars.IsNull(nt))
@@ -2321,6 +2451,8 @@ void GameState::NewNularOp(const GameNular& f)
 }
 void GameState::NewFunction(const GameFunction& f)
 {
+    if (s_registrationFilter && !s_registrationFilter((const char*)f._opName))
+        return;
     GameFunctions& ft = _functions[f._name];
     if (_functions.IsNull(ft))
     {
@@ -2329,6 +2461,8 @@ void GameState::NewFunction(const GameFunction& f)
     GameFunctions& functions = _functions[f._name];
     GameFunction o = f;
     o._name = functions._name;
+    o._games = RegistrationGames(f._opName);
+    functions._games |= o._games;
 
     int n = functions.Size();
     functions.Realloc(n + 1);
@@ -2337,6 +2471,8 @@ void GameState::NewFunction(const GameFunction& f)
 }
 void GameState::NewOperator(const GameOperator& op)
 {
+    if (s_registrationFilter && !s_registrationFilter((const char*)op._opName))
+        return;
     GameOperators& ot = _operators[op._name];
     if (_operators.IsNull(ot))
     {
@@ -2345,6 +2481,8 @@ void GameState::NewOperator(const GameOperator& op)
     GameOperators& operators = _operators[op._name];
     GameOperator o = op;
     o._name = operators._name;
+    o._games = RegistrationGames(op._opName);
+    operators._games |= o._games;
 
     int n = operators.Size();
     operators.Realloc(n + 1);
@@ -2493,9 +2631,48 @@ void GameState::Init()
 
 void GameState::Reset()
 {
+    _scriptEvents.Clear();
     _vars.Clear();
+    // Script-callable convenience wrappers are restored with every mission reset.
+    VarSet("OP_fnc_addEventHandler", RString("opAddEventHandler _this"), true);
+    VarSet("OP_fnc_removeEventHandler", RString("opRemoveEventHandler _this"), true);
+    VarSet("OP_fnc_localEvent", RString("opLocalEvent _this"), true);
+    VarSet("OP_fnc_globalEvent", RString("opGlobalEvent _this"), true);
+    VarSet("OP_fnc_serverEvent", RString("opServerEvent _this"), true);
+    VarSet("OP_fnc_targetEvent", RString("opTargetEvent _this"), true);
     // reserved internal variables
     VarSet("this", false, true);
+}
+
+bool GameState::DispatchScriptEvent(const char* name, GameValuePar payload) const
+{
+    // The caller may pass an element of an array that a handler later resizes.
+    const GameValue stablePayload = payload;
+    return _scriptEvents.Dispatch(name,
+                                  [&](const std::string& code, int id)
+                                  {
+                                      // No caller locals leak into a subscription. Each handler gets its own scope.
+                                      GameVarSpace locals;
+                                      BeginContext(&locals);
+                                      struct ContextGuard
+                                      {
+                                          const GameState* state;
+                                          decltype(s_scheduledYields) yields = s_scheduledYields;
+                                          decltype(s_scheduledTick) tick = s_scheduledTick;
+                                          ~ContextGuard()
+                                          {
+                                              s_scheduledYields = yields;
+                                              s_scheduledTick = tick;
+                                              state->EndContext();
+                                          }
+                                      } guard{this};
+                                      s_scheduledYields = nullptr;
+                                      s_scheduledTick = nullptr;
+                                      VarSetLocal("_this", stablePayload, false, true);
+                                      VarSetLocal("_eventName", GameValue(RString(name)), false, true);
+                                      VarSetLocal("_eventHandlerId", GameValue(static_cast<float>(id)), false, true);
+                                      EvaluateMultiple(code.c_str());
+                                  });
 }
 
 // Arma 1/2: a local variable used where no local scope exists (a unit's init line,
@@ -2622,6 +2799,8 @@ void GameVarSpace::VarSet(const char* name, GameValuePar value, bool readOnly)
 
     // we may destroy variables only in the outermost scope
     bool destroy = !readOnly && value.GetNil() && (!space || !space->_parent);
+    if (destroy && GameState::s_nilAssignmentKeepsLocal && name && name[0] == '_')
+        destroy = false; // Arma 2: the local stays declared, as nil (express.hpp)
     if (varFound)
     {
         GameVariable& var = *varFound;
@@ -2674,6 +2853,9 @@ void GameState::VarSet(const char* name, GameValuePar value, bool readOnly, bool
     source.Lower();
 
     GameVarSpace* space = (forceLocal || *name == '_' ? _e->local : this);
+    if (space == this && CommandsBeforeVariables() &&
+        (_nulars.NotNull(VisibleNular(source)) || !_functions.IsNull(VisibleFunctions(source))))
+        ReportHiddenVariable(source, ("set to " + std::string((const char*)value.GetDebugText()).substr(0, 80)).c_str());
     if (!space && s_emptyStatementKeepsValue)
         space = &GlobalScratchLocals();
     if (!space)
@@ -2752,6 +2934,7 @@ int GameState::GetLastErrorPos() const
 
 GameValue GameState::Evaluate(const char* expression) const
 {
+    POSEIDON_ASSERT_MAIN(); // thread-role check (VBS1R c600e3d)
     if (s_traceExpression)
         s_traceExpression(expression);
     // Snapshot _e on entry so any nested Evaluate triggered by an
@@ -2834,6 +3017,7 @@ struct ScopeNameGuard
 
 GameValue GameState::EvaluateMultiple(const char* expression, bool localOnly) const
 {
+    POSEIDON_ASSERT_MAIN(); // thread-role check (VBS1R c600e3d)
     if (s_traceExpression)
         s_traceExpression(expression);
     // Reentrancy guard — see Evaluate above and VyhodFrameGuard.
@@ -2985,6 +3169,7 @@ bool GameState::LValueGoodName(const char* name) const
 // localOnly restricts assignments to local variables.
 bool GameState::PerformAssignment(bool localOnly)
 {
+    POSEIDON_ASSERT_MAIN(); // thread-role check (VBS1R c600e3d)
     // Handle `private _identifier = value` shorthand — declare the variable
     // as local before performing the assignment.
     bool declareLocal = false;
@@ -3096,6 +3281,7 @@ bool GameState::PerformAssignment(bool localOnly)
 
 void GameState::Execute(const char* expression)
 {
+    POSEIDON_ASSERT_MAIN(); // thread-role check (VBS1R c600e3d)
     if (s_traceExpression)
         s_traceExpression(expression);
     // Reentrancy guard — see Evaluate above and VyhodFrameGuard.
@@ -3227,9 +3413,19 @@ GameVarSpace* GameState::GetContext() const
 
 void GameState::BeginContext(GameVarSpace* vars) const
 {
-    if (_actContext >= MaxContexts)
+    if (_actContext + 1 >= MaxContexts)
     {
-        Poseidon::Foundation::ErrorMessage("GameState context stack overflow");
+        // was `_actContext >= MaxContexts`: the last slot was written one past the array. A full
+        // stack is a script error now; the matching EndContext pops nothing.
+        static bool reported = false;
+        if (!reported)
+        {
+            reported = true;
+            LOG_WARN(Core, "SQF: evaluator context stack full ({} contexts)", static_cast<int>(MaxContexts));
+        }
+        _refusedContexts++;
+        if (_e)
+            _e->_error = EvalGen;
         return;
     }
     _actContext++;
@@ -3244,6 +3440,11 @@ void GameState::BeginContext(GameVarSpace* vars) const
 
 void GameState::EndContext() const
 {
+    if (_refusedContexts > 0)
+    {
+        _refusedContexts--;
+        return;
+    }
     if (_actContext <= 0)
     {
         Poseidon::Foundation::ErrorMessage("GameState context stack underflow");

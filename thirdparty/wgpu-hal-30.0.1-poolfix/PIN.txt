@@ -1,0 +1,32 @@
+wgpu-hal 30.0.1 – gepatcht (Open Poseidon)
+==========================================
+
+Paket:      wgpu-hal 30.0.1
+Herkunft:   crates.io (registry+https://github.com/rust-lang/crates.io-index)
+Prüfsumme:  b6b7fb58561a792bc237628ba0792e332de418fefe145f13b5ed8201e6d52f58 (aus Cargo.lock)
+Upstream:   gfx-rs/wgpu, Commit 40f4a34ebaf56f9a046231f54125ad046239d3f3, Pfad wgpu-hal
+            (laut .cargo_vcs_info.json des Pakets)
+Lizenz:     MIT OR Apache-2.0 (LICENSE.MIT und LICENSE.APACHE liegen bei)
+
+Inhalt:     Das unveränderte crates.io-Paket ohne .cargo-ok und .cargo_vcs_info.json.
+            Einzige Änderung: src/vulkan/descriptor.rs, Funktion create_descriptor_pool
+            (siehe poolfix.patch). Die Datei hat im Originalpaket CRLF-Zeilenenden; die
+            bleiben erhalten, damit der Patch gegen das Original passt. Dafür schaltet
+            die .gitattributes in diesem Ordner die Zeilenend-Normalisierung des Repos
+            (* text=auto eol=lf) hier ab.
+
+Grund:      wgpu-core legt in Device::new immer ein leeres Bindgruppen-Layout an. Seit
+            wgpu 30 (gfx-rs/wgpu#9161) legt wgpu-hal dafür sofort einen Descriptor-Pool an,
+            und zwar mit poolSizeCount = 0. Das erlaubt Vulkan erst ab 1.3.215. Ältere
+            Treiber, darunter Intels igvk64 (Iris Xe, UHD 630, HD 520), stürzen in
+            vkCreateDescriptorPool ab (0xC0000005 bzw. 0xC0000374).
+            Upstream: Issue gfx-rs/wgpu#9845, Fix gfx-rs/wgpu#10124 (nicht in 30.0.1).
+
+Patch:      Ist die Liste der Pool-Größen leer, kommt ein Platzhalter (SAMPLER, Anzahl 1)
+            hinein. Aus dem Pool wird nie ein Sampler angelegt. Alle anderen Pools bleiben
+            unverändert. Eigener Code, nicht aus dem PR übernommen.
+
+Rückbau:    Sobald wgpu 31 übernommen wird oder eine wgpu-hal 30.0.x den Fix enthält:
+            [patch.crates-io]-Eintrag und exclude in der Root-Cargo.toml, diesen Ordner,
+            den Eintrag in THIRD_PARTY_NOTICES.md und die Zeile in thirdparty/README.md
+            entfernen. Suchwort: "Open Poseidon patch".

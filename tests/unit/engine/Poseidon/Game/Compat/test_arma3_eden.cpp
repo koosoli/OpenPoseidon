@@ -132,3 +132,172 @@ class Mission
     CHECK(Has(out, "synchronizations[]={1};"));
     CHECK_FALSE(Has(out, "syncId"));
 }
+
+TEST_CASE("Arma 3 Eden: a unit's inventory dresses and arms him", "[arma3][mission]")
+{
+    using namespace Poseidon::Arma1Compat;
+    const char* eden = R"(version=53;
+class Mission
+{
+	class Entities
+	{
+		items=1;
+		class Item0
+		{
+			dataType="Group"; side="West";
+			class Entities
+			{
+				items=1;
+				class Item0
+				{
+					dataType="Object";
+					class PositionInfo { position[]={100,5,200}; };
+					side="West"; flags=7; id=1; type="B_Soldier_F";
+					class Attributes
+					{
+						class Inventory
+						{
+							map="ItemMap"; radio="ItemRadio"; headgear="H_HelmetSpecB_paint1";
+							class primaryWeapon { name="arifle_MX_GL_F"; optics="optic_Aco"; flashlight="acc_pointer_IR";
+								class primaryMuzzleMag { name="30Rnd_65x39_caseless_mag"; ammoLeft=30; }; };
+							class uniform { typeName="U_B_CombatUniform_mcam_vest"; isBackpack=0; };
+							class vest { typeName="V_PlateCarrier1_rgr"; isBackpack=0;
+								class MagazineCargo { items=1; class Item0 { name="30Rnd_65x39_caseless_mag"; count=2; }; };
+								class ItemCargo { items=1; class Item0 { name="FirstAidKit"; count=1; }; }; };
+							class backpack { typeName="B_AssaultPack_mcamo"; isBackpack=1;
+								class ItemCargo { items=1; class Item0 { name="Medikit"; count=1; }; };
+								class WeaponCargo { items=1; class Item0 { name="hgun_P07_F"; count=1; }; }; };
+						};
+					};
+				};
+			};
+			id=0;
+		};
+	};
+};
+)";
+    std::string out;
+    EdenReport report;
+    REQUIRE(ConvertArma3MissionText(eden, out, report));
+    CHECK(Has(out, "this forceAddUniform"));
+    CHECK(Has(out, "U_B_CombatUniform_mcam_vest"));
+    CHECK(Has(out, "this addVest"));
+    CHECK(Has(out, "this addBackpack"));
+    CHECK(Has(out, "this addHeadgear"));
+    CHECK(Has(out, "removeGoggles this"));
+    CHECK(Has(out, "this unlinkItem hmd this"));
+    CHECK(Has(out, "this linkItem \"\"ItemMap\"\""));
+    CHECK(Has(out, "this linkItem \"\"ItemRadio\"\""));
+    CHECK_FALSE(Has(out, "ItemCompass"));
+    CHECK(Has(out, "this addMagazine"));
+    CHECK(Has(out, "this addWeapon"));
+    CHECK(Has(out, "this addPrimaryWeaponItem"));
+    CHECK(Has(out, "optic_Aco"));
+    CHECK(Has(out, "acc_pointer_IR"));
+    // each container's contents go into that container
+    CHECK(Has(out, "this addItemToVest \"\"30Rnd_65x39_caseless_mag\"\""));
+    CHECK(Has(out, "this addItemToVest \"\"FirstAidKit\"\""));
+    CHECK(Has(out, "this addItemToBackpack \"\"Medikit\"\""));
+    CHECK(Has(out, "this addItemToBackpack \"\"hgun_P07_F\"\""));
+}
+
+TEST_CASE("Arma 3 Eden: a module's synchronised unit and trigger", "[arma3][mission]")
+{
+    using namespace Poseidon::Arma1Compat;
+    // a Zone Restriction module (id 3) synchronised with the player (id 1) and a trigger (id 4)
+    const char* eden = R"(version=53;
+class Mission
+{
+	class Entities
+	{
+		items=3;
+		class Item0
+		{
+			dataType="Group"; side="West";
+			class Entities { items=1; class Item0 { dataType="Object"; class PositionInfo { position[]={10,0,10}; };
+				side="West"; flags=7; id=1; type="B_Soldier_F"; class Attributes { isPlayer=1; }; }; };
+			id=0;
+		};
+		class Item1 { dataType="Logic"; class PositionInfo { position[]={20,0,20}; }; id=3; type="ModuleZoneRestriction_F"; };
+		class Item2 { dataType="Trigger"; position[]={0,0,0}; class Attributes { sizeA=500; sizeB=500; activationBy="ANY"; }; id=4; type="EmptyDetector"; };
+	};
+	class Connections { class Links { items=2;
+		class Item0 { linkID=0; item0=3; item1=4; class CustomData { type="Sync"; }; };
+		class Item1 { linkID=1; item0=3; item1=1; class CustomData { type="Sync"; }; };
+	}; };
+};
+)";
+    std::string out;
+    EdenReport report;
+    REQUIRE(ConvertArma3MissionText(eden, out, report));
+    CHECK(report.links == 2);
+    // the soldier is id 0 and the module id 1: each lists the other's id
+    CHECK(Has(out, "synchronizations[]={1};"));
+    CHECK(Has(out, "synchronizations[]={0};"));
+    // the trigger, nameless, is named and the module keeps that name
+    CHECK(Has(out, "name=\"op_eden_trg4\";"));
+    CHECK(Has(out, "op_syncTriggers"));
+    // the module's start goes where its arguments end (ArcadeTemplate looks for this statement)
+    CHECK(Has(out, "_op_m = nil"));
+}
+
+TEST_CASE("Arma 3 Eden: a module drawn with an area carries it as objectArea", "[arma3][mission]")
+{
+    using namespace Poseidon::Arma1Compat;
+    // Old Man's sectors: areaSize[] = {a, height, b}, the module turned a quarter, a rectangle
+    const char* eden = R"(version=53;
+class Mission
+{
+	class Entities
+	{
+		items=2;
+		class Item0
+		{
+			dataType="Group"; side="West";
+			class Entities { items=1; class Item0 { dataType="Object"; class PositionInfo { position[]={10,0,10}; };
+				side="West"; flags=7; id=1; type="B_Soldier_F"; class Attributes { isPlayer=1; }; }; };
+			id=0;
+		};
+		class Item1 { dataType="Logic"; class PositionInfo { position[]={20,0,20}; angles[]={0,1.5707963267948966,0}; };
+			areaSize[]={150,-1,75}; areaIsRectangle=1; flags=1; id=3; type="ModuleOmSector_F"; };
+	};
+};
+)";
+    std::string out;
+    EdenReport report;
+    REQUIRE(ConvertArma3MissionText(eden, out, report));
+    CHECK(Has(out, "this setVariable ['objectArea', [150,75,90,true,-1]]"));
+}
+
+TEST_CASE("Arma 2 layout: a 2D-editor module keeps its arguments and its synchronised units", "[arma3][mission]")
+{
+    using namespace Poseidon::Arma1Compat;
+    // a site module (id 10, syncId 0) synchronised with a soldier (id 9, syncId 1) and a trigger
+    // (syncId 2); its arguments in class args
+    const char* legacy = R"(version=12;
+class Mission
+{
+	class Groups { items=2;
+		class Item0 { side="WEST"; class Vehicles { items=1; class Item0 { position[]={0,0,0}; id=9; side="WEST"; vehicle="B_Soldier_F"; leader=1; syncId=1; synchronizations[]={0}; }; }; };
+		class Item1 { side="LOGIC"; class Vehicles { items=1; class Item0 { position[]={5,0,5};
+			class args { items=2;
+				class Item0 { value="Military_OP"; parentCls="Site_OPFOR"; typeName="siteType"; };
+				class Item1 { value="200"; parentCls="Site_OPFOR"; typeName="axisA"; };
+			};
+			id=10; side="LOGIC"; vehicle="Site_OPFOR"; leader=1; syncId=0; synchronizations[]={1,2}; }; }; };
+	};
+	class Sensors { items=1; class Item0 { position[]={0,0,0}; a=100; b=100; activationBy="ANY"; syncId=2; synchronizations[]={0}; }; };
+};
+)";
+    std::string out;
+    EdenReport report;
+    REQUIRE(ConvertArma3MissionText(legacy, out, report));
+    CHECK(Has(out, "synchronizations[]={10};")); // the soldier lists the module's id
+    CHECK(Has(out, "synchronizations[]={9};"));  // the module lists the soldier's id
+    CHECK(Has(out, "op_legacy_trg2"));           // the trigger, named, and the module keeps the name
+    CHECK(Has(out, "op_syncTriggers"));
+    CHECK(Has(out, "Military_OP"));
+    CHECK(Has(out, "setVariable [_x select 0"));
+    CHECK_FALSE(Has(out, "class args"));
+    CHECK_FALSE(Has(out, "syncId"));
+}

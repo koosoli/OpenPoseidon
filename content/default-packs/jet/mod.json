@@ -1,0 +1,6 @@
+{
+  "name": "OpenPoseidon Jet",
+  "version": "1.0.0",
+  "defaultContentApi": "1",
+  "description": "An F-16C (OP_F16) on the retail Su-25's levels: our re-implementation of SmartImposter's procedural F-16C (MIT). The WHOLE WORLD menu's \"Start in the jet (in the air)\" flies it."
+}

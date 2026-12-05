@@ -478,6 +478,18 @@ MLOD::WriteModel MLODWriter::describe(const Poseidon::Model::Model& model)
         }
         if (mesh.vertexMass.size() == mesh.vertices.size())
             lod.mass = mesh.vertexMass;
+        // COL-001 for rewritten ODOLs: a binarised model keeps its mass in the model (massArray / mass), not in
+        // the mesh, and a Geometry LOD written back without it has mass 0 -- Object::IsPassable(), so soldiers and
+        // vehicles go through it (the Grove / FOREST-TREES forest blocks rebuilt from the retail ODOL blocks lost
+        // their 24-62 t that way). The per-vertex array when it matches the vertices, else the total spread evenly.
+        const bool isGeometry = static_cast<int>(&lodLevel - model.lodLevels.data()) == model.geometryIdx;
+        if (lod.mass.empty() && isGeometry && !lod.points.empty())
+        {
+            if (model.massArray.size() == lod.points.size())
+                lod.mass.assign(model.massArray.begin(), model.massArray.end());
+            else if (model.mass > 0.0f)
+                lod.mass.assign(lod.points.size(), model.mass / static_cast<float>(lod.points.size()));
+        }
 
         out.lods.push_back(std::move(lod));
     }

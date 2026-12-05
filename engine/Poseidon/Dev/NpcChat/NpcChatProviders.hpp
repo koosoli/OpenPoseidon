@@ -21,6 +21,30 @@ struct ChatMessage
 HttpRequest BuildLlmRequest(const Settings& settings, const std::string& key, const std::string& systemPrompt,
                             const std::vector<ChatMessage>& messages);
 bool ParseLlmResponse(LlmProvider provider, const std::string& body, std::string& text, std::string& error);
+/// Tokens a request allows for a thinking model's reasoning on top of the answer's own budget, and the reasoning
+/// budget asked of OpenRouter: reasoning models answer on the first request (owner, 2026-10-28).
+constexpr int LlmThinkingAllowance = 3000;
+constexpr int LlmThinkingBudget = 1024;
+/// An answer with no reply because a thinking model spent its budget thinking (finish_reason "length", or reasoning
+/// and no content): worth one more try with the reasoning off.
+bool LlmThoughtInstead(const std::string& body);
+/// `request` again with the model's reasoning off (OpenRouter's "reasoning": {"enabled": false}) and twice the
+/// token budget, for a model that thought instead of answering.
+HttpRequest WithoutReasoning(const HttpRequest& request);
+HttpRequest WithMoreThinking(const HttpRequest& request);
+/// Post an LLM request; a reply that is all thought and no answer gets one more try without reasoning (owner,
+/// 2026-10-28: a free Nemotron answered small talk with 2500 tokens of reasoning and nothing else). `retried`
+/// says whether the second try was made. A busy provider (429, 502-504) is asked twice more, after the wait it names
+/// (BusyWaitSeconds); with `deadlineSeconds` (> 0) no retry starts whose wait would end past it.
+HttpResponse PostLlm(LlmProvider provider, const HttpRequest& request, const std::atomic<bool>* cancel, bool* retried = nullptr,
+                     double deadlineSeconds = 0.0);
+/// A busy provider's answer: 429 (rate-limited), 502-504 (overloaded).
+bool IsBusy(const HttpResponse& response);
+/// How long to wait before asking a busy provider again: the Retry-After it names (OpenRouter's body carries it as
+/// error.metadata.retry_after_seconds, and its headers), capped at `cap`; `fallback` when it names none.
+double BusyWaitSeconds(const HttpResponse& response, double fallback, double cap);
+/// Whether a retry after `wait` seconds still starts before `deadline` (seconds since the first request; 0: none).
+bool RetryFits(double elapsed, double wait, double deadline);
 
 HttpRequest BuildSttRequest(const Settings& settings, const std::string& key, const std::string& wav,
                             int sampleRate);

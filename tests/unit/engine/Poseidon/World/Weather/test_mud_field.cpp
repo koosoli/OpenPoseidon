@@ -176,4 +176,34 @@ int main()
     assert(allBootProbes(.12f, .88f));
     assert(!allBootProbes(.0f, .5f) && !allBootProbes(.5f, 1.0f));
 
+    // VBS1R-RUTS: dry soil takes shallow dust ruts that fade; mud ruts never do.
+    {
+        MudField field;
+        field.dustEnabled = true;
+        assert(field.Dryness() == 1.0f && !field.ContactActive() && field.DustActive() && field.VisualContactActive());
+        assert(field.ContactDepth() == 0.0f && field.RutDepth() > 0.05f);
+        field.SetDustStamp(true);
+        assert(field.Stamp(100.0f, 100.0f, 0.4f, 0.05f, 1.0f));
+        field.SetDustStamp(false);
+        const float fresh = -field.HeightOffsetAt(100.0f, 100.0f);
+        assert(fresh > 0.03f);
+        for (int i = 0; i < 100; ++i) field.Fade(3.0f, 0.0f);   // five minutes of dry weather
+        const float later = -field.HeightOffsetAt(100.0f, 100.0f);
+        assert(later < fresh * 0.5f && later > 0.0f);
+        for (int i = 0; i < 400; ++i) field.Fade(3.0f, 1.0f);   // twenty minutes of heavy rain: gone
+        assert(field.HeightOffsetAt(100.0f, 100.0f) == 0.0f && field.Chunks() == 0);
+        // A mud stamp in the same chunk makes it permanent.
+        field.SetDustStamp(true);  field.Stamp(200.0f, 200.0f, 0.4f, 0.05f, 1.0f);
+        field.SetDustStamp(false); field.Stamp(200.5f, 200.0f, 0.4f, 0.05f, 1.0f);
+        for (int i = 0; i < 400; ++i) field.Fade(3.0f, 1.0f);
+        assert(field.HeightOffsetAt(200.0f, 200.0f) < -0.02f);
+        // Wet soil: no dust, mud takes over.
+        MudField wet;
+        wet.Advance(1.0f, 1.0f);
+        for (int i = 0; i < 60; ++i) wet.Advance(10.0f, 1.0f);
+        assert(wet.Dryness() < 0.01f && !wet.DustActive() && wet.ContactActive());
+        wet.dustEnabled = false;
+        MudField off; off.dustEnabled = false;
+        assert(!off.DustActive() && off.RutDepth() == 0.0f);
+    }
 }

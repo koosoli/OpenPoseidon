@@ -7,12 +7,12 @@ pub(super) const TARGETS: usize = 8;
 pub(super) const DISPATCHES: usize = 64;
 pub(super) const WORDS: u64 = TARGETS as u64;
 const FRAME_BYTES: u64 = DISPATCHES as u64 * WORDS * 4;
-const SOURCE_MARKER: &str = "fn count_sections(idx: u32, level: u32) {";
-const INSTRUMENTED_COUNT: &str = "fn count_sections(idx: u32, level: u32) {\n\
+const SOURCE_MARKER: &str = "fn count_sections(idx: u32, level: u32, span: vec4<u32>, cells: u32) {";
+const INSTRUMENTED_COUNT: &str = "fn count_sections(idx: u32, level: u32, span: vec4<u32>, cells: u32) {\n\
     let demand_slot = models[instances[idx].model]._pad;\n\
     let selected = lods[models[instances[idx].model].lod_base + level];\n\
     if (demand_slot > 0u && demand_slot <= 8u && level < 32u && selected.section_count > 0u) {\n\
-        atomicOr(&counters[28u + demand_slot - 1u], 1u << level);\n\
+        atomicOr(&counters[30u + demand_slot - 1u], 1u << level);\n\
     }";
 
 // OFF returns the exact original borrowed WGSL, with no composer/preprocessing
@@ -212,6 +212,6 @@ mod tests {
         assert!(!off.contains("atomicOr"));
         assert!(shader_source(base, true).unwrap().contains("atomicOr"));
         assert!(shader_source("missing marker", true).is_err());
-        assert!(shader_source("fn count_sections(idx: u32, level: u32) {\nfn count_sections(idx: u32, level: u32) {", true).is_err());
+        assert!(shader_source("fn count_sections(idx: u32, level: u32, span: vec4<u32>, cells: u32) {\nfn count_sections(idx: u32, level: u32, span: vec4<u32>, cells: u32) {", true).is_err());
     }
 }

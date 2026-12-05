@@ -1,0 +1,119 @@
+{
+ "name": "p2_schalter",
+ "build": "bin_33c7807",
+ "expectCommit": "33c7807",
+ "reps": 3,
+ "resolutions": [
+  "1920x1080"
+ ],
+ "scenes": [
+  {
+   "id": "gm",
+   "mission": "EveronGefechtMess.eden",
+   "timeout": 220
+  },
+  {
+   "id": "bs",
+   "mission": "BigShellFlug.Intro",
+   "timeout": 260,
+   "mod": "@MGS2_BigShell_Original"
+  },
+  {
+   "id": "eb",
+   "mission": "EveronBilder.eden",
+   "timeout": 140,
+   "shots": "33s,46s,58s,70s,82s"
+  },
+  {
+   "id": "bsb",
+   "mission": "BigShellBilder.Intro",
+   "timeout": 140,
+   "mod": "@MGS2_BigShell_Original",
+   "shots": "33s,46s,58s,70s,82s"
+  }
+ ],
+ "commonEnv": {
+  "POSEIDON_FPS_CAP": "0",
+  "POSEIDON_VSYNC": "0",
+  "WGR_FRAME_STATS": "1"
+ },
+ "arms": [
+  {
+   "id": "basis"
+  },
+  {
+   "id": "bake",
+   "env": {
+    "WGR_SKIN_BAKE": "1"
+   }
+  },
+  {
+   "id": "u1acd",
+   "env": {
+    "WGR_BATCH_BAKED": "1",
+    "WGR_BAKED_REORDER": "1",
+    "WGR_SHADOW_BATCH_BAKED": "1",
+    "WGR_SKIN_BAKE": "1"
+   }
+  },
+  {
+   "id": "u1bf",
+   "env": {
+    "WGR_PREPASS_BATCH": "1",
+    "WGR_SHADOW_MULTI": "1"
+   }
+  },
+  {
+   "id": "u1alle",
+   "env": {
+    "WGR_BATCH_BAKED": "1",
+    "WGR_BAKED_REORDER": "1",
+    "WGR_SHADOW_BATCH_BAKED": "1",
+    "WGR_PREPASS_BATCH": "1",
+    "WGR_SHADOW_MULTI": "1",
+    "WGR_SKIN_BAKE": "1"
+   }
+  },
+  {
+   "id": "tiers_hoch",
+   "env": {
+    "POSEIDON_SHADOW_TIERS": "1"
+   },
+   "cfg": {
+    "shadowQuality": "3"
+   }
+  },
+  {
+   "id": "tiers_mittel",
+   "env": {
+    "POSEIDON_SHADOW_TIERS": "1"
+   },
+   "cfg": {
+    "shadowQuality": "2"
+   },
+   "scenes": [
+    "gm",
+    "bs"
+   ]
+  },
+  {
+   "id": "tiers_niedrig",
+   "env": {
+    "POSEIDON_SHADOW_TIERS": "1"
+   },
+   "cfg": {
+    "shadowQuality": "1"
+   },
+   "scenes": [
+    "gm",
+    "bs"
+   ]
+  }
+ ],
+ "calib": {
+  "build": "bin_ee4b0dd",
+  "expectCommit": "ee4b0dd",
+  "scene": "gm",
+  "res": "1920x1080"
+ }
+}

@@ -24,6 +24,8 @@
 // every command that runs it.
 
 #include <Poseidon/Game/Commands/GameStateExt.hpp>
+#include <Poseidon/Game/Scripting/ScriptGame.hpp>
+#include <Evaluator/ScriptDialect.hpp>
 #include <Poseidon/Game/Commands/GameStateExtCommon.hpp>
 #include <Poseidon/Game/Commands/GameStateExtA3Rsc.hpp>
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
@@ -31,17 +33,26 @@
 #include <Poseidon/UI/Controls/UIControls.hpp>
 
 #include <Poseidon/AI/AI.hpp>
+#include <Poseidon/Audio/SoundScene.hpp>
 #include <Poseidon/AI/AICenter.hpp>
 #include <Poseidon/AI/AIGroup.hpp>
 #include <Poseidon/AI/AICore.hpp>
+#include <Poseidon/AI/ArcadeTemplate.hpp>
 #include <Poseidon/AI/Path/ArcadeWaypoint.hpp>
 #include <Poseidon/Core/Global.hpp>
 #include <Poseidon/Graphics/Core/Engine.hpp>
 #include <Poseidon/Foundation/Framework/Log.hpp>
 #include <Poseidon/World/Entities/Infantry/Person.hpp>
+#include <Poseidon/World/Entities/Vehicles/Transport.hpp>
 #include <Poseidon/World/Entities/Infantry/SoldierOld.hpp>
 #include <Poseidon/World/Terrain/Landscape.hpp>
 #include <Poseidon/World/Simulation/DynamicSimulation.hpp>
+#include <Poseidon/World/Detection/Detector.hpp>
+#include <Poseidon/World/Entities/Weapons/ArtillerySolution.hpp>
+#include <Poseidon/World/Entities/Weapons/Shots.hpp>
+#include <Poseidon/World/Weather/WindModel.hpp>
+#include <Poseidon/World/Scene/Fireplace.hpp>
+#include <Poseidon/Graphics/Rendering/Lighting/Lights.hpp>
 #include <Poseidon/World/World.hpp>
 
 #include <algorithm>
@@ -53,6 +64,7 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -61,6 +73,23 @@
 
 using namespace Poseidon;
 
+// GameStateExtUi.cpp (outside the anonymous namespace below)
+GameValue A3LockNumber(const GameState*, GameValuePar oper1, GameValuePar oper2);
+// waypoint getters (GameStateExtWorldWaypoint.cpp), unitPos (GameStateExtGrp.cpp)
+GameValue ObjGetUnitPos(const GameState*, GameValuePar oper1);
+GameValue A3WeaponState(const GameState*, GameValuePar oper1);   // GameStateExtObj.cpp
+GameValue A3WeaponStateArray(const GameState*, GameValuePar oper1); // GameStateExtObj.cpp
+GameValue A3IsDamageAllowed(const GameState*, GameValuePar oper1); // GameStateExtObj.cpp
+GameValue A3Binocular(const GameState*, GameValuePar oper1);       // GameStateExtObj.cpp
+GameValue WaypointGetType(const GameState*, GameValuePar);
+GameValue WaypointGetSpeed(const GameState*, GameValuePar);
+GameValue WaypointGetBehaviour(const GameState*, GameValuePar);
+GameValue WaypointGetCombatMode(const GameState*, GameValuePar);
+GameValue WaypointGetFormation(const GameState*, GameValuePar);
+GameValue WaypointGetTimeout(const GameState*, GameValuePar);
+GameValue WaypointGetStatements(const GameState*, GameValuePar);
+GameValue WaypointGetScript(const GameState*, GameValuePar);
+
 GameValue SideResistance(const GameState* state); // GameStateExtUi.cpp
 
 GameValue A1TypeName(const GameState* state, GameValuePar oper1); // GameStateExtA1Config.cpp
@@ -68,6 +97,14 @@ GameValue ObjGetVectorDir(const GameState* state, GameValuePar oper1);
 GameValue ObjGetVectorUp(const GameState* state, GameValuePar oper1);
 GameValue ObjVehicle(const GameState* state, GameValuePar oper1);
 bool A1TypeIsKindOf(const RString& type, const RString& base, bool className); // GameStateExt.cpp
+GameValue Arma3SetSimpleTaskType(const GameState*, GameValuePar oper1, GameValuePar oper2); // GameStateExtA2.cpp
+GameValue Arma3TaskType(const GameState*, GameValuePar oper1);                               // GameStateExtA2.cpp
+GameValue Arma3AttachedTo(const GameState*, GameValuePar oper1);                            // GameStateExtA2.cpp
+GameValue Arma3AttachedObjects(const GameState* state, GameValuePar oper1);                 // GameStateExtA2.cpp
+GameValue Arma3AllVariables(const GameState* state, GameValuePar oper1);                    // GameStateExtA2.cpp
+GameValue Arma3SetDiaryRecordText(const GameState*, GameValuePar oper1, GameValuePar oper2); // GameStateExtA2.cpp
+GameValue Arma3RemoveDiaryRecord(const GameState*, GameValuePar oper1, GameValuePar oper2);  // GameStateExtA2.cpp
+GameValue Arma3DiarySubjectExists(const GameState*, GameValuePar oper1, GameValuePar oper2); // GameStateExtA2.cpp
 
 namespace
 {
@@ -312,6 +349,26 @@ GameValue ParamsOf(const GameState* state, GameValuePar input, GameValuePar oper
             state->VarSetLocal(name, value, false, true);
     }
     return GameValue(allValid);
+}
+
+// playableSlotsNumber side: the mission's playable slots of that side, empty or taken. In Arma 3 this counts
+// the slots of the hosted scenario, so a multiplayer mission played here still reports them:
+// BIS_fnc_paramRespawnTickets gives tickets only to a side with slots, and MP_GroundSupport04/05 then copy the
+// player side's tickets to the enemy ("Set enemy tickets"). With 0 everywhere the copy carried -1 and the
+// enemy side started at 0 tickets, so the mission flow ended the scenario as lost after its first check.
+GameValue A3PlayableSlotsNumber(const GameState*, GameValuePar oper1)
+{
+    const TargetSide side = GetSide(oper1);
+    int slots = 0;
+    const ArcadeTemplate& t = CurrentTemplate;
+    for (int g = 0; g < t.groups.Size(); g++)
+    {
+        const ArcadeGroupInfo& group = t.groups[g];
+        for (int u = 0; u < group.units.Size(); u++)
+            if (group.units[u].player != APNonplayable && (group.units[u].side == side || group.side == side))
+                slots++;
+    }
+    return GameValue(static_cast<float>(slots));
 }
 
 GameValue A3Params(const GameState* state, GameValuePar oper1)
@@ -822,10 +879,10 @@ GameValue A3JoinString(const GameState*, GameValuePar oper1, GameValuePar oper2)
     {
         if (i)
             out += sep;
-        if (a[i].GetType() == GameString)
+        if (a[i].GetType() == GameString && !IsCode(a[i]))
             out += (const char*)(RString)a[i];
         else
-            out += (const char*)a[i].GetText();
+            out += (const char*)a[i].GetText(); // code keeps its braces, as str gives it
     }
     return GameValue(RString(out.c_str()));
 }
@@ -874,6 +931,156 @@ GameValue A3Trim(const GameState*, GameValuePar oper1)
 GameValue A3ToLowerAnsi(const GameState*, GameValuePar oper1)
 {
     return GameValue(RString(Lower((const char*)(RString)oper1).c_str()));
+}
+
+// opMagKey "class": the engine magazine (lower case) an Arma magazine becomes, the class itself when it resolves to
+// none. Two names with one key are one magazine to the engine (OP_INV_SYNC matches by it).
+GameValue A3OpMagKey(const GameState*, GameValuePar oper1)
+{
+    const RString name = oper1;
+    RString cwa = Poseidon::Arma1Compat::ResolveMagazineClass(name);
+    if (cwa.GetLength() == 0)
+        cwa = name;
+    return GameValue(RString(Lower(cwa.Data()).c_str()));
+}
+
+// opArtillerySolve [initSpeed, [charges], distance, height]: Arma 3's artillery computer for kArtilleryFire,
+// inRangeOfArtillery and getArtilleryETA (Artillery::Solve) -> [reachable, speed m/s, elevation deg,
+// flight s, lifetime s the round must be kept alive for].
+GameValue A3OpArtillerySolve(const GameState* state, GameValuePar oper1)
+{
+    const GameArrayType& args = oper1;
+    float initSpeed = 0.0f, distance = 0.0f, height = 0.0f;
+    std::vector<float> charges;
+    if (args.Size() >= 4)
+    {
+        ScalarOf(args[0], initSpeed);
+        ScalarOf(args[2], distance);
+        ScalarOf(args[3], height);
+        if (args[1].GetType() == GameArray)
+        {
+            const GameArrayType& list = args[1];
+            for (int i = 0; i < list.Size(); i++)
+                if (float c = 0.0f; ScalarOf(list[i], c))
+                    charges.push_back(c);
+        }
+    }
+    const Poseidon::Artillery::Solution s = Poseidon::Artillery::Solve(
+        initSpeed, charges.empty() ? nullptr : charges.data(), static_cast<int>(charges.size()), distance, height);
+    GameValue result = state->CreateGameValue(GameArray);
+    GameArrayType& out = result;
+    out.Add(GameValue(s.reachable));
+    out.Add(GameValue(s.speed));
+    out.Add(GameValue(s.elevation * (180.0f / 3.14159265f)));
+    out.Add(GameValue(s.flightTime));
+    out.Add(GameValue(Poseidon::Artillery::Lifetime(s.flightTime)));
+    return result;
+}
+
+// shot opShotKeepAlive seconds: the round lives at least that long (Shot::KeepAliveFor)
+GameValue A3OpShotKeepAlive(const GameState*, GameValuePar oper1, GameValuePar oper2)
+{
+    if (Poseidon::Shot* shot = dyn_cast<Poseidon::Shot>(GetObject(oper1)))
+        shot->KeepAliveFor(static_cast<float>(oper2));
+    return NOTHING;
+}
+
+// isBurning: a fireplace that burns. This engine sets no man or vehicle on fire (no burning state, no fire damage),
+// so for them false is the true answer; the feedback system (fn_feedbackMain.fsm, fn_radialRed.sqf) asks it of the
+// player in every mission.
+GameValue A3IsBurning(const GameState*, GameValuePar oper1)
+{
+    const Poseidon::Fireplace* fire = dyn_cast<Poseidon::Fireplace>(GetObject(oper1));
+    return GameValue(fire != nullptr && fire->Burning());
+}
+
+// forceWeatherChange: what `t setOvercast x`, `t setFog x` and `t setRain x` asked for over time is there now
+// (Arma 3's missions set the weather and force it at their start; 101 missions).
+GameValue A3ForceWeatherChange(const GameState*)
+{
+    if (GWorld)
+        GWorld->ForceWeatherChange();
+    return NOTHING;
+}
+
+// sunOrMoon: 1 by day, 0 by night, between in the twilight (the sun light's night effect)
+GameValue A3SunOrMoon(const GameState*)
+{
+    const LightSun* sun = GScene ? GScene->MainLight() : nullptr;
+    return GameValue(sun ? std::clamp(1.0f - sun->NightEffect(), 0.0f, 1.0f) : 1.0f);
+}
+
+// moonPhase date: how much of the moon is lit, 0 new to 1 full -- tonight's moon (the sun light's), whatever the date
+GameValue A3MoonPhase(const GameState*, GameValuePar)
+{
+    const LightSun* sun = GScene ? GScene->MainLight() : nullptr;
+    return GameValue(sun ? std::clamp(sun->MoonIllumination(), 0.0f, 1.0f) : 0.5f);
+}
+
+// getShotParents projectile: [vehicle or unit that fired it, unit that pulled the trigger]
+GameValue A3GetShotParents(const GameState* state, GameValuePar oper1)
+{
+    EntityAI* owner = nullptr;
+    if (const Poseidon::Shot* shot = dyn_cast<Poseidon::Shot>(GetObject(oper1)))
+        owner = shot->GetOwner();
+    Object* instigator = owner;
+    if (owner)
+        if (AIUnit* gunner = owner->EffectiveGunnerUnit())
+            if (Object* person = dyn_cast<Object>(gunner->GetPerson()))
+                instigator = person;
+    GameValue result = state->CreateGameValue(GameArray);
+    GameArrayType& out = result;
+    out.Add(GameValueExt(static_cast<Object*>(owner)));
+    out.Add(GameValueExt(instigator));
+    return result;
+}
+
+// triggerStatements trigger: [condition, activation, deactivation]; triggerTimeout trigger: [min, mid, max,
+// interruptable] -- what the trigger holds (they were fixed answers: ["this", "", ""] and [0, 0, 0, false])
+GameValue A3TriggerStatements(const GameState* state, GameValuePar oper1)
+{
+    GameValue result = state->CreateGameValue(GameArray);
+    GameArrayType& out = result;
+    const Poseidon::Detector* det = dyn_cast<Poseidon::Detector>(GetObject(oper1));
+    out.Add(GameValue(det ? det->GetCondition() : RString("this")));
+    out.Add(GameValue(det ? det->GetActivationStatement() : RString()));
+    out.Add(GameValue(det ? det->GetDeactivationStatement() : RString()));
+    return result;
+}
+
+GameValue A3TriggerTimeout(const GameState* state, GameValuePar oper1)
+{
+    GameValue result = state->CreateGameValue(GameArray);
+    GameArrayType& out = result;
+    const Poseidon::Detector* det = dyn_cast<Poseidon::Detector>(GetObject(oper1));
+    out.Add(GameValue(det ? det->GetTimeoutMin() : 0.0f));
+    out.Add(GameValue(det ? det->GetTimeoutMid() : 0.0f));
+    out.Add(GameValue(det ? det->GetTimeoutMax() : 0.0f));
+    out.Add(GameValue(det ? det->IsInterruptable() : false));
+    return result;
+}
+
+// time setWindDir bearing / time setWindStr strength / time setWindForce strength: the mission's wind conditions
+// (WindModel::SetConditions, the replicable mission state the closed-form wind is evaluated from). The heading is a
+// compass bearing the air travels toward, as windDir reads it; a strength of 1 is a 10 m/s mean, as windStr reads
+// it, and no longer grows with the overcast. The change is applied at once: the closed form has no state to blend
+// from, so the transition time is not honoured (a ramp would need a blend in the model itself). Arma 3 tells
+// setWindForce apart only by its gusts; here both set the mean.
+GameValue A3SetWindDir(const GameState*, GameValuePar, GameValuePar oper2)
+{
+    Poseidon::WindConditions c = GWind.Conditions();
+    c.baseDirectionRad = (90.0f - static_cast<float>(oper2)) * (3.14159265f / 180.0f);
+    GWind.SetConditions(c);
+    return NOTHING;
+}
+
+GameValue A3SetWindStrength(const GameState*, GameValuePar, GameValuePar oper2)
+{
+    Poseidon::WindConditions c = GWind.Conditions();
+    c.calmSpeed = std::clamp(static_cast<float>(oper2), 0.0f, 1.0f) * 10.0f;
+    c.overcastSpeed = 0.0f;
+    GWind.SetConditions(c);
+    return NOTHING;
 }
 
 GameValue A3ToUpperAnsi(const GameState*, GameValuePar oper1)
@@ -1840,6 +2047,58 @@ GameValue A3RemoveAllMissionEventHandlers(const GameState*, GameValuePar oper1)
     return NOTHING;
 }
 
+// Music event handlers (addMusicEventHandler ["MusicStart" | "MusicStop", code]). The code gets
+// _this = [CfgMusic class, handler id]. Fired from Arma3RuntimeSimulate when the music track starts or ends:
+// missions loop a track with it (Showcase_Infantry restarts its track on MusicStop) or wait for a piece to finish.
+struct MusicHandlers
+{
+    std::vector<MissionHandler> list;
+    int next = 0;
+    bool playing = false;
+    RString track; // the class that is playing, as playMusic named it
+};
+
+MusicHandlers& MusicEvents()
+{
+    static MusicHandlers h;
+    return h;
+}
+
+GameValue A3AddMusicEventHandler(const GameState*, GameValuePar oper1)
+{
+    const GameArrayType& a = oper1;
+    if (a.Size() < 2 || a[0].GetType() != GameString)
+        return GameValue(-1.0f);
+    MusicHandlers& h = MusicEvents();
+    MissionHandler handler;
+    handler.id = h.next++;
+    handler.type = Lower((const char*)(RString)a[0]);
+    handler.code = a[1].GetType() == GameString ? (RString)a[1] : RString("");
+    h.list.push_back(handler);
+    return GameValue(static_cast<float>(handler.id));
+}
+
+GameValue A3RemoveMusicEventHandler(const GameState*, GameValuePar oper1)
+{
+    const GameArrayType& a = oper1;
+    if (a.Size() < 2 || a[0].GetType() != GameString || a[1].GetType() != GameScalar)
+        return NOTHING;
+    const std::string type = Lower((const char*)(RString)a[0]);
+    const int id = toInt((float)a[1]);
+    auto& list = MusicEvents().list;
+    list.erase(std::remove_if(list.begin(), list.end(), [&](const MissionHandler& m) { return m.id == id && m.type == type; }),
+               list.end());
+    return NOTHING;
+}
+
+GameValue A3RemoveAllMusicEventHandlers(const GameState*, GameValuePar oper1)
+{
+    const std::string type = Lower((const char*)(RString)oper1);
+    auto& list = MusicEvents().list;
+    list.erase(std::remove_if(list.begin(), list.end(), [&](const MissionHandler& m) { return m.type == type; }), list.end());
+    return NOTHING;
+}
+
 GameValue A3True(const GameState*)
 {
     return GameValue(true);
@@ -2061,6 +2320,130 @@ template <int Slot> GameValue A3GearOf(const GameState*, GameValuePar oper1)
     Man* man = GearMan(oper1);
     return GameValue(man ? man->A3GearClass(Slot) : RString());
 }
+
+// linkItem / assignItem: the worn items among the assigned ones -- headgear (ItemInfo type
+// 605), night vision goggles (616) and goggles (CfgGlasses); map, compass and the like have
+// nothing to draw. unlinkItem / unassignItem take off what he wears of that class.
+int WornItemSlot(const RString& item)
+{
+    if (item.GetLength() == 0)
+        return -1;
+    if (const ParamEntry* g = Arma1Compat::FindConfigClass("CfgGlasses", item); g && g->IsClass())
+        return ManType::A3GearGoggles;
+    const ParamEntry* cls = Arma1Compat::FindConfigClass("CfgWeapons", item);
+    const ParamEntry* info = cls && cls->IsClass() ? cls->FindEntry("ItemInfo") : nullptr;
+    const ParamEntry* type = info && info->IsClass() ? info->FindEntry("type") : nullptr;
+    const int kind = type && !type->IsClass() && !type->IsArray() ? (int)*type : 0;
+    return kind == 605 ? ManType::A3GearHeadgear : kind == 616 ? ManType::A3GearNVG : -1;
+}
+
+GameValue A3LinkItem(const GameState*, GameValuePar oper1, GameValuePar oper2)
+{
+    Man* man = GearMan(oper1);
+    if (!man || oper2.GetType() != GameString)
+        return NOTHING;
+    const RString item = oper2;
+    if (const int slot = WornItemSlot(item); slot >= 0)
+        man->SetA3Gear(slot, item);
+    else
+        man->SetA3Item(item, true); // map, compass, watch, radio, GPS
+    return NOTHING;
+}
+
+GameValue A3UnlinkItem(const GameState*, GameValuePar oper1, GameValuePar oper2)
+{
+    Man* man = GearMan(oper1);
+    if (!man || oper2.GetType() != GameString)
+        return NOTHING;
+    const RString item = oper2;
+    const int slot = WornItemSlot(item);
+    if (slot >= 0 && Upper((const char*)man->A3GearClass(slot)) == Upper((const char*)item))
+        man->SetA3Gear(slot, RString());
+    else if (slot < 0)
+        man->SetA3Item(item, false);
+    return NOTHING;
+}
+
+// unassignItem: the slot items only (map ... GPS, night vision goggles); headgear and goggles stay
+// on -- the VR scenario unassigns every assigned item but the map and still finds its VR goggles
+// -- and an item it takes out of its slot goes into the inventory (the first container worn), as in Arma 3
+GameValue A3UnassignItem(const GameState* state, GameValuePar oper1, GameValuePar oper2)
+{
+    if (oper2.GetType() != GameString)
+        return NOTHING;
+    const int slot = WornItemSlot(RString(oper2));
+    if (slot == ManType::A3GearHeadgear || slot == ManType::A3GearGoggles)
+        return NOTHING;
+    GameVarSpace local(state->GetContext());
+    state->BeginContext(&local);
+    GameArrayType args;
+    args.Add(oper1);
+    args.Add(oper2);
+    state->VarSetLocal("_this", GameValue(args), false, true);
+    state->EvaluateMultiple("private _u = _this select 0; private _i = _this select 1; "
+                            "if ((assignedItems _u) findIf {_x == _i} >= 0) then {_u unlinkItem _i; _u addItem _i}");
+    state->EndContext();
+    return NOTHING;
+}
+
+// assignItem: links the item, taking it out of the container it sits in when it is there (Arma 3 moves it from the
+// inventory into its slot; the VR scenario does addItem "ItemMap"; assignItem "ItemMap" and expects one map)
+GameValue A3AssignItem(const GameState* state, GameValuePar oper1, GameValuePar oper2)
+{
+    if (oper2.GetType() != GameString)
+        return NOTHING;
+    GameVarSpace local(state->GetContext());
+    state->BeginContext(&local);
+    GameArrayType args;
+    args.Add(oper1);
+    args.Add(oper2);
+    state->VarSetLocal("_this", GameValue(args), false, true);
+    state->EvaluateMultiple("private _u = _this select 0; private _i = _this select 1; "
+                            "if (((uniformItems _u) + (vestItems _u) + (backpackItems _u)) find _i >= 0) then {_u removeItem _i}; "
+                            "_u linkItem _i");
+    state->EndContext();
+    return NOTHING;
+}
+
+// assignedItems: the small items (map, compass, watch, radio, GPS), the night vision goggles,
+// the headgear and the goggles -- what BIS_fnc_kbTellLocal looks for ("ItemRadio" in assignedItems
+// player: radio lines are heard only with a radio). Registered by the Arma 2 table (its name).
+GameValue A3AssignedItemsOf(const GameState* state, GameValuePar oper1)
+{
+    GameValue result = state->CreateGameValue(GameArray);
+    GameArrayType& out = result;
+    Man* man = GearMan(oper1);
+    if (!man)
+        return result;
+    for (const RString& item : man->A3Items())
+        out.Add(GameValue(item));
+    for (const int slot : {static_cast<int>(ManType::A3GearNVG), static_cast<int>(ManType::A3GearHeadgear),
+                           static_cast<int>(ManType::A3GearGoggles)})
+        if (const RString item = man->A3GearClass(slot); item.GetLength() > 0)
+            out.Add(GameValue(item));
+    return result;
+}
+
+// forceAddUniform / addUniform / removeUniform / uniform: his body (Man::SetA3Uniform)
+GameValue A3AddUniform(const GameState*, GameValuePar oper1, GameValuePar oper2)
+{
+    if (Man* man = GearMan(oper1); man && oper2.GetType() == GameString)
+        man->SetA3Uniform(RString(oper2));
+    return NOTHING;
+}
+
+GameValue A3RemoveUniform(const GameState*, GameValuePar oper1)
+{
+    if (Man* man = GearMan(oper1))
+        man->SetA3Uniform(RString());
+    return NOTHING;
+}
+
+GameValue A3UniformOf(const GameState*, GameValuePar oper1)
+{
+    Man* man = GearMan(oper1);
+    return GameValue(man ? man->A3UniformClass() : RString());
+}
 } // namespace
 
 // enableSimulation, and Arma 3's dynamic simulation (World/Simulation/DynamicSimulation.hpp)
@@ -2101,6 +2484,30 @@ GameValue A3EnableSimulation(const GameState*, GameValuePar oper1, GameValuePar 
     const bool on = oper2;
     ForEachSimEntity(oper1, [on](Entity* e) { e->SetScriptSimulationDisabled(!on); });
     return NOTHING;
+}
+
+// triggerType: the trigger's type ("NONE", "EAST G", "SWITCH", "END1", "LOOSE"...); an object
+// that is no trigger has none. BIS_fnc_moduleTriggers counts the synchronised objects whose
+// type is "NONE" as a module's triggers: answering "NONE" for every object kept every
+// trigger-activated module (Sector, Spawn AI) waiting for triggers it does not have.
+GameValue A3TriggerType(const GameState*, GameValuePar oper1)
+{
+    static const char* const kNames[] = {"NONE", "EAST G", "WEST G", "GUER G", "SWITCH", "END1", "END2",
+                                         "END3", "END4", "END5", "END6", "LOOSE"};
+    const Detector* det = dyn_cast<Detector>(GetObject(oper1));
+    if (!det)
+        return GameValue(RString(""));
+    const int action = det->GetAction();
+    return GameValue(RString(action >= 0 && action < int(std::size(kNames)) ? kNames[action] : "NONE"));
+}
+
+// triggerTimeoutCurrent: the seconds left of the trigger's countdown, -1 when it is not counting
+GameValue A3TriggerTimeoutCurrent(const GameState*, GameValuePar oper1)
+{
+    Detector* det = dyn_cast<Detector>(GetObject(oper1));
+    if (!det || !det->IsCountdown())
+        return GameValue(-1.0f);
+    return GameValue(std::max(0.0f, det->GetCountdown()));
 }
 
 GameValue A3SimulationEnabled(const GameState*, GameValuePar oper1)
@@ -2164,8 +2571,23 @@ GameValue A3DynSimCoef(const GameState*, GameValuePar oper1)
 
 // unit getSlotItemName slot: the item in an inventory slot (611 the radio, 612 the GPS, ...); this
 // engine keeps no such slots, so none is named (BIS_fnc_kbTellLocal asks for the radio)
-GameValue A3GetSlotItemName(const GameState*, GameValuePar, GameValuePar)
+// unit getSlotItemName slot: 605 headgear, 603 goggles, 616 night vision, 608 map, 609 compass,
+// 610 watch, 611 radio, 612 GPS / terminal
+GameValue A3GetSlotItemName(const GameState*, GameValuePar oper1, GameValuePar oper2)
 {
+    Man* man = GearMan(oper1);
+    if (!man || oper2.GetType() != GameScalar)
+        return GameValue(RString());
+    const int slot = static_cast<int>(static_cast<float>(oper2));
+    if (slot == 605)
+        return GameValue(man->A3GearClass(ManType::A3GearHeadgear));
+    if (slot == 603)
+        return GameValue(man->A3GearClass(ManType::A3GearGoggles));
+    if (slot == 616)
+        return GameValue(man->A3GearClass(ManType::A3GearNVG));
+    for (const RString& item : man->A3Items())
+        if (Man::A3SlotOfItem(item) == slot)
+            return GameValue(item);
     return GameValue(RString());
 }
 
@@ -2198,6 +2620,88 @@ struct Macro
 };
 
 // _this: the operand (unary), [left, right] (binary), nothing (nular).
+// Arma 3 containers. This engine carries weapons and magazines per unit; what sits in the uniform, the vest and the
+// backpack is kept per unit in the object variable op_inv = [uniform, vest, backpack], each a list of class names:
+// items live only there, magazines are also the engine's (firing and reloading use those). OP_INV_SYNC (with _u set)
+// matches the lists to the unit's magazines, in container order (by opMagKey, the engine magazine an Arma one
+// becomes: several Arma magazines share one, and the engine reports it under one of their names): a recorded magazine the unit no longer has goes,
+// one magazine per carried weapon counts as loaded, the rest lands in the first container worn; a container no
+// longer worn loses its contents. It leaves the lists in _opInv and _opIsMag defined.
+#define OP_INV_SYNC                                                                                                    \
+    "private _opIsMag = {isClass (configFile >> 'CfgMagazines' >> _this)}; "                                        \
+    "private _opSlots = [uniform _u, vest _u, backpack _u]; "                                                       \
+    "private _opInv = (_u getVariable ['op_inv', [[], [], []]]) apply {+_x}; "                                      \
+    "for '_k' from 0 to 2 do { if ((_opSlots select _k) == '') then {_opInv set [_k, []]} }; "                      \
+    "private _opMags = magazines _u; private _opMK = _opMags apply {opMagKey _x}; "                                  \
+    "{ if (_x != '') then { private _ok = (getArray (configFile >> 'CfgWeapons' >> _x >> 'magazines')) apply {opMagKey _x}; " \
+    "  private _i = _opMK findIf {_x in _ok}; if (_i >= 0) then {_opMags deleteAt _i; _opMK deleteAt _i} } } "        \
+    "  forEach [primaryWeapon _u, handgunWeapon _u, secondaryWeapon _u]; "                                          \
+    "_opInv = _opInv apply { private _out = []; { private _e = _x; if (_e call _opIsMag) then { "                  \
+    "  private _ek = opMagKey _e; private _i = _opMK findIf {_x == _ek}; "                                           \
+    "  if (_i >= 0) then {_opMags deleteAt _i; _opMK deleteAt _i; _out pushBack _e} } "                               \
+    "  else {_out pushBack _e} } forEach _x; _out }; "                                                               \
+    "private _opFirst = _opSlots findIf {_x != ''}; if (_opFirst < 0) then {_opFirst = 0}; "                         \
+    "_opInv set [_opFirst, (_opInv select _opFirst) + _opMags]; _u setVariable ['op_inv', _opInv]; "
+// mass of one item / magazine / weapon, and a worn container's capacity (index 0..2), both from the config
+#define OP_INV_MASS                                                                                                    \
+    "private _opMass = { private _c = _this; if (isClass (configFile >> 'CfgMagazines' >> _c)) then "               \
+    "  {getNumber (configFile >> 'CfgMagazines' >> _c >> 'mass')} else { private _w = configFile >> 'CfgWeapons' >> _c; " \
+    "  if (isClass (_w >> 'ItemInfo')) then {getNumber (_w >> 'ItemInfo' >> 'mass')} else {getNumber (_w >> 'WeaponSlotsInfo' >> 'mass')} } }; " \
+    "private _opCap = { private _k = _this; private _n = [uniform _u, vest _u, backpack _u] select _k; if (_n == '') then {0} else { " \
+    "  if (_k == 2) then {getNumber (configFile >> 'CfgVehicles' >> _n >> 'maximumLoad')} else { "               \
+    "  getNumber (configFile >> 'CfgVehicles' >> getText (configFile >> 'CfgWeapons' >> _n >> 'ItemInfo' >> 'containerClass') >> 'maximumLoad')} } }; " \
+    "private _opLoad = { private _k = _this; private _cap = _k call _opCap; if (_cap <= 0) then {0} else { "        \
+    "  private _m = 0; { _m = _m + (_x call _opMass) } forEach (_opInv select _k); _m / _cap } }; "
+
+// Container objects. uniformContainer / vestContainer / backpackContainer hand out one hidden object per worn
+// container (an invisible helipad far off the map, made on first use and kept in the unit's op_cont), marked with
+// op_owner and op_slot (0 uniform, 1 vest, 2 backpack). The cargo commands below send what is put into or read from
+// such an object to the unit's per-container lists (OP_INV_SYNC); on any other object, items and backpacks are kept
+// in its op_items / op_bp variables, magazines and weapons in the engine's cargo.
+#define OP_CONT_GET(K)                                                                                                 \
+    "private _u = _this; private _k = " K "; if (([uniform _u, vest _u, backpack _u] select _k) == '') then {objNull} else { " \
+    "private _cs = _u getVariable ['op_cont', [objNull, objNull, objNull]]; private _o = _cs select _k; "            \
+    "if (isNull _o) then { _o = 'HeliHEmpty' createVehicleLocal [-5000, -5000, 0]; if (!isNull _o) then { "          \
+    "  _o hideObject true; _o setVariable ['op_owner', _u]; _o setVariable ['op_slot', _k]; _cs set [_k, _o]; "      \
+    "  _u setVariable ['op_cont', _cs] } }; _o }"
+// with _o set: _opOw (the wearer, objNull for an ordinary object) and _opK; _opList the container's contents
+// The hit point's model selection on this entity, '' if it has none. An Arma 3 man is drawn with its own model but
+// takes its hit zones from its CWA carrier, whose selections have the Czech names ("nohy" legs, "ruce" hands, "hlava"
+// head, "telo" body): an Arma 3 name the entity lacks goes to that zone (05.12.: setHitPointDamage ["HitLegs", 0.8]
+// did nothing). Needs _sels (the entity's hit selections, lower case).
+// A crate's or vehicle's own items and backpacks (its config's TransportItems / TransportBackpacks) go into op_items /
+// op_bp the first time a cargo command looks (createVehicle and the mission make the object without them). A worn
+// container (op_owner) and a man have none. Needs _o. Clearing marks it done so the config does not refill it.
+#define OP_CFG_CARGO                                                                                                   \
+    "if (isNil {_o getVariable 'op_cfgCargo'} && {!(_o isKindOf 'Man')} && {isNull (_o getVariable ['op_owner', objNull])}) then { " \
+    "  _o setVariable ['op_cfgCargo', true]; private _cv = configFile >> 'CfgVehicles' >> typeOf _o; "                 \
+    "  private _li = _o getVariable ['op_items', []]; { for '_i' from 1 to (getNumber (_x >> 'count')) do "            \
+    "  {_li pushBack getText (_x >> 'name')} } forEach ('true' configClasses (_cv >> 'TransportItems')); "            \
+    "  _o setVariable ['op_items', _li]; private _lb = _o getVariable ['op_bp', []]; "                                  \
+    "  { for '_i' from 1 to (getNumber (_x >> 'count')) do {_lb pushBack getText (_x >> 'backpack')} } "              \
+    "  forEach ('true' configClasses (_cv >> 'TransportBackpacks')); _o setVariable ['op_bp', _lb] }; "
+
+#define OP_HIT_SEL                                                                                                     \
+    "private _opHitSel = { private _s = _this; if (_s in _sels) then {_s} else { "                                     \
+    "  private _m = ['legs','nohy','hands','ruce','arms','ruce','head','hlava','face_hub','hlava','neck','hlava', "      \
+    "  'body','telo','pelvis','telo','spine1','telo','spine2','telo','spine3','telo']; "                               \
+    "  private _k = _m find _s; private _r = if (_k >= 0 && {_k % 2 == 0}) then {_m select (_k + 1)} else {''}; "      \
+    "  if (_r in _sels) then {_r} else {''} } }; "
+
+#define OP_CONT_OWNER                                                                                                  \
+    "private _opOw = _o getVariable ['op_owner', objNull]; private _opK = _o getVariable ['op_slot', -1]; "         \
+    "if (!isNull _opOw && {(([uniform _opOw, vest _opOw, backpack _opOw] select (_opK max 0)) == '') || "             \
+    "  {!(((_opOw getVariable ['op_cont', [objNull, objNull, objNull]]) select (_opK max 0)) isEqualTo _o)}}) then {_opOw = objNull}; " \
+    "private _opList = { if (_opK == 0) then {uniformItems _opOw} else { if (_opK == 1) then {vestItems _opOw} else {backpackItems _opOw} } }; " \
+    "private _opAdd = { if (_opK == 0) then {_opOw addItemToUniform _this} else { if (_opK == 1) then {_opOw addItemToVest _this} else {_opOw addItemToBackpack _this} } }; " \
+    "private _opDel = { if (_opK == 0) then {_opOw removeItemFromUniform _this} else { if (_opK == 1) then {_opOw removeItemFromVest _this} else {_opOw removeItemFromBackpack _this} } }; "
+// [[kinds], [counts]] of a list of class names
+#define OP_CONT_GROUP                                                                                                  \
+    "private _opGroup = { private _ks = []; private _ns = []; { private _i = _ks find _x; "                         \
+    "  if (_i < 0) then {_ks pushBack _x; _ns pushBack 1} else {_ns set [_i, (_ns select _i) + 1]} } forEach _this; [_ks, _ns] }; "
+#define OP_CONT_FLAT                                                                                                   \
+    "private _opFlat = { private _r = []; private _g = _this; { for '_i' from 1 to ((_g select 1) select _forEachIndex) do {_r pushBack _x} } forEach (_g select 0); _r }; "
+
 const Macro kMacros[] = {
     // positions
     {"setPosWorld", 'b', GameNothing, GameObject, GameArray, "(_this select 0) setPosASL (_this select 1)"},
@@ -2230,7 +2734,130 @@ const Macro kMacros[] = {
     {"aimPos", 'u', GameArray, 0, GameObject, "private _p = getPosASL _this; [_p select 0, _p select 1, (_p select 2) + 1.2]"},
     {"boundingBoxReal", 'u', GameArray, 0, GameObject, "boundingBox _this"},
     {"boundingCenter", 'u', GameArray, 0, GameObject, "[0,0,0]"},
-    {"isTouchingGround", 'u', GameBool, 0, GameObject, "((getPosATL _this) select 2) < 0.5"},
+    // isTouchingGround: the model's lowest point, not its origin, within half a metre of the ground -- a
+    // landed Ghost Hawk's origin is 1.8 m up, and Showcase_Combined_Arms orders the squad aboard the
+    // extraction helicopter only once it touches the ground (2026-11-23)
+    {"isTouchingGround", 'u', GameBool, 0, GameObject,
+     "((getPosATL _this) select 2) + ((((boundingBox _this) select 0) select 2) min 0) < 0.5"},
+    // underwater: below the sea's surface by more than a metre (Showcase_Gunships polls it for the
+    // Mi-48 every frame; unknown, it raised 1,234 script errors in 40 s)
+    {"underwater", 'u', GameBool, 0, GameObject, "((getPosASL _this) select 2) < -1"},
+    // getSuppression: native now (GameStateExt.cpp, the AI's own measure; Contact's FSMs read it)
+    // stamina and fatigue: this engine's soldiers do not tire, so what a script sets is what it reads back (missions
+    // read them in loops, and some turn stamina off and check isStaminaEnabled)
+    {"setFatigue", 'b', GameNothing, GameObject, GameScalar, "(_this select 0) setVariable ['op_fatigue', ((_this select 1) max 0) min 1]"},
+    {"getFatigue", 'u', GameScalar, 0, GameObject, "_this getVariable ['op_fatigue', 0]"},
+    {"enableStamina", 'b', GameNothing, GameObject, GameBool, "(_this select 0) setVariable ['op_staminaOn', _this select 1]"},
+    {"isStaminaEnabled", 'u', GameBool, 0, GameObject, "_this getVariable ['op_staminaOn', true]"},
+    {"setStamina", 'b', GameNothing, GameObject, GameScalar, "(_this select 0) setVariable ['op_stamina', (_this select 1) max 0]"},
+    {"getStamina", 'u', GameScalar, 0, GameObject, "_this getVariable ['op_stamina', 60]"},
+    {"getAnimSpeedCoef", 'u', GameScalar, 0, GameObject, "1"},
+    // UAVControl: [controlling unit, role]; nobody controls a drone here
+    {"UAVControl", 'u', GameArray, 0, GameObject, "[objNull, '']"},
+    // the cargo commands' Global forms: this engine has one machine, so the local ones (which
+    // take Arma class names already); the supply crates of the sites and Contact's FreeRoam
+    {"addMagazineCargoGlobal", 'b', GameNothing, GameObject, GameArray,
+     "private _o = _this select 0; private _a = _this select 1; private _c = _a select 0; private _n = _a param [1, 1]; " OP_CONT_OWNER "if (!isNull _opOw) then { for '_i' from 1 to _n do {_c call _opAdd} } else {_o addMagazineCargo [_c, _n]}"},
+    {"addWeaponCargoGlobal", 'b', GameNothing, GameObject, GameArray,
+     "private _o = _this select 0; private _a = _this select 1; private _c = _a select 0; private _n = _a param [1, 1]; " OP_CONT_OWNER "if (!isNull _opOw) then { for '_i' from 1 to _n do {_c call _opAdd} } else {_o addWeaponCargo [_c, _n]}"},
+    // container objects and item / backpack cargo (OP_CONT_GET, OP_CONT_OWNER)
+    {"uniformContainer", 'u', GameObject, 0, GameObject, OP_CONT_GET("0")},
+    {"vestContainer", 'u', GameObject, 0, GameObject, OP_CONT_GET("1")},
+    {"backpackContainer", 'u', GameObject, 0, GameObject, OP_CONT_GET("2")},
+    {"addItemCargo", 'b', GameNothing, GameObject, GameArray,
+     "private _o = _this select 0; private _a = _this select 1; private _c = _a select 0; private _n = _a param [1, 1]; " OP_CFG_CARGO OP_CONT_OWNER "if (!isNull _opOw) then { for '_i' from 1 to _n do {_c call _opAdd} } else {if (isClass (configFile >> 'CfgMagazines' >> _c)) then {_o addMagazineCargo [_c, _n]} else { private _l = _o getVariable ['op_items', []]; for '_i' from 1 to _n do {_l pushBack _c}; _o setVariable ['op_items', _l] }}"},
+    {"addItemCargoGlobal", 'b', GameNothing, GameObject, GameArray, "(_this select 0) addItemCargo (_this select 1)"},
+    {"addBackpackCargo", 'b', GameNothing, GameObject, GameArray,
+     "private _o = _this select 0; " OP_CFG_CARGO "private _l = _o getVariable ['op_bp', []]; "
+     "for '_i' from 1 to ((_this select 1) param [1, 1]) do {_l pushBack ((_this select 1) select 0)}; _o setVariable ['op_bp', _l]"},
+    {"addBackpackCargoGlobal", 'b', GameNothing, GameObject, GameArray, "(_this select 0) addBackpackCargo (_this select 1)"},
+    {"itemCargo", 'u', GameArray, 0, GameObject,
+     "private _o = _this; " OP_CFG_CARGO OP_CONT_OWNER "if (!isNull _opOw) then { (call _opList) select {!isClass (configFile >> 'CfgMagazines' >> _x)} } "
+     "else {+(_o getVariable ['op_items', []])}"},
+    {"magazineCargo", 'u', GameArray, 0, GameObject,
+     "private _o = _this; " OP_CONT_OWNER OP_CONT_FLAT "if (!isNull _opOw) then { (call _opList) select {isClass (configFile >> 'CfgMagazines' >> _x)} } "
+     "else {(getMagazineCargo _o) call _opFlat}"},
+    {"weaponCargo", 'u', GameArray, 0, GameObject,
+     "private _o = _this; " OP_CONT_OWNER OP_CONT_FLAT "if (!isNull _opOw) then {[]} else {(getWeaponCargo _o) call _opFlat}"},
+    {"backpackCargo", 'u', GameArray, 0, GameObject, "private _o = _this; " OP_CFG_CARGO "+(_o getVariable ['op_bp', []])"},
+    {"getItemCargo", 'u', GameArray, 0, GameObject, OP_CONT_GROUP "(itemCargo _this) call _opGroup"},
+    {"getBackpackCargo", 'u', GameArray, 0, GameObject, OP_CONT_GROUP "(backpackCargo _this) call _opGroup"},
+    {"clearItemCargo", 'u', GameNothing, 0, GameObject,
+     "private _o = _this; " OP_CONT_OWNER "if (!isNull _opOw) then { { _x call _opDel } forEach (itemCargo _o) } "
+     "else {_o setVariable ['op_cfgCargo', true]; _o setVariable ['op_items', []]}"},
+    {"clearItemCargoGlobal", 'u', GameNothing, 0, GameObject, "clearItemCargo _this"},
+    {"clearBackpackCargo", 'u', GameNothing, 0, GameObject, "_this setVariable ['op_cfgCargo', true]; _this setVariable ['op_bp', []]"},
+    {"clearBackpackCargoGlobal", 'u', GameNothing, 0, GameObject, "clearBackpackCargo _this"},
+    // everyContainer: [[class, container object], ...] of the uniforms, vests (op_items) and backpacks (op_bp) stored in
+    // a crate or vehicle. Each gets an ordinary hidden container object (its cargo in its own op_items / op_bp and the
+    // engine's cargo), kept in the crate's op_every so what a script puts into it stays; one whose class left the crate
+    // is deleted. It said [] for every crate (BIS_fnc_saveInventory, the arsenal and the supply crates read it).
+    {"everyContainer", 'u', GameArray, 0, GameObject,
+     "private _o = _this; " OP_CFG_CARGO "private _want = []; "
+     "{ private _t = getNumber (configFile >> 'CfgWeapons' >> _x >> 'ItemInfo' >> 'type'); "
+     "  if (_t == 801 || _t == 701) then {_want pushBack _x} } forEach (_o getVariable ['op_items', []]); "
+     "{ _want pushBack _x } forEach (_o getVariable ['op_bp', []]); "
+     "private _old = +(_o getVariable ['op_every', []]); private _r = []; "
+     "{ private _c = _x; private _i = -1; "
+     "  { if (_i < 0 && {(_x select 0) == _c} && {!isNull (_x select 1)}) then {_i = _forEachIndex} } forEach _old; "
+     "  private _e = []; if (_i >= 0) then {_e = _old select _i; _old deleteAt _i} else { "
+     "    private _h = 'HeliHEmpty' createVehicleLocal [-5000, -5000, 0]; if (!isNull _h) then {_h hideObject true}; _e = [_c, _h] }; "
+     "  _r pushBack _e } forEach _want; "
+     "{ if (!isNull (_x select 1)) then {deleteVehicle (_x select 1)} } forEach _old; "
+     "_o setVariable ['op_every', _r]; +_r"},
+    {"everyBackpack", 'u', GameArray, 0, GameObject,
+     "private _r = []; { if (isClass (configFile >> 'CfgVehicles' >> (_x select 0))) then {_r pushBack (_x select 1)} } "
+     "forEach (everyContainer _this); _r"},
+    {"firstBackpack", 'u', GameObject, 0, GameObject,
+     "private _b = everyBackpack _this; if (count _b > 0) then {_b select 0} else {objNull}"},
+    // getEnvSoundController: the environment sound controllers this engine can tell (rain, night, sea, windy, the
+    // altitudes, waterDepth); the surroundings (meadows, trees, houses, forest, coast, ...) are 0. It said nil, and
+    // the ambient-sound scripts that compute with it threw errors (97 missions).
+    {"getEnvSoundController", 'b', GameScalar, GameObject, GameString,
+     "private _o = _this select 0; private _c = toLower (_this select 1); private _p = getPosASL _o; private _r = 0; "
+     "if (_c == 'rain') then {_r = rain}; "
+     "if (_c == 'night') then {_r = 1 - sunOrMoon}; "
+     "if (_c == 'sea') then {_r = if (surfaceIsWater _p) then {1} else {0}}; "
+     "if (_c == 'windy') then {_r = ((vectorMagnitude wind) / 10) min 1}; "
+     "if (_c == 'altitudeground') then {_r = (getPosATL _o) select 2}; "
+     "if (_c == 'altitudesea') then {_r = (_p select 2) max 0}; "
+     "if (_c == 'waterdepth') then {_r = if (surfaceIsWater _p) then {(0 - (getTerrainHeightASL _p)) max 0} else {0}}; "
+     "_r"},
+    {"load", 'u', GameScalar, 0, GameObject,
+     "private _o = _this; " OP_CONT_OWNER "if (!isNull _opOw) then { if (_opK == 0) then {loadUniform _opOw} else { "
+     "if (_opK == 1) then {loadVest _opOw} else {loadBackpack _opOw} } } else {0}"},
+    // maxLoad: a worn container (uniformContainer ...) holds what its uniform, vest or backpack class allows; any other
+    // man what his uniform, vest and backpack hold together (Arma 3's men have no maximumLoad), any other object (a crate,
+// a vehicle) its own maximumLoad. Was missing: "maxLoad player" stopped a script (05.12.).
+    {"maxLoad", 'u', GameScalar, 0, GameObject,
+     "private _o = _this; " OP_CONT_OWNER "if (!isNull _opOw) then { private _u = _opOw; private _opInv = []; " OP_INV_MASS
+     "_opK call _opCap } else { if (_o isKindOf 'Man') then { private _u = _o; private _opInv = []; " OP_INV_MASS
+     "(0 call _opCap) + (1 call _opCap) + (2 call _opCap) } else {getNumber (configFile >> 'CfgVehicles' >> typeOf _o >> 'maximumLoad')} }"},
+    {"clearMagazineCargoGlobal", 'u', GameNothing, 0, GameObject, "clearMagazineCargo _this"},
+    {"clearWeaponCargoGlobal", 'u', GameNothing, 0, GameObject, "clearWeaponCargo _this"},
+    // isUniformAllowed: the uniform's soldier class lists the sides that may wear it (modelSides,
+    // 0 east, 1 west, 2 resistance, 3 civilian); none listed allows all (Warlords' arsenal filter)
+    {"isUniformAllowed", 'b', GameBool, GameObject, GameString,
+     "private _c = getText (configFile >> 'CfgWeapons' >> (_this select 1) >> 'ItemInfo' >> 'uniformClass'); "
+     "private _s = if (_c == '') then {[]} else {getArray (configFile >> 'CfgVehicles' >> _c >> 'modelSides')}; "
+     "if (count _s == 0) then {_c != ''} else "
+     "{([east, west, resistance, civilian] find (side group (_this select 0))) in _s}"},
+    // aimedAtTarget: how well the weapon points at the target, 1 dead on, 0 from about 25 degrees
+    // off (Outro2's anti-air FSM waits for > 0 before it fires)
+    {"aimedAtTarget", 'b', GameScalar, GameObject, GameArray,
+     "private _v = vehicle (_this select 0); private _a = _this select 1; "
+     "private _t = if (count _a > 0) then {_a select 0} else {objNull}; "
+     "if (isNull _t || {!alive _t}) then {0} else { "
+     "private _w = if (count _a > 1) then {_a select 1} else {currentWeapon _v}; "
+     "if (_w == '' && {count weapons _v > 0}) then {_w = (weapons _v) select 0}; "
+     "private _c = (_v weaponDirection _w) vectorCos ((getPosASL _t) vectorDiff (getPosASL _v)); "
+     "(((_c - 0.9) / 0.1) max 0) min 1 }"},
+    // fireAtTarget: fire the weapon where it points, without aiming
+    {"fireAtTarget", 'b', GameBool, GameObject, GameArray,
+     "private _v = _this select 0; private _a = _this select 1; "
+     "private _w = if (count _a > 1) then {_a select 1} else {currentWeapon _v}; "
+     "if (_w == '' && {count weapons _v > 0}) then {_w = (weapons _v) select 0}; "
+     "_v fire _w; true"},
     {"surfaceNormal", 'u', GameArray, 0, GameArray, "[0,0,1]"},
     {"setVehiclePosition", 'b', GameNothing, GameObject, GameArray,
      "(_this select 0) setPos (((_this select 1) select 0) call {if (typeName _this == 'STRING') then {getMarkerPos _this} else {_this}})"},
@@ -2246,6 +2873,7 @@ const Macro kMacros[] = {
     // objects, world
     {"hideObjectGlobal", 'b', GameNothing, GameObject, GameBool, "(_this select 0) hideObject (_this select 1)"},
     {"hideObjectGlobal", 'u', GameNothing, 0, GameObject, "_this hideObject true"},
+    {"setObjectTextureGlobal", 'b', GameNothing, GameObject, GameArray, "(_this select 0) setObjectTexture (_this select 1)"},
     {"enableSimulationGlobal", 'b', GameNothing, GameObject, GameBool,
      "(_this select 0) enableSimulation (_this select 1)"},
     {"animateSource", 'b', GameNothing, GameObject, GameArray,
@@ -2254,25 +2882,59 @@ const Macro kMacros[] = {
      "(_this select 0) animate [(_this select 1) select 0, (_this select 1) select 1]"},
     {"animationSourcePhase", 'b', GameScalar, GameObject, GameString, "(_this select 0) animationPhase (_this select 1)"},
     {"doorPhase", 'b', GameScalar, GameObject, GameString, "(_this select 0) animationPhase (_this select 1)"},
-    {"objectParent", 'u', GameObject, 0, GameObject, "if (vehicle _this == _this) then {objNull} else {vehicle _this}"},
+    {"objectParent", 'u', GameObject, 0, GameObject,
+     "private _w = _this getVariable ['op_owner', objNull]; if (!isNull _w) then {_w} else { if (vehicle _this == _this) then {objNull} else {vehicle _this} }"},
     // enableEnvironment [ambient life, ambient sound] (Arma 3's array form); one switch here
     {"enableEnvironment", 'u', GameNothing, 0, GameArray, "enableEnvironment ((_this select 0) || (_this select 1))"},
     // "enableWeaponDisassembly false" without its object (seen in Eden init lines): nothing to do
     {"enableWeaponDisassembly", 'u', GameNothing, 0, GameBool, ""},
     {"lifeState", 'u', GameString, 0, GameObject, "if (alive _this) then {'HEALTHY'} else {'DEAD'}"},
-    {"incapacitatedState", 'u', GameString, 0, GameObject, "''"},
-    {"getHitPointDamage", 'b', GameScalar, GameObject, GameString, "damage (_this select 0)"},
-    {"getHitIndex", 'b', GameScalar, GameObject, GameScalar, "damage (_this select 0)"},
+    {"incapacitatedState", 'u', GameString, 0, GameObject, "if (lifeState _this == 'INCAPACITATED') then {'UNCONSCIOUS'} else {''}"},
+    // Hit points: the names come from the Arma class's CfgVehicles >> HitPoints (with what it inherits), the damage
+    // from the model selection the hit point names ("motor", "vez", "zbran" -- the same Czech names CWA uses) when
+    // this entity has it, otherwise the overall damage
+    {"getHitPointDamage", 'b', GameScalar, GameObject, GameString,
+     "private _v = _this select 0; private _n = toLower (_this select 1); private _hps = configProperties [configFile >> 'CfgVehicles' >> typeOf _v >> 'HitPoints', 'isClass _x', true]; private _sels = (GetHitpointsNames _v) apply {toLower _x}; " OP_HIT_SEL "private _hd = { private _s = (toLower getText (_this >> 'name')) call _opHitSel; if (_s != '') then {_v getSelectionDamage _s} else {damage _v} }; "
+     "private _i = _hps findIf {toLower configName _x == _n}; if (_i < 0) then {damage _v} else {(_hps select _i) call _hd}"},
+    {"getHitIndex", 'b', GameScalar, GameObject, GameScalar,
+     "private _v = _this select 0; private _hps = configProperties [configFile >> 'CfgVehicles' >> typeOf _v >> 'HitPoints', 'isClass _x', true]; private _sels = (GetHitpointsNames _v) apply {toLower _x}; " OP_HIT_SEL "private _hd = { private _s = (toLower getText (_this >> 'name')) call _opHitSel; if (_s != '') then {_v getSelectionDamage _s} else {damage _v} }; "
+     "private _k = _this select 1; if (_k < 0 || {_k >= count _hps}) then {damage _v} else {(_hps select _k) call _hd}"},
+    {"getAllHitPointsDamage", 'u', GameArray, 0, GameObject,
+     "private _v = _this; private _cv = configFile >> 'CfgVehicles' >> typeOf _v; private _hps = configProperties [_cv >> 'HitPoints', 'isClass _x', true]; "
+     "{ _hps append configProperties [_x >> 'HitPoints', 'isClass _x', true]; { _hps append configProperties [_x >> 'HitPoints', 'isClass _x', true] } "
+     "forEach configProperties [_x >> 'Turrets', 'isClass _x', true] } forEach configProperties [_cv >> 'Turrets', 'isClass _x', true]; private _sels = (GetHitpointsNames _v) apply {toLower _x}; " OP_HIT_SEL "private _hd = { private _s = (toLower getText (_this >> 'name')) call _opHitSel; if (_s != '') then {_v getSelectionDamage _s} else {damage _v} }; "
+     "if (count _hps == 0) then {[]} else {[_hps apply {configName _x}, _hps apply {getText (_x >> 'name')}, _hps apply {_x call _hd}]}"},
+    {"getHit", 'b', GameScalar, GameObject, GameString, "(_this select 0) getSelectionDamage (_this select 1)"},
+    // setHitPointDamage [name, value]: the hit point's model selection when this entity has it; "HitHull" / "HitBody"
+    // (the whole vehicle / body) without one sets the overall damage
+    {"setHitPointDamage", 'b', GameNothing, GameObject, GameArray,
+     "private _v = _this select 0; private _a = _this select 1; private _n = toLower (_a select 0); private _val = _a select 1; private _hps = configProperties [configFile >> 'CfgVehicles' >> typeOf _v >> 'HitPoints', 'isClass _x', true]; "
+     "private _sels = (GetHitpointsNames _v) apply {toLower _x}; private _i = _hps findIf {toLower configName _x == _n}; "
+     OP_HIT_SEL "private _s = if (_i < 0) then {''} else {(toLower getText ((_hps select _i) >> 'name')) call _opHitSel}; "
+     "if (_s != '') then {_v setSelectionDamage [_s, _val]} else { if (_n in ['hithull', 'hitbody']) then {_v setDamage _val} }"},
+    {"setHitIndex", 'b', GameNothing, GameObject, GameArray,
+     "private _v = _this select 0; private _hps = configProperties [configFile >> 'CfgVehicles' >> typeOf _v >> 'HitPoints', 'isClass _x', true]; "
+     "private _k = (_this select 1) select 0; if (_k >= 0 && {_k < count _hps}) then {_v setHitPointDamage [configName (_hps select _k), (_this select 1) select 1]}"},
     {"cursorObject", 'n', GameObject, 0, 0, "cursorTarget"},
     // parseNumber true / false (BIS_fnc_initDisplay: parseNumber _register)
     {"parseNumber", 'u', GameScalar, 0, GameBool, "if (_this) then {1} else {0}"},
+    // a module attribute arrives here as a number where Arma 3 keeps the text ("0"): MP_COOP_m04's
+    // sector logic parses it again (parseNumber _sideIDA)
+    {"parseNumber", 'u', GameScalar, 0, GameScalar, "_this"},
+    // flags: the cloth stays at the top of the pole
+    {"flagAnimationPhase", 'u', GameScalar, 0, GameObject, "1"},
     // compileScript [path, final, prefix]: the file, preprocessed, behind its prefix
     {"compileScript", 'u', GameAny, 0, GameArray,
      "compile ((_this param [2, '']) + (preprocessFileLineNumbers (_this select 0)))"},
     {"allPlayers", 'n', GameArray, 0, 0, "if (isNull player) then {[]} else {[player]}"},
     {"allDeadMen", 'n', GameArray, 0, 0, "[]"},
+    // unit targetKnowledge target: [known by group, known by unit, last seen, last threatened, side, position error,
+    // position], from knowsAbout (this engine keeps no per-target timestamps: "now" while known, else never)
+    {"targetKnowledge", 'b', GameArray, GameObject, GameObject,
+     "private _u = _this select 0; private _t = _this select 1; private _g = (group _u) knowsAbout _t; "
+     "private _k = _u knowsAbout _t; [_g > 0, _k > 0, if (_g > 0) then {time} else {-2147483648}, -2147483648, "
+     "side _t, if (_g > 0) then {(4 - _g) * 10 max 0} else {0}, if (_g > 0) then {getPosASL _t} else {[0,0,0]}]"},
     {"allDead", 'n', GameArray, 0, 0, "[]"},
-    {"playableSlotsNumber", 'u', GameScalar, 0, GameSide, "0"},
     {"fullCrew", 'u', GameArray, 0, GameObject,
      "private _v = _this; private _r = []; "
      "if (!isNull driver _v) then {_r pushBack [driver _v, 'driver', -1, [], false]}; "
@@ -2326,48 +2988,125 @@ const Macro kMacros[] = {
     {"allUnitsUAV", 'n', GameArray, 0, 0, "[]"},
     {"vehicles", 'n', GameArray, 0, 0,
      "private _r = []; {if (vehicle _x != _x) then {_r pushBackUnique vehicle _x}} forEach allUnits; _r"},
-    {"nearestTerrainObjects", 'u', GameArray, 0, GameArray, "[]"},
-    {"nearestTerrainObjects", 'b', GameArray, GameObject | GameArray, GameArray, "[]"},
-    {"findEmptyPosition", 'b', GameArray, GameArray | GameObject, GameArray,
-     "private _p = _this select 0; if (typeName _p == 'OBJECT') then {getPos _p} else {_p}"},
-    {"isFlatEmpty", 'b', GameArray, GameArray, GameArray, "_this select 0"},
-    {"selectBestPlaces", 'u', GameArray, 0, GameArray, "[[_this select 0, 1]]"},
-    {"lineIntersects", 'u', GameBool, 0, GameArray, "false"},
-    {"lineIntersectsWith", 'u', GameArray, 0, GameArray, "[]"},
-    {"lineIntersectsObjs", 'u', GameArray, 0, GameArray, "[]"},
-    {"lineIntersectsSurfaces", 'u', GameArray, 0, GameArray, "[]"},
-    {"terrainIntersect", 'u', GameBool, 0, GameArray, "false"},
-    {"terrainIntersectASL", 'u', GameBool, 0, GameArray, "false"},
-    {"terrainIntersectAtASL", 'u', GameArray, 0, GameArray, "[0,0,0]"},
-    {"checkVisibility", 'b', GameScalar, GameObject | GameArray, GameArray, "1"},
+    // nearestTerrainObjects, findEmptyPosition, lineIntersects*, terrainIntersect* and
+    // checkVisibility ask the world now (GameStateExtA3World.cpp); isFlatEmpty and
+    // selectBestPlaces are GameStateExtA2World's, registered before these
     {"intersect", 'b', GameArray, GameArray, GameArray, "[]"},
 
     // inventory: what this engine can carry is weapons and magazines
+    // inventory: magazines are the engine's, everything is listed by container (OP_INV_SYNC)
     {"addItem", 'b', GameNothing, GameObject, GameString,
-     "if (isClass (configFile >> 'CfgMagazines' >> (_this select 1))) then {(_this select 0) addMagazine (_this select 1)}"},
+     "private _u = _this select 0; private _c = _this select 1; " OP_INV_SYNC
+     "if (_c call _opIsMag) then {_u addMagazine _c} else { private _k = _opSlots findIf {_x != ''}; "
+     "if (_k >= 0) then {_opInv set [_k, (_opInv select _k) + [_c]]; _u setVariable ['op_inv', _opInv]} }"},
+    {"uniformItems", 'u', GameArray, 0, GameObject, "private _u = _this; " OP_INV_SYNC "_opInv select 0"},
+    {"vestItems", 'u', GameArray, 0, GameObject, "private _u = _this; " OP_INV_SYNC "_opInv select 1"},
+    {"backpackItems", 'u', GameArray, 0, GameObject, "private _u = _this; " OP_INV_SYNC "_opInv select 2"},
+    {"uniformMagazines", 'u', GameArray, 0, GameObject, "private _u = _this; " OP_INV_SYNC "(_opInv select 0) select {_x call _opIsMag}"},
+    {"vestMagazines", 'u', GameArray, 0, GameObject, "private _u = _this; " OP_INV_SYNC "(_opInv select 1) select {_x call _opIsMag}"},
+    {"backpackMagazines", 'u', GameArray, 0, GameObject, "private _u = _this; " OP_INV_SYNC "(_opInv select 2) select {_x call _opIsMag}"},
+    {"itemsWithMagazines", 'u', GameArray, 0, GameObject,
+     "private _u = _this; " OP_INV_SYNC "(_opInv select 0) + (_opInv select 1) + (_opInv select 2)"},
+    {"loadUniform", 'u', GameScalar, 0, GameObject, "private _u = _this; " OP_INV_SYNC OP_INV_MASS "0 call _opLoad"},
+    {"loadVest", 'u', GameScalar, 0, GameObject, "private _u = _this; " OP_INV_SYNC OP_INV_MASS "1 call _opLoad"},
+    {"loadBackpack", 'u', GameScalar, 0, GameObject, "private _u = _this; " OP_INV_SYNC OP_INV_MASS "2 call _opLoad"},
+    {"removeItem", 'b', GameNothing, GameObject, GameString,
+     "private _u = _this select 0; private _c = _this select 1; " OP_INV_SYNC
+     "if (_c call _opIsMag) then {_u removeMagazine _c} else { private _done = false; for '_k' from 0 to 2 do { if (!_done) then { "
+     "private _l = _opInv select _k; private _i = _l findIf {_x == _c}; if (_i >= 0) then {_l deleteAt _i; _opInv set [_k, _l]; _done = true} } }; "
+     "_u setVariable ['op_inv', _opInv] }"},
+    {"clearAllItemsFromBackpack", 'u', GameNothing, 0, GameObject,
+     "private _u = _this; " OP_INV_SYNC "{ if (_x call _opIsMag) then {_u removeMagazine _x} } forEach (_opInv select 2); "
+     "_opInv set [2, []]; _u setVariable ['op_inv', _opInv]"},
+    // dateToNumber [y, m, d, h, min]: the part of the year gone (0 on 1 January 0:00);
+    // numberToDate [y, part]: back to a date (Old Man's day planner counts with them)
+    {"dateToNumber", 'u', GameScalar, 0, GameArray,
+     "private _y = _this select 0; private _leap = (_y % 4 == 0) && ((_y % 100 != 0) || (_y % 400 == 0)); "
+     "private _len = [31, if (_leap) then {29} else {28}, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]; "
+     "private _m = (((_this select 1) max 1) min 12); private _d = 0; "
+     "for '_i' from 0 to (_m - 2) do {_d = _d + (_len select _i)}; "
+     "_d = _d + ((_this select 2) - 1) + ((_this param [3, 0]) / 24) + ((_this param [4, 0]) / 1440); "
+     "_d / (if (_leap) then {366} else {365})"},
+    {"numberToDate", 'u', GameArray, 0, GameArray,
+     "private _y = _this select 0; private _leap = (_y % 4 == 0) && ((_y % 100 != 0) || (_y % 400 == 0)); "
+     "private _len = [31, if (_leap) then {29} else {28}, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]; "
+     "private _days = ((_this select 1) max 0) * (if (_leap) then {366} else {365}); private _m = 0; "
+     "while {(_m < 11) && (_days >= (_len select _m))} do {_days = _days - (_len select _m); _m = _m + 1}; "
+     "private _d = floor _days; private _hours = (_days - _d) * 24; private _h = floor _hours; "
+     "private _min = round ((_hours - _h) * 60); if (_min >= 60) then {_min = 0; _h = _h + 1}; "
+     "[_y, _m + 1, _d + 1, _h, _min]"},
+    // paramsArray: the value of every mission parameter (description.ext's class Params), which
+    // in a single-player game is each one's default
+    {"paramsArray", 'n', GameArray, 0, 0,
+     "private _r = []; {_r pushBack (getNumber (_x >> 'default'))} forEach "
+     "('true' configClasses (missionConfigFile >> 'Params')); _r"},
+    // finite: neither NaN nor infinite (both make x - x NaN, which equals nothing)
+    {"finite", 'u', GameBool, 0, GameScalar, "(_this - _this) == 0"},
+    {"rankId", 'u', GameScalar, 0, GameObject,
+     "(['PRIVATE','CORPORAL','SERGEANT','LIEUTENANT','CAPTAIN','MAJOR','COLONEL'] find (rank _this)) max 0"},
+    {"removeItems", 'b', GameNothing, GameObject, GameString,
+     "private _u = _this select 0; private _c = _this select 1; " OP_INV_SYNC
+     "if (_c call _opIsMag) then {_u removeMagazines _c} else { _opInv = _opInv apply { private _l = _x; _l select {_x != _c} }; "
+     "_u setVariable ['op_inv', _opInv] }"},
+    // a group is local where its leader is; in a single-player game everything is
+    {"local", 'u', GameBool, 0, GameGroup, "true"},
     {"addItemToUniform", 'b', GameNothing, GameObject, GameString,
-     "if (isClass (configFile >> 'CfgMagazines' >> (_this select 1))) then {(_this select 0) addMagazine (_this select 1)}"},
+     "private _u = _this select 0; private _c = _this select 1; " OP_INV_SYNC
+     "if ((_opSlots select 0) != '') then { _opInv set [0, (_opInv select 0) + [_c]]; _u setVariable ['op_inv', _opInv]; "
+     "if (_c call _opIsMag) then {_u addMagazine _c} }"},
+    {"removeItemFromUniform", 'b', GameNothing, GameObject, GameString,
+     "private _u = _this select 0; private _c = _this select 1; " OP_INV_SYNC
+     "private _l = _opInv select 0; private _i = _l findIf {_x == _c}; if (_i >= 0) then { _l deleteAt _i; _opInv set [0, _l]; "
+     "_u setVariable ['op_inv', _opInv]; if (_c call _opIsMag) then {_u removeMagazine _c} }"},
+    {"canAddItemToUniform", 'b', GameBool, GameObject, GameString,
+     "private _u = _this select 0; private _c = _this select 1; " OP_INV_SYNC OP_INV_MASS
+     "private _cap = 0 call _opCap; _cap > 0 && {(0 call _opLoad) + ((_c call _opMass) / _cap) <= 1}"},
     {"addItemToVest", 'b', GameNothing, GameObject, GameString,
-     "if (isClass (configFile >> 'CfgMagazines' >> (_this select 1))) then {(_this select 0) addMagazine (_this select 1)}"},
+     "private _u = _this select 0; private _c = _this select 1; " OP_INV_SYNC
+     "if ((_opSlots select 1) != '') then { _opInv set [1, (_opInv select 1) + [_c]]; _u setVariable ['op_inv', _opInv]; "
+     "if (_c call _opIsMag) then {_u addMagazine _c} }"},
+    {"removeItemFromVest", 'b', GameNothing, GameObject, GameString,
+     "private _u = _this select 0; private _c = _this select 1; " OP_INV_SYNC
+     "private _l = _opInv select 1; private _i = _l findIf {_x == _c}; if (_i >= 0) then { _l deleteAt _i; _opInv set [1, _l]; "
+     "_u setVariable ['op_inv', _opInv]; if (_c call _opIsMag) then {_u removeMagazine _c} }"},
+    {"canAddItemToVest", 'b', GameBool, GameObject, GameString,
+     "private _u = _this select 0; private _c = _this select 1; " OP_INV_SYNC OP_INV_MASS
+     "private _cap = 1 call _opCap; _cap > 0 && {(1 call _opLoad) + ((_c call _opMass) / _cap) <= 1}"},
     {"addItemToBackpack", 'b', GameNothing, GameObject, GameString,
-     "if (isClass (configFile >> 'CfgMagazines' >> (_this select 1))) then {(_this select 0) addMagazine (_this select 1)}"},
+     "private _u = _this select 0; private _c = _this select 1; " OP_INV_SYNC
+     "if ((_opSlots select 2) != '') then { _opInv set [2, (_opInv select 2) + [_c]]; _u setVariable ['op_inv', _opInv]; "
+     "if (_c call _opIsMag) then {_u addMagazine _c} }"},
+    {"removeItemFromBackpack", 'b', GameNothing, GameObject, GameString,
+     "private _u = _this select 0; private _c = _this select 1; " OP_INV_SYNC
+     "private _l = _opInv select 2; private _i = _l findIf {_x == _c}; if (_i >= 0) then { _l deleteAt _i; _opInv set [2, _l]; "
+     "_u setVariable ['op_inv', _opInv]; if (_c call _opIsMag) then {_u removeMagazine _c} }"},
+    {"canAddItemToBackpack", 'b', GameBool, GameObject, GameString,
+     "private _u = _this select 0; private _c = _this select 1; " OP_INV_SYNC OP_INV_MASS
+     "private _cap = 2 call _opCap; _cap > 0 && {(2 call _opLoad) + ((_c call _opMass) / _cap) <= 1}"},
     {"addMagazines", 'b', GameNothing, GameObject, GameArray,
      "for '_i' from 1 to (((_this select 1) select 1) min 20) do {(_this select 0) addMagazine ((_this select 1) select 0)}"},
     {"addMagazineGlobal", 'b', GameNothing, GameObject, GameString, "(_this select 0) addMagazine (_this select 1)"},
     {"addWeaponGlobal", 'b', GameNothing, GameObject, GameString, "(_this select 0) addWeapon (_this select 1)"},
     {"removeMagazineGlobal", 'b', GameNothing, GameObject, GameString, "(_this select 0) removeMagazine (_this select 1)"},
     {"removeWeaponGlobal", 'b', GameNothing, GameObject, GameString, "(_this select 0) removeWeapon (_this select 1)"},
-    {"handgunWeapon", 'u', GameString, 0, GameObject, "''"},
-    {"binocular", 'u', GameString, 0, GameObject, "''"},
+    // the carried weapon whose CfgWeapons type is a handgun (2); binocular is A3Binocular (GameStateExtObj.cpp)
+    {"handgunWeapon", 'u', GameString, 0, GameObject,
+     "private _r = ''; { if (getNumber (configFile >> 'CfgWeapons' >> _x >> 'type') == 2) exitWith {_r = _x} } forEach weapons _this; _r"},
     {"currentMagazine", 'u', GameString, 0, GameObject, "private _m = magazines _this; if (count _m > 0) then {_m select 0} else {''}"},
     {"primaryWeaponMagazine", 'u', GameArray, 0, GameObject, "private _m = magazines _this; if (count _m > 0) then {[_m select 0]} else {[]}"},
     {"magazinesAmmo", 'u', GameArray, 0, GameObject, "(magazines _this) apply {[_x, 30]}"},
     {"magazinesAmmoFull", 'u', GameArray, 0, GameObject, "(magazines _this) apply {[_x, 30, false, -1, '']}"},
-    {"getUnitLoadout", 'u', GameArray, 0, GameObject,
-     "private _w = weapons _this; [[(_w + ['']) select 0, '', '', '', [], [], ''], [], [], [], [], [], '', '', [], ['','','','','','']]"},
     {"getUnitLoadout", 'u', GameArray, 0, GameString,
      "[[], [], [], [], [], [], '', '', [], ['','','','','','']]"},
     {"uiSleep", 'u', GameNothing, 0, GameScalar, "sleep _this"},
+    // getDebriefingText "end1": [title, subtitle, description] of the ending's CfgDebriefing class
+    {"getDebriefingText", 'u', GameArray, 0, GameString,
+     "private _c = missionConfigFile >> 'CfgDebriefing' >> _this; "
+     "if (!isClass _c) then {_c = configFile >> 'CfgDebriefing' >> _this}; "
+     "[getText (_c >> 'title'), getText (_c >> 'subtitle'), getText (_c >> 'description')]"},
+    // of the assigned items only the night vision goggles are worn where they show
+    {"removeAllAssignedItems", 'u', GameNothing, 0, GameObject,
+     "private _u = _this; {_u unlinkItem _x} forEach ((assignedItems _u) - [headgear _u, goggles _u])"},
     {"enginesIsOnRTD", 'u', GameBool, 0, GameObject, "isEngineOn _this"},
     {"getMissionLayerEntities", 'u', GameArray, 0, GameString | GameScalar,
      "private _n = toLower (if (typeName _this == 'STRING') then {_this} else {str _this}); "
@@ -2380,6 +3119,7 @@ GameValue MacroNular(const GameState* state)
 {
     GameVarSpace local(state->GetContext());
     state->BeginContext(&local);
+    const RecordedDialectScope a3Body(ScriptDialect::Arma3); // the body is Arma 3 code (OP_SCRIPT_DIALECT)
     const GameValue r = state->EvaluateMultiple(kMacros[I].code);
     state->EndContext();
     return r;
@@ -2391,6 +3131,7 @@ GameValue MacroUnary(const GameState* state, GameValuePar oper1)
     GameVarSpace local(state->GetContext());
     state->BeginContext(&local);
     state->VarSetLocal("_this", oper1, false, true);
+    const RecordedDialectScope a3Body(ScriptDialect::Arma3); // the body is Arma 3 code (OP_SCRIPT_DIALECT)
     const GameValue r = state->EvaluateMultiple(kMacros[I].code);
     state->EndContext();
     return r;
@@ -2405,6 +3146,7 @@ GameValue MacroBinary(const GameState* state, GameValuePar oper1, GameValuePar o
     args.Add(oper1);
     args.Add(oper2);
     state->VarSetLocal("_this", GameValue(args), false, true);
+    const RecordedDialectScope a3Body(ScriptDialect::Arma3); // the body is Arma 3 code (OP_SCRIPT_DIALECT)
     const GameValue r = state->EvaluateMultiple(kMacros[I].code);
     state->EndContext();
     return r;
@@ -2435,23 +3177,130 @@ void RegisterMacros(std::index_sequence<I...>)
 // More macros
 // ---------------------------------------------------------------------------------------
 
-// setUnitLoadout: what this engine carries are weapons and magazines -- the three weapons'
-// magazines, the magazines in uniform, vest and backpack, then the weapons themselves.
+// setUnitLoadout [primary, secondary, handgun, uniform, vest, backpack, headgear, goggles,
+// binocular, linked items]: what this engine carries are weapons and magazines, and the worn
+// gear of Man::SetA3Gear / SetA3Uniform. An entry that is nil leaves that part as it is -- the
+// function library sets one part at a time (BIS_fnc_limitAmmunition: [nil, nil, nil, uniform,
+// vest, backpack, nil, ...]) -- and [] or "" empties it. A full loadout (every one of the first
+// six given) replaces weapons and magazines; a partial one changes only the weapons it names,
+// and the containers' magazines stay as they are.
 const char* const kSetUnitLoadout =
     "private _u = _this select 0; private _l = _this select 1; "
     "if (typeName _l == 'ARRAY' && {count _l >= 6}) then { "
-    "removeAllWeapons _u; "
-    "{ if (typeName _x == 'ARRAY' && {count _x > 5}) then { "
-    "  { if (typeName _x == 'ARRAY' && {count _x > 0} && {isClass (configFile >> 'CfgMagazines' >> (_x select 0))}) then {_u addMagazine (_x select 0)} } forEach [_x select 4, _x select 5] } } forEach [_l select 0, _l select 1, _l select 2]; "
-    "{ if (typeName _x == 'ARRAY' && {count _x > 1} && {typeName (_x select 1) == 'ARRAY'}) then { "
-    "  { if (typeName _x == 'ARRAY' && {count _x > 1} && {typeName (_x select 0) == 'STRING'} && {isClass (configFile >> 'CfgMagazines' >> (_x select 0))}) then { "
-    "    for '_i' from 1 to (((_x select 1) max 0) min 12) do {_u addMagazine (_x select 0)} } } forEach (_x select 1) } } forEach [_l select 3, _l select 4, _l select 5]; "
-    "{ if (typeName _x == 'ARRAY' && {count _x > 0} && {typeName (_x select 0) == 'STRING'} && {(_x select 0) != ''}) then {_u addWeapon (_x select 0)} } forEach [_l select 0, _l select 1, _l select 2]; "
-    "private _v = _l select 4; if (typeName _v == 'ARRAY' && {count _v > 0}) then {_u addVest (_v select 0)} else {removeVest _u}; "
-    "private _b = _l select 5; if (typeName _b == 'ARRAY' && {count _b > 0}) then {_u addBackpack (_b select 0)} else {removeBackpack _u}; "
-    "if (count _l > 6) then { private _h = _l select 6; if (typeName _h == 'STRING' && {_h != ''}) then {_u addHeadgear _h} else {removeHeadgear _u} }; "
-    "if (count _l > 8) then { private _n = _l select 8; if (typeName _n == 'ARRAY' && {count _n > 0} && {(_n select 0) != ''}) then {_u addWeapon (_n select 0)} }; "
-    "if (count weapons _u > 0) then {_u selectWeapon ((weapons _u) select 0)} }";
+    "private _has = {(count _l > _this) && {!(isNil {_l select _this})}}; "
+    "private _full = true; { if !(_x call _has) then {_full = false} } forEach [0, 1, 2, 3, 4, 5]; "
+    "private _addMags = { { if (typeName _x == 'ARRAY' && {count _x > 0} && {typeName (_x select 0) == 'STRING'} && {isClass (configFile >> 'CfgMagazines' >> (_x select 0))}) then {_u addMagazine (_x select 0)} } forEach _this }; "
+    "if (_full) then { removeAllWeapons _u } else { "
+    "  private _cur = [primaryWeapon _u, secondaryWeapon _u, handgunWeapon _u]; "
+    "  { if (_x call _has) then { private _w = _cur select _x; if (_w != '') then {_u removeWeapon _w} } } forEach [0, 1, 2] }; "
+    "{ if (_x call _has) then { private _e = _l select _x; if (typeName _e == 'ARRAY' && {count _e > 5}) then {[_e select 4, _e select 5] call _addMags} } } forEach [0, 1, 2]; "
+    "{ if (_x call _has) then { private _e = _l select _x; if (typeName _e == 'ARRAY' && {count _e > 0} && {typeName (_e select 0) == 'STRING'} && {(_e select 0) != ''}) then {_u addWeapon (_e select 0)} } } forEach [0, 1, 2]; "
+    "if (3 call _has) then { private _un = _l select 3; if (typeName _un == 'ARRAY' && {count _un > 0}) then {_u forceAddUniform (_un select 0)} else {removeUniform _u} }; "
+    "if (4 call _has) then { private _v = _l select 4; if (typeName _v == 'ARRAY' && {count _v > 0}) then {_u addVest (_v select 0)} else {removeVest _u} }; "
+    "if (5 call _has) then { private _b = _l select 5; if (typeName _b == 'ARRAY' && {count _b > 0}) then {_u addBackpack (_b select 0)} else {removeBackpack _u} }; "
+    // a full loadout fills the containers it just dressed him in: magazines, items and weapons, each in its own
+    "if (_full) then { _u setVariable ['op_inv', [[], [], []]]; { private _k = _x - 3; private _c = _l select _x; "
+    "  if (typeName _c == 'ARRAY' && {count _c > 1} && {typeName (_c select 1) == 'ARRAY'}) then { { if (typeName _x == 'ARRAY' && {count _x > 1}) then { "
+    "    private _n = _x select 0; if (typeName _n == 'ARRAY') then {_n = _n param [0, '']}; "
+    "    if (typeName _n == 'STRING' && {_n != ''}) then { for '_i' from 1 to (((_x select 1) max 0) min 12) do { "
+    "      if (_k == 0) then {_u addItemToUniform _n} else { if (_k == 1) then {_u addItemToVest _n} else {_u addItemToBackpack _n} } } } } } "
+    "  forEach (_c select 1) } } forEach [3, 4, 5] }; "
+    "if (6 call _has) then { private _h = _l select 6; if (typeName _h == 'STRING' && {_h != ''}) then {_u addHeadgear _h} else {removeHeadgear _u} }; "
+    "if (7 call _has) then { private _g = _l select 7; if (typeName _g == 'STRING' && {_g != ''}) then {_u addGoggles _g} else {removeGoggles _u} }; "
+    "if (8 call _has) then { private _n = _l select 8; if (typeName _n == 'ARRAY' && {count _n > 0} && {(_n select 0) != ''}) then {_u addWeapon (_n select 0)} }; "
+    "if (9 call _has) then { private _li = _l select 9; if (typeName _li == 'ARRAY' && {count _li > 5}) then { "
+    "  private _nv = _li select 5; if (typeName _nv == 'STRING' && {_nv != ''}) then {_u linkItem _nv} else {_u unlinkItem (hmd _u)} } }; "
+    // the weapons' items: [weapon, muzzle, pointer, optic, magazine, magazine, bipod]
+    "private _wi = { private _w = _this select 0; if (typeName _w == 'ARRAY' && {count _w > 3}) then { "
+    "  private _r = [_w select 1, _w select 2, _w select 3]; if (count _w > 6) then {_r set [3, _w select 6]}; _r } else {[]} }; "
+    "if (0 call _has) then { { if (typeName _x == 'STRING' && {_x != ''}) then {_u addPrimaryWeaponItem _x} } forEach ([_l select 0] call _wi) }; "
+    "if (1 call _has) then { { if (typeName _x == 'STRING' && {_x != ''}) then {_u addSecondaryWeaponItem _x} } forEach ([_l select 1] call _wi) }; "
+    "if (2 call _has) then { { if (typeName _x == 'STRING' && {_x != ''}) then {_u addHandgunItem _x} } forEach ([_l select 2] call _wi) }; "
+    "if ((0 call _has || 1 call _has || 2 call _has) && {count weapons _u > 0}) then {_u selectWeapon ((weapons _u) select 0)} }";
+
+// Arma 3's artillery fire control, shared by commandArtilleryFire, doArtilleryFire, inRangeOfArtillery and
+// getArtilleryETA. Given _gun (the vehicle) and _mag (its magazine, '' for the loaded one) it sets _v0 (the
+// magazine's initSpeed) and _ch (the artilleryCharge of each of the weapon's fire modes; mortar_82mm: 0.35 / 0.7 /
+// 1) from the Arma config. The generated classes' prefixes (A1v_ weapon, A1m_ magazine) are taken off first.
+#define OP_ARTILLERY_PARAMS \
+    "private _strip = {if (_this select [0, 2] == 'A1' && {_this select [3, 1] == '_'}) then {_this select [4]} else {_this}}; " \
+    "if (typeName _mag != 'STRING') then {_mag = ''}; " \
+    "if (_mag == '') then { private _ms = magazines _gun; if (count _ms > 0) then {_mag = _ms select 0} }; " \
+    "_mag = _mag call _strip; private _wpn = ''; " \
+    "if (count weapons _gun > 0) then {_wpn = ((weapons _gun) select 0) call _strip}; " \
+    "private _v0 = getNumber (configFile >> 'CfgMagazines' >> _mag >> 'initSpeed'); if (_v0 <= 0) then {_v0 = 200}; " \
+    "private _ch = []; { private _c = getNumber (configFile >> 'CfgWeapons' >> _wpn >> _x >> 'artilleryCharge'); " \
+    "  if (_c > 0) then {_ch pushBack _c} } forEach (getArray (configFile >> 'CfgWeapons' >> _wpn >> 'modes')); " \
+    "if (count _ch == 0) then {_ch = [0.35, 0.7, 1]}; "
+
+// commandArtilleryFire / doArtilleryFire: [position, magazine, rounds] for a unit, an array of units or a vehicle.
+// The gun fires a real round of its own weapon, loaded with the ordered magazine; its Fired handler then puts the
+// round on a high arc to the ordered position. The arc is the artillery computer's (opArtillerySolve,
+// Artillery::Solve): the smallest charge that reaches, high angle, drag-free (Arma 3's artillery shells have
+// airFriction 0; this engine's shell carries CWA's drag, so its velocity is set along the arc while it flies).
+// The round is kept alive for its flight (opShotKeepAlive): an 82 mm round to 600 m flies 28 s, and the shell's
+// own timeToLive (20 s) removed it in the air without exploding -- the mortar fired and nothing landed.
+const char* const kArtilleryFire =
+    "private _who = _this select 0; if (typeName _who == 'ARRAY') then {_who = _who select 0}; "
+    "if (typeName _who == 'GROUP') then {_who = leader _who}; private _v = vehicle _who; "
+    "private _a = _this select 1; private _n = 1; if (count _a > 2) then {_n = _a select 2}; "
+    "private _m = ''; if (count _a > 1) then {_m = _a select 1}; if (typeName _m != 'STRING') then {_m = ''}; "
+    "_v setVariable ['op_artTarget', _a select 0]; "
+    "if (isNil {_v getVariable 'op_artEH'}) then { _v setVariable ['op_artEH', _v addEventHandler ['Fired', { "
+    "  private _pr = _this select 6; private _gun = _this select 0; private _t = _gun getVariable ['op_artTarget', []]; "
+    "  if (!isNull _pr && {count _t >= 2}) then { "
+    "    private _o = getPosASL _pr; private _dx = (_t select 0) - (_o select 0); private _dy = (_t select 1) - (_o select 1); "
+    "    private _d = sqrt (_dx * _dx + _dy * _dy) max 1; private _h = (getTerrainHeightASL _t) - (_o select 2); "
+    "    private _g = 9.8066; private _mag = _this select 5; "
+    OP_ARTILLERY_PARAMS
+    "    private _s = opArtillerySolve [_v0, _ch, _d, _h]; "
+    "    private _sp = _s select 1; private _an = _s select 2; "
+    "    private _vx = _sp * (cos _an) * _dx / _d; private _vy = _sp * (cos _an) * _dy / _d; private _vz = _sp * (sin _an); "
+    "    _pr setVelocity [_vx, _vy, _vz]; _pr opShotKeepAlive (_s select 4); "
+    "    diag_log format ['OP artillery: %1 fires %2 at %3 m, %4 m/s, %5 deg, %6 s flight%7', typeOf _gun, _mag, round _d, "
+    "      round _sp, round _an, round (_s select 3), if (_s select 0) then {''} else {' (out of range)'}]; "
+    "    [_pr, _vx, _vy, _vz, time, _g, _t] spawn { private _pr = _this select 0; private _last = getPosASL _pr; "
+    "      while {!isNull _pr} do { _last = getPosASL _pr; "
+    "        _pr setVelocity [_this select 1, _this select 2, (_this select 3) - (_this select 5) * (time - (_this select 4))]; sleep 0.02; }; "
+    "      private _tg = _this select 6; "
+    "      diag_log format ['OP artillery: splash after %1 s, %2 m from the ordered position', "
+    "        (round (10 * (time - (_this select 4)))) / 10, round (sqrt (((_last select 0) - (_tg select 0)) ^ 2 + ((_last select 1) - (_tg select 1)) ^ 2))]; }; "
+    "  }; }]]; }; "
+    "[_v, _n, _m] spawn { private _v = _this select 0; private _w = weapons _v; private _m = _this select 2; "
+    "  if (count _w > 0) then { for '_i' from 1 to (_this select 1) do { "
+    "    if (_m != '') then {_v fire [_w select 0, 'op', _m]} else {_v fire (_w select 0)}; sleep 3; }; }; }";
+
+// position inRangeOfArtillery [units, magazine]: whether one of the units' guns reaches it with that magazine
+const char* const kInRangeOfArtillery =
+    "private _p = _this select 0; private _b = _this select 1; private _u = _b select 0; "
+    "if (typeName _u != 'ARRAY') then {_u = [_u]}; private _r = false; "
+    "{ private _gun = vehicle _x; private _mag = ''; if (count _b > 1) then {_mag = _b select 1}; "
+    "  if (!_r && {count weapons _gun > 0}) then { "
+    OP_ARTILLERY_PARAMS
+    "    private _o = getPosASL _gun; private _dx = (_p select 0) - (_o select 0); private _dy = (_p select 1) - (_o select 1); "
+    "    private _h = (getTerrainHeightASL _p) - (_o select 2); "
+    "    if ((opArtillerySolve [_v0, _ch, sqrt (_dx * _dx + _dy * _dy), _h]) select 0) then {_r = true}; }; } forEach _u; _r";
+
+// unit getArtilleryETA [position, magazine]: seconds the round flies, -1 out of range
+const char* const kGetArtilleryETA =
+    "private _gun = vehicle (_this select 0); private _b = _this select 1; private _p = _b select 0; "
+    "private _mag = ''; if (count _b > 1) then {_mag = _b select 1}; "
+    "private _r = -1; if (count weapons _gun > 0) then { "
+    OP_ARTILLERY_PARAMS
+    "  private _o = getPosASL _gun; private _dx = (_p select 0) - (_o select 0); private _dy = (_p select 1) - (_o select 1); "
+    "  private _s = opArtillerySolve [_v0, _ch, sqrt (_dx * _dx + _dy * _dy), (getTerrainHeightASL _p) - (_o select 2)]; "
+    "  if (_s select 0) then {_r = _s select 3}; }; _r";
+
+// The pylons of _v = _opV (set before) as [[name, magazine, ammo], ...] in _l (kept in its op_pylons, first from the Arma
+// config's TransportPylonsComponent, with each pylon's attachment); _opPyIdx turns a pylon number (from 1) or name into
+// an index of _l, -1 for none.
+#define OP_PYLONS \
+    "private _v = _opV; private _l = _v getVariable ['op_pylons', -1]; if (typeName _l != 'ARRAY') then { _l = []; " \
+    "  { private _m = getText (_x >> 'attachment'); _l pushBack [configName _x, _m, getNumber (configFile >> 'CfgMagazines' >> _m >> 'count')] } " \
+    "  forEach ('true' configClasses (configFile >> 'CfgVehicles' >> typeOf _v >> 'Components' >> 'TransportPylonsComponent' >> 'pylons')); " \
+    "  _v setVariable ['op_pylons', _l] }; " \
+    "private _opPyIdx = { private _k = _this; if (typeName _k == 'SCALAR') then { if (_k >= 1 && {_k <= count _l}) then {_k - 1} else {-1} } " \
+    "  else { private _f = -1; { if (_f < 0 && {(_x select 0) == _k}) then {_f = _forEachIndex} } forEach _l; _f } }; "
 
 const Macro kMacros2[] = {
     {"setUnitLoadout", 'b', GameNothing, GameObject, GameArray | GameString, kSetUnitLoadout},
@@ -2459,6 +3308,10 @@ const Macro kMacros2[] = {
      "private _t = ((_this select 1) select 0); if ((toLower _t) find 'mp' == 0) then {_t = _t select [2]}; "
      "(_this select 0) addEventHandler [_t, (_this select 1) select 1]"},
     {"removeMPEventHandler", 'b', GameNothing, GameObject, GameArray, ""},
+    {"setFlagAnimationPhase", 'b', GameNothing, GameObject, GameScalar, ""},
+    // "name" addPublicVariableEventHandler [target, code]: in single player a public variable
+    // fires no handler, the array form as little as the code form (BIS_fnc_dynamicGroups)
+    {"addPublicVariableEventHandler", 'b', GameNothing, GameString, GameArray, ""},
     // agent setDestination [position, planningMode, forceReplan]: an agent here is a unit in a
     // civilian group of its own (createAgent), so it goes there by Arma 2's moveTo (Tac-Ops'
     // civilian presence walks Old Man's townsfolk so)
@@ -2511,9 +3364,201 @@ const Macro kMacros2[] = {
     {"titleText", 'b', GameNothing, GameString | GameScalar, GameArray, "titleText (_this select 1)"},
     {"enableWeaponDisassembly", 'b', GameNothing, GameObject, GameBool, ""},
     // vehicle lock 0..3 (Arma 3: unlocked, default, locked, locked for the player)
-    {"lock", 'b', GameNothing, GameObject, GameScalar, "(_this select 0) lock ((_this select 1) >= 2)"},
     // setDamage [damage, useEffects]: the effects flag has no counterpart
     {"setDamage", 'b', GameNothing, GameObject, GameArray, "(_this select 0) setDamage ((_this select 1) select 0)"},
+    // Artillery (Arma 3 audit, Showcase_Infantry: its mortar fires with commandArtilleryFire and the mission waits for
+    // the splash). The gun fires a real round of its own weapon (sound, muzzle, Fired event with the projectile),
+    // which then flies a high arc to the ordered position (kArtilleryFire).
+    {"getArtilleryAmmo", 'u', GameArray, 0, GameArray,
+     "private _r = []; { private _v = vehicle _x; { if !(_x in _r) then {_r pushBack _x} } forEach (magazines _v) } forEach _this; _r"},
+    {"commandArtilleryFire", 'b', GameNothing, GameAny, GameArray, kArtilleryFire},
+    {"doArtilleryFire", 'b', GameNothing, GameAny, GameArray, kArtilleryFire},
+    {"inRangeOfArtillery", 'b', GameBool, GameArray, GameArray, kInRangeOfArtillery},
+    {"getArtilleryETA", 'b', GameScalar, GameObject, GameArray, kGetArtilleryETA},
+    // ---- former stubs whose neutral answer changed the game (docs/verification/arma3-stub-bewertung.md) ----
+    // weather and sky from the world: wind as the engine blows it, the fog it shows
+    {"windDir", 'n', GameScalar, 0, 0, "private _w = wind; (((_w select 0) atan2 (_w select 1)) + 360) mod 360"},
+    {"windStr", 'n', GameScalar, 0, 0, "((vectorMagnitude wind) / 10) min 1"},
+    {"fogParams", 'n', GameArray, 0, 0, "[fog, 0, 0]"},
+    // the unit's group leader leads its formation; it looks where it faces; it breathes with its eyes above the sea
+    {"formationLeader", 'u', GameObject, 0, GameObject, "leader _this"},
+    {"eyeDirection", 'u', GameArray, 0, GameObject, "vectorDir _this"},
+    {"unitAimPositionVisual", 'u', GameArray, 0, GameObject, "aimPos _this"},
+    {"isAbleToBreathe", 'u', GameBool, 0, GameObject, "((eyePos _this) select 2) > 0"},
+    {"getBleedingRemaining", 'u', GameScalar, 0, GameObject, "0"},
+    {"currentCommand", 'u', GameString, 0, GameObject, "''"},
+    {"nameSound", 'u', GameString, 0, GameObject, "''"},
+    {"missileTarget", 'u', GameObject, 0, GameObject, "objNull"},
+    {"configOf", 'u', GameString, 0, GameObject, "configFile >> 'CfgVehicles' >> typeOf _this"},
+    // a street lamp is lit when it is switched on, or on automatic at night
+    {"isLightOn", 'u', GameBool, 0, GameAny,
+     "if (typeName _this != 'OBJECT') then {false} else { private _s = lightIsOn _this; "
+     "_s == 'ON' || {_s == 'AUTO' && {sunOrMoon < 0.5}} }"},
+    // unit traits: what a script sets, else the soldier class's own (attendant, engineer, canDeactivateMines,
+    // uavHacker), the coefficients 1
+    {"setUnitTrait", 'b', GameNothing, GameObject, GameArray,
+     "(_this select 0) setVariable ['op_trait_' + toLower ((_this select 1) select 0), (_this select 1) select 1]"},
+    {"getUnitTrait", 'b', GameAny, GameObject, GameString,
+     "private _u = _this select 0; private _t = toLower (_this select 1); private _v = _u getVariable ['op_trait_' + _t, 'op_none']; "
+     "if (typeName _v == 'STRING' && {_v == 'op_none'}) then { private _c = configFile >> 'CfgVehicles' >> typeOf _u; "
+     "  _v = if (_t == 'medic') then {getNumber (_c >> 'attendant') > 0} else { if (_t == 'engineer') then {getNumber (_c >> 'engineer') > 0} else { "
+     "  if (_t == 'explosivespecialist') then {getNumber (_c >> 'canDeactivateMines') > 0} else { "
+     "  if (_t == 'uavhacker') then {getNumber (_c >> 'uavHacker') > 0} else { "
+     "  if (_t in ['audiblecoef', 'camouflagecoef', 'loadcoef']) then {1} else {false} } } } } }; _v"},
+    // side scores and the player's: kept per side; [infantry, soft, armour, air, deaths, total] with the total
+    {"addScoreSide", 'b', GameNothing, GameSide, GameScalar,
+     "private _k = 'op_scoreSide_' + str (_this select 0); "
+     "missionNamespace setVariable [_k, (missionNamespace getVariable [_k, 0]) + (_this select 1)]"},
+    {"scoreSide", 'u', GameScalar, 0, GameSide, "missionNamespace getVariable ['op_scoreSide_' + str _this, 0]"},
+    {"getPlayerScores", 'u', GameArray, 0, GameObject, "[0, 0, 0, 0, 0, score _this]"},
+    // weapons with their attachments, and what a crate holds, in Arma 3's layouts
+    {"weaponsItems", 'u', GameArray, 0, GameObject,
+     "private _u = _this; private _p = primaryWeapon _u; (weapons _u) apply { if (_x == _p && {_p != ''}) then { "
+     "  private _i = primaryWeaponItems _u + ['', '', '', '']; [_x, _i select 0, _i select 1, _i select 2, [], [], _i select 3] } "
+     "  else {[_x, '', '', '', [], [], '']} }"},
+    {"weaponsItemsCargo", 'u', GameArray, 0, GameObject,
+     "private _g = getWeaponCargo _this; private _r = []; "
+     "{ for '_i' from 1 to ((_g select 1) select _forEachIndex) do {_r pushBack [_x, '', '', '', [], [], '']} } forEach (_g select 0); _r"},
+    {"magazinesAmmoCargo", 'u', GameArray, 0, GameObject,
+     "private _g = getMagazineCargo _this; private _r = []; "
+     "{ private _n = getNumber (configFile >> 'CfgMagazines' >> _x >> 'count') max 1; "
+     "  for '_i' from 1 to ((_g select 1) select _forEachIndex) do {_r pushBack [_x, _n]} } forEach (_g select 0); _r"},
+    // turrets: a CWA carrier has one weapons list, its gunner's (aircraft: the pilot's too); turret [0] and the
+    // driver's [-1] answer it, any other turret has none
+    {"weaponsTurret", 'b', GameArray, GameObject, GameArray,
+     "if ((_this select 1) isEqualTo [0] || {(_this select 1) isEqualTo [-1]}) then {weapons (_this select 0)} else {[]}"},
+    {"magazinesTurret", 'b', GameArray, GameObject, GameArray,
+     "if ((_this select 1) isEqualTo [0] || {(_this select 1) isEqualTo [-1]}) then {magazines (_this select 0)} else {[]}"},
+    {"currentWeaponTurret", 'b', GameString, GameObject, GameArray,
+     "if ((_this select 1) isEqualTo [0] || {(_this select 1) isEqualTo [-1]}) then {currentWeapon (_this select 0)} else {''}"},
+    {"magazinesAllTurrets", 'u', GameArray, 0, GameObject,
+     "(magazines _this) apply {[_x, [0], getNumber (configFile >> 'CfgMagazines' >> _x >> 'count') max 1, -1, -1]}"},
+    // pylons: the loadout is kept and read back ([name, magazine, ammo] per pylon in op_pylons, first from the
+    // vehicle's TransportPylonsComponent); the CWA carrier's own weapons still fire (no pylon weapon simulation)
+    {"setPylonLoadout", 'b', GameBool, GameObject, GameArray, "private _opV = _this select 0; " OP_PYLONS
+     "private _a = _this select 1; private _i = (_a select 0) call _opPyIdx; if (_i < 0) then {false} else { "
+     "  private _m = _a select 1; (_l select _i) set [1, _m]; "
+     "  (_l select _i) set [2, getNumber (configFile >> 'CfgMagazines' >> _m >> 'count')]; _v setVariable ['op_pylons', _l]; true }"},
+    {"setAmmoOnPylon", 'b', GameNothing, GameObject, GameArray, "private _opV = _this select 0; " OP_PYLONS
+     "private _a = _this select 1; private _i = (_a select 0) call _opPyIdx; "
+     "if (_i >= 0) then { (_l select _i) set [2, (_a select 1) max 0]; _v setVariable ['op_pylons', _l] }"},
+    {"ammoOnPylon", 'b', GameScalar, GameObject, GameAny, "private _opV = _this select 0; " OP_PYLONS
+     "private _i = (_this select 1) call _opPyIdx; if (_i < 0) then {0} else {(_l select _i) select 2}"},
+    {"getPylonMagazines", 'u', GameArray, 0, GameObject,
+     "private _opV = _this; " OP_PYLONS "_l apply {_x select 1}"},
+    {"getAllPylonsInfo", 'u', GameArray, 0, GameObject,
+     "private _opV = _this; " OP_PYLONS
+     "private _r = []; { _r pushBack [_forEachIndex + 1, _x select 0, [-1], _x select 1, _x select 2, '']} forEach _l; _r"},
+    // the turret paths Arma 3's config gives the class ([[0], [0, 0], ...], two levels), and whether it is a drone
+    {"allTurrets", 'u', GameArray, 0, GameAny,
+     "private _v = _this; if (typeName _v == 'ARRAY') then {_v = _v select 0}; private _r = []; "
+     "{ private _i = _forEachIndex; _r pushBack [_i]; { _r pushBack [_i, _forEachIndex] } forEach ('true' configClasses (_x >> 'Turrets')) } "
+     "forEach ('true' configClasses (configFile >> 'CfgVehicles' >> typeOf _v >> 'Turrets')); _r"},
+    {"unitIsUAV", 'u', GameBool, 0, GameObject, "getNumber (configFile >> 'CfgVehicles' >> typeOf _this >> 'isUav') == 1"},
+    // isAutonomous: Arma 3's drones fly on their own until a terminal takes them (setAutonomous is a stub, so this
+    // stays the default): true for a drone, false for anything else. Was missing (05.12.).
+    {"isAutonomous", 'u', GameBool, 0, GameObject, "getNumber (configFile >> 'CfgVehicles' >> typeOf _this >> 'isUav') == 1"},
+    // Ropes and sling loading (05.12.; the commands were missing or stubs). A rope is a hidden helper object
+    // (op_rope = [from, fromPoint, to, toPoint, length]); the hooked object hangs attachTo'd under its vehicle at the
+    // rope's length, so it moves with the helicopter but does not swing, and no rope is drawn yet. Memory points
+    // given by name hang at the vehicle's centre. op_ropes on the vehicle lists its ropes, op_ropeFrom on the load
+    // the vehicle it hangs from. enableRopeAttach false (op_ropeOff) keeps an object from being hooked.
+    {"ropeAttachEnabled", 'u', GameBool, 0, GameObject, "!isNull _this && {!(_this getVariable ['op_ropeOff', false])}"},
+    {"enableRopeAttach", 'b', GameNothing, GameObject, GameBool, "(_this select 0) setVariable ['op_ropeOff', !(_this select 1)]"},
+    {"ropeCreate", 'u', GameObject, 0, GameArray,
+     "private _a = _this; private _from = _a select 0; private _fp = _a select 1; if (typeName _fp != 'ARRAY') then {_fp = [0,0,-1]}; "
+     "private _to = objNull; private _tp = [0,0,0]; private _len = 10; "
+     "if (count _a >= 4 && {typeName (_a select 2) == 'OBJECT'}) then { _to = _a select 2; _tp = _a select 3; "
+     "  if (typeName _tp != 'ARRAY') then {_tp = [0,0,0]}; "
+     // [from, fromPoint, to, toPoint, segments, length] (Arma 3 1.34) or [from, fromPoint, to, toPoint, length, ...]
+     "  _len = if (count _a >= 6 && {typeName (_a select 5) == 'SCALAR'}) then {_a select 5} else { "
+     "    if (count _a >= 5 && {typeName (_a select 4) == 'SCALAR'}) then {_a select 4} else {10} } } "
+     "else { if (count _a >= 3 && {typeName (_a select 2) == 'SCALAR'}) then {_len = _a select 2} }; "
+     "if (isNull _from || {!isNull _to && {!(ropeAttachEnabled _to)}}) then {objNull} else { "
+     "  private _r = 'HeliHEmpty' createVehicleLocal [-5000, -5000, 0]; if (isNull _r) then {objNull} else { _r hideObject true; "
+     "  _r setVariable ['op_rope', [_from, _fp, _to, _tp, _len]]; "
+     "  private _l = (_from getVariable ['op_ropes', []]) select {!isNull _x}; _l pushBack _r; _from setVariable ['op_ropes', _l]; "
+     "  if (!isNull _to) then { _to attachTo [_from, [(_fp select 0) - (_tp select 0), (_fp select 1) - (_tp select 1), (_fp select 2) - (_tp select 2) - _len]]; "
+     "    _to setVariable ['op_ropeFrom', _from] }; _r } }"},
+    {"ropes", 'u', GameArray, 0, GameObject, "(_this getVariable ['op_ropes', []]) select {!isNull _x}"},
+    {"ropeLength", 'u', GameScalar, 0, GameObject, "((_this getVariable ['op_rope', [objNull, [], objNull, [], 0]]) select 4)"},
+    {"ropeAttachedObjects", 'u', GameArray, 0, GameObject,
+     "private _r = []; { private _t = (_x getVariable ['op_rope', [objNull, [], objNull]]) select 2; "
+     "if (!isNull _t && {!(_t in _r)}) then {_r pushBack _t} } forEach ropes _this; _r"},
+    {"ropeAttachedTo", 'u', GameObject, 0, GameObject, "_this getVariable ['op_ropeFrom', objNull]"},
+    {"ropeDestroy", 'u', GameNothing, 0, GameObject,
+     "private _d = _this getVariable ['op_rope', []]; if (count _d > 0) then { private _from = _d select 0; private _to = _d select 2; "
+     "  _from setVariable ['op_ropes', (ropes _from) - [_this]]; "
+     "  if (!isNull _to && {{((_x getVariable ['op_rope', [objNull, [], objNull]]) select 2) isEqualTo _to} count (ropes _from) == 0}) then "
+     "  { detach _to; _to setVariable ['op_ropeFrom', objNull] }; deleteVehicle _this }"},
+    {"ropeCut", 'b', GameNothing, GameObject, GameScalar, "ropeDestroy (_this select 0)"},
+    {"ropeDetach", 'b', GameNothing, GameObject, GameObject,
+     "private _d = (_this select 1) getVariable ['op_rope', []]; if (count _d > 0 && {(_d select 2) isEqualTo (_this select 0)}) then "
+     "{ detach (_this select 0); (_this select 0) setVariable ['op_ropeFrom', objNull]; _d set [2, objNull]; (_this select 1) setVariable ['op_rope', _d] }"},
+    {"ropeAttachTo", 'b', GameNothing, GameObject, GameAny,
+     "private _o = _this select 0; private _a = _this select 1; private _r = if (typeName _a == 'ARRAY') then {_a select 0} else {_a}; "
+     "private _tp = if (typeName _a == 'ARRAY' && {count _a > 1} && {typeName (_a select 1) == 'ARRAY'}) then {_a select 1} else {[0,0,0]}; "
+     "private _d = _r getVariable ['op_rope', []]; if (count _d > 0 && {ropeAttachEnabled _o}) then { private _from = _d select 0; private _fp = _d select 1; "
+     "  _o attachTo [_from, [(_fp select 0) - (_tp select 0), (_fp select 1) - (_tp select 1), (_fp select 2) - (_tp select 2) - (_d select 4)]]; "
+     "  _o setVariable ['op_ropeFrom', _from]; _d set [2, _o]; _d set [3, _tp]; _r setVariable ['op_rope', _d] }"},
+    {"ropeUnwind", 'b', GameNothing, GameObject, GameArray,
+     "private _r = _this select 0; private _a = _this select 1; private _d = _r getVariable ['op_rope', []]; if (count _d > 0) then { "
+     "  private _len = if (count _a > 2 && {_a select 2}) then {(_d select 4) + (_a select 1)} else {_a select 1}; _d set [4, _len max 0.5]; "
+     "  _r setVariable ['op_rope', _d]; private _to = _d select 2; if (!isNull _to) then {_to ropeAttachTo [_r, _d select 3]} }"},
+    {"ropeUnwound", 'u', GameBool, 0, GameObject, "true"},
+    {"ropeEndPosition", 'u', GameArray, 0, GameObject,
+     "private _d = _this getVariable ['op_rope', []]; if (count _d == 0) then {[]} else { private _from = _d select 0; private _to = _d select 2; "
+     "  private _p1 = AGLToASL (_from modelToWorld (_d select 1)); "
+     "  [_p1, if (isNull _to) then {[_p1 select 0, _p1 select 1, (_p1 select 2) - (_d select 4)]} else {AGLToASL (_to modelToWorld (_d select 3))}] }"},
+    // sling loading: what the vehicle's config may lift (slingLoadMaxCargoMass) against the load's mass
+    {"canSlingLoad", 'b', GameBool, GameObject, GameObject,
+     "private _m = getNumber (configFile >> 'CfgVehicles' >> typeOf (_this select 0) >> 'slingLoadMaxCargoMass'); "
+     "_m > 0 && {ropeAttachEnabled (_this select 1)} && {getMass (_this select 1) <= _m}"},
+    {"setSlingLoad", 'b', GameBool, GameObject, GameObject,
+     "private _v = _this select 0; private _c = _this select 1; { ropeDestroy _x } forEach ropes _v; "
+     "if (isNull _c) then {true} else { if (_v canSlingLoad _c) then { !isNull (ropeCreate [_v, [0,0,-1], _c, [0,0,0], 10]) } else {false} }"},
+    {"getSlingLoad", 'u', GameObject, 0, GameObject, "private _l = ropeAttachedObjects _this; if (count _l > 0) then {_l select 0} else {objNull}"},
+    // orders and weapons that map onto CWA's own commands
+    {"forceWeaponFire", 'b', GameNothing, GameObject, GameArray, "(_this select 0) fire (_this select 1)"},
+    {"setVehicleAmmoDef", 'b', GameNothing, GameObject, GameScalar, "(_this select 0) setVehicleAmmo (_this select 1)"},
+    {"selectWeaponTurret", 'b', GameNothing, GameObject, GameArray, "(_this select 0) selectWeapon ((_this select 1) select 0)"},
+    {"addWeaponItem", 'b', GameNothing, GameObject, GameArray,
+     "private _u = _this select 0; private _a = _this select 1; private _i = _a select 1; "
+     "if (typeName _i == 'ARRAY') then {_i = _i select 0}; "
+     "if ((_a select 0) == primaryWeapon _u) then {_u addPrimaryWeaponItem _i} else { "
+     "  if ((_a select 0) == secondaryWeapon _u) then {_u addSecondaryWeaponItem _i} else {_u addHandgunItem _i} }"},
+    {"addWeaponWithAttachmentsCargo", 'b', GameNothing, GameObject, GameArray,
+     "private _a = _this select 1; (_this select 0) addWeaponCargo [(_a select 0) select 0, _a param [1, 1]]"},
+    {"addWeaponWithAttachmentsCargoGlobal", 'b', GameNothing, GameObject, GameArray,
+     "(_this select 0) addWeaponWithAttachmentsCargo (_this select 1)"},
+    // Arma 3's locked is 0..3; the driver, cargo and turret seats are locked from 2 on
+    {"lockedDriver", 'u', GameBool, 0, GameObject, "(locked _this) >= 2"},
+    {"lockedCargo", 'b', GameBool, GameObject, GameScalar, "(locked (_this select 0)) >= 2"},
+    {"lockedTurret", 'b', GameBool, GameObject, GameArray, "(locked (_this select 0)) >= 2"},
+    // the CWA carrier's gunner sits in turret [0], its driver (an aircraft's pilot) in [-1]; others in none
+    {"unitTurret", 'b', GameArray, GameObject, GameObject,
+     "private _v = _this select 0; private _u = _this select 1; "
+     "if (gunner _v == _u) then {[0]} else { if (driver _v == _u) then {[-1]} else {[]} }"},
+    {"assignAsTurret", 'b', GameNothing, GameObject, GameArray, "(_this select 0) assignAsGunner ((_this select 1) select 0)"},
+    {"commandGetOut", 'u', GameNothing, 0, GameObject | GameArray,
+     "if (typeName _this == 'ARRAY') then { {doGetOut _x} forEach _this } else {doGetOut _this}"},
+    {"doSuppressiveFire", 'b', GameNothing, GameObject | GameArray, GameObject | GameArray,
+     "private _t = _this select 1; if (typeName _t == 'OBJECT') then { "
+     "  { _x doFire _t } forEach (if (typeName (_this select 0) == 'ARRAY') then {_this select 0} else {[_this select 0]}) }"},
+    {"setPosASLW", 'b', GameNothing, GameObject, GameArray, "(_this select 0) setPosASL (_this select 1)"},
+    // chat and radio on CWA's channels: the command channel is the group's, a custom one everybody's
+    {"commandChat", 'b', GameNothing, GameObject, GameString, "(_this select 0) groupChat (_this select 1)"},
+    {"commandRadio", 'b', GameNothing, GameObject, GameString, "(_this select 0) groupRadio (_this select 1)"},
+    {"customChat", 'b', GameNothing, GameObject, GameArray, "(_this select 0) globalChat ((_this select 1) select 1)"},
+    {"customRadio", 'b', GameNothing, GameObject, GameArray, "(_this select 0) groupRadio ((_this select 1) select 1)"},
+    // ctrlIDD display: displays are numbered by their IDD here (findDisplay 46 is 46); a stand-in title display
+    // (from 100000, GameStateExtA3Rsc.cpp) and displayNull answer -1. It said -1 for every display (162 missions)
+    {"ctrlIDD", 'u', GameScalar, 0, GameScalar, "if (_this >= 0 && {_this < 100000}) then {floor _this} else {-1}"},
+    // matrixMultiply [a, b]: a (n x m) times b (m x p)
+    {"matrixMultiply", 'b', GameArray, GameArray, GameArray,
+     "private _b = _this select 1; private _p = count (_b select 0); private _r = []; "
+     "{ private _row = _x; private _o = []; for '_j' from 0 to (_p - 1) do { private _s = 0; "
+     "  { _s = _s + _x * ((_b select _forEachIndex) select _j) } forEach _row; _o pushBack _s }; _r pushBack _o } forEach (_this select 0); _r"},
 };
 
 template <size_t I>
@@ -2525,17 +3570,53 @@ GameValue Macro2Binary(const GameState* state, GameValuePar oper1, GameValuePar 
     args.Add(oper1);
     args.Add(oper2);
     state->VarSetLocal("_this", GameValue(args), false, true);
+    const RecordedDialectScope a3Body(ScriptDialect::Arma3); // the body is Arma 3 code (OP_SCRIPT_DIALECT)
     const GameValue r = state->EvaluateMultiple(kMacros2[I].code);
     state->EndContext();
     return r;
 }
 
+template <size_t I>
+GameValue Macro2Nular(const GameState* state)
+{
+    GameVarSpace local(state->GetContext());
+    state->BeginContext(&local);
+    const RecordedDialectScope a3Body(ScriptDialect::Arma3); // the body is Arma 3 code (OP_SCRIPT_DIALECT)
+    const GameValue r = state->EvaluateMultiple(kMacros2[I].code);
+    state->EndContext();
+    return r;
+}
+
+template <size_t I>
+GameValue Macro2Unary(const GameState* state, GameValuePar oper1)
+{
+    GameVarSpace local(state->GetContext());
+    state->BeginContext(&local);
+    state->VarSetLocal("_this", oper1, false, true);
+    const RecordedDialectScope a3Body(ScriptDialect::Arma3); // the body is Arma 3 code (OP_SCRIPT_DIALECT)
+    const GameValue r = state->EvaluateMultiple(kMacros2[I].code);
+    state->EndContext();
+    return r;
+}
+
+// By kind, as RegisterMacros does. This table used to register every entry as a binary operator, whatever its kind:
+// a unary macro put here (getArtilleryAmmo) became an "unknown operator" at run time, with no error at start-up.
 template <size_t... I>
 void RegisterMacros2(std::index_sequence<I...>)
 {
-    (GGameState.NewOperator(GameOperator(kMacros2[I].retType, kMacros2[I].name, function, &Macro2Binary<I>,
-                                         kMacros2[I].left, kMacros2[I].right)),
-     ...);
+    static const ProcNular nulars[] = {&Macro2Nular<I>...};
+    static const ProcUnary unaries[] = {&Macro2Unary<I>...};
+    static const ProcBinary binaries[] = {&Macro2Binary<I>...};
+    for (size_t i = 0; i < sizeof...(I); i++)
+    {
+        const Macro& m = kMacros2[i];
+        if (m.kind == 'n')
+            GGameState.NewNularOp(GameNular(m.retType, m.name, nulars[i]));
+        else if (m.kind == 'u')
+            GGameState.NewFunction(GameFunction(m.retType, m.name, unaries[i], m.right));
+        else
+            GGameState.NewOperator(GameOperator(m.retType, m.name, function, binaries[i], m.left, m.right));
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2543,6 +3624,8 @@ void RegisterMacros2(std::index_sequence<I...>)
 // ---------------------------------------------------------------------------------------
 
 const GameNular A3Nular[] = {
+    GameNular(GameNothing, "forceWeatherChange", A3ForceWeatherChange),
+    GameNular(GameScalar, "sunOrMoon", A3SunOrMoon),
     GameNular(GameHashMap, "createHashMap", A3CreateHashMap),
     GameNular(GameString, "endl", A3Endl),
     GameNular(GameScalar, "scriptNull", A3ScriptNull),
@@ -2575,7 +3658,32 @@ const GameNular A3Nular[] = {
 };
 
 const GameFunction A3Unary[] = {
+    GameFunction(GameString, "opMagKey", A3OpMagKey, GameString),
+    GameFunction(GameArray, "opArtillerySolve", A3OpArtillerySolve, GameArray),
+    GameFunction(GameBool, "isBurning", A3IsBurning, GameObject),
+    GameFunction(GameScalar, "moonPhase", A3MoonPhase, GameArray),
+    GameFunction(GameArray, "getShotParents", A3GetShotParents, GameObject),
+    GameFunction(GameArray, "triggerStatements", A3TriggerStatements, GameObject),
+    GameFunction(GameArray, "triggerTimeout", A3TriggerTimeout, GameObject),
+    GameFunction(GameObject, "attachedTo", Arma3AttachedTo, GameObject),
+    GameFunction(GameArray, "attachedObjects", Arma3AttachedObjects, GameObject),
+    GameFunction(GameArray, "allVariables", Arma3AllVariables, GameObject | GameGroup | GameString),
+    GameFunction(GameString, "taskType", Arma3TaskType, GameString),
     GameFunction(GameBool, "params", A3Params, GameArray),
+    GameFunction(GameScalar, "playableSlotsNumber", A3PlayableSlotsNumber, GameSide),
+    GameFunction(GameString, "waypointType", WaypointGetType, GameArray),
+    GameFunction(GameString, "unitPos", ObjGetUnitPos, GameObject),
+    GameFunction(GameArray, "weaponState", A3WeaponState, GameObject),
+    GameFunction(GameArray, "weaponState", A3WeaponStateArray, GameArray),
+    GameFunction(GameBool, "isDamageAllowed", A3IsDamageAllowed, GameObject),
+    GameFunction(GameString, "binocular", A3Binocular, GameObject),
+    GameFunction(GameString, "waypointSpeed", WaypointGetSpeed, GameArray),
+    GameFunction(GameString, "waypointBehaviour", WaypointGetBehaviour, GameArray),
+    GameFunction(GameString, "waypointCombatMode", WaypointGetCombatMode, GameArray),
+    GameFunction(GameString, "waypointFormation", WaypointGetFormation, GameArray),
+    GameFunction(GameArray, "waypointTimeout", WaypointGetTimeout, GameArray),
+    GameFunction(GameArray, "waypointStatements", WaypointGetStatements, GameArray),
+    GameFunction(GameString, "waypointScript", WaypointGetScript, GameArray),
     GameFunction(GameAny, "param", A3Param, GameArray | GameScalar),
     GameFunction(GameNothing, "reverse", A3Reverse, GameArray),
     GameFunction(GameNothing, "diag_log", A3DiagLog, GameAny),
@@ -2590,10 +3698,17 @@ const GameFunction A3Unary[] = {
     GameFunction(GameArray, "allMissionObjects", A3EntitiesOfKind, GameString),
     GameFunction(GameScalar, "random", A3RandomGaussian, GameArray),
     GameFunction(GameBool, "simulationEnabled", A3SimulationEnabled, GameObject),
+    GameFunction(GameString, "triggerType", A3TriggerType, GameObject),
+    GameFunction(GameScalar, "triggerTimeoutCurrent", A3TriggerTimeoutCurrent, GameObject),
     GameFunction(GameBool, "dynamicSimulationEnabled", A3DynSimEnabled, GameObject | GameGroup),
     GameFunction(GameNothing, "enableDynamicSimulationSystem", A3EnableDynSimSystem, GameBool),
     GameFunction(GameScalar, "dynamicSimulationDistance", A3DynSimDistance, GameString),
     GameFunction(GameScalar, "dynamicSimulationDistanceCoef", A3DynSimCoef, GameString),
+    GameFunction(GameNothing, "removeGoggles", A3RemoveGear<ManType::A3GearGoggles>, GameObject),
+    GameFunction(GameString, "goggles", A3GearOf<ManType::A3GearGoggles>, GameObject),
+    GameFunction(GameString, "hmd", A3GearOf<ManType::A3GearNVG>, GameObject),
+    GameFunction(GameNothing, "removeUniform", A3RemoveUniform, GameObject),
+    GameFunction(GameString, "uniform", A3UniformOf, GameObject),
     GameFunction(GameString, "headgear", A3GearOf<ManType::A3GearHeadgear>, GameObject),
     GameFunction(GameString, "vest", A3GearOf<ManType::A3GearVest>, GameObject),
     GameFunction(GameString, "backpack", A3GearOf<ManType::A3GearBackpack>, GameObject),
@@ -2630,6 +3745,9 @@ const GameFunction A3Unary[] = {
     GameFunction(GameScalar, "addMissionEventHandler", A3AddMissionEventHandler, GameArray),
     GameFunction(GameNothing, "removeMissionEventHandler", A3RemoveMissionEventHandler, GameArray),
     GameFunction(GameNothing, "removeAllMissionEventHandlers", A3RemoveAllMissionEventHandlers, GameString),
+    GameFunction(GameScalar, "addMusicEventHandler", A3AddMusicEventHandler, GameArray),
+    GameFunction(GameNothing, "removeMusicEventHandler", A3RemoveMusicEventHandler, GameArray),
+    GameFunction(GameNothing, "removeAllMusicEventHandlers", A3RemoveAllMusicEventHandlers, GameString),
     GameFunction(GameString, "markerText", A3MarkerText, GameString),
     GameFunction(GameString, "markerBrush", A3MarkerBrush, GameString),
 };
@@ -2653,8 +3771,24 @@ GameValue A3HashIndex(const GameState* state, GameValuePar oper1, GameValuePar o
 }
 
 const GameOperator A3Binary[] = {
+    GameOperator(GameNothing, "opShotKeepAlive", function, A3OpShotKeepAlive, GameObject, GameScalar),
+    GameOperator(GameNothing, "setSimpleTaskType", function, Arma3SetSimpleTaskType, GameString, GameString),
+    GameOperator(GameNothing, "setDiaryRecordText", function, Arma3SetDiaryRecordText, GameObject, GameArray),
+    GameOperator(GameNothing, "setWindDir", function, A3SetWindDir, GameScalar, GameScalar),
+    GameOperator(GameBool, "diarySubjectExists", function, Arma3DiarySubjectExists, GameObject, GameString),
+    GameOperator(GameNothing, "setWindStr", function, A3SetWindStrength, GameScalar, GameScalar),
+    GameOperator(GameNothing, "setWindForce", function, A3SetWindStrength, GameScalar, GameScalar),
+    GameOperator(GameNothing, "removeDiaryRecord", function, Arma3RemoveDiaryRecord, GameObject, GameArray),
     GameOperator(GameScalar, "createDisplay", function, A3CreateDisplay, GameAny, GameString),
     GameOperator(GameString, "getSlotItemName", function, A3GetSlotItemName, GameObject, GameScalar),
+    GameOperator(GameNothing, "lock", function, A3LockNumber, GameObject, GameScalar),
+    GameOperator(GameNothing, "addGoggles", function, A3AddGear<ManType::A3GearGoggles>, GameObject, GameString),
+    GameOperator(GameNothing, "linkItem", function, A3LinkItem, GameObject, GameString),
+    GameOperator(GameNothing, "assignItem", function, A3AssignItem, GameObject, GameString),
+    GameOperator(GameNothing, "unlinkItem", function, A3UnlinkItem, GameObject, GameString),
+    GameOperator(GameNothing, "unassignItem", function, A3UnassignItem, GameObject, GameString),
+    GameOperator(GameNothing, "forceAddUniform", function, A3AddUniform, GameObject, GameString),
+    GameOperator(GameNothing, "addUniform", function, A3AddUniform, GameObject, GameString),
     GameOperator(GameNothing, "addHeadgear", function, A3AddGear<ManType::A3GearHeadgear>, GameObject, GameString),
     GameOperator(GameNothing, "addVest", function, A3AddGear<ManType::A3GearVest>, GameObject, GameString),
     GameOperator(GameScalar, "ctrlCreate", function, A3CtrlCreate, GameScalar, GameArray),
@@ -2669,7 +3803,7 @@ const GameOperator A3Binary[] = {
     // below a unary command, as in Arma 3: `ctrlPosition _ctrl # 2` is (ctrlPosition _ctrl) # 2
     GameOperator(GameAny, "#", unar, A3HashIndex, GameArray | GameString, GameScalar),
     GameOperator(GameBool, "params", function, A3ParamsBinary, GameVoid, GameArray),
-    GameOperator(GameAny, "catch", function, A3Catch, GameVoid, GameString),
+    GameOperator(GameAny, "catch", function, A3Catch, GameAny, GameString),
     GameOperator(GameNothing, "throw", function, A3IfThrow, GameIf, GameVoid),
     GameOperator(GameBool, "&&", logicAnd, A3LazyAnd, GameBool, GameString),
     GameOperator(GameBool, "and", logicAnd, A3LazyAnd, GameBool, GameString),
@@ -2744,11 +3878,98 @@ const GameOperator A3Binary[] = {
 };
 } // namespace
 
+// (outside the file's anonymous namespace, which ends here) Arma 2 has enableSimulation and simulationEnabled too (ea7b50aa moved them here from
+// GameStateExtA2's no-op entries, which left Arma 2's own missions without them: run 46,
+// 33 missions with "Unbekannter Operator enableSimulation"). GameStateExtA2 registers these.
+GameValue ArmaEnableSimulation(const GameState* state, GameValuePar oper1, GameValuePar oper2)
+{
+    // Arma 2: a vehicle switched off holds its crew with it. CE2_Pathfinder parks its C-130s
+    // and Chinook in the air for later scenes ("this enableSimulation false" in the mission);
+    // with only the airframe frozen, the crew's group went on thinking and the co-pilot got out
+    // at 50-145 m and fell (four dead within six seconds of the start).
+    if (ScriptDialectGame() == 2 && oper1.GetType() == GameObject)
+        if (Transport* veh = dyn_cast<Transport>(GetObject(oper1)))
+        {
+            const bool on = oper2;
+            for (Person* man : {veh->Driver(), veh->Gunner(), veh->Commander()})
+                if (man)
+                    man->SetScriptSimulationDisabled(!on);
+            const ManCargo& cargo = veh->GetManCargo();
+            for (int i = 0; i < cargo.Size(); i++)
+                if (Person* man = cargo[i])
+                    man->SetScriptSimulationDisabled(!on);
+        }
+    return A3EnableSimulation(state, oper1, oper2);
+}
+
+GameValue ArmaSimulationEnabled(const GameState* state, GameValuePar oper1)
+{
+    return A3SimulationEnabled(state, oper1);
+}
+
+
 // Arma 3's ten-slot loadout, for the native setUnitLoadout (which takes this engine's own
 // [weapons, magazines, selected] form)
 GameValue A3SetUnitLoadout(const GameState* state, GameValuePar oper1, GameValuePar oper2)
 {
     return Macro2Binary<0>(state, oper1, oper2);
+}
+
+// getUnitLoadout in Arma 3's ten slots: [primary, secondary, handgun, uniform, vest, backpack, headgear, goggles,
+// binocular, linked items], each weapon [class, muzzle, pointer, optic, magazine, magazine, bipod] with the magazine
+// it holds as [class, ammo]. The containers' contents come from the per-container lists (OP_INV_SYNC): magazines as
+// [class, 1, rounds], items as [class, count], which setUnitLoadout reads back. Old Man's MineDispenser edits the primary's magazine ("select 0 select 4 set [1, 17]"),
+// which failed against the old [weapons, magazines, selected] form.
+const char* const kGetUnitLoadout =
+    "private _u = _this select 0; private _mags = +(_this select 1); "
+    "private _fit = { private _w = _this; private _ok = (getArray (configFile >> 'CfgWeapons' >> _w >> 'magazines')) apply {toLower _x}; "
+    "  private _i = _mags findIf {(toLower (_x select 0)) in _ok}; "
+    "  if (_i < 0) then {[]} else { private _m = _mags select _i; _mags deleteAt _i; [_m select 0, _m select 1] } }; "
+    "private _wpn = { if (_this == '') then {[]} else {[_this, '', '', '', _this call _fit, [], '']} }; "
+    "private _p = (primaryWeapon _u) call _wpn; private _s = (secondaryWeapon _u) call _wpn; private _h = (handgunWeapon _u) call _wpn; "
+    "private _un = uniform _u; private _ve = vest _u; private _bp = backpack _u; " OP_INV_SYNC
+    // each container's list as loadout entries: a magazine [class, 1, rounds], an item [class, count]
+    "private _cont = { private _out = []; { private _e = _x; if (_e call _opIsMag) then { "
+    "  private _i = _mags findIf {(_x select 0) == _e}; "
+    "  private _a = if (_i >= 0) then { private _m = _mags select _i; _mags deleteAt _i; _m select 1 } else {getNumber (configFile >> 'CfgMagazines' >> _e >> 'count')}; "
+    "  _out pushBack [_e, 1, _a] } else { private _j = _out findIf {(count _x == 2) && {(_x select 0) == _e}}; "
+    "  if (_j >= 0) then { private _it = _out select _j; _it set [1, (_it select 1) + 1]; _out set [_j, _it] } else {_out pushBack [_e, 1]} } } forEach _this; _out }; "
+    "private _c = [(_opInv select 0) call _cont, (_opInv select 1) call _cont, (_opInv select 2) call _cont]; "
+    "private _items = assignedItems _u; "
+    "private _link = { private _k = _this; private _i = _items findIf {((toLower _x) find _k) >= 0}; if (_i < 0) then {''} else {_items select _i} }; "
+    "[_p, _s, _h, "
+    " if (_un == '') then {[]} else {[_un, _c select 0]}, "
+    " if (_ve == '') then {[]} else {[_ve, _c select 1]}, "
+    " if (_bp == '') then {[]} else {[_bp, _c select 2]}, "
+    " headgear _u, goggles _u, "
+    " if (binocular _u == '') then {[]} else {[binocular _u, '', '', '', [], [], '']}, "
+    " ['itemmap' call _link, 'itemgps' call _link, 'itemradio' call _link, 'itemcompass' call _link, 'itemwatch' call _link, hmd _u]]";
+
+// items unit (Arma 3): the items in its containers, magazines left out (registered in the Arma 2 table, which
+// answers [] for Arma 2)
+GameValue A3Items(const GameState* state, GameValuePar unit)
+{
+    GameVarSpace local(state->GetContext());
+    state->BeginContext(&local);
+    state->VarSetLocal("_this", unit, false, true);
+    const GameValue r = state->EvaluateMultiple(
+        "(itemsWithMagazines _this) select {!isClass (configFile >> 'CfgMagazines' >> _x)}");
+    state->EndContext();
+    return r;
+}
+
+GameValue A3GetUnitLoadout(const GameState* state, GameValuePar unit, GameValuePar magazines)
+{
+    GameVarSpace local(state->GetContext());
+    state->BeginContext(&local);
+    GameArrayType args;
+    args.Add(unit);
+    args.Add(magazines);
+    state->VarSetLocal("_this", GameValue(args), false, true);
+    const RecordedDialectScope a3Body(ScriptDialect::Arma3); // the body is Arma 3 code (OP_SCRIPT_DIALECT)
+    const GameValue r = state->EvaluateMultiple(kGetUnitLoadout);
+    state->EndContext();
+    return r;
 }
 
 GameValue A3DeleteAt(const GameState* state, GameValuePar oper1, GameValuePar oper2)
@@ -2759,23 +3980,66 @@ GameValue A3DeleteAt(const GameState* state, GameValuePar oper1, GameValuePar op
 namespace Poseidon
 {
 RString GetMissionDirectory();
+extern RString GLastMusicClass; // GameStateExtUi.cpp, set by playMusic
 }
 
 // Called once a simulation step (from Arma2RuntimeSimulate): EachFrame mission event
 // handlers. A handler that keeps failing is dropped after a few errors (logged).
 void Arma3RuntimeSimulate()
 {
-    if (Arma1Compat::Generation() != 3 || !GWorld || !GWorld->GetGameState())
+    if (ScriptDialectGame() != 3 || !GWorld || !GWorld->GetGameState())
         return;
     MissionHandlers& h = Handlers();
     const std::string mission = (const char*)GetMissionDirectory();
-    if (mission != h.mission)
+    const bool newMission = mission != h.mission;
+    if (newMission)
     {
         h.mission = mission;
         h.list.clear();
         h.next = 0;
     }
     GameState* gs = GWorld->GetGameState();
+    MusicHandlers& music = MusicEvents();
+    if (newMission)
+        music = MusicHandlers();
+    else if (GSoundScene)
+    {
+        // the music track started or ended since the last step
+        const bool playing = GSoundScene->MusicPlaying();
+        const RString track = playing ? GLastMusicClass : music.track;
+        if (playing != music.playing || (playing && track != music.track))
+        {
+            // MusicStop is for a track that played to its end (the wiki's wording: "finished playing"); a track the
+            // script stopped (playMusic "") or replaced by another one does not report it here (inferred) -- a
+            // handler that restarts its track on MusicStop would otherwise take the music back from the next track.
+            const bool finished = !playing && GLastMusicClass.GetLength() > 0;
+            const RString ended = music.track;
+            music.playing = playing;
+            music.track = track;
+            const auto fire = [&](const char* type, const RString& cls)
+            {
+                const std::vector<MissionHandler> handlers = music.list; // a handler may add or remove handlers
+                for (const MissionHandler& m : handlers)
+                {
+                    if (m.type != type)
+                        continue;
+                    GameArrayType args;
+                    args.Add(GameValue(cls));
+                    args.Add(GameValue(static_cast<float>(m.id)));
+                    GameVarSpace local(gs->GetContext());
+                    gs->BeginContext(&local);
+                    gs->VarSetLocal("_this", GameValue(args), false, true);
+                    gs->VarSetLocal("_thisEventHandler", GameValue(static_cast<float>(m.id)), false, true);
+                    gs->EvaluateMultiple(m.code);
+                    gs->EndContext();
+                }
+            };
+            if (finished)
+                fire("musicstop", ended);
+            if (playing)
+                fire("musicstart", track);
+        }
+    }
     const std::vector<MissionHandler> current = h.list;
     for (const MissionHandler& m : current)
     {
@@ -2801,6 +4065,25 @@ void Arma3RuntimeSimulate()
 
 void RegisterArma3ConfigCommands(); // GameStateExtA1Config.cpp
 void RegisterArma3Stubs();          // GameStateExtA3Stubs.cpp
+void RegisterArma3WorldCommands();  // GameStateExtA3World.cpp
+
+namespace
+{
+bool InArma2FromArma3(const char* name); // below
+// Menu switch P1-3: an Arma 3 table entry is for Arma 3 scripts; the names Arma 2 takes from the
+// Arma 3 tables (InArma2FromArma3) for Arma 2 and Arma 3. Only OP_SCRIPT_DIALECT=1 hides them
+// from other games' scripts.
+uint8_t Arma3TableGames(const char* name)
+{
+    return InArma2FromArma3(name) ? uint8_t((1u << 2) | (1u << 3)) : uint8_t(1u << 3);
+}
+// Tags every command registered while it lives, and takes the tag off again.
+struct Arma3TableTag
+{
+    Arma3TableTag() { GameState::s_registrationGamesFor = &Arma3TableGames; }
+    ~Arma3TableTag() { GameState::s_registrationGamesFor = nullptr; }
+};
+} // namespace
 
 // Registered only when --arma3 mounts its archives (Arma1Compat::MountArchives): Arma 3
 // names commands with words older missions use as variables ("get", "keys", "load").
@@ -2810,6 +4093,7 @@ void Arma3RegisterScriptCommands()
     if (done)
         return;
     done = true;
+    const Arma3TableTag tag;
     GGameState.NewType("HASHMAP", GameHashMap, CreateGameDataHashMap, "HashMap");
     for (const GameNular& n : A3Nular)
         GGameState.NewNularOp(n);
@@ -2817,10 +4101,77 @@ void Arma3RegisterScriptCommands()
         GGameState.NewFunction(f);
     for (const GameOperator& o : A3Binary)
         GGameState.NewOperator(o);
+    RegisterArma3WorldCommands();
     Poseidon::Arma3Rsc::Register();
     RegisterMacros(std::make_index_sequence<kMacroCount>{});
     RegisterMacros2(std::make_index_sequence<sizeof(kMacros2) / sizeof(kMacros2[0])>{});
     RegisterArma3ConfigCommands();
     RegisterArma3Stubs();
     LOG_INFO(Script, "Arma 3: script commands registered");
+}
+
+// Arma 2 / Operation Arrowhead commands whose implementation lives with Arma 3's: every name
+// here is in Arma 2 OA's own command help (the descriptions ArmA2OA.exe carries for its
+// editor), used by Arma 2's scripts, and missing from the Arma 2 table -- try/catch/throw in
+// the function library, vehicles, entities, say3D, markerText, the turret seat getters, the
+// *CargoGlobal and MP event handler commands, ... Only these are taken; the Arma 3 stubs
+// (fixed answers) are not. A few are approximations in the Arma 3 table too (screenToWorld,
+// worldToScreen, surfaceNormal, visiblePosition = getPos). Not taken: the Arma 3 macros written
+// in Arma 3 syntax (pushBackUnique, param, select [n], a && {b}) -- vehicles and the MP event
+// handlers are Arma 2's own (GameStateExtA2.cpp), setDestination, fireAtTarget and aimedAtTarget
+// stay missing.
+namespace
+{
+bool InArma2FromArma3(const char* name)
+{
+    static const std::set<std::string> names = {
+        "try", "catch", "throw", "addmagazinecargoglobal", "addweaponcargoglobal",
+        "aimpos", "allmissionobjects", "asltoatl", "assignedcommander", "assigneddriver",
+        "assignedgunner", "assignedvehicle", "assignedvehiclerole", "atltoasl", "cameraview", "clearmagazinecargoglobal",
+        "clearweaponcargoglobal", "createdisplay", "createmine", "ctrlscale", "ctrlsetfont", "ctrlsetfontheight",
+        "ctrltype", "currentmagazine", "datetonumber", "diag_log", "entities", "eyepos", "findemptyposition",
+        "finite", "getterrainheightasl", "hasinterface", "intersect", "joinassilent",
+        "lineintersects", "lineintersectswith", "markerbrush", "markershape", "markertext", "numbertodate",
+        "positioncameratoworld", "rankid", "say3d",
+        "screentoworld", "setunitposweak", "setvehicleposition", "surfacenormal", "systemchat",
+        "targetsquery", "terrainintersect", "triggertype", "visibleposition", "visiblepositionasl",
+        "worldtoscreen"};
+    std::string lower(name ? name : "");
+    for (char& c : lower)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return names.count(lower) > 0;
+}
+} // namespace
+
+void Arma3RegisterForArma2()
+{
+    static bool done = false;
+    if (done)
+        return;
+    done = true;
+    GameState::s_registrationFilter = &InArma2FromArma3;
+    {
+        const Arma3TableTag tag; // ends before opA3RscClose below, which is for every game
+        for (const GameNular& n : A3Nular)
+            GGameState.NewNularOp(n);
+        for (const GameFunction& f : A3Unary)
+            GGameState.NewFunction(f);
+        for (const GameOperator& o : A3Binary)
+            GGameState.NewOperator(o);
+        RegisterArma3WorldCommands();
+        Poseidon::Arma3Rsc::Register();
+        RegisterMacros(std::make_index_sequence<kMacroCount>{});
+        RegisterMacros2(std::make_index_sequence<sizeof(kMacros2) / sizeof(kMacros2[0])>{});
+        RegisterArma3ConfigCommands();
+    }
+    GameState::s_registrationFilter = nullptr;
+    // the stand-in title displays (GameStateExtA3Rsc.cpp) close themselves with it
+    GGameState.NewFunction(GameFunction(GameNothing, "opA3RscClose", Poseidon::Arma3Rsc::RscClose, GameScalar));
+    LOG_INFO(Script, "Arma 2: its commands kept with Arma 3's registered (try/catch, vehicles, entities, say3D, ...)");
+}
+
+// for the Arma 2 table, which registers assignedItems (GameStateExtA2.cpp)
+GameValue A3AssignedItems(const GameState* state, GameValuePar oper1)
+{
+    return A3AssignedItemsOf(state, oper1);
 }

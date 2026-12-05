@@ -1,0 +1,7 @@
+# Dunst-Diagnose (11.11.): warum macht der Dunst alles schwarz, auch mit Schleier 0?
+dunst0            WGR_TUNNEL_HAZE=0
+sigma0            WGR_TUNNEL_HAZE_SIGMA=0
+dist1             WGR_TUNNEL_HAZE_DISTANCE=1
+dist10            WGR_TUNNEL_HAZE_DISTANCE=10
+farbe0            WGR_TUNNEL_HAZE_COLOR_R=0 WGR_TUNNEL_HAZE_COLOR_G=0 WGR_TUNNEL_HAZE_COLOR_B=0 WGR_TUNNEL_HAZE_VEIL=0
+sig0.001          WGR_TUNNEL_HAZE_SIGMA=0.001 WGR_TUNNEL_HAZE_VEIL=0

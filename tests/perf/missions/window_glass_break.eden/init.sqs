@@ -1,0 +1,18 @@
+; WGR_WINDOW_GLASS proof (2026-10-31): panes of the Morton cafe (hospoda_mesto, Everon) shot out.
+; The player fires real M16 rounds at the nearest west-facade pane (the round's own flight breaks it,
+; Shots.cpp -> WindowGlass::BreakAlongSegment); scripted lines through the same code then break the
+; panes the inside pose sees. Positions [x, z, y], found with a shot sweep. Needs WGR_WINDOW_GLASS=1.
+~22
+player setPos [5089.9, 3978.9, 0]
+~0.5
+player setDir 14
+~0.4
+player fire "M16"
+~0.6
+_n = triWindowGlassShoot [5085.24, 3983.07, 17.90, 5092.29, 3985.63, 17.90]
+~0.4
+_n = triWindowGlassShoot [5083.78, 3989.98, 17.90, 5090.83, 3992.54, 17.90]
+~0.4
+_n = triWindowGlassShoot [5084.99, 3993.62, 18.30, 5092.04, 3996.18, 18.30]
+~0.5
+hint format ["%1", triWindowGlassCensus]

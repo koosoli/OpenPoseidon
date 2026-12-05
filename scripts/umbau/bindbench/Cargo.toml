@@ -1,0 +1,12 @@
+[package]
+name = "bindbench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+wgpu = { version = "=30.0.1", default-features = false, features = ["vulkan", "wgsl", "noop"] }
+pollster = "0.4"
+
+[profile.release]
+debug = false
+[workspace]

@@ -4,6 +4,8 @@
 #include <Poseidon/Core/Types.hpp>
 #include <Poseidon/Foundation/Math/Math3D.hpp>
 
+#include <vector>
+
 namespace Poseidon
 {
 struct TLMaterial;
@@ -102,7 +104,22 @@ public:
 	// While true the animation system does the skinning on the CPU and the backend draws
 	// this mesh through the UNSKINNED pipeline, uploading the posed vertices as usual.
 	bool cpuPosed = false;
+	// PERF-GPU-PARTS: vehicle part animation (wheels, dampers, steering wheel, turret, doors,
+	// rotors -- every Animation::Transform on a graphical LOD) as one palette matrix per animated
+	// named selection, skinned on the GPU, instead of rewriting this shared shape's vertices on
+	// the CPU for every draw and re-hashing / re-uploading them (Animation.cpp, GpuPartTransform).
+	// gpuPartState: 0 = learning which selections animate (CPU path meanwhile), 1 = active,
+	// 2 = refused for good (CPU path). partSkinned: the skin data came from here, not an RTM
+	// skeleton.
+	uint8_t gpuPartState = 0;
+	bool partSkinned = false;
+	uint16_t gpuPartRepeats = 0;
+	std::vector<int> gpuPartSels;
+	std::vector<Matrix4> gpuPartMats;
 	~VertexBuffer() override {}
+
+	//! Whether the backend draws this buffer through its GPU-skinned pipeline.
+	virtual bool IsGpuSkinned() const { return false; }
 
 	// update vertices if necessary
 	virtual void Update(const Shape &src, bool dynamic) = 0;

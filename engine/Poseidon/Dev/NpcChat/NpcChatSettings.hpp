@@ -35,6 +35,8 @@ enum class SttProvider : int
     Custom, // OpenAI-compatible /audio/transcriptions (e.g. a local whisper.cpp server)
     ElevenLabs, // Scribe speech-to-text
     Gemini,     // AI Studio key: Gemini listens to the clip and writes it down (free tier)
+    Azure,      // Microsoft Azure AI Speech: a Speech resource's key and its region (free F0 tier)
+    OpenRouter, // a model that hears audio, over OpenRouter's chat completions (the LLM's OpenRouter key)
     Count
 };
 
@@ -47,8 +49,22 @@ enum class TtsProvider : int
     Custom, // OpenAI-compatible /audio/speech (e.g. a local Kokoro/Piper server)
     ElevenLabs,
     Gemini, // AI Studio key: Gemini's own speech models, free tier with small limits
+    Azure,  // Microsoft Azure AI Speech neural voices: a Speech resource's key and its region (free F0 tier)
+    OpenRouter, // a model that speaks, over OpenRouter's streamed chat completions (the LLM's OpenRouter key)
+    LocalParadee, // Paradee-8M (NpcChatParadee.hpp): a small neural voice on this PC, free, offline, no key
     Count
 };
+
+/// What speaks Conquest's radio, the war's reports (owner, 2026-11-01: "make Puck the default voice for conquest
+/// mode ... make sure windows voices would still be selectable").
+enum class RadioVoice : int
+{
+    Paradee = 0, // the local Paradee voice, Puck (a Windows voice when assets/voice is missing)
+    NpcChat,     // the voices NPC chat speaks with
+    Windows,     // Windows voices
+    Count
+};
+const char* RadioVoiceName(RadioVoice v);
 
 const char* LlmProviderName(LlmProvider p);
 const char* SttProviderName(SttProvider p);
@@ -117,14 +133,17 @@ struct Settings
     std::string ttsModel;
     std::string ttsBaseUrl;
     std::string ttsVoices; // comma-separated pool; each squad member keeps one voice
+    std::string windowsVoice; // the Windows voice that speaks when Windows voices do ("": a male voice per soldier)
     std::string ttsLanguage = "en-US";
     float ttsVolume = 1.0f;
     bool ttsRadioWhenFar = true; // beyond 40 m the reply plays as radio (2D) rather than 3D
+    RadioVoice radioVoice = RadioVoice::Paradee; // Conquest's radio (SayOnRadio)
     bool muteGameVoices = true; // silence the game's own radio speech ("Roger", "Form line") while NPC voices speak
     bool logTraffic = false;    // write every request/response to TrafficLogPath() (keys hidden)
 
     int chatKey = 73; // SDL_SCANCODE_INSERT: open the text box
-    int talkKey = 57; // SDL_SCANCODE_CAPSLOCK: hold to talk (the game's own voice-chat key; NPC chat is single-player only)
+    int talkKey = 24; // SDL_SCANCODE_U: hold to talk. Not Caps Lock: that is the game's own voice-over-net key
+                      // (VoiceOverNetPushToTalk), and U is bound to nothing in play.
 
     int maxRequestsPerMinute = 12; // protects the player's API bill from a runaway loop
     int requestTimeoutSeconds = 90; // free models are often queued, and thinking models think first

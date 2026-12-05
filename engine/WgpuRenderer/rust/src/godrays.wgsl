@@ -267,7 +267,10 @@ fn fs_march(in: VsOut) -> @location(0) vec4<f32> {
         let hit = gr.inv_view_proj * vec4<f32>(ndc, 1.0 - depth, 1.0);
         end = min(length(hit.xyz / hit.w), max_dist);
     }
-    if (end <= 1.0) {
+    // FROXEL-FOG: with the froxel volume on, the near field [0, tune2.y) is its job (sun through the
+    // same occluders, plus mist and local lights) and this march covers only what lies beyond it.
+    let start = max(gr.tune2.y, 0.0);
+    if (end <= max(start, 1.0)) {
         return vec4<f32>(0.0, 0.0, 0.0, depth);
     }
 
@@ -284,10 +287,10 @@ fn fs_march(in: VsOut) -> @location(0) vec4<f32> {
     // they cannot be seen.
     var inscatter = 0.0;
     var transmit = 1.0;
-    var t_prev = 0.0;
+    var t_prev = start;
     for (var i = 0; i < steps; i = i + 1) {
         let w = (f32(i) + 1.0) / f32(steps);
-        let t_next = end * w * w;
+        let t_next = start + (end - start) * w * w;
         let dt = t_next - t_prev;
         if (dt > 0.0) {
             let t = t_prev + dt * jitter;

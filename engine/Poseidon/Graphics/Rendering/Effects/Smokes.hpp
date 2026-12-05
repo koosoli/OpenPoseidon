@@ -128,6 +128,15 @@ class Cloudlet: public Smoke
 	float _alpha0 = -1.0f;
 	bool _groundChecked = false;
 	bool _smokeShadow = true;
+	// SMOKE-WIND: the air this puff rides in (horizontal, m/s). It relaxes toward the wind as it
+	// is NOW (LegacySmokeWindRelax seconds), so a change of wind turns the smoke already in the
+	// air within a couple of seconds, smoothly; the puff's own motion through that air (its
+	// burst, its spread) still brakes at the class's side friction, as before.
+	float _airX = 0.0f, _airZ = 0.0f;
+	bool _airInit = false;
+	//! SMOKE-WIND: >= 0 -- the side speed SetSideSpeed asked for is the wind times this, kept
+	//! current (rifle smoke); < 0 -- a fixed side speed (every 2001 source: 0, 0)
+	float _sideWindCoef = -1.0f;
 
 	public:
 	Cloudlet( LODShapeWithShadow *shape, float duration, float loopedDuration=0 );
@@ -150,6 +159,8 @@ class Cloudlet: public Smoke
 		_xSpeed0=xS0,_zSpeed0=zS0;
 		_xFriction=xF,_zFriction=zF; // deceleration until speed0
 	}
+	//! SMOKE-WIND: the side speed follows the current wind times `coef` (see _sideWindCoef)
+	void SetSideWindCoef(float coef) {_sideWindCoef = coef;}
 	void SetColor(ColorVal color) {_cloudletColor = color;}
 	void SetTemperature(float t, float dt, CloudletTTable *table);
 	//! SMK-036: this particle as a ground-shadow blob; false if it is too faint to bother.
@@ -652,6 +663,8 @@ class Explosion: public Vehicle
 	float _minLightTime;
 	OLink<Vehicle> _owner; // who owned the shot
 	bool _fireVolumeSpawned = false; // FIRE-001: the volumetric burst, once
+	bool _shakeSent = false; // BOOM-SHAKE: the camera shake, once
+	float _flashAge = 0.0f; // BLAST-FLASH: seconds since the blast, for the flash's curve
 
 	public:
 	Explosion
@@ -1051,6 +1064,8 @@ private:
   // Script which will be executed before destroying the particle.
   RString _BeforeDestroyScript;
 public:
+  // (from Open Malprave, debug idea 17) the SQS script whose drop made it ("" none) - triDropStats
+  RString _dropScript;
   CParticle(
     LODShapeWithShadow *Shape, RString AnimationName, EParticleType PType, float TimerPeriod, float LifeTime,
     Vector3Par Position, Vector3Par MoveVelocity, float RotationVelocity,

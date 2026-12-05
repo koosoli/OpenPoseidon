@@ -1,5 +1,6 @@
 #include "EarthFeatureStream.hpp"
 #include "EarthContentSource.hpp"
+#include "EarthRoads2.hpp"
 #include <Poseidon/World/Terrain/EarthPlannerMap.hpp>
 #include <cjson/cJSON.h>
 #include <algorithm>
@@ -176,7 +177,7 @@ void Tree(Features::Mesh& result, const Features::Ground& g, Point p, double h, 
     }
     ++batch.features;
 }
-void Forest(Features::Mesh& result, const Features::Ground& g, const cJSON* geometry)
+void Forest(Features::Mesh& result, const Features::Ground& g, const cJSON* geometry, const cJSON* holes = nullptr)
 {
     // Choose a source-derived frame, independent of camera origin, source file
     // cell and closed-ring ordering. Geometry edits may intentionally move it.
@@ -207,6 +208,31 @@ void Forest(Features::Mesh& result, const Features::Ground& g, const cJSON* geom
     // Bound the inverse projection of the resident rectangle by a disk. Its
     // derivative stretches by at most 1/up at its farthest corner; a subsequent
     // orthographic projection cannot increase that spherical arc length.
+    // inner rings (clearings), from the vector-tile cells' "holes" extension; Overpass ways carry none
+    std::vector<std::vector<Point>> clearings;
+    const cJSON* hole = nullptr;
+    cJSON_ArrayForEach(hole, holes)
+    {
+        if (clearings.size() >= 64 || cJSON_GetArraySize(hole) < 4 || cJSON_GetArraySize(hole) > 257)
+            continue;
+        std::vector<Point> ring;
+        for (int i = 0; i < cJSON_GetArraySize(hole) - 1; ++i)
+        {
+            const auto* node = cJSON_GetArrayItem(hole, i);
+            const auto p = Earth::ToLocal(anchor.latitude, anchor.longitude, Number(node, "lat"), Number(node, "lon"));
+            ring.push_back({p.x, p.z});
+        }
+        clearings.push_back(std::move(ring));
+    }
+    const auto inside = [&](Point p)
+    {
+        if (!Inside(p, polygon))
+            return false;
+        for (const auto& c : clearings)
+            if (Inside(p, c))
+                return false;
+        return true;
+    };
     const double lowX = double(g.x) + 4, lowZ = double(g.z) + 4, highX = double(g.x) + double(g.grid) * 256 - 4,
                  highZ = double(g.z) + double(g.grid) * 256 - 4;
     if (lowX > highX || lowZ > highZ)
@@ -235,7 +261,7 @@ void Forest(Features::Mesh& result, const Features::Ground& g, const cJSON* geom
             const auto local = Earth::ToLocal(g.latitude, g.longitude, coordinate.latitude, coordinate.longitude);
             if (!local.visible || local.x < lowX || local.x > highX || local.z < lowZ || local.z > highZ)
                 continue;
-            if (Inside({x, z}, polygon))
+            if (inside({x, z}))
             {
                 const size_t before = result.trees.size();
                 Tree(result, g, {local.x, local.z}, 9, true);
@@ -253,7 +279,7 @@ void Forest(Features::Mesh& result, const Features::Ground& g, const cJSON* geom
             const uint64_t seed = EarthTrees::GeographicSeed(sample.latitude, sample.longitude);
             const double jx = (double((seed >> 8) & 0xffff) / 65535.0 - .5) * s * .8,
                          jz = (double((seed >> 24) & 0xffff) / 65535.0 - .5) * s * .8;
-            if (!Inside({x + jx, z + jz}, polygon))
+            if (!inside({x + jx, z + jz}))
                 continue;
             const auto coordinate = Earth::FromLocal(anchor.latitude, anchor.longitude, x + jx, z + jz);
             const auto local = Earth::ToLocal(g.latitude, g.longitude, coordinate.latitude, coordinate.longitude);
@@ -323,6 +349,57 @@ void Water(Features::Mesh& result, const Features::Ground& g, std::vector<Point>
     if (high - low > 8)
         return; // No hydrological flattening in this prototype.
     const float y = low + .16f;
+    // The level is the shore's, read at the outline's vertices only. A lake whose outline is coarse (the vector
+    // tiles' simplified and cell-clipped rings, a long reservoir reduced to 255 points, islands -- holes -- that this
+    // fill ignores) has hills inside it, and the flat sheet then lay over valleys and forest with the hills poking
+    // through it: the false blue patches over the Harz (2026-11-29). Sample the ground inside the outline and along
+    // it; where more than a few percent stands clearly above the water, the sheet is not drawn (the photograph shows
+    // the lake). Real lakes pass: their bed is under the level everywhere but at the very shore.
+    {
+        float minX = INFINITY, maxX = -INFINITY, minZ = INFINITY, maxZ = -INFINITY;
+        for (auto v : p)
+            minX = std::min(minX, float(v.x)), maxX = std::max(maxX, float(v.x)), minZ = std::min(minZ, float(v.z)),
+            maxZ = std::max(maxZ, float(v.z));
+        const float step = std::max(20.0f, std::sqrt(float(std::abs(area)) * 0.5f) / 24.0f);
+        int samples = 0, dry = 0;
+        const auto inside = [&](float x, float z)
+        {
+            bool in = false;
+            for (size_t i = 0, j = p.size() - 1; i < p.size(); j = i++)
+                if ((p[i].z > z) != (p[j].z > z) &&
+                    x < (p[j].x - p[i].x) * (z - p[i].z) / (p[j].z - p[i].z) + p[i].x)
+                    in = !in;
+            return in;
+        };
+        const auto test = [&](Point q)
+        {
+            ++samples;
+            if (Height(g, q) > y + 3.0f)
+                ++dry;
+        };
+        for (float z = minZ + step * .5f; z < maxZ; z += step)
+            for (float x = minX + step * .5f; x < maxX; x += step)
+                if (inside(x, z))
+                {
+                    Point q = p.front();
+                    q.x = x, q.z = z;
+                    test(q);
+                }
+        // along the outline between the vertices: a simplified edge cuts across a spur
+        for (size_t i = 0; i < p.size(); ++i)
+        {
+            const auto a = p[i], b = p[(i + 1) % p.size()];
+            const int n = int(std::hypot(b.x - a.x, b.z - a.z) / step);
+            for (int k = 1; k < n; ++k)
+            {
+                Point q = a;
+                q.x = a.x + (b.x - a.x) * k / n, q.z = a.z + (b.z - a.z) * k / n;
+                test(q);
+            }
+        }
+        if (samples > 0 && dry > std::max(1, samples / 25))
+            return;
+    }
     std::vector<uint32_t> active(p.size()), indices;
     std::iota(active.begin(), active.end(), 0);
     while (active.size() > 3)
@@ -361,7 +438,8 @@ void Water(Features::Mesh& result, const Features::Ground& g, std::vector<Point>
     ++batch.features;
 }
 void Append(Features::Mesh& result, const std::string& json, const Features::Ground& g, Features::Cell cell,
-            std::unordered_set<std::string>& ids, const std::function<bool()>& cancelled)
+            std::unordered_set<std::string>& ids, const std::function<bool()>& cancelled,
+            std::vector<EarthRoads2::Pending>* roads2 = nullptr)
 {
     if (json.size() > Features::MaxBytes || g.heights.size() != 257 * 257 || !std::isfinite(g.grid) || g.grid <= 0 ||
         !std::isfinite(g.latitude) || !std::isfinite(g.longitude) || std::abs(g.latitude) > 84)
@@ -419,10 +497,13 @@ void Append(Features::Mesh& result, const std::string& json, const Features::Gro
                 continue;
             }
             std::vector<Point> p;
+            std::vector<uint64_t> keys;
             for (int i = 0; i < count; ++i)
             {
                 const auto* node = cJSON_GetArrayItem(geometry, i);
                 p.push_back(Local(Number(node, "lat"), Number(node, "lon"), g, cell));
+                if (roads2)
+                    keys.push_back(EarthRoads2::NodeKey(Number(node, "lat"), Number(node, "lon")));
             }
             if (*Text(tags, "highway"))
             {
@@ -433,6 +514,18 @@ void Append(Features::Mesh& result, const std::string& json, const Features::Gro
                 {
                     ++result.skipped;
                     continue;
+                }
+                // EARTH-ROADS2: the way for the cross-sectioned ribbons too (built once all cells are read)
+                if (roads2)
+                {
+                    EarthRoads2::Pending way;
+                    if (EarthRoads2::Classify([&](const char* key) { return Text(tags, key); }, way))
+                    {
+                        way.keys = std::move(keys);
+                        for (const auto& q : p)
+                            way.x.push_back(q.x), way.z.push_back(q.z);
+                        roads2->push_back(std::move(way));
+                    }
                 }
                 const bool path = highway == "path" || highway == "footway" || highway == "cycleway" ||
                                   highway == "track" || highway == "bridleway";
@@ -462,7 +555,7 @@ void Append(Features::Mesh& result, const std::string& json, const Features::Gro
                     continue;
                 }
                 p.pop_back();
-                Forest(result, g, geometry);
+                Forest(result, g, geometry, cJSON_GetObjectItemCaseSensitive(element, "holes"));
             }
             else
                 ++result.skipped;
@@ -481,7 +574,11 @@ EarthFeatureStream::Mesh EarthFeatureStream::BuildCell(const std::string& json, 
     result.revision = ground.revision;
     result.generation = ground.generation;
     std::unordered_set<std::string> ids;
-    Append(result, json, ground, cell, ids, {});
+    std::vector<EarthRoads2::Pending> roads2;
+    const bool armed = EarthRoads2::Armed();
+    Append(result, json, ground, cell, ids, {}, armed ? &roads2 : nullptr);
+    if (armed)
+        EarthRoads2::Build(roads2, ground, result.roads2);
     return result;
 }
 EarthFeatureStream::Mesh EarthFeatureStream::BuildNeighborhood(const std::filesystem::path& cache, const Ground& ground,
@@ -492,6 +589,8 @@ EarthFeatureStream::Mesh EarthFeatureStream::BuildNeighborhood(const std::filesy
     result.revision = ground.revision;
     result.generation = ground.generation;
     std::unordered_set<std::string> ids;
+    std::vector<EarthRoads2::Pending> roads2;
+    const bool armed = EarthRoads2::Armed();
     constexpr int offsets[9][2] = {{0, 0}, {-1, 0}, {1, 0}, {0, -1}, {0, 1}, {-1, -1}, {-1, 1}, {1, -1}, {1, 1}};
     bool found = false;
     for (const auto& offset : offsets)
@@ -524,12 +623,14 @@ EarthFeatureStream::Mesh EarthFeatureStream::BuildNeighborhood(const std::filesy
             result.error = "feature cell read failed";
             continue;
         }
-        Append(result, json, ground, cell, ids, cancelled);
+        Append(result, json, ground, cell, ids, cancelled, armed ? &roads2 : nullptr);
         if (result.error == "request cancelled" || Triangles(result) >= MaxTriangles)
             break;
     }
     if (!found)
         result.error = "no cached feature cells in 3x3 window";
+    else if (armed && result.error != "request cancelled")
+        EarthRoads2::Build(roads2, ground, result.roads2, cancelled);
     return result;
 }
 EarthFeatureStream::EarthFeatureStream(std::filesystem::path cache) : _cache(std::move(cache))
@@ -562,16 +663,25 @@ void EarthFeatureStream::Request(const EarthTerrainStream::Patch& p, float x, fl
     const auto coordinate = Earth::FromLocal(p.originLatitude, p.originLongitude, x, z);
     if (!std::isfinite(coordinate.latitude) || std::abs(coordinate.latitude) > 84)
         return;
-    const auto cell = EarthBuildingStream::CellAt(coordinate.latitude, coordinate.longitude);
     std::lock_guard lock(_mutex);
+    // EARTH-FLICKER (EarthBuildingStream::Hold): a sticky cell, and a new patch of the same cell and origin neither
+    // cancels the build under way nor drops a finished one
+    const bool sameOrigin = _requested && p.originRevision == _ground.revision, hold = EarthBuildingStream::Hold();
+    const auto cell = hold && sameOrigin
+                          ? EarthBuildingStream::StickyCellAt(coordinate.latitude, coordinate.longitude, _cell)
+                          : EarthBuildingStream::CellAt(coordinate.latitude, coordinate.longitude);
     if (_requested && cell == _cell && p.generation == _ground.generation && p.originRevision == _ground.revision)
         return;
+    const bool restart = !hold || !sameOrigin || !(cell == _cell);
     _cell = cell;
     _ground = {p.x, p.z, p.gridMetres, p.originLatitude, p.originLongitude, p.originRevision, p.generation, p.heights};
-    ++_request;
+    if (restart)
+    {
+        ++_request;
+        _ready.reset();
+    }
     _requested = true;
     _pending = true;
-    _ready.reset();
     _wake.notify_one();
 }
 std::unique_ptr<EarthFeatureStream::Mesh> EarthFeatureStream::TakeReady()

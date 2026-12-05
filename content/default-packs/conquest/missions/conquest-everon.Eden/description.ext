@@ -1,0 +1,3 @@
+// Conquest on Everon, single player. The war itself (sides, squads, objectives) is conquest.hpp,
+// shared with the multiplayer mission (MPMissions/conquest-everon-mp.Eden).
+#include "conquest.hpp"

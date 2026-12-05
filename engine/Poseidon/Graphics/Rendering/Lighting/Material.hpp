@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 // Surface material properties; primary consumer is ShapeSection.
@@ -94,6 +95,9 @@ class TexMaterial: public RefCountWithLinks
 
 } // namespace Poseidon
 #include <Poseidon/Asset/Cache/AssetCache.hpp>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
 namespace Poseidon
 {
 
@@ -117,11 +121,33 @@ class TexMaterialBank
 	// resolve a texture-driven material via CfgTextureToMaterial
 	TexMaterial *TextureToMaterial(Texture *tex);
 
+	// MAT-LEGACY-RVMAT: the same lookup for a legacy (SP3X) section, but only when the
+	// entry names an .rvmat FILE. OFP's own CfgTextureToMaterial points at '#' CfgMaterials
+	// classes that the legacy loader never applied; leaving those out keeps every retail
+	// surface exactly as it drew before. Memoised per texture name (hits and misses).
+	TexMaterial *TextureToRvMaterial(Texture *tex);
+
+	// MAT-LEGACY-RVMAT-SKINNED: true when `material` is an .rvmat that TextureToRvMaterial handed out,
+	// i.e. one an addon attached to a legacy texture through CfgTextureToMaterial. Lets the renderer
+	// and the hiddenSelections swap act on exactly those materials and leave authored RVMATs (Arma
+	// 1-3) and OFP's own '#' classes alone.
+	bool IsTextureRvMaterial(const TexMaterial *material) const;
+
 	// Free every cached material.  Called from world / mission teardown.
 	void Clear();
 
 	private:
+	// RFG-CRASH (2026-11-17): every member is reached from the asset task pool, not only the
+	// main thread -- FindShapeSections::Perform calls TextureToRvMaterial for each loaded shape,
+	// and the native Enfusion load and the object-stream workers convert shapes on the pool.
+	// Unsynchronised inserts into _rvByTexture corrupted its buckets and wedged the native
+	// Reforger load: one pool worker looped for good hashing 80-character keys while the main
+	// thread waited in ParallelFor (world.load watchdog, AppHang). Recursive: the lookups
+	// call New().
+	mutable std::recursive_mutex _mutex;
 	::Poseidon::AssetCache<TexMaterial, Ref<TexMaterial>> _cache;
+	std::unordered_map<std::string, Ref<TexMaterial>> _rvByTexture;
+	std::unordered_set<const TexMaterial*> _rvMaterials; // every non-null _rvByTexture value
 };
 
 extern TexMaterialBank GTexMaterialBank;

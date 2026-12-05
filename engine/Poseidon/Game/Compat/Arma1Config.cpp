@@ -14,6 +14,7 @@
 //     under the private name A1_CfgMovesMaleSdr).
 
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
+#include <Poseidon/World/Entities/Weapons/Countermeasures.hpp>
 #include <Poseidon/Core/DynEnum.hpp>
 
 #include <Poseidon/Foundation/Framework/Log.hpp>
@@ -90,6 +91,40 @@ int ManPosValue(const std::string& name)
     if (_stricmp(name.c_str(), "ManPosSwimming") == 0)
         return 10; // no swimming pose in CWA's enum: treat as standing
     return -1000;
+}
+
+constexpr const char* kDeleteMarker = "__a1delete_";
+
+// Carries out the "delete X;" markers RapToText wrote: X goes from the class that holds the
+// marker, then the marker itself. Run after every merge step, so a later addon's delete removes
+// what the configs before it defined.
+int ApplyArmaDeletes(ParamClass& cls)
+{
+    int removed = 0;
+    const size_t prefix = std::strlen(kDeleteMarker);
+    std::vector<RStringB> markers;
+    for (int i = 0; i < cls.GetEntryCount(); i++)
+    {
+        const ParamEntry& e = cls.GetEntry(i);
+        if (e.IsClass())
+        {
+            if (ParamEntry* own = cls.FindEntryNoInheritance(e.GetName()); own && own->IsClass())
+                removed += ApplyArmaDeletes(*own->GetClassInterface());
+        }
+        else if (strncmp((const char*)e.GetName(), kDeleteMarker, prefix) == 0)
+            markers.push_back(e.GetName());
+    }
+    for (const RStringB& marker : markers)
+    {
+        const RStringB target = (const char*)marker + prefix;
+        if (cls.FindEntryNoInheritance(target))
+        {
+            cls.Delete(target);
+            removed++;
+        }
+        cls.Delete(marker);
+    }
+    return removed;
 }
 
 class RapToText
@@ -261,8 +296,11 @@ class RapToText
             else if (type == 3)
                 _out += indent + "class " + Str(at) + ";\n";
             else if (type == 4)
-                (void)Str(at); // "delete X;" -- the CWA config grammar has no delete, and
-                               // the classes Arma 1 deletes are UI ones this tree never uses
+                // "delete X;" -- the CWA config grammar has no delete: written as a marker value
+                // that ApplyArmaDeletes carries out on the merged config. Dropping it left Arma 1's
+                // 1.0 main-menu buttons (B_Campaign, B_SingleMission, ... which ui.pbo deletes) on
+                // top of its picture menu with the original UI (owner, 2026-11-05).
+                _out += indent + kDeleteMarker + Str(at) + "=1;\n";
             else if (type == 5)
             {
                 (void)U32(at); // array-append flag
@@ -700,6 +738,7 @@ struct LoadedConfig
     std::vector<std::string> patches;
     std::vector<std::string> requiredAddons;
     bool isBase = false;
+    bool hasDeletes = false; // its text carries "delete X;" markers (ApplyArmaDeletes)
 };
 
 void ImportIntoPars(const std::string& text, const char* what)
@@ -980,20 +1019,23 @@ bool AnimalMovesImported(const std::string& moves)
     // All of them at once, in one text with their base: the states' bases (StandBase,
     // Default, DefaultDie) and the action maps' (ManActions) live in CfgMovesAnimalsBase,
     // and a base named in another import is not found ("Undefined base class 'StandBase'").
+    // Arma 3 names the base CfgMovesAnimal_Base_F (goats, sheep, dogs, hens, rabbits, snakes,
+    // fish and turtles all derive their moves from it directly).
     static std::set<std::string> imported;
     static bool tried = false;
+    const std::string base = Generation() >= 3 ? "CfgMovesAnimal_Base_F" : "CfgMovesAnimalsBase";
     if (!tried)
     {
         tried = true;
         const ParamEntry& root = Arma1Pars();
-        const ParamEntry* b = root.FindEntryNoInheritance("CfgMovesAnimalsBase");
+        const ParamEntry* b = root.FindEntryNoInheritance(base.c_str());
         if (!b || !b->IsClass())
         {
-            LOG_WARN(Mission, "{}: CfgMovesAnimalsBase not found, animals are left out", Label());
+            LOG_WARN(Mission, "{}: {} not found, animals are left out", Label(), base);
             return false;
         }
         std::string text = SaveText(*b);
-        ReplaceFirst(text, "class CfgMovesAnimalsBase", "class A1_CfgMovesAnimalsBase");
+        ReplaceFirst(text, "class " + base, "class A1_" + base);
         // CWA's moves loader names the vehicle actions table; animals board nothing.
         const size_t open = text.find('{');
         if (open == std::string::npos)
@@ -1007,14 +1049,14 @@ bool AnimalMovesImported(const std::string& moves)
             if (!m.IsClass() || _strnicmp(name.c_str(), "CfgMoves", 8) != 0 || !m.FindEntry("States"))
                 continue;
             std::string mt = SaveText(m);
-            const std::string head = "class " + name + ": CfgMovesAnimalsBase";
+            const std::string head = "class " + name + ": " + base;
             if (mt.compare(0, head.size(), head) != 0 && mt.find(head) == std::string::npos)
                 continue;
-            ReplaceFirst(mt, head, "class A1_" + name + ": A1_CfgMovesAnimalsBase");
+            ReplaceFirst(mt, head, "class A1_" + name + ": A1_" + base);
             text += mt;
             names.push_back(name);
         }
-        ImportIntoPars(text, "CfgMovesAnimalsBase and the animals' moves as A1_");
+        ImportIntoPars(text, (base + " and the animals' moves as A1_").c_str());
         for (const std::string& n : names)
             if (Pars.FindEntry(("A1_" + n).c_str()))
                 imported.insert(Lower(n));
@@ -1087,7 +1129,8 @@ std::string EditorClassLabel(const std::string& a1Class)
                     label = text;
             }
     label.erase(std::remove(label.begin(), label.end(), '"'), label.end());
-    return label + " (Arma 1)";
+    // Arma 2 (and Arrowhead): the owner's form, 2026-10-26 -- "Cars (Arma2)"
+    return label + (Generation() == 2 ? " (Arma2)" : " (Arma 1)");
 }
 
 // Whether an Arma 2 vehicle class carries a real weapon, on itself or on any turret.
@@ -1100,9 +1143,14 @@ bool Arma2VehicleArmed(const ParamEntry& cls)
         for (int i = 0; i < weapons->GetSize(); i++)
         {
             const std::string w = Lower((const char*)(RStringB)(*weapons)[i]);
-            if (!w.empty() && w.find("horn") == std::string::npos && w.find("smoke") == std::string::npos &&
-                w.find("flare") == std::string::npos)
-                return true;
+            if (w.empty() || w.find("horn") != std::string::npos || w.find("smoke") != std::string::npos ||
+                w.find("flare") != std::string::npos)
+                continue;
+            // Arma 3: a laser designator (Darter, SDV, Nyx scout) or the FakeWeapon of radars and pods
+            // shoots nothing; counted as a gun they kept their CWA carrier's rockets or Browning
+            if (Generation() == 3 && (w.find("laserdesignator") != std::string::npos || w == "fakeweapon"))
+                continue;
+            return true;
         }
         return false;
     };
@@ -1377,13 +1425,35 @@ bool Arma1BallisticsOn()
     return on && (Generation() == 1 || Generation() == 2);
 }
 
+// Arma 3 ammunition for the infantry's magazines (OP_A3_BALLISTICS=0: the CWA carrier's).
+// Vehicle weapons keep CWA's rounds: their armour is still the CWA carrier's (decision 3).
+bool Arma3BallisticsOn()
+{
+    static const bool on = [] {
+        const char* e = std::getenv("OP_A3_BALLISTICS");
+        return !(e && *e == '0');
+    }();
+    return on && Generation() == 3;
+}
+
 // A generated CfgAmmo class A1a_<ammo> on the CWA ammunition `cwaAmmo` of the same kind
 // (simulation, model, sounds, guidance), with the damage of the Arma 1 ammunition: hit,
 // indirectHit, indirectHitRange. Returns cwaAmmo when ballistics are off or the Arma 1
 // ammunition does not resolve.
-std::string Arma1AmmoClass(const std::string& a1Ammo, const std::string& cwaAmmo)
+// Arma 3 (`infantry`, a soldier's magazine): also its flight -- airFriction, coefGravity,
+// timeToLive of a bullet, shell or grenade, the fuse of a thrown grenade, thrust and top speed of
+// a rocket or missile -- and typicalSpeed (a3TypicalSpeed, ShotShell::SpeedHitScale).
+std::string Arma1AmmoClass(const std::string& a1Ammo, const std::string& cwaAmmo, bool infantry = false)
 {
-    if (!Arma1BallisticsOn() || a1Ammo.empty() || cwaAmmo.empty())
+    const bool arma3 = infantry && Arma3BallisticsOn();
+    // Arma 3: its own sounds where the round lands and passes the listener, also with its
+    // ballistics off (OP_A3_WEAPON_SOUNDS=0: the carrier's)
+    static const bool a3Sounds = [] {
+        const char* e = std::getenv("OP_A3_WEAPON_SOUNDS");
+        return !(e && *e == '0');
+    }();
+    const bool arma3Sounds = infantry && a3Sounds && Generation() == 3;
+    if ((!Arma1BallisticsOn() && !arma3 && !arma3Sounds) || a1Ammo.empty() || cwaAmmo.empty())
         return cwaAmmo;
     const ParamEntry* a1 = FindConfigClass("CfgAmmo", a1Ammo.c_str());
     const ParamEntry* cwaRoot = Pars.FindEntry("CfgAmmo");
@@ -1397,7 +1467,7 @@ std::string Arma1AmmoClass(const std::string& a1Ammo, const std::string& cwaAmmo
     int values = 0;
     for (const char* key : {"hit", "indirectHit", "indirectHitRange"})
     {
-        const ParamEntry* e = a1->FindEntry(key);
+        const ParamEntry* e = Arma1BallisticsOn() || arma3 ? a1->FindEntry(key) : nullptr;
         if (!e || e->IsClass() || e->IsArray())
             continue;
         const float v = (float)*e;
@@ -1407,6 +1477,60 @@ std::string Arma1AmmoClass(const std::string& a1Ammo, const std::string& cwaAmmo
         std::snprintf(line, sizeof(line), "\t\t%s=%g;\r\n", key, v);
         text += line;
         values++;
+    }
+    if (arma3)
+    {
+        // what the CWA carrier is decides what of Arma 3's flight applies: the engine flies a
+        // missile by thrust and top speed, a bullet, shell or grenade by air friction and gravity
+        const std::string cwaSim = Lower(StringValue(*cwaRoot->FindEntry(cwaAmmo.c_str()), "simulation"));
+        const std::string a3Sim = Lower(StringValue(*a1, "simulation"));
+        const bool missile = cwaSim == "shotmissile" || cwaSim == "shotrocket";
+        const bool ballistic = cwaSim == "shotshell" || cwaSim == "shotbullet";
+        const auto number = [&](const char* key, float& out) {
+            const ParamEntry* e = a1->FindEntry(key);
+            if (!e || e->IsClass() || e->IsArray())
+                return false;
+            out = (float)*e;
+            return std::isfinite(out);
+        };
+        const auto write = [&](const char* key, float v) {
+            char line[96];
+            std::snprintf(line, sizeof(line), "\t\t%s=%g;\r\n", key, v);
+            text += line;
+            values++;
+        };
+        float v = 0;
+        if (ballistic)
+        {
+            // Arma 3 writes a bullet's drag negative, as this engine reads it (accel = v|v| airFriction);
+            // a rocket's positive airFriction means something else and is never taken
+            if (number("airFriction", v) && v < 0.0f && v > -0.1f)
+                write("airFriction", v);
+            if (number("coefGravity", v) && v > 0.0f && v < 10.0f)
+                write("coefGravity", v);
+            if (number("timeToLive", v) && v > 0.0f && v < 1000.0f)
+                write("timeToLive", v);
+            // the hand grenade's fuse (GrenadeHand: 5 s); a 40 mm grenade or a bullet goes off on contact
+            if (a3Sim == "shotgrenade" && number("explosionTime", v) && v > 0.0f && v < 60.0f)
+                write("explosionTime", v);
+            if (a3Sim == "shotbullet" && number("typicalSpeed", v) && v > 0.0f && v < 5000.0f)
+                write("a3TypicalSpeed", v);
+        }
+        if (missile)
+        {
+            for (const char* key : {"maxSpeed", "thrust", "thrustTime", "initTime"})
+                if (number(key, v) && v >= 0.0f && v < 10000.0f)
+                    write(key, v);
+        }
+    }
+    // Arma 3: where the round lands (hit lists by surface) and passes the listener (fly-by,
+    // supersonic crack) -- for rounds the carrier fires as bullets; rockets, shells and grenades
+    // keep the carrier's explosion
+    if (arma3Sounds)
+    {
+        const std::string sim = Lower(StringValue(*cwaRoot->FindEntry(cwaAmmo.c_str()), "simulation"));
+        if (sim == "shotbullet" || sim == "shotspread")
+            text += Arma3AmmoSoundsText(*a1, values);
     }
     // Arma 2: where a round lands it sounds like Arma 2's -- earth, buildings, a man, armour --
     // instead of CWA's ricochets. Arma 2 names more surfaces than CWA's four; each CWA list
@@ -1420,6 +1544,7 @@ std::string Arma1AmmoClass(const std::string& a1Ammo, const std::string& cwaAmmo
     {
         static const char* const lists[][2] = {
             {"hitGround", "hitGroundSoft"}, {"hitMan", "hitMan"}, {"hitArmor", "hitArmor"}, {"hitBuilding", "hitBuilding"}};
+        std::set<std::string> written; // a sample several lists name is written once (run 46: "soundHit: Member already defined")
         for (const auto& [cwaKey, a2Key] : lists)
         {
             const ParamEntry* list = a1->FindEntry(a2Key);
@@ -1434,7 +1559,8 @@ std::string Arma1AmmoClass(const std::string& a1Ammo, const std::string& cwaAmmo
                 if (triple.empty())
                     continue;
                 const std::string own = "a2_" + sample;
-                samples += "\t\t" + own + "[]={" + triple + "};\r\n";
+                if (written.insert(Lower(own)).second)
+                    samples += "\t\t" + own + "[]={" + triple + "};\r\n";
                 char prob[32];
                 std::snprintf(prob, sizeof(prob), ",%g", (float)(*list)[i + 1]);
                 entries += std::string(n++ ? "," : "") + "\"" + own + "\"" + prob;
@@ -1617,7 +1743,17 @@ std::string Arma1VehicleWeaponsText(const ParamEntry& vehicle, std::string& summ
                         std::snprintf(line, sizeof(line), "\t\treloadTime=%g;\r\n", (float)*r);
                         mt += line;
                     }
-                    if (Generation() == 2)
+                    if (Generation() == 3)
+                    {
+                        // Arma 3: the weapon's own shot (its sound set's first sample)
+                        if (const std::string shot = Arma3WeaponShotSound(*weapon); !shot.empty())
+                        {
+                            mt += "\t\tsound[]={";
+                            QuoteConfigString(mt, shot.c_str());
+                            mt += ",1,1};\r\n";
+                        }
+                    }
+                    else if (Generation() == 2)
                     {
                         if (const std::string shot = Arma2WeaponShot(*weapon); !shot.empty())
                             mt += "\t\tsound[]={" + shot + "};\r\n";
@@ -1670,7 +1806,8 @@ std::string Arma1VehicleWeaponsText(const ParamEntry& vehicle, std::string& summ
         const char* cwaAmmo = nullptr;
         if (sim == "shotbullet")
         {
-            if (has("20mm") || has("23mm") || has("25mm") || has("30mm") || has("_30") || has("2a42"))
+            if (has("20mm") || has("23mm") || has("25mm") || has("30mm") || has("_30") || has("2a42") ||
+                has("35mm") || has("_35") || has("40mm")) // Arma 3: the Cheetah's 35 mm, the 40 mm cannons
                 base = "MachineGun30", cwaAmmo = "Bullet30";
             else if (has("127") || has("12_7") || has("145") || has("14_5"))
                 base = "MachineGun12_7", cwaAmmo = "Bullet12_7";
@@ -1700,7 +1837,10 @@ std::string Arma1VehicleWeaponsText(const ParamEntry& vehicle, std::string& summ
         else if (sim == "shotmissile")
         {
             const ParamEntry* lock = ammo ? ammo->FindEntry("airLock") : nullptr;
-            const bool antiAir = lock && !lock->IsClass() && !lock->IsArray() && (int)*lock == 1;
+            // Arma 1/2: airLock 1 locks on aircraft; Arma 3: 2 is air only (Titan AA, ASRAAM),
+            // 1 air and ground
+            const int lockValue = lock && !lock->IsClass() && !lock->IsArray() ? (int)*lock : 0;
+            const bool antiAir = Generation() >= 3 ? lockValue >= 2 : lockValue == 1;
             if (antiAir)
             {
                 // Sidewinder, R-73, Stinger: CWA's own anti-aircraft launcher, not an AT missile
@@ -1736,6 +1876,9 @@ std::string Arma1VehicleWeaponsText(const ParamEntry& vehicle, std::string& summ
             // no aircraft has a slot for -- the AV-8B (AA)'s Sidewinders and the Su-34's R-73s were
             // dropped at AddWeapon and both flew with the cannon only (owner, 2026-10-25)
             text += "\t\tweaponType=65536;\r\n";
+            // its round's sound for each round (EntityAI::FireWeaponEffects), not CWA's MG loop:
+            // the HMMWV's M2 sounded like single shots, the AH-1Z's M197 like a looping triple
+            text += "\t\ta1SoundPerRound=1;\r\n\t\tsoundContinuous=0;\r\n";
             const std::string display = StringValue(*weapon, "displayName");
             const std::string magDisplay = StringValue(*mag, "displayName");
             text += "\t\tdisplayName=";
@@ -1767,7 +1910,17 @@ std::string Arma1VehicleWeaponsText(const ParamEntry& vehicle, std::string& summ
                 std::snprintf(line, sizeof(line), "\t\tautoFire=%d;\r\n", (int)*af ? 1 : 0);
                 text += line;
             }
-            if (Generation() == 2)
+            if (Generation() == 3)
+            {
+                // Arma 3: the weapon's own shot (its sound set's first sample)
+                if (const std::string shot = Arma3WeaponShotSound(*weapon); !shot.empty())
+                {
+                    text += "\t\tsound[]={";
+                    QuoteConfigString(text, shot.c_str());
+                    text += ",1,1};\r\n";
+                }
+            }
+            else if (Generation() == 2)
             {
                 // Arma 2's soundBegin/begin1 (or sound[] before 1.05), at its own volume and pitch
                 if (const std::string shot = Arma2WeaponShot(*weapon); !shot.empty())
@@ -1797,6 +1950,78 @@ std::string Arma1VehicleWeaponsText(const ParamEntry& vehicle, std::string& summ
     if (weaponList.empty())
         return {};
     return "\t\tweapons[]={" + weaponList + "};\r\n\t\tmagazines[]={" + magazineList + "};\r\n";
+}
+
+// The smoke launchers and flare dispensers an Arma 1/2/3 vehicle declares (a SmokeLauncher or CMFlareLauncher
+// weapon in the vehicle's or one of its turrets' weapons[], and the magazines[] it takes), as the two keys the
+// engine's countermeasures read (World/Entities/Vehicles/Ground/VehicleSmoke.cpp): opSmokeSalvos (a SmokeLauncherMag's
+// count is salvos) and opFlares (a flare magazine's count is cartridges).
+// Arma1VehicleWeaponsText leaves these weapons out (they are not guns), so without this an Arma tank threw no smoke
+// and an Arma helicopter dropped no flares (work package 4, FABLE-AUDIT-SI-VBS1R-20261130; the idea is the VBS1R
+// fork's TankSmoke / Decoys). OP_VEHICLE_SMOKE=0 (or POSEIDON_VEHICLE_SMOKE=0) leaves them out.
+std::string CountermeasuresText(const ParamEntry& vehicle)
+{
+    using namespace Poseidon::Countermeasures;
+    for (const char* name : {"POSEIDON_VEHICLE_SMOKE", "OP_VEHICLE_SMOKE"})
+        if (const char* v = std::getenv(name); v && *v == '0')
+            return {};
+    int smoke = 0, flares = 0;
+    bool smokeWeapon = false, flareWeapon = false;
+    const auto magazineCount = [](const std::string& name) {
+        int n = 0;
+        if (const ParamEntry* mag = FindConfigClass("CfgMagazines", name.c_str()))
+            if (const ParamEntry* c = mag->FindEntry("count"); c && !c->IsClass() && !c->IsArray())
+                n = (int)*c;
+        return n > 0 ? n : LeadingCount(name.c_str());
+    };
+    const auto scan = [&](const ParamEntry& scope) {
+        const ParamEntry* weapons = scope.FindEntry("weapons");
+        const ParamEntry* magazines = scope.FindEntry("magazines");
+        for (int i = 0; weapons && weapons->IsArray() && i < weapons->GetSize(); i++)
+        {
+            const std::string weaponName = (const char*)(RStringB)(*weapons)[i];
+            const bool isSmoke = IsSmokeLauncherWeapon(weaponName.c_str());
+            const bool isFlare = IsFlareDispenserWeapon(weaponName.c_str());
+            if (!isSmoke && !isFlare)
+                continue;
+            (isSmoke ? smokeWeapon : flareWeapon) = true;
+            const ParamEntry* weapon = FindConfigClass("CfgWeapons", weaponName.c_str());
+            const ParamEntry* takes = weapon ? weapon->FindEntry("magazines") : nullptr;
+            for (int k = 0; magazines && magazines->IsArray() && k < magazines->GetSize(); k++)
+            {
+                const std::string mag = (const char*)(RStringB)(*magazines)[k];
+                bool accepted = false;
+                for (int m = 0; takes && takes->IsArray() && m < takes->GetSize(); m++)
+                    if (_stricmp((const char*)(RStringB)(*takes)[m], mag.c_str()) == 0)
+                        accepted = true;
+                if (!accepted)
+                    accepted = isSmoke ? IsSmokeLauncherMagazine(mag.c_str()) : IsFlareMagazine(mag.c_str());
+                if (accepted)
+                    (isSmoke ? smoke : flares) += magazineCount(mag);
+            }
+        }
+    };
+    std::function<void(const ParamEntry&, int)> walk = [&](const ParamEntry& cls, int depth) {
+        scan(cls);
+        const ParamEntry* turrets = depth < 4 ? cls.FindEntry("Turrets") : nullptr;
+        for (int i = 0; turrets && turrets->IsClass() && i < turrets->GetEntryCount(); i++)
+            if (const ParamEntry& t = turrets->GetEntry(i); t.IsClass())
+                walk(t, depth + 1);
+    };
+    walk(vehicle, 0);
+    // a launcher the config names without a countable magazine: the usual two salvos / thirty cartridges
+    if (smokeWeapon && smoke <= 0)
+        smoke = 2;
+    if (flareWeapon && flares <= 0)
+        flares = 30;
+    // Always both keys: an Arma vehicle that declares none carries none, whatever stock CWA vehicle it is built on
+    std::string text;
+    char line[64];
+    std::snprintf(line, sizeof(line), "\t\topSmokeSalvos=%d;\r\n", std::min(smoke, 12));
+    text += line;
+    std::snprintf(line, sizeof(line), "\t\topFlares=%d;\r\n", std::min(flares, 480));
+    text += line;
+    return text;
 }
 } // namespace
 
@@ -1865,6 +2090,7 @@ void LoadConfig()
                     else
                     {
                         const std::string text = RapToText(readPrivate(name)).Convert();
+                        cfg.hasDeletes = text.find(kDeleteMarker) != std::string::npos;
                         LOG_INFO(Mission, "{}: parsing {} ({} bytes)", Label(), path, text.size());
                         cfg.file = std::make_unique<ParamFile>();
                         QIStream in(text.data(), static_cast<int>(text.size()));
@@ -1917,6 +2143,7 @@ void LoadConfig()
                     continue;
                 }
                 const std::string text = RapToText(ReadArchiveFile(path)).Convert();
+                cfg.hasDeletes = text.find(kDeleteMarker) != std::string::npos;
                 LOG_INFO(Mission, "{}: parsing {} ({} bytes)", Label(), path, text.size());
                 cfg.file = std::make_unique<ParamFile>();
                 QIStream in(text.data(), static_cast<int>(text.size()));
@@ -1970,7 +2197,11 @@ void LoadConfig()
             if (configs[i].tree)
                 MergeRap(*mergedTree, *configs[i].tree);
             else
+            {
                 Arma1Pars().Update(*configs[i].file);
+                if (configs[i].hasDeletes)
+                    ApplyArmaDeletes(Arma1Pars());
+            }
             done.insert(configs[i].patches.begin(), configs[i].patches.end());
             merged[i] = true;
             mergedCount++;
@@ -1985,7 +2216,11 @@ void LoadConfig()
                     if (configs[i].tree)
                         MergeRap(*mergedTree, *configs[i].tree);
                     else
+                    {
                         Arma1Pars().Update(*configs[i].file);
+                        if (configs[i].hasDeletes)
+                            ApplyArmaDeletes(Arma1Pars());
+                    }
                     merged[i] = true;
                     mergedCount++;
                 }
@@ -2226,7 +2461,9 @@ RString FallbackCwaClass(const RString& a1Name)
         {"helicopter", {"Mi17", "UH60", "UH60", "UH60"}},
         {"airplane", {"Su25", "A10", "A10", "Cessna"}},
         {"ship", {"BoatE", "BoatW", "BoatW", "BoatW"}},
-        {"motorcycle", {"Kolo", "Kolo", "Kolo", "Kolo"}},
+        // motorbikes on CWA's Jawa, not its bicycle: on the Kolo (tuned for 20 km/h) the M1030's
+        // own maxSpeed 120 meant six times the push, and it reared up at full throttle
+        {"motorcycle", {"Jawa", "Jawa", "Jawa", "Jawa"}},
         {"parachute", {"ParachuteEast", "ParachuteWest", "ParachuteG", "ParachuteC"}},
     };
     const int s = side >= 0 && side <= 3 ? side : 3;
@@ -2308,10 +2545,12 @@ RString Arma1ArmedCarCarrier(const RString& a1Name, const RString& cwaClass)
 bool Arma1VehicleWeapons()
 {
     static const bool on = [] {
-        const char* e = std::getenv(Generation() == 2 ? "OP_A2_VEHICLE_WEAPONS" : "OP_A1_VEHICLE_WEAPONS");
+        const char* e = std::getenv(Generation() == 3   ? "OP_A3_VEHICLE_WEAPONS"
+                                    : Generation() == 2 ? "OP_A2_VEHICLE_WEAPONS"
+                                                        : "OP_A1_VEHICLE_WEAPONS");
         return !(e && *e == '0');
     }();
-    return on && (Generation() == 1 || Generation() == 2);
+    return on && Generation() >= 1 && Generation() <= 3;
 }
 
 bool Arma1CrewActions()
@@ -2326,7 +2565,7 @@ bool Arma1CrewActions()
 void PrepareEditorClasses()
 {
     static bool done = false;
-    if (done || !Active() || Generation() != 1)
+    if (done || !Active() || (Generation() != 1 && Generation() != 2))
         return;
     done = true;
     LoadConfig();
@@ -2364,7 +2603,7 @@ void PrepareEditorClasses()
                          scopeOut && !scopeOut->IsClass() && (int)*scopeOut == 2 ? "" : " [not listed]");
             }
     }
-    LOG_INFO(Mission, "{}: editor -- {} Arma 1 classes listed by Arma 1, {} generated with their own model", Label(),
+    LOG_INFO(Mission, "{}: editor -- {} classes listed by the game itself, {} generated with their own model", Label(),
              listed, generated);
 }
 
@@ -2448,18 +2687,23 @@ const char* CwaWeaponForArma3(const std::string& lowerName, const ParamEntry* we
     const bool gl = has("_gl_") || has("_gl") || has("ugl");
     if (mgun)
         return has("762x54") || has("93x64") ? "PK" : "M60";
-    if (sniper || has("127x") || has("408") || has("338") || has("93x64"))
+    // 7.62x54 outside a machine gun is a marksman round (the Rahim's 10Rnd_762x54_Mag found no carrier)
+    if (sniper || has("127x") || has("408") || has("338") || has("93x64") || has("762x54"))
         return has("762x54") || has("127x108") || has("93x64") ? "SVDDragunov" : "M21";
     if (has("762x39") || has("akm"))
         return "AK47";
     if (has("545x39") || has("ak12") || has("aks"))
         return gl ? "AK74GrenadeLauncher" : "AK74";
-    if (has("58x42") || has("katiba") || has("car95") || has("type115"))
+    // Arma 3 writes the 5.8 mm round "580x42" (30Rnd_580x42_Mag_F), never "58x42". The Katiba fires
+    // 6.5 mm like the MX and rides on M16 with it: its magazine does (on AK74 the muzzle's modes
+    // outnumbered the M16 magazine's and it stayed empty, tests_wpnfunc_c2880d1).
+    if (has("58x42") || has("580x42") || has("car95") || has("type115"))
         return gl ? "AK74GrenadeLauncher" : "AK74";
-    if (has("65x39") || has("556x45") || has("mx") || has("trg") || has("mk20") || has("spar") || has("sdar"))
-        return gl ? "M16GrenadeLauncher" : "M16";
+    // 7.62x51 before the "spar" of the 5.56 SPARs: the SPAR-17 takes the M21's magazines
     if (has("762x51") || has("mk18") || has("spar_03"))
         return "M21";
+    if (has("65x39") || has("556x45") || has("mx") || has("trg") || has("mk20") || has("spar") || has("sdar"))
+        return gl ? "M16GrenadeLauncher" : "M16";
     if (A2Derives(weapon, "RifleCore"))
         return gl ? "M16GrenadeLauncher" : "M16";
     return nullptr;
@@ -2529,6 +2773,125 @@ const char* CwaWeaponFor(const std::string& lowerName, const ParamEntry* weapon,
 }
 } // namespace
 
+namespace
+{
+// Arma 3: every magazine an Arma 3 weapon takes -- its magazines[] and, through magazineWell[], the
+// magazines of each CfgMagazineWells class it names (the Kozlice lists none of its own).
+std::vector<std::string> Arma3WeaponMagazineNames(const ParamEntry& weapon)
+{
+    std::vector<std::string> out;
+    if (const ParamEntry* mags = weapon.FindEntry("magazines"); mags && mags->IsArray())
+        for (int i = 0; i < mags->GetSize(); i++)
+            if (const std::string m = (const char*)(RStringB)(*mags)[i]; !m.empty() && Lower(m) != "this")
+                out.push_back(m);
+    const ParamEntry* wellNames = weapon.FindEntry("magazineWell");
+    const ParamEntry* wells = Arma1Pars().FindEntry("CfgMagazineWells");
+    if (!wellNames || !wellNames->IsArray() || !wells)
+        return out;
+    for (int i = 0; i < wellNames->GetSize(); i++)
+    {
+        const ParamEntry* well = wells->FindEntry((const char*)(RStringB)(*wellNames)[i]);
+        if (!well || !well->IsClass())
+            continue;
+        for (int k = 0; k < well->GetEntryCount(); k++)
+        {
+            const ParamEntry& list = well->GetEntry(k);
+            if (!list.IsArray())
+                continue;
+            for (int j = 0; j < list.GetSize(); j++)
+                if (const std::string m = (const char*)(RStringB)list[j]; !m.empty())
+                    out.push_back(m);
+        }
+    }
+    return out;
+}
+
+// Arma 3: the first hand weapon (rifle, pistol, launcher) that takes a magazine, for a magazine whose
+// name tells no calibre this table knows (2Rnd_12Gauge_Pellets, 6Rnd_GreenSignal_F). Empty when none.
+std::string Arma3WeaponTakingMagazine(const std::string& lowerMagazine)
+{
+    static std::map<std::string, std::string> index;
+    static bool built = false;
+    if (!built && ConfigLoaded())
+    {
+        built = true;
+        if (const ParamEntry* weapons = Arma1Pars().FindEntry("CfgWeapons"))
+            for (int i = 0; i < weapons->GetEntryCount(); i++)
+            {
+                const ParamEntry& w = weapons->GetEntry(i);
+                if (!w.IsClass())
+                    continue;
+                const ParamEntry* type = w.FindEntry("type");
+                const ParamEntry* scope = w.FindEntry("scope");
+                const int t = type && !type->IsClass() && !type->IsArray() ? (int)*type : 0;
+                if ((t != 1 && t != 2 && t != 4) || !scope || scope->IsClass() || scope->IsArray() || (int)*scope < 1)
+                    continue;
+                for (const std::string& m : Arma3WeaponMagazineNames(w))
+                    index.try_emplace(Lower(m), std::string(w.GetName().Data()));
+            }
+    }
+    const auto found = index.find(lowerMagazine);
+    return found != index.end() ? found->second : std::string();
+}
+} // namespace
+
+std::vector<std::string> Arma3ModelSelections(const char* model)
+{
+    // model path (lower case, no leading backslash, no ".p3d") -> every hiddenSelections[] name any
+    // Arma 3 weapon class on that model declares, in first-seen order
+    static std::map<std::string, std::vector<std::string>> index;
+    static bool built = false;
+    const auto key = [](std::string m) {
+        m = Lower(m);
+        for (char& c : m)
+            if (c == '/')
+                c = '\\';
+        while (!m.empty() && m[0] == '\\')
+            m.erase(0, 1);
+        if (m.size() > 4 && m.compare(m.size() - 4, 4, ".p3d") == 0)
+            m.resize(m.size() - 4);
+        return m;
+    };
+    if (!built && Generation() == 3 && ConfigLoaded())
+    {
+        built = true;
+        if (const ParamEntry* weapons = Arma1Pars().FindEntry("CfgWeapons"))
+            for (int i = 0; i < weapons->GetEntryCount(); i++)
+            {
+                const ParamEntry& w = weapons->GetEntry(i);
+                const ParamEntry* sels = w.IsClass() ? w.FindEntry("hiddenSelections") : nullptr;
+                if (!sels || !sels->IsArray() || sels->GetSize() == 0)
+                    continue;
+                std::vector<std::string>& list = index[key(StringValue(w, "model"))];
+                for (int k = 0; k < sels->GetSize(); k++)
+                {
+                    const std::string name = Lower((const char*)(RStringB)(*sels)[k]);
+                    if (!name.empty() && std::find(list.begin(), list.end(), name) == list.end())
+                        list.push_back(name);
+                }
+            }
+    }
+    const auto found = model ? index.find(key(model)) : index.end();
+    return found != index.end() ? found->second : std::vector<std::string>();
+}
+
+bool Arma3VehicleArmed(const RString& className)
+{
+    if (Generation() != 3)
+        return false;
+    const ParamEntry* cls = FindConfigClass("CfgVehicles", className.Data());
+    return cls && cls->IsClass() && Arma2VehicleArmed(*cls);
+}
+
+bool Arma3OwnMagazines()
+{
+    static const bool on = [] {
+        const char* e = std::getenv("OP_A3_MAGAZINES");
+        return !(e && *e == '0');
+    }();
+    return on && Generation() == 3;
+}
+
 RString Arma2WeaponFallback(const RString& name)
 {
     if (Generation() < 1 || !ConfigLoaded() || name.GetLength() == 0)
@@ -2596,6 +2959,19 @@ RString Arma2WeaponFallback(const RString& name)
         weapon = "AT4Launcher";
     if (!weapon)
         weapon = CwaWeaponFor(lower, nullptr, ammo + " " + lower);
+    // Arma 3: a round the table does not know rides on the carrier of a weapon that takes it
+    // (the Kozlice's pellets on its rifle, the flare pistol's flares on the Beretta), and on the
+    // rifle of a grenade-launcher carrier, whose own muzzles hold the magazines
+    if (!weapon && Arma3OwnMagazines())
+        if (const std::string w3 = Arma3WeaponTakingMagazine(lower); !w3.empty())
+            if (const ParamEntry* armed = FindConfigClass("CfgWeapons", w3.c_str()); armed && armed->IsClass())
+            {
+                weapon = CwaWeaponFor(Lower(w3), armed, A2Calibre(armed));
+                if (weapon && _stricmp(weapon, "M16GrenadeLauncher") == 0)
+                    weapon = "M16";
+                else if (weapon && _stricmp(weapon, "AK74GrenadeLauncher") == 0)
+                    weapon = "AK74";
+            }
     if (!weapon)
         return RString();
     const ParamEntry* w = cwaWeapons->FindEntry(weapon);
@@ -2622,6 +2998,215 @@ bool Arma2IsHandWeapon(const RString& name)
         return false;
     return A2Derives(weapon, "RifleCore") || A2Derives(weapon, "Rifle") || A2Derives(weapon, "PistolCore") ||
            A2Derives(weapon, "Pistol") || A2Derives(weapon, "LauncherCore") || A2Derives(weapon, "Launcher");
+}
+
+// An Arma 2 config expression of numbers, + - * / and brackets ("0.05*.5*(  (3/7))"), the
+// only kind its CfgRecoils use; no engine evaluator is needed for that.
+static float ConfigArithmetic(const char* text)
+{
+    const char* p = text;
+    const auto skip = [&] { while (*p == ' ' || *p == '\t') p++; };
+    std::function<double()> sum;
+    const std::function<double()> atom = [&]() -> double {
+        skip();
+        if (*p == '(')
+        {
+            p++;
+            const double v = sum();
+            skip();
+            if (*p == ')')
+                p++;
+            return v;
+        }
+        if (*p == '-')
+        {
+            p++;
+            return -atom();
+        }
+        char* end = nullptr;
+        const double v = std::strtod(p, &end);
+        p = end && end > p ? end : p + (*p ? 1 : 0);
+        return v;
+    };
+    const auto product = [&]() -> double {
+        double v = atom();
+        for (skip(); *p == '*' || *p == '/'; skip())
+        {
+            const char op = *p++;
+            const double r = atom();
+            v = op == '*' ? v * r : (r != 0 ? v / r : 0);
+        }
+        return v;
+    };
+    sum = [&]() -> double {
+        double v = product();
+        for (skip(); *p == '+' || *p == '-'; skip())
+        {
+            const char op = *p++;
+            const double r = product();
+            v = op == '+' ? v + r : v - r;
+        }
+        return v;
+    };
+    return static_cast<float>(sum());
+}
+
+// The CfgRecoils curve an Arma 2 weapon fires its single (autoFire false) or automatic modes
+// with, copied into CWA's CfgRecoils as a2_<name> once (its expressions evaluated: Arma 2
+// writes "0.05*.5*(  (3/7))"). Empty when the weapon names none Arma 2 defines.
+static std::string Arma2RecoilCurve(const ParamEntry& weapon, bool automatic)
+{
+    std::string name;
+    if (const ParamEntry* modes = weapon.FindEntry("modes"); modes && modes->IsArray())
+        for (int i = 0; i < modes->GetSize() && name.empty(); i++)
+        {
+            const std::string m = (const char*)(RStringB)(*modes)[i];
+            const ParamEntry* mode = Lower(m) == "this" ? &weapon : weapon.FindEntry(m.c_str());
+            if (!mode || !mode->IsClass())
+                continue;
+            const ParamEntry* af = mode->FindEntry("autoFire");
+            const ParamEntry* burst = mode->FindEntry("burst");
+            const bool isAuto = (af && !af->IsClass() && !af->IsArray() && (int)*af) ||
+                                (burst && !burst->IsClass() && !burst->IsArray() && (int)*burst > 1);
+            if (isAuto == automatic)
+                name = StringValue(*mode, "recoil");
+        }
+    if (name.empty() && !automatic)
+        name = StringValue(weapon, "recoil");
+    if (name.empty())
+        return {};
+    const ParamEntry* recoils = Arma1Pars().FindEntry("CfgRecoils");
+    const ParamEntry* curve = recoils ? recoils->FindEntry(name.c_str()) : nullptr;
+    if (!curve || !curve->IsArray() || curve->GetSize() < 3)
+        return {};
+    const std::string own = "a2_" + name;
+    if (const ParamEntry* cwa = Pars.FindEntry("CfgRecoils"); cwa && cwa->FindEntryNoInheritance(own.c_str()))
+        return own;
+    std::string text = "class CfgRecoils\r\n{\r\n\t" + own + "[]={";
+    for (int i = 0; i < curve->GetSize(); i++)
+    {
+        char v[32];
+        std::snprintf(v, sizeof(v), "%s%g", i ? "," : "", ConfigArithmetic((const char*)(*curve)[i].GetValue()));
+        text += v;
+    }
+    text += "};\r\n};\r\n";
+    ImportIntoPars(text, own.c_str());
+    if (const ParamEntry* cwa = Pars.FindEntry("CfgRecoils"); !cwa || !cwa->FindEntryNoInheritance(own.c_str()))
+        return {};
+    return own;
+}
+
+// Arma 3: the fire modes a player can choose on each muzzle of a weapon (showToPlayer), with their
+// rate (reloadTime), spread (dispersion), burst and automatic fire, and the muzzle velocity the
+// weapon sets (initSpeed: > 0 m/s, < 0 a factor on the magazine's), as classes OpA3Muzzle<index>
+// that MuzzleType::Init reads. Empty when the weapon has none (OP_A3_FIREMODES=0).
+static std::string Arma3FireModesText(const ParamEntry& weapon, std::string& summary)
+{
+    static const bool on = [] {
+        const char* e = std::getenv("OP_A3_FIREMODES");
+        return !(e && *e == '0');
+    }();
+    summary.clear();
+    if (!on || Generation() != 3)
+        return {};
+    const auto number = [](const ParamEntry& c, const char* key, float fallback) {
+        const ParamEntry* e = c.FindEntry(key);
+        if (!e || e->IsClass() || e->IsArray())
+            return fallback;
+        const float v = (float)*e;
+        return std::isfinite(v) ? v : fallback;
+    };
+    const auto safeName = [](std::string n) {
+        for (char& c : n)
+            if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_')
+                c = '_';
+        return n.empty() || std::isdigit(static_cast<unsigned char>(n[0])) ? "m" + n : n;
+    };
+    std::vector<const ParamEntry*> muzzles;
+    if (const ParamEntry* list = weapon.FindEntry("muzzles"); list && list->IsArray() && list->GetSize() > 0)
+        for (int i = 0; i < list->GetSize(); i++)
+        {
+            const std::string m = (const char*)(RStringB)(*list)[i];
+            const ParamEntry* c = Lower(m) == "this" ? &weapon : weapon.FindEntry(m.c_str());
+            muzzles.push_back(c && c->IsClass() ? c : nullptr);
+        }
+    else
+        muzzles.push_back(&weapon);
+    std::string text;
+    for (size_t i = 0; i < muzzles.size(); i++)
+    {
+        const ParamEntry* muzzle = muzzles[i];
+        if (!muzzle)
+            continue;
+        const ParamEntry* modes = muzzle->FindEntry("modes");
+        if (!modes || !modes->IsArray())
+            continue;
+        std::string names, classes, modeSummary;
+        std::set<std::string> seen;
+        for (int k = 0; k < modes->GetSize(); k++)
+        {
+            const std::string m = (const char*)(RStringB)(*modes)[k];
+            const ParamEntry* mode = Lower(m) == "this" ? muzzle : muzzle->FindEntry(m.c_str());
+            if (!mode || !mode->IsClass() || number(*mode, "showToPlayer", 1) == 0)
+                continue;
+            const std::string own = safeName(Lower(m) == "this" ? std::string("Single") : m);
+            if (!seen.insert(Lower(own)).second)
+                continue;
+            const float reload = number(*mode, "reloadTime", 0.1f);
+            const float dispersion = number(*mode, "dispersion", 0.002f);
+            const int burst = std::max(1, static_cast<int>(number(*mode, "burst", 1)));
+            const int autoFire = number(*mode, "autoFire", 0) != 0 ? 1 : 0;
+            char line[256];
+            std::snprintf(line, sizeof(line),
+                          "\t\t\tclass %s\r\n\t\t\t{\r\n\t\t\t\treloadTime=%g;\r\n\t\t\t\tdispersion=%g;\r\n"
+                          "\t\t\t\tburst=%d;\r\n\t\t\t\tautoFire=%d;\r\n",
+                          own.c_str(), reload > 0.0f && reload < 60.0f ? reload : 0.1f,
+                          dispersion >= 0.0f && dispersion < 1.0f ? dispersion : 0.002f, burst, autoFire);
+            classes += line;
+            if (const std::string d = StringValue(*mode, "displayName"); !d.empty())
+            {
+                classes += "\t\t\t\tdisplayName=";
+                QuoteConfigString(classes, d.c_str());
+                classes += ";\r\n";
+            }
+            classes += "\t\t\t};\r\n";
+            names += std::string(names.empty() ? "" : ",") + "\"" + own + "\"";
+            std::snprintf(line, sizeof(line), "%s%s %.0f/min%s", modeSummary.empty() ? "" : ", ", own.c_str(),
+                          reload > 0.0f ? 60.0f / reload : 0.0f, burst > 1 ? (" x" + std::to_string(burst)).c_str() : "");
+            modeSummary += line;
+        }
+        if (names.empty())
+            continue;
+        char head[96];
+        std::snprintf(head, sizeof(head), "\t\tclass OpA3Muzzle%d\r\n\t\t{\r\n", static_cast<int>(i));
+        text += head;
+        // a launcher's initSpeed (30 on every Arma 3 launcher) is not its round's: the rocket
+        // leaves at the magazine's (RPG-42 140 m/s; measured 05.12.: 30 m/s with it)
+        const bool launcher = number(weapon, "type", 0) == 4;
+        const float speed = launcher ? 0.0f : number(*muzzle, "initSpeed", 0);
+        if (speed != 0.0f && std::fabs(speed) < 5000.0f)
+        {
+            char line[64];
+            std::snprintf(line, sizeof(line), "\t\t\tinitSpeed=%g;\r\n", speed);
+            text += line;
+        }
+        for (const char* key : {"aiDispersionCoefX", "aiDispersionCoefY"})
+        {
+            const float coef = number(*muzzle, key, 0.0f);
+            if (coef > 0.0f && coef < 100.0f)
+            {
+                char line[64];
+                std::snprintf(line, sizeof(line), "\t\t\t%s=%g;\r\n", key, coef);
+                text += line;
+            }
+        }
+        text += "\t\t\tmodes[]={" + names + "};\r\n" + classes + "\t\t};\r\n";
+        char speedText[48];
+        std::snprintf(speedText, sizeof(speedText), speed > 0 ? "%.0f m/s" : speed < 0 ? "x%.2f" : "mag", std::fabs(speed));
+        summary += std::string(summary.empty() ? "" : "; ") + "muzzle " + std::to_string(i) + ": " + modeSummary +
+                   " (" + speedText + ")";
+    }
+    return text;
 }
 
 RString Arma2WeaponModelClass(const RString& name, const RString& cwaWeapon)
@@ -2684,8 +3269,62 @@ RString Arma2WeaponModelClass(const RString& name, const RString& cwaWeapon)
         const std::string shot = Arma3WeaponShotSound(*a2);
         if (!shot.empty())
             text += "\t\ta3SoundShot[]={\"" + shot + "\",1,1};\r\n";
-        LOG_INFO(Mission, "{}: weapon '{}' fires with {}", Label(), name.Data(),
-                 shot.empty() ? std::string("the CWA sound (no Arma 3 shot found)") : shot);
+        // its shot through a silencer (SilencedSound), played while it wears a muzzle device with
+        // ItemInfo soundTypeIndex=1 (Man::A3WeaponSilenced); 374 Arma 3 weapons have one
+        if (const std::string quiet = Arma3WeaponShotSound(*a2, 1); !quiet.empty() && quiet != shot)
+            text += "\t\ta3SoundShotSilenced[]={\"" + quiet + "\",1,1};\r\n";
+        // all layers of the shot (close, mid, distant, tails by the land around the gun), and its
+        // own empty click and magazine change (OP_A3_WEAPON_SOUNDS=0: the CWA carrier's)
+        static const bool a3Handling = [] {
+            const char* e = std::getenv("OP_A3_WEAPON_SOUNDS");
+            return !(e && *e == '0');
+        }();
+        if (!shot.empty())
+            if (const std::string layers = Arma3WeaponShotLayers(*a2); !layers.empty())
+                text += "\t\ta3ShotLayers[]={" + layers + "};\r\n";
+        if (const std::string layers = Arma3WeaponShotLayers(*a2, 1); !layers.empty())
+            text += "\t\ta3ShotLayersSilenced[]={" + layers + "};\r\n";
+        if (a3Handling)
+            for (const char* key : {"drySound", "reloadMagazineSound"})
+                if (const std::string t = Arma3WeaponHandlingSound(*a2, key); !t.empty())
+                    text += std::string("\t\t") + key + "[]={" + t + "};\r\n";
+        // the sounds of its other muzzles (the 40 mm launcher of the MX 3GL, the Katiba GL's EGLM): CWA
+        // muzzle classes belong to the carrier, so each takes its Arma 3 muzzle's shot, layers, empty
+        // click and reload from OpA3Sound<index> (MuzzleType::Init, the muzzle's place in muzzles[])
+        if (const ParamEntry* list = a2->FindEntry("muzzles"); list && list->IsArray())
+            for (int i = 1; i < list->GetSize(); i++)
+            {
+                const std::string m = (const char*)(RStringB)(*list)[i];
+                const ParamEntry* mc = a2->FindEntry(m.c_str());
+                if (!mc || !mc->IsClass())
+                    continue;
+                std::string body;
+                const std::string mshot = Arma3WeaponShotSound(*mc);
+                if (!mshot.empty())
+                {
+                    body += "\t\t\ta3SoundShot[]={\"" + mshot + "\",1,1};\r\n";
+                    if (const std::string layers = Arma3WeaponShotLayers(*mc); !layers.empty())
+                        body += "\t\t\ta3ShotLayers[]={" + layers + "};\r\n";
+                }
+                if (a3Handling)
+                    for (const char* key : {"drySound", "reloadMagazineSound"})
+                        if (const std::string t = Arma3WeaponHandlingSound(*mc, key); !t.empty())
+                            body += std::string("\t\t\t") + key + "[]={" + t + "};\r\n";
+                if (!body.empty())
+                    text += "\t\tclass OpA3Sound" + std::to_string(i) + "\r\n\t\t{\r\n" + body + "\t\t};\r\n";
+            }
+        // ... and what it wears on its slots: optic, pointer, muzzle device, bipod (LinkedItems)
+        const std::string attachments = Arma3WeaponAttachments(*a2);
+        if (!attachments.empty())
+            text += "\t\ta3Attachments[]={" + attachments + "};\r\n";
+        LOG_INFO(Mission, "{}: weapon '{}' fires with {}{}", Label(), name.Data(),
+                 shot.empty() ? std::string("the CWA sound (no Arma 3 shot found)") : shot,
+                 attachments.empty() ? std::string() : "; wears " + attachments);
+        // ... and with its own fire modes, rate of fire, spread and muzzle velocity
+        std::string modes;
+        text += Arma3FireModesText(*a2, modes);
+        if (!modes.empty())
+            LOG_INFO(Mission, "{}: weapon '{}' modes {}", Label(), name.Data(), modes);
     }
     // Arma 2: its own shot (the first sample of its first fire mode, at Arma 2's volume and
     // pitch), its own empty click and magazine change, instead of the CWA carrier's
@@ -2704,6 +3343,31 @@ RString Arma2WeaponModelClass(const RString& name, const RString& cwaWeapon)
                 text += std::string("\t\t") + key + "[]={" + t + "};\r\n";
         LOG_INFO(Mission, "{}: weapon '{}' fires with {}", Label(), name.Data(),
                  shot.empty() ? std::string("the CWA sound (no Arma 2 shot installed)") : shot);
+    }
+    // Arma 2: its own recoil, the CfgRecoils curve of its single and of its automatic fire
+    // mode at Arma 2's strength (owner, 2026-10-28: 1:1, not scaled to CWA's). OP_A2_RECOIL=0
+    // keeps the CWA carrier magazine's.
+    static const bool a2Recoil = [] {
+        const char* e = std::getenv("OP_A2_RECOIL");
+        return !(e && *e == '0');
+    }();
+    // Arma 3 (OP_A3_RECOIL=0 off): the recoil curves its fire modes name (recoil_single_mx ...),
+    // which Arma 3 still defines in this form; its newer weapon-wide recoil classes (muzzleOuter,
+    // kickBack) the engine has no model for
+    static const bool a3Recoil = [] {
+        const char* e = std::getenv("OP_A3_RECOIL");
+        return !(e && *e == '0');
+    }();
+    if ((Generation() == 2 && a2Recoil) || (Generation() == 3 && a3Recoil))
+    {
+        const std::string single = Arma2RecoilCurve(*a2, false);
+        const std::string automatic = Arma2RecoilCurve(*a2, true);
+        if (!single.empty() || !automatic.empty())
+        {
+            text += "\t\ta2Recoil[]={\"" + single + "\",\"" + automatic + "\"};\r\n";
+            LOG_INFO(Mission, "{}: weapon '{}' recoils with {} / {}", Label(), name.Data(),
+                     single.empty() ? "-" : single.c_str(), automatic.empty() ? "-" : automatic.c_str());
+        }
     }
     // OFP weapons often list magazines[]={this}: the magazine is the weapon class itself
     // (M60, RPGLauncher, LAWLauncher). Inherited, "this" would name the generated class,
@@ -2830,6 +3494,12 @@ bool GeneratedMagazineFits(const char* weaponClass, const char* magazine)
         }
     };
     scan(*a1);
+    if (!listed && Arma3OwnMagazines())
+        for (const std::string& m : Arma3WeaponMagazineNames(*a1))
+        {
+            any = true;
+            listed = listed || _stricmp(m.c_str(), armaMagazine) == 0;
+        }
     if (const ParamEntry* muzzles = a1->FindEntry("muzzles"); muzzles && muzzles->IsArray())
         for (int i = 0; i < muzzles->GetSize(); i++)
         {
@@ -2897,6 +3567,39 @@ const ParamEntry* Arma1ShotSound(const char* weaponClass, int muzzleIndex)
     return sound;
 }
 
+const ParamEntry* Arma1ReloadMagazineSound(const char* weaponClass, int muzzleIndex)
+{
+    if (!Active() || Generation() != 1 || !weaponClass || _strnicmp(weaponClass, "A1x_", 4) != 0 || muzzleIndex < 0)
+        return nullptr;
+    static const bool off = [] {
+        const char* e = std::getenv("OP_A1_WEAPON_SOUNDS");
+        return e && *e == '0';
+    }();
+    if (off)
+        return nullptr;
+    const ParamEntry* a1 = FindConfigClass("CfgWeapons", weaponClass + 4);
+    if (!a1 || !a1->IsClass())
+        return nullptr;
+    const ParamEntry* source = muzzleIndex == 0 ? a1 : nullptr;
+    if (const ParamEntry* muzzles = a1->FindEntry("muzzles"); muzzles && muzzles->IsArray())
+    {
+        if (muzzleIndex >= muzzles->GetSize())
+            return nullptr;
+        const RString name = (RStringB)(*muzzles)[muzzleIndex];
+        if (_stricmp(name.Data(), "this") == 0)
+            source = a1;
+        else if (const ParamEntry* m = a1->FindEntry(name.Data()); m && m->IsClass())
+            source = m;
+    }
+    if (!source)
+        return nullptr;
+    const ParamEntry* sound = source->FindEntry("reloadMagazineSound");
+    if (!sound || !sound->IsArray() || sound->GetSize() < 1)
+        return nullptr;
+    const RString file = (RStringB)(*sound)[0];
+    return file.GetLength() > 0 ? sound : nullptr;
+}
+
 Arma1Sight Arma1MuzzleSight(const char* weaponClass, int muzzleIndex)
 {
     Arma1Sight out;
@@ -2957,6 +3660,17 @@ std::vector<RString> ListedGeneratedMagazines(const char* weaponClass)
         if (cwaWeapons->FindEntry(generated.c_str()))
             out.emplace_back(generated.c_str());
     }
+    // Arma 3: the magazines of its magazine wells too (the Kozlice names none of its own)
+    if (Arma3OwnMagazines())
+        for (const std::string& m : Arma3WeaponMagazineNames(*a1))
+        {
+            const std::string generated = "A1x_" + m;
+            bool present = false;
+            for (const RString& o : out)
+                present = present || _stricmp(o.Data(), generated.c_str()) == 0;
+            if (!present && cwaWeapons->FindEntry(generated.c_str()))
+                out.emplace_back(generated.c_str());
+        }
     return out;
 }
 
@@ -2972,7 +3686,12 @@ bool WeaponListsGeneratedMagazine(const char* weaponClass, const char* magazine)
 
 RString Arma1MagazineClass(const RString& name, const RString& cwaMagazine)
 {
-    if ((Generation() != 1 && Generation() != 2) || !ConfigLoaded() || !Arma1OwnWeapons() || name.GetLength() == 0 ||
+    // Arma 3 too (OP_A3_MAGAZINES=0 off): its weapons share magazines across CWA carriers (the MX
+    // rifle on M16 and the MX SW on M60 take one 30-round mag; the Katiba on AK74 takes a 6.5 mm
+    // mag that rides on M16), so each Arma 3 magazine is a class of its own that every weapon
+    // listing it takes (ListedGeneratedMagazines) -- 84 of 447 weapons stayed empty without it.
+    const bool arma3 = Arma3OwnMagazines();
+    if ((Generation() != 1 && Generation() != 2 && !arma3) || !ConfigLoaded() || !Arma1OwnWeapons() || name.GetLength() == 0 ||
         cwaMagazine.GetLength() == 0 || _stricmp(name.Data(), cwaMagazine.Data()) == 0 ||
         _strnicmp(name.Data(), "A1x_", 4) == 0)
         return cwaMagazine;
@@ -3002,9 +3721,11 @@ RString Arma1MagazineClass(const RString& name, const RString& cwaMagazine)
     // Its own ammunition (Arma1AmmoClass) also makes a magazine of the carrier's size one
     // of its own: an Arma 1 5.56 round hits like Arma 1's, not like CWA's M16 round.
     const std::string cwaAmmo = StringValue(*cwa, "ammo");
-    const std::string ammo = Arma1AmmoClass(StringValue(*a1, "ammo"), cwaAmmo);
+    const std::string ammo = Arma1AmmoClass(StringValue(*a1, "ammo"), cwaAmmo, true);
     const bool ownAmmo = !ammo.empty() && _stricmp(ammo.c_str(), cwaAmmo.c_str()) != 0;
-    if (count <= 0 || count > 10000 || (count == carrierCount && !ownAmmo))
+    // Arma 3 keeps a carrier-sized magazine its own as well: a weapon on another carrier can only
+    // take it by name
+    if (count <= 0 || count > 10000 || (count == carrierCount && !ownAmmo && !arma3))
         return cwaMagazine;
 
     const std::string generated = "A1x_" + std::string(name.Data());
@@ -3015,6 +3736,19 @@ RString Arma1MagazineClass(const RString& name, const RString& cwaMagazine)
         text += "\t\tcount=" + std::to_string(count) + ";\r\n";
         if (ownAmmo)
             text += "\t\tammo=\"" + ammo + "\";\r\n";
+        // Arma 3: the round in every mode, also where the carrier's modes name their own
+        // (MagazineType::Init; measured 05.12.: the MX on the M16 fired BulletSingleW/BulletBurstW)
+        if (ownAmmo && arma3 && Arma3BallisticsOn())
+            text += "\t\topModeAmmo=\"" + ammo + "\";\r\n";
+        // Arma 3: its muzzle velocity (the weapon may set its own, MuzzleType::_a3InitSpeed)
+        if (arma3 && Arma3BallisticsOn())
+            if (const ParamEntry* v = a1->FindEntry("initSpeed"); v && !v->IsClass() && !v->IsArray() &&
+                                                                   (float)*v > 0.0f && (float)*v < 5000.0f)
+            {
+                char line[64];
+                std::snprintf(line, sizeof(line), "\t\tinitSpeed=%g;\r\n", (float)*v);
+                text += line;
+            }
         const std::string displayName = StringValue(*a1, "displayName");
         if (!displayName.empty())
             text += "\t\tdisplayNameMagazine=\"" + displayName + "\";\r\n";
@@ -3033,6 +3767,17 @@ RString Arma1MagazineClass(const RString& name, const RString& cwaMagazine)
                     file += ".paa";
                 if (QIFStreamB::FileExist(file.c_str()))
                     text += "\t\tpicture=\"" + picture + "\";\r\n";
+            }
+            // the loaded launcher (the RPG-7V with its rocket in, the M136, Javelin, Stinger): CWA
+            // draws a magazine's modelSpecial in place of the weapon while it is loaded, so the
+            // rocket shows until it is fired (owner, 2026-10-27)
+            {
+                const std::string special = StringValue(*a1, "modelSpecial");
+                std::string shape = special.size() > 1 && special[0] == '\\' ? special.substr(1) : special;
+                if (!shape.empty() && (shape.size() < 4 || Lower(shape.substr(shape.size() - 4)) != ".p3d"))
+                    shape += ".p3d";
+                if (!shape.empty() && QIFStreamB::FileExist(shape.c_str()))
+                    text += "\t\tmodelSpecial=\"" + special + "\";\r\n";
             }
             // and its own size in the slots, as the man's slots are Arma 1's (OP_A1_SLOTS=0
             // keeps both CWA's): the M203 round takes a small slot (Arma 1 16, CWA 32 each),
@@ -3157,11 +3902,13 @@ std::string Arma1Cargo(const ParamEntry& cls, int& items)
 }
 
 // An Arma 3 soldier is dressed by his class, not by his model: linkedItems[] names the
-// headgear and the vest (CfgWeapons items whose ItemInfo type is 605 and 701, drawn
-// with ItemInfo's uniformModel), backpack the bag (a CfgVehicles class). The man model
-// carries one placeholder proxy per slot, at the man's own origin, and the gear models
-// are built in the man's space. Written as a3Headgear/a3Vest/a3Backpack plus the
-// selections and textures that colour them, for ManType to draw at those proxies.
+// headgear, the vest and the night vision goggles (CfgWeapons items whose ItemInfo type
+// is 605, 701 and 616, drawn with ItemInfo's uniformModel; the goggles flipped up,
+// modelOff), backpack the bag (a CfgVehicles class). The man model carries one
+// placeholder proxy per slot, at the man's own origin, and the gear models are built in
+// the man's space (goggles listed there are a CfgGlasses class, drawn with its model). Written
+// as a3Headgear/a3Vest/a3NVG/a3Goggles/a3Backpack plus the selections and
+// textures that colour them, for ManType to draw at those proxies.
 std::string Arma3Gear(const ParamEntry& soldier)
 {
     if (Generation() < 3)
@@ -3210,9 +3957,17 @@ std::string Arma3Gear(const ParamEntry& soldier)
                    textures + "};\r\n";
     };
 
-    bool headgear = false, vest = false;
+    bool headgear = false, vest = false, nvg = false, goggles = false;
     for (const std::string& item : strings(soldier.FindEntry("linkedItems")))
     {
+        // goggles among them (a CfgGlasses class: the VR protagonist's G_Goggles_VR)
+        if (const ParamEntry* glasses = FindConfigClass("CfgGlasses", item.c_str()); glasses && glasses->IsClass())
+        {
+            if (!goggles)
+                emit("a3Goggles", StringValue(*glasses, "model"), glasses, *glasses, item.c_str());
+            goggles = true;
+            continue;
+        }
         const ParamEntry* cls = FindConfigClass("CfgWeapons", item.c_str());
         const ParamEntry* info = cls && cls->IsClass() ? cls->FindEntry("ItemInfo") : nullptr;
         if (!info || !info->IsClass())
@@ -3228,6 +3983,15 @@ std::string Arma3Gear(const ParamEntry& soldier)
             emit(isHeadgear ? "a3Headgear" : "a3Vest", model, info->FindEntry("hiddenSelections") ? info : cls, *cls,
                  item.c_str());
             (isHeadgear ? headgear : vest) = true;
+        }
+        else if (kind == 616 && !nvg)
+        {
+            // night vision goggles, worn flipped up on the head (modelOff) until looked through
+            std::string model = StringValue(*info, "modelOff");
+            if (model.empty())
+                model = StringValue(*info, "uniformModel");
+            emit("a3NVG", model, cls, *cls, item.c_str());
+            nvg = true;
         }
     }
     const std::string backpack = StringValue(soldier, "backpack");
@@ -3267,10 +4031,12 @@ RString Arma2ModuleInit(const RString& className)
 
 RString Arma2AgentTasks(const RString& className)
 {
-    if (Generation() != 2 || !ConfigLoaded() || className.GetLength() == 0)
+    if (Generation() < 2 || !ConfigLoaded() || className.GetLength() == 0)
         return RString();
     const ParamEntry* cls = FindConfigClass("CfgVehicles", className);
-    if (!cls || !cls->IsClass() || !IsKindOf(cls, "CAAnimalBase"))
+    // (Arma 3's animals the same way: Animal_Base_F, AnimalMainTask -> main.fsm, which hands
+    // the animal to BIS_fnc_animalBehaviour)
+    if (!cls || !cls->IsClass() || !(IsKindOf(cls, "CAAnimalBase") || IsKindOf(cls, "Animal_Base_F")))
         return RString();
     // Arma 2 runs an animal by its agent tasks (agentTasks[] = {"AnimalMainTask"}): each
     // task's FSM (CfgTasks >> AnimalMainTask >> fsm, the grazing, wandering and fleeing of
@@ -3344,6 +4110,128 @@ bool ProxyKind(const char* modelName, std::string& simulation, int& crewPosition
 // and, since 2026-10-25, Arma 2): where its crew boards, its rocket, missile and gun points,
 // rotor selections, the gunner's barrel, the volumetric muzzle flash, retracting gear and its
 // sounds. Written by the Arma 1 session (6adf1588); moved here for Arma 2.
+// The handling an Arma vehicle brings from its own config (owner, 2026-11-03: every asset drives
+// and flies as in its own game). The values the engine's vehicle types read that the two
+// engines share by name and meaning -- steering and terrain coefficients, wheel size and
+// dampers for cars, control sensitivity, landing speed and
+// flap friction for planes, the AI driver's braking and look-ahead -- taken only when the CWA
+// carrier simulates the same kind (the C-130J's plane values mean nothing on CWA's UH-60).
+// What is not a config value in this engine -- the gearbox, engine power from maxSpeed, the
+// helicopter's lift curve -- stays the engine's, so this narrows the gap, it does not close
+// it (drive1: our UH1Y reaches speed far faster than Arma 2's). OP_A2_VEHICLE_HANDLING=0:
+// the CWA carrier's values, as before.
+std::string VehicleHandlingText(const ParamEntry& a1, const std::string& sim, const ParamEntry& cwa)
+{
+    static const bool on = [] {
+        const char* e = std::getenv("OP_A2_VEHICLE_HANDLING");
+        return !(e && *e == '0');
+    }();
+    if (!on || SimKind(StringValue(cwa, "simulation")) != sim)
+        return std::string();
+    std::vector<const char*> keys = {"brakeDistance", "precision", "steerAheadSimul", "steerAheadPlan",
+                                     "predictTurnSimul", "predictTurnPlan"};
+    if (sim == "car" || sim == "motorcycle")
+        keys.insert(keys.end(), {"turnCoef", "terrainCoef", "wheelCircumference", "damperSize", "damperForce", "canFloat"});
+    else if (sim == "tank")
+        keys.insert(keys.end(), {"canFloat"});
+    // Not the rotor dive limits: Arma 2 sets them 0 on its helicopters (drive2: UH1Y), and
+    // here maxMainRotorDive 0 switches the body-friction model (Helicopter.cpp, BodyFriction)
+    // -- the same name, not the same meaning.
+    else if (sim == "airplane")
+        keys.insert(keys.end(), {"aileronSensitivity", "elevatorSensitivity", "wheelSteeringSensitivity", "landingSpeed",
+                                 "flapsFrictionCoef", "noseDownCoef", "landingAoa"});
+    std::string text;
+    // The AI pilot of an Arma 2 helicopter flies at about 1/1.2 of maxSpeed: UH1Y 244 of 293 km/h
+    // in the original (drive3o) -- the same ratio as the off-road path cost of its ground
+    // vehicles. Measured, not read from Arma 2; CWA's pilot flies at maxSpeed (ours 310).
+    if (sim == "helicopter")
+        text += "\t\topAISpeedCoef=0.8333;\r\n";
+    // ...but not as a share of maxSpeed: on Chernarus (air) the original's AI cruises at nearly the
+    // same speed in every class -- median from 40 s UH1Y 217, MH-60S 210, AH-1Z 226, Mi-17 230, Ka-52
+    // 218 km/h for maxSpeed 293/270/270/240/350 -- while ours flew 0.87-0.93 of maxSpeed (259, 240,
+    // 245, 223, 306). Arma 2 gives every one of them the same envelope[] and no rotor-force keys
+    // (helicfg), so nothing in the config makes the speed class-dependent. The AI pilot's wanted
+    // speed is capped at 200 km/h (measured, not read from Arma 2): our pilot overshoots its wanted
+    // speed by ~8 %, so 220 flew 222-242 (heli220) and 200 flies 218-223 (heli200). OP_A2_HELI_CRUISE=<km/h>, 0 = off.
+    if (sim == "helicopter")
+    {
+        float cruise = 200.0f;
+        if (const char* e = std::getenv("OP_A2_HELI_CRUISE"); e && *e)
+            cruise = std::strtof(e, nullptr);
+        if (std::isfinite(cruise) && cruise > 0.0f)
+        {
+            char line[64];
+            std::snprintf(line, sizeof(line), "\t\topAICruiseSpeed=%g;\r\n", cruise);
+            text += line;
+        }
+    }
+    // Our AI car driver asks for ~0.83 of maxSpeed on a road path (Car::GetPathCost's object
+    // penalties) and tops out at 82-89 km/h on Chernarus' Elektrozavodsk road, where the original's
+    // do 93-94 (elek). With 1.12 (carcoef): BTR-90 94 km/h at the goal after 26 s (original 94 /
+    // 29), HMMWV 88 / 28 s (93 / 28); 1.2 overshoots the BTR-90 (96 / 25). Car::AIPilot caps at
+    // maxSpeed. OP_A2_CAR_AI_COEF=<x> sets another share, 1 = CWA's driver.
+    if (sim == "car")
+    {
+        float coef = 1.12f;
+        if (const char* e = std::getenv("OP_A2_CAR_AI_COEF"); e && *e)
+            coef = std::strtof(e, nullptr);
+        if (std::isfinite(coef) && coef > 0.0f && coef != 1.0f)
+        {
+            char line[64];
+            std::snprintf(line, sizeof(line), "\t\topAISpeedCoef=%g;\r\n", coef);
+            text += line;
+        }
+    }
+    // Our AI tank driver asks for 0.80-0.84 of maxSpeed (path cost: TankWithAI::GetCost's
+    // RoadFaster 1.2 and object penalties) and holds it at ~0.67 thrust (solo, OP_A2_DRIVELOG);
+    // the original's tanks alone on the Utes runway reach their maxSpeed (T-72 60/60, ZSU 44/44,
+    // AAV 71/72, BMP-3 67/70). With 1.25 ours reach exactly maxSpeed (60/70/44/72, solo k125;
+    // TankWithAI::AIPilot caps at maxSpeed). Measured on the runway (a road), not off road.
+    // OP_A2_TANK_AI_COEF=<x> sets another share, 1 = CWA's driver.
+    // A tank's road path at the road's price only (TankWithAI::GetPathCost, elek4).
+    // OP_A2_TANK_ROADCOST=0: the field's full price, as CWA's tanks.
+    if (sim == "tank")
+    {
+        const char* e = std::getenv("OP_A2_TANK_ROADCOST");
+        if (!(e && *e == '0'))
+            text += "\t\topRoadPathCost=1;\r\n";
+    }
+    if (sim == "tank")
+    {
+        float coef = 1.25f;
+        if (const char* e = std::getenv("OP_A2_TANK_AI_COEF"); e && *e)
+            coef = std::strtof(e, nullptr);
+        if (std::isfinite(coef) && coef > 0.0f && coef != 1.0f)
+        {
+            char line[64];
+            std::snprintf(line, sizeof(line), "\t\topAISpeedCoef=%g;\r\n", coef);
+            text += line;
+        }
+    }
+    // OP_A2_HANDLING_SKIP=<key>,<key>,...: those keys keep the carrier's value (solo, noh: with
+    // the carrier's values BTR-90 and BRDM-2 reach 100 km/h, with Arma 2's they weave at the turn
+    // limit -- which key does it?).
+    static const std::string skip = [] {
+        const char* e = std::getenv("OP_A2_HANDLING_SKIP");
+        return e ? "," + std::string(e) + "," : std::string();
+    }();
+    for (const char* key : keys)
+    {
+        if (!skip.empty() && skip.find("," + std::string(key) + ",") != std::string::npos)
+            continue;
+        const ParamEntry* e = a1.FindEntry(key);
+        if (!e || e->IsClass() || e->IsArray())
+            continue;
+        const float value = (float)*e;
+        if (!std::isfinite(value) || std::fabs(value) >= 1e6f)
+            continue;
+        char line[96];
+        std::snprintf(line, sizeof(line), "\t\t%s=%g;\r\n", key, value);
+        text += line;
+    }
+    return text;
+}
+
 std::string VehicleOwnPartsText(const ParamEntry& a1, const std::string& sim, const char* missionClass)
 {
     std::string text;
@@ -3398,8 +4286,59 @@ std::string VehicleOwnPartsText(const ParamEntry& a1, const std::string& sim, co
             copy(t, "gunBeg", "a1GunBeg");
             copy(t, "gunEnd", "a1GunEnd");
             copy(t, "memoryPointGun", "a1GunPoint");
+            // the turret's own servo (Arma 1 session, 44029e68: "turret servo")
+            if (const ParamEntry* servo = t.FindEntry("soundServo"); servo && servo->IsArray() && servo->GetSize() >= 3)
+            {
+                const std::string file = (const char*)(RStringB)(*servo)[0];
+                if (!file.empty())
+                {
+                    text += "\t\ta1TurretSoundServo[]={";
+                    QuoteConfigString(text, file.c_str());
+                    char line[64];
+                    std::snprintf(line, sizeof(line), ",%g,%g};\r\n", (float)(*servo)[1], (float)(*servo)[2]);
+                    text += line;
+                }
+            }
             break;
         }
+    // Its crew's optics, Arma 1's own (the M1A1 driver's optika_tank_driver, gunner's
+    // optika_tank_gunner, commander's optika_M1A1_commander): Arma 1 tanks have no
+    // interior, their crew looks through these; CWA's carrier's were drawn instead.
+    {
+        const auto optics = [&](const ParamEntry& from, const char* key, const char* as) {
+            const std::string m = StringValue(from, key);
+            if (m.size() < 2 || m[0] != '\\')
+                return;
+            std::string shape = m.substr(1);
+            if (shape.size() < 4 || Lower(shape.substr(shape.size() - 4)) != ".p3d")
+                shape += ".p3d";
+            if (!QIFStreamB::FileExist(shape.c_str()))
+                return;
+            text += std::string("\t\t") + as + "=";
+            QuoteConfigString(text, m.c_str());
+            text += ";\r\n";
+        };
+        // force optics: turned in, first person looks through the optic (A1 tanks)
+        const auto force = [&](const ParamEntry& from, const char* key, const char* as) {
+            if (const ParamEntry* e = from.FindEntry(key); e && !e->IsClass() && !e->IsArray() && (int)*e)
+                text += std::string("\t\t") + as + "=1;\r\n";
+        };
+        optics(a1, "driverOpticsModel", "driverOpticsModel");
+        force(a1, "driverForceOptics", "a1DriverForceOptics");
+        if (const ParamEntry* turrets = a1.FindEntry("Turrets"); turrets && turrets->IsClass())
+        {
+            if (const ParamEntry* main = turrets->FindEntry("MainTurret"); main && main->IsClass())
+            {
+                optics(*main, "gunnerOpticsModel", "gunnerOpticsModel");
+                force(*main, "gunnerForceOptics", "a1GunnerForceOptics");
+            }
+            if (const ParamEntry* commander = CommanderTurret(*turrets, 0); commander)
+            {
+                optics(*commander, "gunnerOpticsModel", "commanderOpticsModel");
+                force(*commander, "gunnerForceOptics", "a1CommanderForceOptics");
+            }
+        }
+    }
     // its flash is a proxy in "zasleh", which CWA does not draw: the engine adds the
     // volumetric flash at the barrel
     text += "\t\ta1MuzzleFlash=1;\r\n";
@@ -3487,8 +4426,17 @@ RString Arma1ModelClass(const RString& missionClass, const RString& cwaClass)
             shape += ".p3d";
         useModel = QIFStreamB::FileExist(shape[0] == '\\' ? shape.c_str() + 1 : shape.c_str());
     }
-    // An Arma 2 animal (cow, dog, goat, ...) is a man with its own model and moves.
-    const bool animal = man && Generation() == 2 && IsKindOf(a1, "CAAnimalBase");
+    // An Arma 2 animal (cow, dog, goat, ...) is a man with its own model and moves; so is an
+    // Arma 3 animal that walks (Arma3WalksAsMan), when a CWA man carries it. (A CWA thing
+    // carries one that stands still: ResolveVehicleClass.)
+    const bool carriedByMan = [&] {
+        const ParamEntry* m = cwaVehicles ? cwaVehicles->FindEntry("Man") : nullptr;
+        const ParamClass* c = cwa->GetClassInterface();
+        const ParamClass* mc = m ? m->GetClassInterface() : nullptr;
+        return c && mc && (c == mc || c->IsDerivedFrom(*mc));
+    }();
+    const bool animal = man && ((Generation() == 2 && IsKindOf(a1, "CAAnimalBase")) ||
+                                (Generation() == 3 && carriedByMan && Arma3WalksAsMan(missionClass)));
     const std::string animalMoves = animal ? StringValue(*a1, "moves") : std::string();
     if (animal)
     {
@@ -3506,7 +4454,13 @@ RString Arma1ModelClass(const RString& missionClass, const RString& cwaClass)
     // name on the CWA logic, so typeOf, isKindOf and allMissionObjects find them by it (the
     // karts' race ended at once: no "ModuleObjectiveRaceFinish_F" was ever found).
     const bool module = Generation() == 3 && !man && !useModel && IsKindOf(a1, "Logic");
-    if (!useModel && !loadout && !module)
+    // An Arma 1/2 sound source (Sound_Stream, Sound_Frogs, Sound_Alarm ...) has no model: on
+    // CWA's sound carrier (its Owl) every one of them played and was listed as the owl. It keeps
+    // its own name and its own CfgSFX sound (looked up in the Arma config when CWA has none).
+    const std::string ownSound = !man ? StringValue(*a1, "sound") : std::string();
+    const bool soundSource = (Generation() == 1 || Generation() == 2) && !ownSound.empty() &&
+                             Lower(StringValue(*cwa, "vehicleClass")) == "sounds";
+    if (!useModel && !loadout && !module && !soundSource)
         return cwaClass;
 
     const std::string generated = "A1x_" + std::string(missionClass.Data());
@@ -3517,6 +4471,15 @@ RString Arma1ModelClass(const RString& missionClass, const RString& cwaClass)
                        generated + ": " + std::string(cwaClass.Data()) + "\r\n\t{\r\n";
     if (useModel)
         text += "\t\tmodel=\"" + model + "\";\r\n";
+    // Which game the class comes from (owner, 2026-11-03: each asset drives and flies as in
+    // its own game -- Arma 1, 2 or 3). CWA's own classes and native addons carry none.
+    text += "\t\topOrigin=\"arma" + std::to_string(Generation()) + "\";\r\n";
+    if (soundSource)
+    {
+        text += "\t\tsound=";
+        QuoteConfigString(text, ownSound.c_str());
+        text += ";\r\n";
+    }
     // A scope-0 base makes the generated class abstract too: VehicleTypes then builds a
     // plain EntityAIType while NewVehicle still constructs by simulation (a Building on a
     // type that is no BuildingType -- the 0xC0000005 in Building's constructor).
@@ -3529,10 +4492,11 @@ RString Arma1ModelClass(const RString& missionClass, const RString& cwaClass)
     displayName.erase(std::remove(displayName.begin(), displayName.end(), '"'), displayName.end());
     if (!displayName.empty())
         text += "\t\tdisplayName=\"" + displayName + "\";\r\n";
-    // The mission editor lists an Arma 1 class under its own heading ("Arma 1 Men", "Arma 1
-    // Armored", ...) when Arma 1 lists it (scope 2). Sounds and mines keep the carrier's
-    // vehicleClass, which the engine reads for what they are.
-    if (Generation() == 1)
+    // The mission editor lists an Arma 1 or Arma 2 class under its own heading, Arma's own
+    // vehicle class name marked with the game ("Autos (Arma 1)", "Cars (Arma2)"), when that
+    // game lists it (scope 2); the entry keeps the game's own displayName. Sounds and mines
+    // keep the carrier's vehicleClass, which the engine reads for what they are.
+    if (Generation() == 1 || Generation() == 2)
     {
         const std::string carrierClass = Lower(StringValue(*cwa, "vehicleClass"));
         const ParamEntry* a1Scope = a1->FindEntry("scope");
@@ -3545,7 +4509,7 @@ RString Arma1ModelClass(const RString& missionClass, const RString& cwaClass)
             const std::string label = EditorClassLabel(a1Class);
             static std::set<std::string> headings;
             if (headings.insert(label).second)
-                LOG_INFO(Mission, "{}: editor heading '{}' (Arma 1 vehicleClass {})", Label(), label, a1Class);
+                LOG_INFO(Mission, "{}: editor heading '{}' (vehicleClass {})", Label(), label, a1Class);
             text += "\t\tvehicleClass=\"" + label + "\";\r\n\t\tscope=2;\r\n";
         }
     }
@@ -3555,9 +4519,11 @@ RString Arma1ModelClass(const RString& missionClass, const RString& cwaClass)
         text += Arma3Gear(*a1);
     if (animal)
         text += "\t\tweapons[]={};\r\n\t\tmagazines[]={};\r\n";
-    // Arma 1 crates and vehicles hand out Arma 1 weapons (OP_A1_WEAPONS=0: CWA's cargo).
+    // Arma 1 crates and vehicles hand out Arma 1 weapons (OP_A1_WEAPONS=0: CWA's cargo). Arma 3's too: a
+    // Box_NATO_Ammo_F came out empty (05.12., tests_a3chk2_f092144). Its items and backpacks (TransportItems,
+    // TransportBackpacks) are no engine cargo; the cargo commands read them from the config (GameStateExtA3.cpp).
     int cargoItems = 0;
-    if (!man && useModel && Generation() == 1 && Arma1OwnWeapons())
+    if (!man && useModel && ((Generation() == 1 && Arma1OwnWeapons()) || Generation() >= 3))
         text += Arma1Cargo(*a1, cargoItems);
     if (useModel && Generation() >= 2)
     {
@@ -3584,9 +4550,23 @@ RString Arma1ModelClass(const RString& missionClass, const RString& cwaClass)
                 textures += std::string(n ? "," : "") + "\"" + tex + "\"";
                 n++;
             }
+            // Arma 3: the unit insignia and squad logo show nothing until a script sets one (setObjectTexture,
+            // BIS_fnc_setUnitInsignia); without a texture they drew as a black square on every soldier's
+            // sleeve. Listed after the textured ones, without a texture of their own, they stay hidden.
+            std::string hiddenOnly;
+            if (Generation() == 3)
+                for (int i = 0; i < sels->GetSize(); i++)
+                {
+                    const std::string sel = Lower((const char*)(RStringB)(*sels)[i]);
+                    const bool noTexture = i >= texs->GetSize() || std::string((const char*)(RStringB)(*texs)[i]).empty();
+                    if (noTexture && (sel == "insignia" || sel == "clan" || sel == "clan_sign"))
+                        hiddenOnly += ",\"" + sel + "\"";
+                }
             if (n > 0)
-                text += "\t\thiddenSelections[]={" + names + "};\r\n\t\thiddenSelectionsTextures[]={" + textures +
-                        "};\r\n";
+                text += "\t\thiddenSelections[]={" + names + hiddenOnly + "};\r\n\t\thiddenSelectionsTextures[]={" +
+                        textures + "};\r\n";
+            else if (!hiddenOnly.empty())
+                text += "\t\thiddenSelections[]={" + hiddenOnly.substr(1) + "};\r\n\t\thiddenSelectionsTextures[]={};\r\n";
         }
     }
     if (!man && useModel && Generation() == 1)
@@ -3649,6 +4629,8 @@ RString Arma1ModelClass(const RString& missionClass, const RString& cwaClass)
         // Where its crew boards, its gun and rocket points, rotors, flash, gear and sounds.
         if (vehicle)
             text += VehicleOwnPartsText(*a1, sim, missionClass.Data());
+        if (vehicle)
+            text += CountermeasuresText(*a1);
         // Its own gunner's weapons, rebuilt on CWA ones: cars, boats, tanks and static weapons
         // on a CWA carrier with a gunner -- the weapons of the first turret that has any (the
         // tank's main turret; a commander's own gun, the M1A1's M2, has no seat in CWA's tank
@@ -3707,13 +4689,25 @@ RString Arma1ModelClass(const RString& missionClass, const RString& cwaClass)
             // an Arma 1 vehicle has them (OP_A2_VEHICLE_SOUNDS=0: CWA's sounds).
             if (Generation() == 2)
                 text += VehicleOwnPartsText(*a1, sim, missionClass.Data());
+            // and drives or flies with its own handling values (VehicleHandlingText)
+            if (Generation() == 2)
+                if (const std::string handling = VehicleHandlingText(*a1, sim, *cwa); !handling.empty())
+                {
+                    text += handling;
+                    std::string flat = handling;
+                    for (char& c : flat)
+                        if (c == '\r' || c == '\n' || c == '\t')
+                            c = ' ';
+                    LOG_INFO(Mission, "{}: '{}' handling on {}:{}", Label(), missionClass.Data(), cwaClass.Data(), flat);
+                }
             // An armed one fires its own weapons, rebuilt on CWA ones as Arma 1's are
             // (Arma1VehicleWeaponsText: its rounds, rate of fire, muzzle velocity, sound and
             // damage on the CWA weapon of its kind); OP_A2_VEHICLE_WEAPONS=0 keeps the CWA
-            // carrier's. Aircraft carry their pilot's and their gunner's weapons.
+            // carrier's. Aircraft carry their pilot's and their gunner's weapons. Arma 3 too: the
+            // Orca's minigun and DAGR instead of the CWA Mi-17's rockets.
             bool rebuilt = false;
             const bool air = sim == "helicopter" || sim == "airplane";
-            if (Generation() == 2 && Arma1VehicleWeapons() && Arma2VehicleArmed(*a1))
+            if (Generation() >= 2 && Arma1VehicleWeapons() && Arma2VehicleArmed(*a1))
             {
                 const ParamEntry* gunner = cwa->FindEntry("hasGunner");
                 if (air || (gunner && !gunner->IsClass() && !gunner->IsArray() && (int)*gunner == 1))
@@ -3732,6 +4726,8 @@ RString Arma1ModelClass(const RString& missionClass, const RString& cwaClass)
             if (const ParamEntry* cwaWeapons = cwa->FindEntry("weapons");
                 !rebuilt && cwaWeapons && cwaWeapons->IsArray() && cwaWeapons->GetSize() > 0 && !Arma2VehicleArmed(*a1))
                 text += "\t\tweapons[]={};\r\n\t\tmagazines[]={};\r\n";
+            // its smoke launchers and flare dispensers (CountermeasuresText)
+            text += CountermeasuresText(*a1);
             // Arma 3: its own engine (or rotor) instead of the CWA carrier's
             if (Generation() == 3)
                 if (const std::string engine = Arma3EngineSound(*a1, sim == "helicopter"); !engine.empty())
@@ -3741,7 +4737,46 @@ RString Arma1ModelClass(const RString& missionClass, const RString& cwaClass)
                 const ParamEntry* e = a1->FindEntry(key);
                 if (e && !e->IsClass() && !e->IsArray())
                 {
-                    const float value = (float)*e;
+                    float value = (float)*e;
+                    // Arma 3: a turret the CWA carrier has no seat for (the Ghost Hawk's co-pilot and second
+                    // door gunner, firing-from-vehicle seats) puts its crewman in the cargo, so the cargo
+                    // gets one seat for each. Without them the Ghost Hawk's four crew took two of its eight
+                    // seats and two of the eight-man squad it flies in stayed on the ground
+                    // (Showcase_Combined_Arms, 2026-11-23). OP_A3_TURRET_SEATS=0: the class's own value only.
+                    static const bool turretSeats = [] {
+                        const char* v = std::getenv("OP_A3_TURRET_SEATS");
+                        return !(v && *v == '0');
+                    }();
+                    if (Generation() == 3 && turretSeats && strcmp(key, "transportSoldier") == 0)
+                        if (const ParamEntry* turrets = a1->FindEntry("Turrets"); turrets && turrets->IsClass())
+                        {
+                            std::function<int(const ParamEntry&, int)> count = [&](const ParamEntry& cls, int depth) {
+                                int n = 0;
+                                for (int i = 0; i < cls.GetEntryCount(); i++)
+                                {
+                                    const ParamEntry& t = cls.GetEntry(i);
+                                    if (!t.IsClass())
+                                        continue;
+                                    n++;
+                                    if (depth < 2)
+                                        if (const ParamEntry* sub = t.FindEntry("Turrets"); sub && sub->IsClass())
+                                            n += count(*sub, depth + 1);
+                                }
+                                return n;
+                            };
+                            const auto has = [&](const char* name) {
+                                const ParamEntry* h = cwa->FindEntry(name);
+                                return h && !h->IsClass() && !h->IsArray() && (int)*h == 1;
+                            };
+                            const int seated = (has("hasGunner") ? 1 : 0) + (has("hasCommander") ? 1 : 0);
+                            const int extra = count(*turrets, 0) - seated;
+                            if (extra > 0)
+                            {
+                                value += (float)extra;
+                                LOG_INFO(Mission, "{}: '{}' cargo {} + {} for turrets the CWA carrier has no seat for",
+                                         Label(), missionClass.Data(), (float)*e, extra);
+                            }
+                        }
                     if ((value > 0.0f || (value == 0.0f && strcmp(key, "transportSoldier") == 0)) && value < 1e6f)
                     {
                         char line[96];
@@ -3792,18 +4827,37 @@ RString Arma1ModelClass(const RString& missionClass, const RString& cwaClass)
             if (!value.empty() || a1->FindEntry(key))
                 text += std::string("\t\t") + key + "=\"" + value + "\";\r\n";
         }
-        static const char* hits[][2] = {{"HitHead", "hitNameHead"},
-                                        {"HitBody", "hitNameBody"},
-                                        {"HitHands", "hitNameHands"},
-                                        {"HitLegs", "hitNameLegs"}};
+        static const char* hits[][3] = {{"HitHead", "hitNameHead", "armorHead"},
+                                        {"HitBody", "hitNameBody", "armorBody"},
+                                        {"HitHands", "hitNameHands", "armorHands"},
+                                        {"HitLegs", "hitNameLegs", "armorLegs"}};
         for (const auto& hit : hits)
         {
-            const ParamEntry* h = a1->FindEntry(hit[0]);
+            // Arma 2 and 3 keep them in class HitPoints (CAManBase >> HitPoints >> HitHead). Arma 3's man had no zone
+            // at all (his model's hit selections are "head", "body", "hands", "legs", not CWA's "hlava" ...), so
+            // setHitPointDamage ["HitLegs", 0.8] and every zone hit did nothing (tests_a3chk3_423bdb4, 05.12.).
+            const ParamEntry* points = Generation() >= 2 ? a1->FindEntry("HitPoints") : nullptr;
+            const ParamEntry* h = points && points->IsClass() ? points->FindEntry(hit[0]) : nullptr;
+            if (!h || !h->IsClass())
+                h = a1->FindEntry(hit[0]);
             if (h && h->IsClass())
             {
                 const std::string name = StringValue(*h, "name");
                 if (!name.empty())
                     text += std::string("\t\t") + hit[1] + "=\"" + name + "\";\r\n";
+                // Arma 2: each zone's share of the man's armour (HitPoints >> armor, as CWA's
+                // armorHead...: CAManBase 0.7/0.8/0.5/0.5). OP_A2_HIT_ARMOR=0 keeps CWA's.
+                static const bool a2HitArmor = [] {
+                    const char* e = std::getenv("OP_A2_HIT_ARMOR");
+                    return !(e && *e == '0');
+                }();
+                if (const ParamEntry* armor = h->FindEntry("armor");
+                    Generation() == 2 && a2HitArmor && armor && !armor->IsClass() && !armor->IsArray() && (float)*armor > 0)
+                {
+                    char line[64];
+                    std::snprintf(line, sizeof(line), "\t\t%s=%g;\r\n", hit[2], (float)*armor);
+                    text += line;
+                }
             }
         }
         // Skeleton bones the OFP code names in Czech.
@@ -3861,7 +4915,7 @@ const ParamEntry* Arma2ManInOwnModel(const char* unitClass, const char* shapeNam
         _strnicmp(unitClass, "A1x_", 4) != 0)
         return nullptr;
     const ParamEntry* man = FindConfigClass("CfgVehicles", unitClass + 4);
-    if (!man || !man->IsClass() || IsKindOf(man, "CAAnimalBase")) // an animal has no face, head or voice
+    if (!man || !man->IsClass() || IsKindOf(man, "CAAnimalBase") || IsKindOf(man, "Animal")) // an animal has no face, head or voice
         return nullptr;
     const auto path = [](std::string s) {
         s = Lower(s);
@@ -3922,6 +4976,144 @@ std::string Arma2HeadModel(const char* unitClass, const char* shapeName, const c
     return cls && cls->IsClass() ? StringValue(*cls, "model") : std::string();
 }
 
+// CfgHeads >> <head> >> Grimaces of an Arma 2 man's face (his identity's face class, else Default)
+static const ParamEntry* Arma2HeadGrimaces(const char* unitClass, const char* shapeName, const char* face)
+{
+    const ParamEntry* man = Arma2ManInOwnModel(unitClass, shapeName);
+    const ParamEntry* faces = man ? Arma2FaceType(*man) : nullptr;
+    if (!faces)
+        return nullptr;
+    const ParamEntry* f = face && *face ? faces->FindEntry(face) : nullptr;
+    if (!f || !f->IsClass() || StringValue(*f, "head").empty())
+        f = faces->FindEntry("Default");
+    const std::string head = f && f->IsClass() ? StringValue(*f, "head") : std::string();
+    const ParamEntry* cls = head.empty() ? nullptr : FindConfigClass("CfgHeads", head.c_str());
+    const ParamEntry* grimaces = cls && cls->IsClass() ? cls->FindEntry("Grimaces") : nullptr;
+    return grimaces && grimaces->IsClass() ? grimaces : nullptr;
+}
+
+std::string Arma2HeadGrimace(const char* unitClass, const char* shapeName, const char* face, const char* mode)
+{
+    static const bool on = [] {
+        const char* e = std::getenv("OP_A2_GRIMACES");
+        return !(e && *e == '0');
+    }();
+    if (!on || Generation() != 2 || !mode || !*mode)
+        return {};
+    const ParamEntry* grimaces = Arma2HeadGrimaces(unitClass, shapeName, face);
+    if (!grimaces)
+        return {};
+    std::string want = std::string(mode) + "Face";
+    const ParamEntry* g = grimaces->FindEntry(want.c_str());
+    if (!g || !g->IsClass())
+        g = grimaces->FindEntry("NeutralFace");
+    return g && g->IsClass() ? StringValue(*g, "anim") : std::string();
+}
+
+bool Arma3FaceAnimsOn()
+{
+    static const bool on = [] {
+        const char* e = std::getenv("OP_A3_FACE_ANIMS");
+        return e && *e == '1';
+    }();
+    return on;
+}
+
+std::vector<std::pair<std::string, float>> Arma3HeadFaceAnims(const char* unitClass, const char* shapeName,
+                                                              const char* face, const char* mode, bool ai)
+{
+    // Off by default: played this way the clips smeared the eyes shut (VR close-up, a81e51f, against
+    // OP_A3_FACE_ANIMS=0 with open eyes); the clips' bone frames are not yet understood. OP_A3_FACE_ANIMS=1 on.
+    std::vector<std::pair<std::string, float>> out;
+    if (!Arma3FaceAnimsOn() || Generation() != 3 || !mode || !*mode)
+        return out;
+    const ParamEntry* grimaces = Arma2HeadGrimaces(unitClass, shapeName, face);
+    if (!grimaces)
+        return out;
+    const std::string want = std::string(mode) + "Face";
+    for (const char* cls : {want.c_str(), "NeutralFace"})
+    {
+        const ParamEntry* g = grimaces->FindEntry(cls);
+        if (!g || !g->IsClass())
+            continue;
+        const ParamEntry* list = g->FindEntry(ai ? "animsAI" : "anims");
+        if (!list || !list->IsArray())
+            list = g->FindEntry("anims");
+        if (list && list->IsArray())
+            for (int i = 0; i + 1 < list->GetSize(); i += 2)
+            {
+                const std::string rtm = (const char*)(RStringB)(*list)[i];
+                const float weight = (float)(*list)[i + 1];
+                if (!rtm.empty() && weight > 0.0f)
+                    out.emplace_back(rtm, weight);
+            }
+        if (out.empty())
+        {
+            const std::string anim = StringValue(*g, "anim");
+            if (!anim.empty())
+                out.emplace_back(anim, 1.0f);
+        }
+        if (!out.empty())
+            break;
+    }
+    return out;
+}
+
+bool Arma2HeadEyelids(const char* unitClass, const char* shapeName, const char* face, float& up, float& down)
+{
+    static const bool on = [] {
+        const char* e = std::getenv("OP_A2_EYELIDS");
+        return !(e && *e == '0');
+    }();
+    if (!on || Generation() != 2)
+        return false;
+    const ParamEntry* grimaces = Arma2HeadGrimaces(unitClass, shapeName, face);
+    const ParamEntry* eyes = grimaces ? grimaces->FindEntry("Eyes") : nullptr;
+    if (!eyes || !eyes->IsClass())
+        return false;
+    const ParamEntry* u = eyes->FindEntry("eyelidUpStartAngle");
+    const ParamEntry* d = eyes->FindEntry("eyelidDownStartAngle");
+    if (!u || !d)
+        return false;
+    up = (float)*u;
+    down = (float)*d;
+    return true;
+}
+
+std::vector<std::string> Arma2HeadVisemes(const char* unitClass, const char* shapeName, const char* face)
+{
+    static const bool on = [] {
+        const char* e = std::getenv("OP_A2_VISEMES");
+        return !(e && *e == '0');
+    }();
+    std::vector<std::string> out;
+    // Arma 3's heads carry the same Lipsync class; its visemes pose the face like the face clips (Arma3FaceAnimsOn)
+    if (!on || (Generation() != 2 && !(Generation() == 3 && Arma3FaceAnimsOn())))
+        return out;
+    const ParamEntry* grimaces = Arma2HeadGrimaces(unitClass, shapeName, face);
+    const ParamEntry* lips = grimaces ? grimaces->FindEntry("Lipsync") : nullptr;
+    const ParamEntry* vizem = lips && lips->IsClass() ? lips->FindEntry("vizem") : nullptr;
+    if (!vizem || !vizem->IsArray())
+        return out;
+    for (int i = 0; i < vizem->GetSize(); i++)
+        out.push_back((const char*)(RStringB)(*vizem)[i]);
+    return out;
+}
+
+std::vector<std::pair<std::string, float>> Arma2LipMask()
+{
+    std::vector<std::pair<std::string, float>> out;
+    if ((Generation() != 2 && Generation() != 3) || !Active() || !ConfigLoaded())
+        return out;
+    const ParamEntry* cls = Arma1Pars().FindEntry(Generation() == 3 ? "LipMask_A3" : "LipMask");
+    const ParamEntry* mask = cls && cls->IsClass() ? cls->FindEntry("mask") : nullptr;
+    if (!mask || !mask->IsArray())
+        return out;
+    for (int i = 0; i + 1 < mask->GetSize(); i += 2)
+        out.emplace_back(Lower((const char*)(RStringB)(*mask)[i]), (float)(*mask)[i + 1]);
+    return out;
+}
+
 std::string Arma2BackpackModel(const char* unitClass, const char* shapeName)
 {
     const ParamEntry* man = Arma2ManInOwnModel(unitClass, shapeName);
@@ -3935,6 +5127,78 @@ std::string Arma2BackpackModel(const char* unitClass, const char* shapeName)
     LOG_INFO(Mission, "{}: '{}' carries backpack '{}' ({})", Label(), unitClass, backpack,
              model.empty() ? "no model" : model);
     return model;
+}
+
+static bool Arma2GlassesOn()
+{
+    static const bool on = [] {
+        const char* e = std::getenv("OP_A2_GLASSES");
+        return !(e && *e == '0');
+    }();
+    return on && Generation() == 2;
+}
+
+std::string Arma2GlassesModel(const char* unitClass, const char* shapeName, const char* glasses)
+{
+    if (!Arma2GlassesOn() || !glasses || !*glasses || !Arma2ManInOwnModel(unitClass, shapeName))
+        return {};
+    const ParamEntry* cls = FindConfigClass("CfgGlasses", glasses);
+    return cls && cls->IsClass() ? StringValue(*cls, "model") : std::string();
+}
+
+RString Arma2RandomGlasses(const char* unitClass, const char* shapeName, uint32_t seed)
+{
+    const ParamEntry* man = Arma2GlassesOn() ? Arma2ManInOwnModel(unitClass, shapeName) : nullptr;
+    const ParamEntry* all = man ? Arma1Pars().FindEntry("CfgGlasses") : nullptr;
+    if (!all || !all->IsClass())
+        return RString();
+    struct Choice
+    {
+        std::vector<std::pair<std::string, int>> glasses; // class, weight
+        int total = 0;
+    };
+    static std::map<std::string, Choice> cache;
+    Choice& choice = cache[Lower(unitClass)];
+    if (choice.total == 0)
+    {
+        std::set<std::string> wanted;
+        if (const ParamEntry* types = man->FindEntry("identityTypes"); types && types->IsArray())
+            for (int i = 0; i < types->GetSize(); i++)
+                wanted.insert(Lower((const char*)(RStringB)(*types)[i]));
+        for (int i = 0; i < all->GetEntryCount(); i++)
+        {
+            const ParamEntry& g = all->GetEntry(i);
+            if (!g.IsClass())
+                continue;
+            const ParamEntry* types = g.FindEntry("identityTypes");
+            int weight = 0;
+            for (int j = 0; types && types->IsArray() && j + 1 < types->GetSize(); j += 2)
+                if (wanted.count(Lower((const char*)(RStringB)(*types)[j])))
+                    weight += std::max(0, (int)(*types)[j + 1]);
+            if (weight > 0)
+            {
+                choice.glasses.emplace_back((const char*)g.GetName(), weight);
+                choice.total += weight;
+            }
+        }
+        std::string list;
+        for (const auto& [name, w] : choice.glasses)
+            list += " " + name + "=" + std::to_string(w);
+        LOG_INFO(Mission, "{}: '{}' wears Arma 2 glasses by weight:{}", Label(), unitClass + 4,
+                 list.empty() ? std::string(" none") : list);
+        if (choice.total == 0)
+            choice.total = -1; // remembered: none of his kind
+    }
+    if (choice.total <= 0)
+        return RString();
+    int pick = static_cast<int>(seed % static_cast<uint32_t>(choice.total));
+    for (const auto& [name, w] : choice.glasses)
+    {
+        if (pick < w)
+            return RString(name.c_str());
+        pick -= w;
+    }
+    return RString();
 }
 
 RString Arma2RandomFace(const char* unitClass, const char* shapeName, uint32_t seed)

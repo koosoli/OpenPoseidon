@@ -1,0 +1,6 @@
+{
+  "name": "OpenPoseidon Forest Ground",
+  "version": "0.1.0",
+  "defaultContentApi": "1",
+  "description": "Poly Haven's CC0 mossy rocks, stumps, a dead trunk, roots and dry branches on the forest floor in clusters, mossy visuals for the retail Kamen* rocks (on by default; OP_FOREST_GROUND=0 off), and procedural ferns, bushes, saplings and leaf litter with CC0 photo textures (off by default since 2026-11-08; OP_UNDERGROWTH=1 on), and the species, wild plants and deadwood of the renderer's UNDERGROWTH-RICH ring (on by default; OP_UNDERGROWTH_RICH=0 off)."
+}

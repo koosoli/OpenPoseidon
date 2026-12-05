@@ -1,6 +1,7 @@
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/Core/Config/EngineConfig.hpp>
 #include <Poseidon/World/Entities/Weapons/Ballistics.hpp>
+#include <Poseidon/Core/RuntimeSwitch.hpp>
 
 #include <Poseidon/World/Entities/Vehicles/Air/Airplane.hpp>
 #include <Poseidon/World/Entities/Weapons/Shots.hpp>
@@ -12,6 +13,7 @@
 #include <Poseidon/Graphics/Rendering/Lighting/Lights.hpp>
 #include <Poseidon/AI/AI.hpp>
 #include <Poseidon/AI/AICenter.hpp> // the side's knowledge of enemies at an airfield
+#include <Poseidon/Game/Compat/Arma1Compat.hpp>
 #include <Random/randomGen.hpp>
 #include <Poseidon/World/Scene/Camera/Camera.hpp>
 #include <Poseidon/World/Simulation/FrameInv.hpp>
@@ -95,6 +97,19 @@ bool AirplaneAuto::AimWeapon(int weapon, Vector3Par direction)
     return false;
 }
 
+// AIR-AIM-OWNSPEED (POSEIDON_AIR_AIM_OWNSPEED=0 restores the old lead; live through triRenderTune):
+// a round leaves the gun with the aircraft's own velocity added (EntityAI::FireMGun). Drag slows
+// that inherited part in the same proportion as the muzzle velocity, so it carries the round by
+// exactly speed x (distance / muzzle velocity) -- the VACUUM time -- not by speed x (drag time +
+// 0.25 s of reaction allowance). The old lead, (target - own) x (t + 0.25), put a fast jet's aim
+// a further ~0.35 s of its own flight short. The target's motion keeps the full drag time and the
+// allowance. Ported from VBS1 Remastered (GPLv3) 9419cf2.
+static const RuntimeFlag& AirAimOwnSpeed()
+{
+    static const RuntimeFlag flag("POSEIDON_AIR_AIM_OWNSPEED", true);
+    return flag;
+}
+
 bool AirplaneAuto::CalculateAimWeapon(int weapon, Vector3& dir, Target* target)
 {
     if (weapon < 0)
@@ -120,16 +135,37 @@ bool AirplaneAuto::CalculateAimWeapon(int weapon, Vector3& dir, Target* target)
     {
         float dist2 = tgtPos.Distance2(Position());
         float time2 = 0;
+        float closing = 0;
         if (aInfo)
         {
             // relative speed along the shot axis shortens flight time
             Vector3 relSpeed = DirectionWorldToModel(Speed() - target->speed);
-            time2 = dist2 / Square(aInfo->_initSpeed + relSpeed.Z());
+            closing = aInfo->_initSpeed + relSpeed.Z();
+            time2 = dist2 / Square(closing);
         }
         float time = sqrt(time2);
+        const float timeFree = time; // the vacuum flight time, before the drag solve below
         float fall = 0.5 * G_CONST * time2;
+        // AIR-AIM-DRAG: drag-correct flight time and drop, as the helicopter and ground aiming
+        // sites and this class's own hit prediction (below) already use. The aim was the only
+        // site left on the vacuum parabola, so a diving aircraft's rounds fell short (VBS1
+        // Remastered (GPLv3) 9419cf2 measured tens of metres over a kilometre) and the aim
+        // disagreed with the prediction that decides whether to fire. The speed the round leaves
+        // with includes the closing speed, as the vacuum form above has it. Falls back to the
+        // vacuum lines for anything the solve does not describe (missiles, POSEIDON_BALLISTIC_AIM=0).
+        if (closing > 50.0f)
+        {
+            Poseidon::Ballistics::SolveAimForAmmo(mode->_ammo, closing, sqrt(dist2), time, fall);
+        }
         tgtPos[1] += fall;
-        tgtPos += (target->speed - Speed()) * (time + 0.25);
+        if (AirAimOwnSpeed().On())
+        {
+            tgtPos += target->speed * (time + 0.25f) - Speed() * timeFree;
+        }
+        else
+        {
+            tgtPos += (target->speed - Speed()) * (time + 0.25);
+        }
     }
 
     const float predTime = 0.1;
@@ -292,9 +328,15 @@ float AirplaneAuto::GetAimed(int weapon, Target* target) const
         // it makes the unit hold fire when it would hit, or fire when it cannot. Same solve as the
         // aiming sites, so prediction and aim agree; declines to the original vacuum form for
         // anything it cannot describe.
+        const float timeFree = time;
         Poseidon::Ballistics::SolveAimForAmmo(mode ? mode->_ammo : nullptr, aInfo->_initSpeed, dist, time, predFall);
         Vector3 leadSpeed = target->speed - Speed();
         Vector3 estPos = ap + leadSpeed * time;
+        if (AirAimOwnSpeed().On())
+        {
+            // AIR-AIM-OWNSPEED: as CalculateAimWeapon leads, so prediction and aim agree
+            estPos = ap + target->speed * time - Speed() * timeFree;
+        }
 
         Vector3 wDir = GetWeaponDirection(weapon);
 
@@ -659,6 +701,49 @@ void AirplaneAuto::KeyboardPilot(AIUnit* unit, float deltaT)
             _pilotHelperBankDive = true;
             _rudderWanted = input.GetAction(ctx, UAMoveLeft) - input.GetAction(ctx, UAMoveRight);
             float turnBank = input.GetAction(ctx, UATurnRight) - input.GetAction(ctx, UATurnLeft);
+            const float turnPitch = input.GetAction(ctx, UAMoveUp) - input.GetAction(ctx, UAMoveDown);
+            // (OP) on the ground A/D steer the nose wheel as well as the rudder keys (AirplaneType::_taxiReverse;
+            // owner, 2026-11-01: "i can not stear left or right during taxi")
+            if (Type()->_taxiReverse && _landContact)
+            {
+                _rudderWanted -= turnBank;
+                saturate(_rudderWanted, -1.0f, 1.0f);
+            }
+            // (OP) aerobatics (AirplaneType::_aerobatic; owner, 2026-11-01: "make it that our new version supports
+            // barrel rolls and other modern manuvers"): the helper steers to a bank of at most 64 degrees and a dive
+            // of 0.7, so the plane could never roll over. With a roll or pitch key held the keys fly the ailerons
+            // and the elevator directly, as a joystick does (JoystickDirPilot) -- rolls, loops, split-S. Let go
+            // upside down, it rolls on the same way until upright; then the helper holds the attitude reached.
+            if (Type()->_aerobatic && !_landContact)
+            {
+                const bool held = fabs(turnBank) > 0.5f || fabs(turnPitch) > 0.5f;
+                if (held)
+                {
+                    _aerobaticKeys = true;
+                    _aerobaticRoll = turnBank > 0.5f ? 1.0f : turnBank < -0.5f ? -1.0f : _aerobaticRoll;
+                    _pilotHelperBankDive = false;
+                    _aileronWanted = -turnBank; // (the helper's sign: aileron = (bank wanted - bank) * 2)
+                    _elevatorWanted = -turnPitch; // (and elevator = -(dive wanted - dive) * k: nose up is negative)
+                }
+                else if (_aerobaticKeys && DirectionUp().Y() < 0.5f)
+                {
+                    // let go upside down or on its side: roll on until upright, the elevator neutral
+                    _pilotHelperBankDive = false;
+                    _aileronWanted = -(_aerobaticRoll != 0 ? _aerobaticRoll : (bank > 0 ? -1.0f : 1.0f));
+                    _elevatorWanted = 0;
+                }
+                else if (_aerobaticKeys)
+                {
+                    // upright again: the helper takes over from here
+                    _aerobaticKeys = false;
+                    _aerobaticRoll = 0;
+                    _pilotBank = bank;
+                    _pilotDive = dive;
+                    _pilotDiveSet = true;
+                }
+                if (_aerobaticKeys)
+                    goto aerobaticThrust;
+            }
             if (fabs(turnBank) < 0.2 && fabs(bank) < 0.1)
             {
                 // auto-level plane
@@ -683,6 +768,7 @@ void AirplaneAuto::KeyboardPilot(AIUnit* unit, float deltaT)
         }
     }
 
+aerobaticThrust:
     if (input.IsJoystickThrustActive())
     {
         JoystickThrustPilot(deltaT);
@@ -695,6 +781,11 @@ void AirplaneAuto::KeyboardPilot(AIUnit* unit, float deltaT)
 
         float forward =
             input.GetMoveForward(ctx) * 0.5f + input.GetMoveFastForward(ctx) - input.GetAction(ctx, UAMoveBack) * 0.5f;
+        // (OP) the brake key held at a standstill on the ground backs the plane (AirplaneType::_taxiReverse)
+        _reverse = Type()->_taxiReverse && _landContact && input.GetAction(ctx, UAMoveBack) > 0.5f &&
+                           relSpeed[2] < 1.0f
+                       ? 1.0f
+                       : 0.0f;
 
         if (forward < 0.1)
         {
@@ -2108,12 +2199,38 @@ void AirplaneAuto::AIPilot(AIUnit* unit, float deltaT)
                         unit->SendAnswer(AI::StepTimeOut);
                     }
                 }
+                else if (Poseidon::Arma1Compat::Generation() >= 2 && _planeState == Flight && !_landContact &&
+                         !(unit->GetSubgroup() && unit->GetSubgroup()->HasCommand()))
+                {
+                    // Only once the unit is ready (no command left, `unitReady` true): a plane still
+                    // under orders but without a path yet (EyeForEye, doMove 14 km west) flies on at
+                    // its limit speed as CWA's -- jetocc: gated only on the path, it slowed to 316 km/h
+                    // from the start while 1.64's flew 690.
+                    // Arma 2 (orb3/orb4, Utes): a plane with nowhere left to go heads for the world
+                    // origin and circles it -- 1.64's Su-25, sent by doMove to [0,3605], [2500,1200] or
+                    // [4500,4500], afterwards always circled at 316 km/h on a 420 m radius (12 deg/s) whose
+                    // centre lay 371-372 m from [0,0], turning either way. CWA's (path cleared on Wait)
+                    // flies straight on, 48 km off the island in 270 s. OP_A2_PLANE_ORBIT=0: as CWA.
+                    static const bool orbit = [] {
+                        const char* e = std::getenv("OP_A2_PLANE_ORBIT");
+                        return !(e && *e == '0');
+                    }();
+                    if (orbit)
+                    {
+                        destination = Vector3(0, Position().Y(), 0);
+                        speedWanted = Type()->_landingSpeed * 1.44f; // 316 of the Su-25's 220 km/h
+                    }
+                }
                 saturate(speedWanted, Type()->_landingSpeed * 1.3f, Type()->GetMaxSpeedMs() * 1.5f);
                 _pilotSpeed = speedWanted;
                 Vector3 relDest = destination - Position();
                 _pilotHeading = atan2(relDest.X(), relDest.Z());
                 _pilotHeight = _defPilotHeight;
             }
+        }
+        if (_heightCeiling > 0)
+        {
+            saturateMin(_pilotHeight, _heightCeiling);
         }
         AvoidCollision();
         if (Glob.time < _pilotAvoidHigh)

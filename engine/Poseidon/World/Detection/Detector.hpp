@@ -102,6 +102,14 @@ public:
 	int GetSynchronization(int i) const {return _synchronizations[i];}
 	float GetCountdown();
 	RString GetText() const {return _text;}
+	// Arma 3 triggerStatements / triggerTimeout (GameStateExtA3.cpp)
+	RString GetCondition() const {return _expCond;}
+	RString GetActivationStatement() const {return _expActiv;}
+	RString GetDeactivationStatement() const {return _expDesactiv;}
+	float GetTimeoutMin() const {return _timeoutMin;}
+	float GetTimeoutMid() const {return _timeoutMid;}
+	float GetTimeoutMax() const {return _timeoutMax;}
+	bool IsInterruptable() const {return _interruptable;}
 	void SetText(RString text) {_text = text;}
 
 	bool IsActive() const {return _active;}

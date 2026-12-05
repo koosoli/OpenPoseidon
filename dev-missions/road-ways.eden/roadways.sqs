@@ -1,0 +1,25 @@
+; ROAD-WAYS proof (scripts/Capture-RoadWays.ps1). The camera is the fixed freefly pose from the
+; command line; the jeep "car1" drives its two waypoints along the generated ways (way 100 west ->
+; J -> north-east end, then back through J onto way 101). Every 3 s a frame is kept whose NAME
+; carries the jeep's position (p_<t>_<x>_<z>): the harness reads the track back from the file
+; names for the distance-to-centreline check (this mission's scripting has no log command).
+; Ends with the map.
+player setPos [4900, 3800, 0]
+~6
+_t = 0
+#loop
+_p = getPos car1
+triScreenshot format ["p_%1_%2_%3", _t, _p select 0, _p select 1]
+~3
+_t = _t + 3
+? _t < 100 : goto "loop"
+_r = triOpenMap
+~2
+mapAnimAdd [0, 0.06, [5110, 3960, 0]]
+mapAnimCommit
+~1
+_r = triMapSetScale 0.025
+~3
+triScreenshot "map"
+~2
+triEndTest

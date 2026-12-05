@@ -1,7 +1,30 @@
 #include <Poseidon/Graphics/Dummy/TextBankDummy.hpp>
+#include <utility>
 
 namespace Poseidon
 {
+
+namespace
+{
+TextBankDummy::SourceResolver& SourceResolverSlot()
+{
+    static TextBankDummy::SourceResolver resolver;
+    return resolver;
+}
+} // namespace
+
+void TextBankDummy::SetSourceResolver(SourceResolver resolver)
+{
+    SourceResolverSlot() = std::move(resolver);
+}
+
+std::string TextBankDummy::ResolveSource(const char* logicalName)
+{
+    const SourceResolver& resolver = SourceResolverSlot();
+    if (!resolver || !logicalName || !*logicalName)
+        return {};
+    return resolver(logicalName);
+}
 
 TextBankDummy::TextBankDummy() = default;
 

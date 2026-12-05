@@ -54,6 +54,13 @@ class Preprocessor : public Preproc
         }
         flush();
         std::string out;
+#ifndef _WIN32
+        // An absolute POSIX path keeps its root: dropped, "/tmp/x/defs" came back as the relative
+        // "tmp\\x\\defs" and a nested include beside an absolute includer was never found on Linux.
+        // (Windows: unchanged -- a leading separator there is an archive root the banks know without it.)
+        if (!path.empty() && path[0] == '/')
+            out = "/";
+#endif
         for (size_t i = 0; i < parts.size(); i++)
             out += (i ? "\\" : "") + parts[i];
         return out;

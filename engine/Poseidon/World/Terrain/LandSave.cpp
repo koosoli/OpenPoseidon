@@ -1,4 +1,8 @@
+#include <Poseidon/Game/Compat/ArmaWorldConfig.hpp>
 #include <Poseidon/UI/LocalMapWorlds.hpp>
+#include <Poseidon/AI/Path/CostLog.hpp>
+#include <Poseidon/AI/Path/ArmaPathOptions.hpp>
+#include <Poseidon/Game/Compat/Arma1Compat.hpp>
 #include <Poseidon/UI/LocalMapsCatalog.hpp>
 #include <filesystem>
 #include <Poseidon/Core/Application.hpp>
@@ -10,6 +14,7 @@
 #include <thread>
 
 #include <Poseidon/World/Terrain/Landscape.hpp>
+#include <Poseidon/World/Terrain/Roads.hpp>
 // Foundation/Threads/PoThread.hpp drags in windows.h, whose GetObject macro renames
 // Landscape::GetObject in this file; the one function needed is declared here instead.
 namespace Poseidon::Foundation
@@ -29,6 +34,7 @@ extern bool GUseFileBanks; // QBStream.cpp, global scope
 #include <Poseidon/AI/AI.hpp>
 #include <Poseidon/Graphics/Core/Engine.hpp> // GEngine (GPU-driven retained-scene drop on cell unload)
 #include <Poseidon/World/Scene/ObjectClasses.hpp>
+#include <Poseidon/World/MapTypes.hpp>
 
 #include <Poseidon/Graphics/Rendering/Primitives/Poly.hpp>
 #include <Poseidon/World/Scene/Object.hpp>
@@ -57,12 +63,15 @@ extern bool GUseFileBanks; // QBStream.cpp, global scope
 #include <memory>
 #include <Poseidon/Graphics/Rendering/Shape/Shape.hpp> // ShapeBank::Find / NewFromModel (async admission)
 #include <Poseidon/World/Model/ShapeAdapter.hpp> // BuildAdapterBankTables (stage-3 async adapt)
+#include <Poseidon/World/Model/ModelCache.hpp>   // LOAD-PREPARSE: VariantFor
+#include <Poseidon/World/Terrain/LoadPreparse.hpp> // LOAD-PREPARSE: the pool pre-pass
 #include <Poseidon/Graphics/Rendering/Shape/ObjectAdmitProfile.hpp> // the split of `create`
 #include <Poseidon/Graphics/Textures/PAADecoder.hpp>
 #include <Poseidon/IO/ParamFileExt.hpp> // GetShapeName
 #include <Poseidon/World/Terrain/ObjectStreamRapStageNames.hpp>
 #include <Poseidon/Graphics/Textures/PreparedTextures.hpp> // worker-prepared texture store (clear + stats)
 #include <Poseidon/World/Model/Model.hpp>              // the IR handed over by ObjectStreamPreparer
+#include <Poseidon/World/Terrain/GroundScatter.hpp>    // GroundScatterInput (models.json "scatter")
 #include <Poseidon/World/Model/ModelMemory.hpp>        // conversion reservation estimate
 #include <Poseidon/World/Terrain/ObjectStreamPrepare.hpp>
 #include <Poseidon/Graphics/Textures/TextureBank.hpp>
@@ -114,6 +123,7 @@ LSError Landscape::LoadData(QIStream& f, float landGrid)
 {
     ProgressReset();
     ProgressStart(LocalizeString(IDS_LOAD_WORLD));
+    ArmaPath::SetCurrentWorldIsOprw(false); // an OFP/CWA world: OP_A2_BUSH_COST does not apply
 
     Log("Begin landscape load (%d KB).", Foundation::MemoryUsed() / 1024);
 
@@ -230,6 +240,8 @@ LSError Landscape::LoadData(QIStream& f, float landGrid)
     // bool someForest=false;
     int countObjects = 0;
     int maxObjID = -1;
+    // PERF-SHAPE-LOOKUP: the config class of each model is looked up once, not once per placement
+    const VehicleTypeBank::ShapeLookupScope shapeLookups(VehicleTypes);
     for (;;)
     {
         countObjects++;
@@ -330,14 +342,24 @@ int Landscape::LoadData(const char* name, float landGrid)
     Poseidon::WatchDogItem watch = Poseidon::WatchScopeFor("world.load", name ? name : "");
     LOG_DEBUG(World, "Landscape::LoadData start");
     Log("Load landscape %s", name);
+    ArmaPath::SetCurrentWorldIsOprw(false); // LoadOprwModern sets it again for an Arma 2/3 world
     _name = name; // remmember name
+    // A WRP reload must not reuse the old road graph (and with it a .ways sidecar's ribbons),
+    // even when the Landscape instance and file name happen to be identical. InitGeography
+    // rebuilds it.
+    if (GRoadNet && GRoadNet->HasWays())
+        GRoadNet = nullptr;
     LSError ret = LSUnknownError;
 
     if (Poseidon::IsLocalMapWorldIdentifier(name))
     {
         const auto* map = Poseidon::FindLocalMapWorld(name);
         if (!map || !Poseidon::IsLocalMapWorldAvailable(name) ||
-            Poseidon::FindLocalMapWorld(AppConfig::Instance().GetLocalMapWorldId()) != map)
+            (Poseidon::FindLocalMapWorld(AppConfig::Instance().GetLocalMapWorldId()) != map &&
+             // Harness: POSEIDON_LOCAL_MAP_WORLD=<OP_Local_ id> stands in for "selected in Local Content", so a saved
+             // mission on a local map can be launched with --test-mission (the in-process path the browser's
+             // "Open selected" takes, not the child-process preview).
+             Poseidon::FindLocalMapWorld(std::getenv("POSEIDON_LOCAL_MAP_WORLD") ? std::getenv("POSEIDON_LOCAL_MAP_WORLD") : "") != map))
         {
             Poseidon::Foundation::ErrorMessage("Select this terrain in Local Content before opening its mission.");
             return LSUnknownError;
@@ -345,6 +367,8 @@ int Landscape::LoadData(const char* name, float landGrid)
         const bool loaded = map->enfusion
             ? LoadEnfusionNative(map->archiveRoot.c_str(), map->worldPath.c_str(), true)
             : LoadOprwModern(map->worldPath.c_str());
+        if (loaded && !map->enfusion)
+            Poseidon::Arma1Compat::NoteSubstitutedWorldFile(map->worldPath.c_str()); // ARMA-WORLD-CFG
         return loaded ? LSOK : LSUnknownError;
     }
 
@@ -387,6 +411,7 @@ int Landscape::LoadData(const char* name, float landGrid)
         }
         if (LoadOprwModern(override.c_str()))
         {
+            Poseidon::Arma1Compat::NoteSubstitutedWorldFile(override.c_str()); // ARMA-WORLD-CFG
             LOG_DEBUG(World, "Landscape::LoadData time {}", Poseidon::Foundation::GlobalTickCount() - start);
             return LSOK;
         }
@@ -595,8 +620,25 @@ static float ReseatSurfaceY(const Landscape& land, float x, float z)
     return land.SurfaceY(std::clamp(x, 0.0f, maxCoord), std::clamp(z, 0.0f, maxCoord));
 }
 
+// BRIDGE-ALIGN (owner 2026-11-22, Nogova: "the bridge is not aligned"): a bridge is a road object that spans --
+// its deck is authored at an absolute height that lines up with its neighbours and its approach roads (noe.wrp:
+// all six most_stred30 spans at 6.0-6.1 m). Re-seating each span by the ground change under ITS OWN bounding centre
+// (a river bed, or a bank, whatever lies there) moved every span by a different amount and broke the deck into
+// steps. A spanning road object keeps its authored elevation; flat road pieces still follow the ground.
+static bool KeepsAuthoredElevation(const Object* obj)
+{
+    static const RStringB roadClass = "road";
+    const LODShape* shape = obj ? obj->GetShape() : nullptr;
+    if (!shape || !(obj->GetType() == Network || shape->GetPropertyClass() == roadClass))
+        return false;
+    return shape->Max().Y() - shape->Min().Y() > TerrainBridgeMinHeight;
+}
+
 void Landscape::MakeObjectsTerrainRelative()
 {
+    if (_modernPlacementsFollowTerrain)
+        for (ModernObjectPlacement& placement : _modernObjectPlacements)
+            placement.rows[10] -= ReseatSurfaceY(*this, placement.rows[9], placement.rows[11]);
     // make Y of all objects relative to terrain level
     for (int z = 0; z < _landRange; z++)
     {
@@ -610,7 +652,7 @@ void Landscape::MakeObjectsTerrainRelative()
                 {
                     continue;
                 }
-                if (dyn_cast<ForestPlain>(obj))
+                if (dyn_cast<ForestPlain>(obj) || KeepsAuthoredElevation(obj))
                 {
                     continue;
                 }
@@ -627,6 +669,9 @@ void Landscape::MakeObjectsTerrainRelative()
 }
 void Landscape::MakeObjectsTerrainAbsolute()
 {
+    if (_modernPlacementsFollowTerrain)
+        for (ModernObjectPlacement& placement : _modernObjectPlacements)
+            placement.rows[10] += ReseatSurfaceY(*this, placement.rows[9], placement.rows[11]);
     // make Y of all objects back to terrain level
     for (int z = 0; z < _landRange; z++)
     {
@@ -652,6 +697,11 @@ void Landscape::MakeObjectsTerrainAbsolute()
                         {
                             GEngine->SceneObjectMoved(obj);
                         }
+                        continue;
+                    }
+                    if (KeepsAuthoredElevation(obj))
+                    {
+                        obj->OnTerrainChanged(this);
                         continue;
                     }
                     LODShape* shape = obj->GetShape();
@@ -719,6 +769,7 @@ void Landscape::ResampleTerrain(int sampleStepLog)
     {
         GScene->GetShadowCache().Clear();
     }
+    RefreshWayTerrain();
 }
 
 template <class Type>
@@ -848,8 +899,39 @@ void Landscape::SubdivideTerrainOneStep()
             if (ylMax <= ylMin + minSubdivideSlope * _terrainGrid || ylMin < minSubdivideY || g.u.forestInner ||
                 g.u.forestOuter || g.u.waterDepth >= 1)
             {
-                enable = false;
+                // TERRAIN-HIRES: smooth (four-point) but noise-free; the house rule below still applies
+                enable = TerrainHiresEnabled();
                 random = 0;
+                if (enable)
+                {
+                    float xMin = x * _terrainGrid, xMax = xMin + _terrainGrid;
+                    float zMin = z * _terrainGrid, zMax = zMin + _terrainGrid;
+                    for (int xxg = xg - 1; xxg <= xg + 1 && enable; xxg++)
+                        for (int zzg = zg - 1; zzg <= zg + 1 && enable; zzg++)
+                        {
+                            if (!this_InRange(xxg, zzg))
+                                continue;
+                            const ObjectList& ol = GetObjects(zzg, xxg);
+                            if (ol.Size() <= 0)
+                                continue;
+                            for (int i = 0; i < ol.SizeNotEmpty(); i++)
+                            {
+                                Object* obj = ol[i];
+                                // BRIDGE-ALIGN: a road object too. Retail interpolated these cells linearly, and
+                                // every object here is re-seated by the ground change at its bounding centre
+                                // (MakeObjectsTerrainRelative/Absolute); the four-point scheme bent a river bed
+                                // by metres, so each 50 m bridge segment (most_stred30: class road) moved by its
+                                // own amount and the deck broke into steps against its approach roads.
+                                if (obj && (obj->GetType() == Primary || obj->GetType() == Network) && obj->GetShape() &&
+                                    (dyn_cast<Building>(obj) || dyn_cast<Road>(obj)) &&
+                                    ObjectInside(obj, xMin, zMin, xMax, zMax))
+                                {
+                                    enable = false;
+                                    break;
+                                }
+                            }
+                        }
+                }
             }
             else
             {
@@ -964,6 +1046,16 @@ void Landscape::SubdivideTerrainOneStep()
                         enable = false;
                     }
                 }
+            }
+            // A3-FLOAT: an authored fine heightfield (Arma 2/3: 4-7.5 m) is smoothed, never roughened -- the
+            // retail fractal/white noise is OFP's 50 m detail, and its objects were placed on the authored surface
+            if (SubdivSourceIsAuthored())
+                random = 0;
+            // AUTHORED-FLAT: runways, taxiways and aprons keep the retail ground -- linear, noise-free
+            if (TerrainHiresEnabled() && AuthoredFlatCell(xg, zg))
+            {
+                enable = false;
+                random = 0;
             }
             enableSubdiv(x, z) = enable;
             enableRandom(x, z) = random;
@@ -1106,6 +1198,25 @@ void Landscape::SubdivideTerrainOneStep()
             result(xd + 1, zd + 1) =
                 ((y00 + y01 + y10 + y11) * ni + (y20 + ym0 + y21 + ym1 + y02 + y0m + y12 + y1m) * mi +
                  (ymm + ym2 + y2m + y22) * sigma + random11);
+            if (TerrainHiresEnabled())
+            {
+                // TERRAIN-HIRES waterline clamp: the four-point scheme overshoots next to a steep coast. A new
+                // point between parents on the same side of sea level stays on that side (at least half way
+                // between the waterline and the nearer parent), so no island rises from the sea and no lake
+                // sinks into a dip. Mixed-side edges are the coastline itself and keep their interpolant.
+                auto keepSide = [](float r, float lo, float hi)
+                {
+                    if (lo > 0.0f)
+                        return std::max(r, 0.5f * lo);
+                    if (hi < 0.0f)
+                        return std::min(r, 0.5f * hi);
+                    return r;
+                };
+                result(xd + 1, zd) = keepSide(result(xd + 1, zd), std::min(y00, y10), std::max(y00, y10));
+                result(xd, zd + 1) = keepSide(result(xd, zd + 1), std::min(y00, y01), std::max(y00, y01));
+                result(xd + 1, zd + 1) = keepSide(result(xd + 1, zd + 1), std::min({y00, y01, y10, y11}),
+                                                  std::max({y00, y01, y10, y11}));
+            }
         }
     }
 
@@ -1120,10 +1231,370 @@ void Landscape::SubdivideTerrainOneStep()
     ++_heightRevision;
 }
 
+// AUTHORED-FLAT (TerrainSubdivision.hpp): which land cells keep the retail ground. The texture names cover
+// Everon's / Malden's rw* runway tiles, Nogova's runpi / runtr / rollpi and every concrete apron; the ILS taxi paths
+// of CfgWorlds cover an airfield drawn in plain ground textures. The ILS is read only when the loaded WRP is the
+// world's own (worldName), so a test world on another world's mission never inherits its airfield.
+void Landscape::BuildAuthoredFlatCells()
+{
+    const int lr = _landRange;
+    _authoredFlatCells.assign(size_t(std::max(lr, 0)) * std::max(lr, 0), 0);
+    if (lr <= 0)
+        return;
+    int byTexture = 0;
+    for (int zg = 0; zg < lr; ++zg)
+        for (int xg = 0; xg < lr; ++xg)
+        {
+            const int ti = GetTex(xg, zg);
+            if (ti < 0 || ti >= _texture.Size() || !_texture[ti])
+                continue;
+            RString tn = _texture[ti]->Name();
+            tn.Lower();
+            if (TerrainAirfieldTexture(tn))
+            {
+                _authoredFlatCells[size_t(zg) * lr + xg] = 1;
+                ++byTexture;
+            }
+        }
+
+    int byIls = 0, airports = 0;
+    const ParamEntry* world = (Pars >> "CfgWorlds").FindEntry(Glob.header.worldname);
+    auto baseOf = [](RString path)
+    {
+        path.Lower();
+        const char* t = path;
+        const char* base = t;
+        for (const char* p = t; *p; ++p)
+            if (*p == 0x5C || *p == '/')
+                base = p + 1;
+        return std::string(base);
+    };
+    const bool ownWorld = world && world->FindEntry("worldName") && _name.GetLength() > 0 &&
+                          baseOf(RString((*world) >> "worldName")) == baseOf(_name);
+    if (ownWorld)
+    {
+        auto markPath = [&](const ParamEntry& entry)
+        {
+            if (!entry.IsArray() || entry.GetSize() < 2)
+                return;
+            std::vector<float> xz;
+            for (int i = 0; i + 1 < entry.GetSize(); i += 2)
+            {
+                xz.push_back(float(entry[i]));
+                xz.push_back(float(entry[i + 1]));
+            }
+            const size_t before = std::count(_authoredFlatCells.begin(), _authoredFlatCells.end(), 1);
+            TerrainMarkAirfieldCells(_authoredFlatCells.data(), lr, _landGrid, xz.data(), int(xz.size() / 2));
+            byIls += int(std::count(_authoredFlatCells.begin(), _authoredFlatCells.end(), 1) - before);
+        };
+        auto markAirport = [&](const ParamEntry& cls)
+        {
+            const ParamEntry* in = cls.FindEntry("ilsTaxiIn");
+            const ParamEntry* off = cls.FindEntry("ilsTaxiOff");
+            if (!in && !off)
+                return;
+            ++airports;
+            if (in)
+                markPath(*in);
+            if (off)
+                markPath(*off);
+        };
+        markAirport(*world);
+        if (const ParamEntry* secondary = world->FindEntry("SecondaryAirports"))
+            for (int i = 0; i < secondary->GetEntryCount(); i++)
+                if (secondary->GetEntry(i).IsClass())
+                    markAirport(secondary->GetEntry(i));
+    }
+    LOG_INFO(Core,
+             "AUTHORED-FLAT: {} land cells keep the retail ground ({} by runway/apron texture, {} more along {} "
+             "airport ILS taxi path(s){})",
+             byTexture + byIls, byTexture, byIls, airports, ownWorld ? "" : "; ILS not read: not the world's own WRP");
+}
+
+// TERRAIN-RELIEF: real small-scale relief in the subdivided heightfield (TerrainSubdivision.hpp
+// TerrainReliefApply). Amplitude per land cell: TerrainReliefOpenAmp on open ground, TerrainReliefForestAmp in
+// forest, up to x(1 + TerrainReliefSlopeGain) on slopes, 0 on the sea floor; averaged per land-grid vertex and
+// bilinear inside a cell. Roads, buildings and walls are kept flat per FINE vertex, from their real footprints:
+// 0 within a margin, eased in over 6-12 m (TerrainRelief*KeepOut), so the relief reaches right up to a road
+// without making its edge a cliff, and a house keeps its flat footing. A land cell whose road bit has no road
+// object to take a footprint from stays flat as a whole (the old rule).
+void Landscape::ApplyTerrainRelief()
+{
+    const int lr = _landRange;
+    const int tr = _terrainRange;
+    const int step = tr / std::max(lr, 1);
+    if (lr <= 0 || step < 2)
+        return;
+
+    // 1. Keep-out factor per fine vertex from road / building / wall footprints.
+    std::vector<float> keep(size_t(tr) * tr, 1.0f);
+    std::vector<unsigned char> roadObjInCell(size_t(lr) * lr, 0);
+    static const RStringB roadClass = "road";
+    int nRoad = 0, nBuilding = 0, nWall = 0;
+    for (int zg = 0; zg < lr; ++zg)
+        for (int xg = 0; xg < lr; ++xg)
+        {
+            const ObjectList& ol = GetObjects(zg, xg);
+            for (int i = 0; i < ol.Size(); i++)
+            {
+                Object* obj = ol[i];
+                if (!obj || (obj->GetType() != Primary && obj->GetType() != Network) || dyn_cast<ForestPlain>(obj))
+                    continue;
+                LODShape* shape = obj->GetShape();
+                if (!shape)
+                    continue;
+                const MapType mt = shape->GetMapType();
+                const bool road = obj->GetType() == Network || shape->GetPropertyClass() == roadClass; // roads are Network objects
+                const bool wall = mt == MapFence || mt == MapWall;
+                bool building = dyn_cast<Building>(obj) != nullptr;
+                switch (mt)
+                {
+                    case MapBuilding: case MapHouse: case MapChurch: case MapChapel: case MapBunker: case MapFortress:
+                    case MapFountain: case MapViewTower: case MapLighthouse: case MapQuay: case MapFuelstation:
+                    case MapHospital: case MapBusStop:
+                        building = true;
+                        break;
+                    case MapTree: case MapSmallTree: case MapBush: case MapRock: case MapForestBorder:
+                    case MapForestTriangle: case MapForestSquare:
+                        building = false; // vegetation and rocks sit ON the relief
+                        break;
+                    default:
+                        break;
+                }
+                if (!road && !wall && !building)
+                    continue;
+                const TerrainReliefKeepOut ko =
+                    road ? TerrainReliefRoadKeepOut : (wall ? TerrainReliefWallKeepOut : TerrainReliefBuildingKeepOut);
+                const Vector3 mn = shape->Min(), mx = shape->Max();
+                const float ha = 0.5f * (mx.X() - mn.X()), hb = 0.5f * (mx.Z() - mn.Z());
+                if (!(ha >= 0.0f && hb >= 0.0f) || ha > 150.0f || hb > 150.0f)
+                    continue;
+                const Vector3 c = obj->PositionModelToWorld(0.5f * (mn + mx));
+                Vector3 a = obj->DirectionModelToWorld(VAside), b = obj->DirectionModelToWorld(VForward);
+                const float la = std::sqrt(a.X() * a.X() + a.Z() * a.Z()), lb = std::sqrt(b.X() * b.X() + b.Z() * b.Z());
+                if (la < 1e-3f || lb < 1e-3f)
+                    continue;
+                const float ax = a.X() / la, az = a.Z() / la, bx = b.X() / lb, bz = b.Z() / lb;
+                const float reach = std::sqrt(ha * ha + hb * hb) + ko.margin + ko.fade;
+                const int x0 = std::max(0, int(std::floor((c.X() - reach) * _invTerrainGrid)));
+                const int x1 = std::min(tr - 1, int(std::ceil((c.X() + reach) * _invTerrainGrid)));
+                const int z0 = std::max(0, int(std::floor((c.Z() - reach) * _invTerrainGrid)));
+                const int z1 = std::min(tr - 1, int(std::ceil((c.Z() + reach) * _invTerrainGrid)));
+                for (int z = z0; z <= z1; ++z)
+                    for (int x = x0; x <= x1; ++x)
+                    {
+                        const float d = TerrainReliefRectDistance(x * _terrainGrid, z * _terrainGrid, c.X(), c.Z(), ax,
+                                                                  az, bx, bz, ha, hb);
+                        float& k = keep[size_t(z) * tr + x];
+                        k = std::min(k, TerrainReliefKeepFactor(d, ko));
+                    }
+                if (road)
+                {
+                    roadObjInCell[size_t(zg) * lr + xg] = 1;
+                    ++nRoad;
+                }
+                else if (wall)
+                    ++nWall;
+                else
+                    ++nBuilding;
+            }
+        }
+
+    // 2. Amplitude per land cell, per land vertex (average; 0 next to a road-bit cell without road objects).
+    std::vector<float> cellAmp(size_t(lr) * lr, 0.0f);
+    std::vector<unsigned char> hardZero(size_t(lr) * lr, 0);
+    std::vector<float> cellHill(size_t(lr) * lr, 0.0f), cellCap(size_t(lr) * lr, TerrainRoundHillsMaxChange);
+    for (int zg = 0; zg < lr; ++zg)
+        for (int xg = 0; xg < lr; ++xg)
+        {
+            const GeographyInfo g = _geography(xg, zg);
+            const float h00 = RawToHeight(_data(xg * step, zg * step));
+            const float h11 = RawToHeight(_data(std::min((xg + 1) * step, tr - 1), std::min((zg + 1) * step, tr - 1)));
+            const float h10 = RawToHeight(_data(std::min((xg + 1) * step, tr - 1), zg * step));
+            const float h01 = RawToHeight(_data(xg * step, std::min((zg + 1) * step, tr - 1)));
+            float amp = (g.u.forestInner || g.u.forestOuter) ? TerrainReliefForestAmp : TerrainReliefOpenAmp;
+            if (std::max({h00, h01, h10, h11}) < 0.0f)
+                amp = 0.0f;
+            if ((g.u.road || g.u.track) && !roadObjInCell[size_t(zg) * lr + xg])
+                hardZero[size_t(zg) * lr + xg] = 1;
+            // Owner 2026-11-11: runways and paved aprons are ground textures, not road objects -- keep them flat
+            // (AUTHORED-FLAT: texture names and the ILS taxi paths, BuildAuthoredFlatCells).
+            if (AuthoredFlatCell(xg, zg))
+                hardZero[size_t(zg) * lr + xg] = 1;
+            const float slope = (std::max({h00, h01, h10, h11}) - std::min({h00, h01, h10, h11})) / _landGrid;
+            amp *= 1.0f + TerrainReliefSlopeGain * std::clamp(slope / 0.5f, 0.0f, 1.0f);
+            cellAmp[size_t(zg) * lr + xg] = amp;
+            if (std::max({h00, h01, h10, h11}) > 0.0f)
+            {
+                const float t = std::clamp((slope - TerrainRoundHillsSlopeLo) /
+                                               (TerrainRoundHillsSlopeHi - TerrainRoundHillsSlopeLo),
+                                           0.0f, 1.0f);
+                cellHill[size_t(zg) * lr + xg] = t * t * (3.0f - 2.0f * t);
+            }
+            if (g.u.forestInner || g.u.forestOuter)
+                cellCap[size_t(zg) * lr + xg] = TerrainRoundHillsForestChange;
+        }
+    auto cidx = [&](int xg, int zg) { return size_t(std::clamp(zg, 0, lr - 1)) * lr + std::clamp(xg, 0, lr - 1); };
+    std::vector<float> vtxAmp(size_t(lr + 1) * (lr + 1)), vtxHill(vtxAmp.size()), vtxCap(vtxAmp.size());
+    for (int zv = 0; zv <= lr; ++zv)
+        for (int xv = 0; xv <= lr; ++xv)
+        {
+            const size_t c[4] = {cidx(xv - 1, zv - 1), cidx(xv, zv - 1), cidx(xv - 1, zv), cidx(xv, zv)};
+            float sum = 0.0f, hill = 0.0f, cap = TerrainRoundHillsMaxChange;
+            bool zero = false;
+            for (size_t ci : c)
+            {
+                sum += cellAmp[ci];
+                hill += cellHill[ci];
+                cap = std::min(cap, cellCap[ci]);
+                zero = zero || hardZero[ci];
+            }
+            vtxAmp[size_t(zv) * (lr + 1) + xv] = zero ? 0.0f : 0.25f * sum;
+            vtxHill[size_t(zv) * (lr + 1) + xv] = zero ? 0.0f : 0.25f * hill;
+            vtxCap[size_t(zv) * (lr + 1) + xv] = cap;
+        }
+
+    // Bilinear per-fine-vertex value of a land-vertex field.
+    const float inv = 1.0f / float(step);
+    auto fineOf = [&](const std::vector<float>& v, int x, int z)
+    {
+        const int xv = x / step, zv = z / step;
+        const float fx = (x - xv * step) * inv, fz = (z - zv * step) * inv;
+        const float* r0 = &v[size_t(zv) * (lr + 1) + xv];
+        const float* r1 = &v[size_t(std::min(zv + 1, lr)) * (lr + 1) + xv];
+        const int dx = xv < lr ? 1 : 0;
+        return (r0[0] * (1 - fx) + r0[dx] * fx) * (1 - fz) + (r1[0] * (1 - fx) + r1[dx] * fx) * fz;
+    };
+
+    // 2b. TERRAIN-ROUND-HILLS: approximate instead of interpolate on hill cells, before the relief goes on.
+    const bool round = TerrainRoundHillsEnabled();
+    if (round)
+    {
+        std::vector<float> hf(size_t(tr) * tr), w(hf.size()), cap(hf.size());
+        size_t touched = 0;
+        for (int z = 0; z < tr; ++z)
+            for (int x = 0; x < tr; ++x)
+            {
+                const size_t i = size_t(z) * tr + x;
+                hf[i] = RawToHeight(_data(x, z));
+                w[i] = keep[i] * fineOf(vtxHill, x, z);
+                cap[i] = fineOf(vtxCap, x, z);
+                touched += w[i] > 0.0f;
+            }
+        auto curv = [&](const std::vector<float>& f) // RMS 1-cell second difference on hill vertices, m
+        {
+            double s2 = 0.0;
+            size_t c = 0;
+            for (int z = 1; z + 1 < tr; ++z)
+                for (int x = 1; x + 1 < tr; ++x)
+                {
+                    const size_t i = size_t(z) * tr + x;
+                    if (w[i] < 0.5f)
+                        continue;
+                    const double l = 4.0 * f[i] - f[i - 1] - f[i + 1] - f[i - tr] - f[i + tr];
+                    s2 += l * l;
+                    ++c;
+                }
+            return c ? std::sqrt(s2 / double(c)) : 0.0;
+        };
+        const double c0 = curv(hf);
+        const float maxRound = TerrainRoundHills(hf.data(), w.data(), cap.data(), tr, _terrainGrid);
+        const double c1 = curv(hf);
+        for (int z = 0; z < tr; ++z)
+            for (int x = 0; x < tr; ++x)
+                _data(x, z) = HeightToRaw(hf[size_t(z) * tr + x]);
+        LOG_INFO(Core,
+                 "TERRAIN-ROUND-HILLS: on -- {:.1f}% of vertices rounded, max change {:.2f} m, hill crease RMS "
+                 "{:.3f} -> {:.3f} m (WGR_TERRAIN_ROUND_HILLS=0 = off)",
+                 100.0 * double(touched) / double(hf.size()), maxRound, c0, c1);
+    }
+
+    // 3. Apply. TERRAIN-COAST: the waterline may move inside its band; keep the pre-relief field to guard topology.
+    const bool coast = TerrainCoastEnabled();
+    std::vector<float> beforeCoast;
+    if (coast)
+    {
+        beforeCoast.resize(size_t(tr) * tr);
+        for (int z = 0; z < tr; ++z)
+            for (int x = 0; x < tr; ++x)
+                beforeCoast[size_t(z) * tr + x] = RawToHeight(_data(x, z));
+    }
+    float maxDelta = 0.0f;
+    size_t kept = 0;
+    for (int z = 0; z < tr; ++z)
+        for (int x = 0; x < tr; ++x)
+        {
+            const int xv = x / step, zv = z / step;
+            const float fx = (x - xv * step) * inv, fz = (z - zv * step) * inv;
+            const float* r0 = &vtxAmp[size_t(zv) * (lr + 1) + xv];
+            const float* r1 = &vtxAmp[size_t(std::min(zv + 1, lr)) * (lr + 1) + xv];
+            const int dx = xv < lr ? 1 : 0;
+            const float k = keep[size_t(z) * tr + x];
+            kept += k < 1.0f;
+            const float amp =
+                k * ((r0[0] * (1 - fx) + r0[dx] * fx) * (1 - fz) + (r1[0] * (1 - fx) + r1[dx] * fx) * fz);
+            if (amp <= 0.0f)
+                continue;
+            const float h = RawToHeight(_data(x, z));
+            const float r = TerrainReliefApply(x * _terrainGrid, z * _terrainGrid, h, amp, coast,
+                                               round ? fineOf(vtxHill, x, z) : 0.0f);
+            maxDelta = std::max(maxDelta, std::abs(r - h));
+            _data(x, z) = HeightToRaw(r);
+        }
+    if (coast)
+    {
+        std::vector<float> afterCoast(size_t(tr) * tr);
+        for (int z = 0; z < tr; ++z)
+            for (int x = 0; x < tr; ++x)
+                afterCoast[size_t(z) * tr + x] = RawToHeight(_data(x, z));
+        size_t moved = 0;
+        for (size_t i = 0; i < afterCoast.size(); ++i)
+            moved += (afterCoast[i] > 0.0f) != (beforeCoast[i] > 0.0f);
+        const size_t reverted = TerrainCoastKeepTopology(afterCoast.data(), beforeCoast.data(), tr);
+        for (int z = 0; z < tr; ++z)
+            for (int x = 0; x < tr; ++x)
+                _data(x, z) = HeightToRaw(afterCoast[size_t(z) * tr + x]);
+        LOG_INFO(Core,
+                 "TERRAIN-COAST: on ({} m band) -- {} vertices changed side of the waterline, {} reverted as new or "
+                 "vanished islands/lakes (WGR_TERRAIN_COAST=0 = waterline fixed to the land grid)",
+                 TerrainReliefCoastBand, moved - reverted, reverted);
+    }
+    ++_heightRevision;
+    LOG_INFO(Core,
+             "TERRAIN-RELIEF: applied on a {} m heightfield, {} m open / {} m forest, max change {:.2f} m; kept flat "
+             "around {} road, {} building, {} wall objects ({:.1f}% of vertices eased) (WGR_TERRAIN_RELIEF=0 = off)",
+             _terrainGrid, TerrainReliefOpenAmp, TerrainReliefForestAmp, maxDelta, nRoad, nBuilding, nWall,
+             100.0 * double(kept) / double(size_t(tr) * tr));
+}
+
+// A3-FLOAT (owner 2026-11-21, Stratis "objects float"): TERRAIN-RELIEF writes 0.3-3 m of synthetic relief into
+// the subdivided heightfield. On OFP's 50 m grid that is detail the world never had. An Arma 2/3 or DayZ world
+// arrives with its own 4-7.5 m heightfield and every object was placed on THAT surface, so the relief only lifts
+// and sinks the ground under them by up to 3.7 m (Stratis), the bumps hide authored detail, and nothing the
+// relief keeps flat (roads, buildings) is known yet because those objects stream in later. A source grid at or
+// finer than TERRAIN-HIRES' own target keeps its heights: the subdivision smooths it and adds no noise.
+bool Landscape::SubdivSourceIsAuthored() const
+{
+    // WGR_TERRAIN_RELIEF_AUTHORED=1: relief and noise on authored fine heightfields too (the behaviour before).
+    static const bool asBefore = []
+    {
+        const char* v = std::getenv("WGR_TERRAIN_RELIEF_AUTHORED");
+        return v != nullptr && v[0] == '1';
+    }();
+    return !asBefore && TerrainHiresEnabled() && _subdivSourceGrid > 0.0f && _subdivSourceGrid <= TerrainHiresMaxGrid;
+}
+
+bool Landscape::ReliefForSubdivSource() const
+{
+    return TerrainReliefEnabled() && !SubdivSourceIsAuthored();
+}
+
 void Landscape::SubdivideTerrain(int subdivStepLog)
 {
     auto st0 = TerrainProfile::Now();
 
+    _subdivSourceGrid = _terrainGrid;
+    BuildAuthoredFlatCells();
     MakeObjectsTerrainRelative();
 
     while (subdivStepLog > 0 && _terrainRange <= MaxRefinedTerrainRange / 2)
@@ -1131,6 +1602,11 @@ void Landscape::SubdivideTerrain(int subdivStepLog)
         SubdivideTerrainOneStep();
         subdivStepLog--;
     }
+    if (ReliefForSubdivSource() && _terrainRange > _landRange)
+        ApplyTerrainRelief(); // objects are still terrain-relative here: they re-seat on the relief below
+    else if (TerrainReliefEnabled())
+        LOG_INFO(Core, "TERRAIN-RELIEF: skipped -- the world authored its own {} m heightfield (A3-FLOAT)",
+                 _subdivSourceGrid);
 
     MakeObjectsTerrainAbsolute();
 
@@ -1140,10 +1616,14 @@ void Landscape::SubdivideTerrain(int subdivStepLog)
         GScene->GetShadowCache().Clear();
     }
 
+    RefreshWayTerrain();
+
     auto elapsed = TerrainProfile::Now() - st0;
     // ~3GHz: cycles/3e6 = ms
     RptF("SubdivideTerrain: %.1f ms, grid=%d range=%d", elapsed / 3e6, _terrainRange, _landRange);
-    LOG_DEBUG(Core, "LOAD: SubdivideTerrain {}ms grid={} range={}", elapsed / 3e6, _terrainRange, _landRange);
+    LOG_INFO(Core, "LOAD: SubdivideTerrain {}ms grid={} range={}", elapsed / 3e6, _terrainRange, _landRange);
+    LOG_INFO(Core, "TERRAIN-HIRES: {} (land grid {} m -> {} m; WGR_TERRAIN_HIRES=0 = retail subdivision)",
+             TerrainHiresEnabled() ? "on" : "off", _landGrid, _terrainGrid);
 }
 
 // Subdivision cache file format: magic + version + params + raw heightmap data
@@ -1173,7 +1653,7 @@ template <class Data> static uint64_t HashTerrainHeights(const Data& data, int r
     return h;
 }
 
-static std::string GetSubdivCachePath(const char* wrpName, int targetSubdivLog)
+static std::string GetSubdivCachePath(const char* wrpName, int targetSubdivLog, bool authored)
 {
     // Build cache path from WRP name
     std::string base(wrpName ? wrpName : "unknown");
@@ -1185,19 +1665,29 @@ static std::string GetSubdivCachePath(const char* wrpName, int targetSubdivLog)
     }
     char buf[512];
     const auto& cacheDir = GamePaths::Instance().CacheDir();
-    snprintf(buf, sizeof(buf), "%s/cwr_subdiv_%s_L%d.cache", cacheDir.c_str(), base.c_str(), targetSubdivLog);
+    // TERRAIN-HIRES subdivides differently: its own cache, so neither build loads the other's heights
+    // "_af1" (AUTHORED-FLAT + BRIDGE-ALIGN): runway cells and cells under road objects subdivide linearly now
+    snprintf(buf, sizeof(buf), "%s/cwr_subdiv_%s_L%d%s%s.cache", cacheDir.c_str(), base.c_str(), targetSubdivLog,
+             authored ? "_hires1a" : TerrainRoundHillsEnabled() ? "_hires1r3c1h1rw2" : TerrainCoastEnabled() ? "_hires1r3c1" : TerrainReliefEnabled() ? "_hires1r3" : (TerrainHiresEnabled() ? "_hires1" : ""),
+             TerrainHiresEnabled() ? "_af1" : "");
     return std::string(buf);
 }
 
 bool Landscape::LoadSubdivCache(int targetSubdivLog)
 {
     // the heights this subdivision starts from: SaveSubdivCache stamps them, a load must match them
+    using SubdivClock = std::chrono::steady_clock;
+    const auto subdivT0 = SubdivClock::now();
+    const auto subdivMs = [](SubdivClock::time_point a, SubdivClock::time_point b)
+    { return std::chrono::duration<double, std::milli>(b - a).count(); };
     _subdivSourceHash = HashTerrainHeights(_data, _terrainRange);
+    const auto subdivHashed = SubdivClock::now();
+    _subdivSourceGrid = _terrainGrid;
     if (_name.GetLength() == 0)
     {
         return false; // an unnamed world has no stable cache key (cwr_subdiv__L*.cache was shared)
     }
-    std::string path = GetSubdivCachePath(_name, targetSubdivLog);
+    std::string path = GetSubdivCachePath(_name, targetSubdivLog, SubdivSourceIsAuthored());
     FILE* f = OpenFileUtf8(path.c_str(), "rb");
     if (!f)
         return false;
@@ -1227,13 +1717,16 @@ bool Landscape::LoadSubdivCache(int targetSubdivLog)
     }
 
     // Adjust objects to be relative before changing terrain
+    const auto subdivHeader = SubdivClock::now();
     MakeObjectsTerrainRelative();
+    const auto subdivRelative = SubdivClock::now();
 
     // Resize _data to match cached terrain dimensions
     _data.Dim(cachedTerrainRange, cachedTerrainRange);
     size_t dataBytes = cachedTerrainRange * cachedTerrainRange * sizeof(RawType);
     ok = fread(_data.RawData(), 1, dataBytes, f) == dataBytes;
     fclose(f);
+    const auto subdivRead = SubdivClock::now();
 
     if (!ok)
     {
@@ -1251,12 +1744,17 @@ bool Landscape::LoadSubdivCache(int targetSubdivLog)
 
     // Adjust objects back to absolute with new terrain heights
     MakeObjectsTerrainAbsolute();
+    const auto subdivAbsolute = SubdivClock::now();
 
     _segCache.Clear();
     if (GScene)
         GScene->GetShadowCache().Clear();
 
-    LOG_DEBUG(Core, "LOAD: SubdivCache HIT from {}", path);
+    RefreshWayTerrain();
+    LOG_INFO(Core, "LOAD: SubdivCache HIT from {} (hash {:.0f} header {:.0f} relative {:.0f} read {:.0f} absolute {:.0f} ways {:.0f} ms)",
+             path, subdivMs(subdivT0, subdivHashed), subdivMs(subdivHashed, subdivHeader),
+             subdivMs(subdivHeader, subdivRelative), subdivMs(subdivRelative, subdivRead),
+             subdivMs(subdivRead, subdivAbsolute), subdivMs(subdivAbsolute, SubdivClock::now()));
     return true;
 }
 
@@ -1266,7 +1764,7 @@ void Landscape::SaveSubdivCache(int targetSubdivLog)
     {
         return;
     }
-    std::string path = GetSubdivCachePath(_name, targetSubdivLog);
+    std::string path = GetSubdivCachePath(_name, targetSubdivLog, SubdivSourceIsAuthored());
     FILE* f = OpenFileUtf8(path.c_str(), "wb");
     if (!f)
     {
@@ -1297,7 +1795,7 @@ void Landscape::SaveSubdivCache(int targetSubdivLog)
         return;
     }
 
-    LOG_DEBUG(Core, "LOAD: SubdivCache saved ({} bytes) to {}", dataBytes + 32, path);
+    LOG_INFO(Core, "LOAD: SubdivCache saved ({} bytes) to {}", dataBytes + 32, path);
 }
 
 class ObjectRectIndex
@@ -1659,6 +2157,8 @@ void Landscape::SerializeBin(SerializeBinStream& f, float landGrid)
         // AutoArray< auto_init<char> > idUsed;
         AutoArray<InitPtr<Object>> idCache;
         AutoArray<AutoArray<InitPtr<Object>>> conflicts;
+        // PERF-SHAPE-LOOKUP: the config class of each model is looked up once, not once per placement
+        const VehicleTypeBank::ShapeLookupScope shapeLookups(VehicleTypes);
 
         for (;;)
         {
@@ -1873,6 +2373,8 @@ bool Landscape::LoadOptimized(QIStream& f, float landGrid)
 
     AutoArray<InitPtr<Object>> idCache;
     AutoArray<AutoArray<InitPtr<Object>>> conflicts;
+    // PERF-SHAPE-LOOKUP: the config class of each model is looked up once, not once per placement
+    const VehicleTypeBank::ShapeLookupScope shapeLookups(VehicleTypes);
 
     // FLOAT CENSUS (the OPRW twin of RFG-052, which only ever covered the native
     // Enfusion loader). A classic .wrp stores a placement's Y as the BOUNDING CENTRE
@@ -1900,11 +2402,33 @@ bool Landscape::LoadOptimized(QIStream& f, float landGrid)
         render::GObjectAdmitProfile.Reset();
         render::GObjectAdmitProfile.active = true;
     }
+    // models.json "scatter" owners (@OP_ForestGround: the forest squares), the forest and the roads around them;
+    // their pieces are placed after the loop (PlaceGroundScatter, GroundScatter.cpp)
+    // LOAD-PREPARSE (2026-11-17, v2 2026-11-28; LoadPreparse.cpp has the why): the loop below loads every distinct
+    // model on this thread as its first object asks for it -- ~9.4 s of an 18 s OFP Everon LoadData with the Grove
+    // trees. The cold non-SP3X MLODs are parsed and converted on the task pool first and installed in first-use
+    // order, so the loop finds them resident. POSEIDON_LOAD_PREPARSE=0 = off (the old serial loads).
+    {
+        std::vector<std::string> names;
+        std::unordered_set<std::string> seen;
+        for (int i = 0; i < reader.GetObjectCount(); i++)
+        {
+            const auto& obj = reader.GetObject(i);
+            const Vector3 pos = obj.transform.Position();
+            std::string name = ModelCache::VariantFor(obj.name, pos.X(), pos.Z());
+            if (seen.insert(name).second && Shapes.Find(name.c_str(), false, true) == nullptr)
+                names.push_back(std::move(name));
+        }
+        PreparseWorldModels(names);
+    }
+    GroundScatterInput scatterInput;
     for (int i = 0; i < reader.GetObjectCount(); i++)
     {
         const auto& obj = reader.GetObject(i);
         int x, z;
         Object* o = ObjectCreate(obj.id, obj.name, obj.transform, &x, &z);
+        if (o != nullptr)
+            scatterInput.Consider(o, obj.name);
 
         if (o != nullptr)
         {
@@ -1961,6 +2485,14 @@ bool Landscape::LoadOptimized(QIStream& f, float landGrid)
         }
     }
 
+    // Ground scatter (models.json "scatter", @OP_ForestGround / @OP_FabForest, opt-in): rocks, deadwood and undergrowth
+    // laid on the terrain around the forest squares, numbered after the world's ids (GroundScatter.cpp).
+    if (!scatterInput.owners.empty())
+        PlaceGroundScatter(scatterInput, newID);
+    // Coast rocks (@OP_CoastRocks, opt-in OP_COAST_ROCKS=1): shore-rock scans in the shallows, the surf and on the
+    // beaches (CoastRocks.cpp).
+    PlaceCoastRocks(newID);
+
     if (floatingObjects == 0)
     {
         LOG_INFO(World, "OPRW load: 0 of {} objects stand more than 5 m above the terrain",
@@ -2009,18 +2541,27 @@ namespace
 // silhouette; a misclassified prism costs ~4x the draw (12 triangles against 2), and the
 // classes overlap only in directory names like "buildings\...\bush", never the reverse.
 // Anything unrecognised is a card for the same reason.
-bool FarProxyIsPrism(const char* path)
+bool FarProxyIsVegetation(const char* path)
 {
     if (path == nullptr)
         return false;
     std::string lower(path);
     for (char& c : lower)
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-
     static const char* const kVegetation[] = {"vegetation", "plants", "tree", "bush", "shrub", "grass"};
     for (const char* needle : kVegetation)
         if (lower.find(needle) != std::string::npos)
-            return false;
+            return true;
+    return false;
+}
+
+bool FarProxyIsPrism(const char* path)
+{
+    if (path == nullptr || FarProxyIsVegetation(path))
+        return false;
+    std::string lower(path);
+    for (char& c : lower)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
     static const char* const kStructures[] = {"structures", "buildings", "building", "industrial",
                                               "military",   "houses",    "house",    "misc"};
@@ -2134,6 +2675,8 @@ bool Landscape::ApplyTerrainMaterialSource(int index, const Poseidon::Asset::Mat
         return nullptr;
     };
 
+    if (isTerrainFamily)
+        authored.generation = family.tileNormalStage > 0 ? 3 : family.hasMacro ? 1 : 2;
     if (isTerrainFamily)
     {
         // The satellite is Stage0 by position in all three generations,
@@ -2392,24 +2935,116 @@ bool Landscape::LoadOprwModern(const char* path)
     // road bits. The fields with no counterpart are left zero rather than guessed;
     // geography drives AI pathing, so a wrong bit here is a wrong path, and none
     // of it affects whether the world draws.
+    // OP_A2_COSTLOG=1: what the world's own geography says, before the translation below drops its forest bit.
+    // A cell that is Full without forestOuter is closed to soldiers (Soldier::GetCost), so the count of
+    // full-but-forest cells is how much of the map the strategic planner cannot cross on foot.
+    int geoFull = 0, geoForest = 0, geoFullForest = 0, geoObjects[4] = {}, geoGradient[8] = {};
+    const bool geoLog = CostLogEnabled();
+    // Arma 3: woods are open to soldiers at the forest cost (OP_A2_FOREST_OUTER=0 closes them again, =1 opens them on
+    // Arma 2 worlds too); without it R1's medic went round the wood and took 134 s for the original's 66 (2026-12-02)
+    const int forestSetting = ArmaPath::ForestOuterSetting();
+    const bool forestOuter = forestSetting >= 0 ? forestSetting == 1 : Arma1Compat::Generation() == 3;
     for (int z = 0; z < land; ++z)
     {
         for (int x = 0; x < land; ++x)
         {
             const size_t landIndex = static_cast<size_t>(z) * land + x;
             const Fmt::World::Oprw25Geography source{world.geography[landIndex]};
+            if (geoLog)
+            {
+                geoFull += source.Full() ? 1 : 0;
+                geoForest += source.Forest() ? 1 : 0;
+                geoFullForest += source.Full() && source.Forest() ? 1 : 0;
+                ++geoObjects[source.ObjectCount() & 3];
+                ++geoGradient[source.Gradient() & 7];
+            }
 
-            GeographyInfo info;
-            info.packed = 0;
-            info.u.waterDepth = source.MaxWaterDepth();
-            info.u.full = source.Full() ? 1 : 0;
-            info.u.road = source.Road() ? 1 : 0;
-            info.u.howManyObjects = source.ObjectCount();
-            info.u.howManyHardObjects = source.HardObjectCount();
-            info.u.gradient = source.Gradient();
-            _geography(x, z) = info;
+            // the forest bit becomes forestOuter: on Arma 3 worlds unless OP_A2_FOREST_OUTER=0, elsewhere with
+            // OP_A2_FOREST_OUTER=1 (ArmaPathOptions.hpp)
+            _geography(x, z) = ArmaPath::TranslateOprwGeography(
+                source.MaxWaterDepth(), source.Full(), source.Forest(), source.Road(), source.ObjectCount(),
+                source.HardObjectCount(), source.Gradient(), forestOuter);
 
             _tex(x, z) = static_cast<short>(world.materialIndex[landIndex]);
+        }
+    }
+    // An OPRW world: OP_A2_BUSH_COST applies from here (ArmaPathOptions.hpp). The two AI-path switches (both off by
+    // default) say once per world what they do.
+    ArmaPath::SetCurrentWorldIsOprw(true);
+    if (forestOuter || *ArmaPath::BushCostRaw())
+    {
+        int carried = 0;
+        for (int z = 0; z < land; ++z)
+            for (int x = 0; x < land; ++x)
+                carried += _geography(x, z).u.forestOuter ? 1 : 0;
+        const float bush = ArmaPath::SoldierBushTypeCost(ArmaPath::BushCostSetting(), true);
+        float unused = 0.0f;
+        LOG_INFO(World, "A2 path options: OP_A2_FOREST_OUTER {} ({} forest cells of {} carry forestOuter), "
+                        "OP_A2_BUSH_COST '{}' -> bush factor {:g}{} (OPRW worlds only; CWA worlds keep 2)",
+                 forestOuter ? "on" : "off", carried, land * land, ArmaPath::BushCostRaw(), bush,
+                 *ArmaPath::BushCostRaw() && !ArmaPath::TryParseBushCost(ArmaPath::BushCostRaw(), unused)
+                     ? " (not a number in 1..2: default)"
+                     : "");
+    }
+    if (geoLog)
+        LOG_INFO(World,
+                 "A2 cost geography OPRW {}: {}x{} land cells of {:.1f} m | full {} forest {} full+forest {} "
+                 "full-without-forest {} (closed to soldiers unless OP_A2_FOREST_OUTER=1 carries the forest bit over: {}) | objects 0/1/2/3 "
+                 "{}/{}/{}/{} | gradient 0..7 {}/{}/{}/{}/{}/{}/{}/{}",
+                 world.header.version, land, land, landGrid, geoFull, geoForest, geoFullForest, geoFull - geoFullForest,
+                 forestOuter ? "on" : "off", geoObjects[0], geoObjects[1], geoObjects[2], geoObjects[3], geoGradient[0], geoGradient[1],
+                 geoGradient[2], geoGradient[3], geoGradient[4], geoGradient[5], geoGradient[6], geoGradient[7]);
+    // Arma 2 (OPRW 24): the world's own road network as road cells. The AI driver's wanted
+    // speed is maxSpeed over the path cost, and a cell without the road bit costs RoadFaster
+    // (1.2) more (TankWithAI::GetFieldCost) -- on Utes the M1A1 held 60 on the runway where
+    // Arma 2's, on a road there (isOnRoad true), drives its 72 (drive3/drive3o). The grid's own
+    // road bit does not mark these links, and the road objects are streamed in long after
+    // InitGeography would have looked for them; the road network read from the file was
+    // unused. Each link's connection points, and the line between consecutive ones, set the
+    // road bit of the land cells they cross. OP_A2_ROAD_CELLS=0: the grid's bit alone.
+    if (revision == 24)
+    {
+        static const bool roadCells = [] {
+            const char* e = std::getenv("OP_A2_ROAD_CELLS");
+            return !(e && *e == '0');
+        }();
+        if (roadCells)
+        {
+            int marked = 0, links = 0;
+            const float step = landGrid * 0.25f;
+            const auto mark = [&](float wx, float wz) {
+                const int cx = static_cast<int>(std::floor(wx / landGrid));
+                const int cz = static_cast<int>(std::floor(wz / landGrid));
+                if (cx < 0 || cz < 0 || cx >= land || cz >= land)
+                    return;
+                GeographyInfo& g = _geography(cx, cz);
+                if (!g.u.road)
+                {
+                    g.u.road = 1;
+                    ++marked;
+                }
+            };
+            for (const auto& cell : world.roadNet)
+                for (const auto& link : cell)
+                {
+                    ++links;
+                    for (size_t i = 0; i < link.positions.size(); ++i)
+                    {
+                        const auto& a = link.positions[i];
+                        mark(a.x, a.z);
+                        if (i + 1 < link.positions.size())
+                        {
+                            const auto& b = link.positions[i + 1];
+                            const float dx = b.x - a.x, dz = b.z - a.z;
+                            const float len = std::sqrt(dx * dx + dz * dz);
+                            const int n = static_cast<int>(len / step);
+                            for (int k = 1; k < n; ++k)
+                                mark(a.x + dx * k / n, a.z + dz * k / n);
+                        }
+                    }
+                }
+            LOG_INFO(World, "Arma 2 road network: {} links set the road bit of {} more land cells ({} m)", links,
+                     marked, landGrid);
         }
     }
     // The ambient-sound map (which loop a cell plays: sea, trees, meadow, highland wind) was
@@ -2469,6 +3104,20 @@ bool Landscape::LoadOprwModern(const char* path)
         int resolved = 0;
         _texture.Resize(static_cast<int>(world.materials.size()));
         _a3TerrainMaterials.Resize(static_cast<int>(world.materials.size()));
+        // A3-ROADS: Terrain Builder puts the road shapefile in the same data folder as the layers
+        // (a3/map_stratis/data/layers/p_000-000_l00.rvmat -> a3/map_stratis/data/roads/roads.shp).
+        _armaRoadsShape.clear();
+        for (const std::string& materialPath : world.materials)
+        {
+            std::string lowered = materialPath;
+            std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            const size_t layers = lowered.rfind("layers\\");
+            if (layers == std::string::npos)
+                continue;
+            _armaRoadsShape = materialPath.substr(0, layers) + "roads\\roads.shp";
+            break;
+        }
         for (size_t i = 0; i < world.materials.size(); ++i)
         {
             _a3TerrainMaterials[static_cast<int>(i)] = A3TerrainMaterial{};
@@ -2591,6 +3240,23 @@ bool Landscape::LoadOprwModern(const char* path)
         _modernLogicalOnlyObjects.clear();
         _modernObjectPlacements.clear();
         _modernObjectPlacements.reserve(placementLimit);
+        _modernRoadPlacements.clear();
+        // The road pieces by object id and, should the ids not match the object table, by
+        // position (the link's own transform, to 0.1 m).
+        std::unordered_set<int> roadIds;
+        std::unordered_set<int64_t> roadSpots;
+        const auto spot = [](float x, float z) {
+            return (static_cast<int64_t>(std::lround(x * 10.0f)) << 32) ^
+                   static_cast<int64_t>(static_cast<uint32_t>(std::lround(z * 10.0f)));
+        };
+        if (revision == 24)
+            for (const auto& cell : world.roadNet)
+                for (const auto& link : cell)
+                {
+                    roadIds.insert(link.objectId);
+                    roadSpots.insert(spot(link.toWorld.rows[3].x, link.toWorld.rows[3].z));
+                }
+        size_t roadById = 0, roadBySpot = 0;
         _modernObjectCells.assign(static_cast<size_t>(_landRange) * _landRange, {});
         _modernObjectCellActive.assign(_modernObjectCells.size(), 0);
         _modernObjectCellDesired.assign(_modernObjectCells.size(), 0);
@@ -2719,8 +3385,29 @@ bool Landscape::LoadOprwModern(const char* path)
             const uint32_t index = static_cast<uint32_t>(_modernObjectPlacements.size());
             _modernObjectPlacements.push_back(std::move(placement));
             _modernObjectCells[static_cast<size_t>(z) * _landRange + x].push_back(index);
+            if (!roadIds.empty())
+            {
+                if (roadIds.count(source.objectId))
+                {
+                    _modernRoadPlacements.push_back(index);
+                    ++roadById;
+                }
+                else if (roadSpots.count(spot(source.transform.rows[3].x, source.transform.rows[3].z)))
+                {
+                    _modernRoadPlacements.push_back(index);
+                    ++roadBySpot;
+                }
+            }
             if ((i & 0x3fff) == 0)
                 ProgressRefresh();
+        }
+        if (!roadIds.empty())
+            LOG_INFO(World, "Arma 2 road pieces: {} placements of {} road links ({} by id, {} by position)",
+                     _modernRoadPlacements.size(), roadIds.size(), roadById, roadBySpot);
+        {
+            // OP_A3_PLACEMENT_RESEAT=0: placements keep their authored altitude (the behaviour before)
+            const char* e = std::getenv("OP_A3_PLACEMENT_RESEAT");
+            _modernPlacementsFollowTerrain = !(e && e[0] == '0');
         }
         _modernObjectStreaming = true;
         // Reserve all authored (including reassigned duplicate) IDs before mission entities
@@ -2756,6 +3443,10 @@ bool Landscape::LoadOprwModern(const char* path)
                 float height = 0.0f;
                 float baseY = 0.0f; // bbox min Y: the offset from the model origin to its foot
                 float radius = 0.0f;
+                // FAR-SHAPE: the footprint's half sizes and centre in model space, kept for
+                // everything that is not vegetation (see Engine::FarProxyInstance::shape).
+                float halfX = 0.0f, halfZ = 0.0f, centreX = 0.0f, centreZ = 0.0f;
+                bool footprint = false;
                 uint32_t colour = 0xFFFFFFFFu;
                 uint32_t flags = 0;
                 bool valid = false;
@@ -2826,6 +3517,29 @@ bool Landscape::LoadOprwModern(const char* path)
                                                                            linear(bounds.color & 0xFF), 1.0f)));
                 }
                 proxy.flags = FarProxyIsPrism(name) ? 1u : 0u;
+                // FAR-SHAPE (owner: grey blocks on DayZ and Arma 3 maps). The legacy proxy is a
+                // square as wide as the model's LONGEST side, unturned, and a card is at least a
+                // quarter as wide as it is tall: right for a tree, wrong for anything long or thin.
+                // A 10 m fence became a 10 x 10 m block, a 12 m mast a 3 m wide slab. Everything
+                // but vegetation now keeps its real footprint; WGR_FAR_SHAPE=0 = the old proxies.
+                static const bool farShape = [] { const char* v = std::getenv("WGR_FAR_SHAPE"); return !(v && v[0] == '0'); }();
+                if (farShape && !FarProxyIsVegetation(name))
+                {
+                    proxy.halfX = 0.5f * (bounds.maxX - bounds.minX);
+                    proxy.halfZ = 0.5f * (bounds.maxZ - bounds.minZ);
+                    proxy.centreX = 0.5f * (bounds.maxX + bounds.minX);
+                    proxy.centreZ = 0.5f * (bounds.maxZ + bounds.minZ);
+                    const float longHalf = std::max(proxy.halfX, proxy.halfZ);
+                    const float shortHalf = std::min(proxy.halfX, proxy.halfZ);
+                    const float height = bounds.maxY - bounds.minY;
+                    // Only where the legacy proxy is wrong in kind: a building (prism), something
+                    // long and thin (fence, wall: < 1/3 as wide as long) or tall and thin (mast,
+                    // pole: 1.5x taller than long). Rocks and clutter are low and roundish, and the
+                    // legacy card's cut-out reads better for them (Stratis' hillsides went white).
+                    const bool kind = proxy.flags != 0 || shortHalf < longHalf * 0.33f || height > longHalf * 3.0f;
+                    proxy.footprint = kind && std::isfinite(proxy.halfX + proxy.halfZ + proxy.centreX + proxy.centreZ) &&
+                                      longHalf > 0.0f;
+                }
                 // A model with no vertical extent has no silhouette to stand in for.
                 proxy.valid = proxy.height > 0.05f;
                 if (proxy.valid)
@@ -2836,7 +3550,7 @@ bool Landscape::LoadOprwModern(const char* path)
 
             std::vector<Engine::FarProxyInstance> farInstances;
             farInstances.reserve(_modernObjectPlacements.size());
-            size_t prisms = 0;
+            size_t prisms = 0, shaped = 0;
             for (const ModernObjectPlacement& placement : _modernObjectPlacements)
             {
                 if (placement.modelIndex >= perModel.size())
@@ -2856,6 +3570,38 @@ bool Landscape::LoadOprwModern(const char* path)
                 instance.radius = proxy.radius;
                 instance.colour = proxy.colour;
                 instance.flags = proxy.flags;
+                if (proxy.footprint)
+                {
+                    // rows: aside (model X), up, direction (model Z), position; scale rides in
+                    // the axis lengths. The stand-in is centred on the footprint, not the origin.
+                    const float* r = placement.rows.data();
+                    const float lenX = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+                    const float lenZ = std::sqrt(r[6] * r[6] + r[7] * r[7] + r[8] * r[8]);
+                    instance.x = r[9] + r[0] * proxy.centreX + r[6] * proxy.centreZ;
+                    instance.z = r[11] + r[2] * proxy.centreX + r[8] * proxy.centreZ;
+                    const float worldX = proxy.halfX * lenX, worldZ = proxy.halfZ * lenZ;
+                    const bool alongX = worldX >= worldZ;
+                    const float major = alongX ? worldX : worldZ, minor = alongX ? worldZ : worldX;
+                    float yaw = alongX ? std::atan2(r[2], r[0]) : std::atan2(r[8], r[6]);
+                    if (yaw < 0.0f)
+                        yaw += 3.14159265f; // a box is the same box turned half way round
+                    if (yaw >= 3.14159265f)
+                        yaw -= 3.14159265f;
+                    if (major > 0.0f && std::isfinite(yaw) && std::isfinite(instance.x + instance.z))
+                    {
+                        const uint32_t yaw16 = std::min(65535u, static_cast<uint32_t>(yaw / 3.14159265f * 65536.0f));
+                        const uint32_t ratio8 =
+                            std::min(255u, static_cast<uint32_t>(std::lround(std::clamp(minor / major, 0.0f, 1.0f) * 255.0f)));
+                        instance.radius = major;
+                        instance.shape = 0x80000000u | (ratio8 << 16) | yaw16;
+                        ++shaped;
+                    }
+                    else
+                    {
+                        instance.x = r[9];
+                        instance.z = r[11];
+                    }
+                }
                 prisms += (proxy.flags != 0);
                 farInstances.push_back(instance);
             }
@@ -2867,9 +3613,9 @@ bool Landscape::LoadOprwModern(const char* path)
             // placements retained is the number that says whether the far world is complete,
             // and models skipped names the reason when it is not.
             LOG_INFO(World,
-                     "Far instance tier: {} proxies ({} prisms, {} cards) from {} placements; {} of {} models "
-                     "read, {} skipped; {} ms",
-                     farInstances.size(), prisms, farInstances.size() - prisms, _modernObjectPlacements.size(),
+                     "Far instance tier: {} proxies ({} prisms, {} cards, {} with their own footprint) from {} "
+                     "placements; {} of {} models read, {} skipped; {} ms",
+                     farInstances.size(), prisms, farInstances.size() - prisms, shaped, _modernObjectPlacements.size(),
                      modelsRead, _modernObjectModels.size(), modelsSkipped, farMs);
         }
 
@@ -3763,6 +4509,84 @@ bool Landscape::SetObjectStreamTestBudget(uint32_t budget)
     _modernObjectBudget = budget;
     return true;
 }
+
+// RFG-HOUSE: a native `.xob` whose cold load failed (ShapeBank returns an empty shape and does
+// not cache it) is retried rather than admitted as nothing. Before this the placement was marked
+// done with an invisible shape -- and the bank kept that empty shape for every later placement --
+// so one failed read under memory pressure left a house as its furniture alone for the session.
+// Backoff 1, 2, 4 ... 32 s per model; after kNativeRetryAttempts failures the old refusal stands.
+// WGR_OBJECT_STREAM_NATIVE_RETRY=0 = no retry (the placement is refused at once, as before).
+namespace
+{
+constexpr int kNativeRetryAttempts = 8;
+struct NativeRetryState
+{
+    double nextTry = 0.0;
+    int failures = 0;
+};
+std::unordered_map<std::string, NativeRetryState>& NativeRetries()
+{
+    static std::unordered_map<std::string, NativeRetryState> retries;
+    return retries;
+}
+bool NativeRetryEnabled()
+{
+    static const bool on = []
+    {
+        const char* v = std::getenv("WGR_OBJECT_STREAM_NATIVE_RETRY");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+bool IsNativeXobName(const char* name)
+{
+    const size_t n = name ? std::strlen(name) : 0;
+    return n > 4 && (name[n - 4] == '.') && std::tolower(static_cast<unsigned char>(name[n - 3])) == 'x' &&
+           std::tolower(static_cast<unsigned char>(name[n - 2])) == 'o' &&
+           std::tolower(static_cast<unsigned char>(name[n - 1])) == 'b';
+}
+double NativeRetryNow()
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+//! True while a failed model is still inside its backoff window.
+bool NativeRetryWaiting(const char* name)
+{
+    auto& retries = NativeRetries();
+    if (retries.empty())
+        return false;
+    const auto hit = retries.find(name);
+    return hit != retries.end() && hit->second.failures < kNativeRetryAttempts && NativeRetryNow() < hit->second.nextTry;
+}
+//! Records a failure; true when the placement should wait and retry, false when it is given up.
+bool NativeRetryAfterFailure(const char* name)
+{
+    if (!NativeRetryEnabled())
+        return false;
+    NativeRetryState& state = NativeRetries()[name];
+    ++state.failures;
+    if (state.failures >= kNativeRetryAttempts)
+    {
+        LOG_WARN(World, "Object stream: native model {} failed {} times; its placements stay refused", name,
+                 state.failures);
+        return false;
+    }
+    const double delay = std::min(32.0, static_cast<double>(1u << (state.failures - 1)));
+    state.nextTry = NativeRetryNow() + delay;
+    LOG_WARN(World, "Object stream: native model {} did not load (failure {}); placement kept pending, retry in {:.0f} s",
+             name, state.failures, delay);
+    return true;
+}
+void NativeRetrySucceeded(const char* name)
+{
+    auto& retries = NativeRetries();
+    if (const auto hit = retries.find(name); hit != retries.end())
+    {
+        LOG_INFO(World, "Object stream: native model {} loaded after {} failed attempts", name, hit->second.failures);
+        retries.erase(hit);
+    }
+}
+} // namespace
 
 // PERF (2026-10-14): a streamed native model's bank tables, with its face textures prepared on
 // the task pool first (PrepareNativeInstallTextures: exactly the names BuildAdapterBankTables
@@ -5308,6 +6132,13 @@ void Landscape::UpdateModernObjectResidency(Vector3Par cameraPosition)
             // path, and the only one the preparer has anything to say about.
             const auto* warmShape = Shapes.Find(modelName, false, true);
             const bool cold = warmShape == nullptr;
+            if (cold && NativeRetryWaiting(modelName))
+            {
+                // RFG-HOUSE: a failed native model inside its backoff: leave the placement waiting.
+                ++waited;
+                ++scan;
+                continue;
+            }
             std::shared_ptr<Model::Model> preparsed;
             LODShapeWithShadow* preadapted = nullptr;
             std::unique_ptr<render::ColdPaaOwned> coldTexture;
@@ -5755,6 +6586,7 @@ void Landscape::UpdateModernObjectResidency(Vector3Par cameraPosition)
             transform.SetDirection(Vector3(placement.rows[6], placement.rows[7], placement.rows[8]));
             transform.SetPosition(Vector3(placement.rows[9], placement.rows[10], placement.rows[11]));
             Object* admitted = nullptr;
+            bool nativeLoadFailed = false; // RFG-HOUSE
             ShapeBank::LoadTiming timing;
             double shapeMs = 0.0;
             // Open the per-admission split scope for a COLD model only: `create` was 26 ms
@@ -5809,7 +6641,12 @@ void Landscape::UpdateModernObjectResidency(Vector3Par cameraPosition)
                     shapeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                                         createStart)
                                   .count();
-                    admitted = ObjectCreate(placement.id, modelName, transform, nullptr, nullptr, false, true);
+                    // RFG-HOUSE: an uncached shape is a native model that did not load. Creating
+                    // the object anyway would place an invisible house (and load it again, empty).
+                    if (IsNativeXobName(modelName) && !Shapes.Find(modelName, false, true))
+                        nativeLoadFailed = true;
+                    else
+                        admitted = ObjectCreate(placement.id, modelName, transform, nullptr, nullptr, false, true);
                     (void)installedShape;
                 }
                 else
@@ -6009,6 +6846,18 @@ void Landscape::UpdateModernObjectResidency(Vector3Par cameraPosition)
                     }
                 }
             }
+            if (nativeLoadFailed && NativeRetryAfterFailure(modelName))
+            {
+                // RFG-HOUSE: undo this placement's move into the done prefix [0, cursor): it goes
+                // back to where it was scanned, inside [cursor, scan) -- "waiting" -- so the cell
+                // stays inactive and the placement is offered again after the backoff.
+                --cursor;
+                std::swap(placements[cursor], placements[scan - 1]);
+                ++waited;
+                continue;
+            }
+            if (cold && admitted && IsNativeXobName(modelName))
+                NativeRetrySucceeded(modelName);
             placement.resident = admitted;
             ObserveModernSimulationPlacement(index, admitted);
             if (admitted)
@@ -6448,7 +7297,13 @@ void Landscape::ClearNativeFarResidency()
     _nativeProxyDirty = false;
     _nativeProxyModelCount = _nativeProxyModelsAtUpload = 0;
     _nativeProxyReach = -1.0f;
-    if (_nativeProxyUploaded && GEngine)
+    // WORLD-LEAK (owner 2026-11-23: Sahrani, then Everon -- Sahrani's trees floated over Everon).
+    // Unconditional: _nativeProxyUploaded only tracks the native far window's own uploads, but
+    // LoadOprwModern pushes the far instance tier straight from the placement rows for EVERY
+    // Arma 1/2/3 world without setting it. An OFP world never uploads a set of its own, so the
+    // previous world's proxies stayed in the renderer and were drawn at its positions and heights.
+    // Clearing an empty set costs nothing.
+    if (GEngine)
     {
         GEngine->SetFarProxyInstances(nullptr, 0);
         GEngine->SetNativeFarProxyStart(-1.0f);
@@ -7377,6 +8232,39 @@ Object* Landscape::ResolveObject(int id)
     {
         if (placement.id != id || placement.modelIndex >= _modernObjectModels.size())
             continue;
+        return ResolvePlacement(static_cast<size_t>(&placement - _modernObjectPlacements.data()));
+    }
+    return nullptr;
+}
+
+const std::vector<uint32_t>& Landscape::ModernObjectCell(int x, int z) const
+{
+    static const std::vector<uint32_t> none;
+    if (!_modernObjectStreaming || x < 0 || z < 0 || x >= _landRange || z >= _landRange ||
+        _modernObjectCells.size() < static_cast<size_t>(_landRange) * _landRange)
+        return none;
+    return _modernObjectCells[static_cast<size_t>(z) * _landRange + x];
+}
+
+Object* Landscape::ResolvePlacement(size_t index, bool log)
+{
+    if (!_modernObjectStreaming || index >= _modernObjectPlacements.size())
+        return nullptr;
+    ModernObjectPlacement& placement = _modernObjectPlacements[index];
+    const int id = placement.id;
+    if (placement.modelIndex >= _modernObjectModels.size() || id < 0)
+        return nullptr;
+    if (Object* resident = placement.resident)
+    {
+        _modernRequiredObjects.insert(id);
+        return resident;
+    }
+    if (const auto cached = _objectIds.find(id); cached != _objectIds.end() && cached->second)
+    {
+        _modernRequiredObjects.insert(id);
+        return cached->second;
+    }
+    {
         Matrix4 transform;
         transform.SetDirectionAside(Vector3(placement.rows[0], placement.rows[1], placement.rows[2]));
         transform.SetDirectionUp(Vector3(placement.rows[3], placement.rows[4], placement.rows[5]));
@@ -7399,7 +8287,8 @@ Object* Landscape::ResolveObject(int id)
         _modernObjectCellActive[cell] = 0;
         _modernObjectCellCursor[cell] = 0;
         _modernObjectResidencyPending = true;
-        LOG_INFO(World, "Object stream: resolved required identity {} without visual admission", id);
+        if (log)
+            LOG_INFO(World, "Object stream: resolved required identity {} without visual admission", id);
         return object;
     }
     return nullptr;

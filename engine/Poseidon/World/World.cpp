@@ -1,7 +1,9 @@
+#include <Poseidon/World/Effects/BlastWaves.hpp>
 #include <Poseidon/Game/Commands/GameStateExtA3Rsc.hpp>
 #include <Poseidon/UI/Arma3Menu.hpp>
 #include <Poseidon/World/Terrain/EarthFreeFlight.hpp>
 #include <Poseidon/World/Effects/BuildingBreach.hpp>
+#include <Poseidon/World/Effects/CameraShake.hpp>
 #include <SDL3/SDL_scancode.h>
 #include <Poseidon/Dev/Diag/OpDiag.hpp> // DIAG-001 hooks, empty unless POSEIDON_DIAG
 
@@ -10,6 +12,7 @@
 #include <Poseidon/Core/Config/EngineConfig.hpp>
 #include <Poseidon/Core/Config/UserConfig.hpp>
 #include <Poseidon/Core/Game/FixedStepAccumulator.hpp>
+#include <Poseidon/World/Entities/Weapons/FireCadence.hpp>
 #include <Poseidon/Core/TickStateHash.hpp>
 #include <Poseidon/Graphics/Rendering/Shape/Shape.hpp>
 #include <cstdlib>
@@ -22,6 +25,8 @@
 #include "SimVehicleCost.hpp" // PERF-023: the Vehicles stage, by sub-stage and kind
 #include "Weather/RainWaterCost.hpp"
 #include <Poseidon/World/World.hpp>
+#include <Poseidon/World/Entities/Weapons/Decoys.hpp>
+#include <Poseidon/World/Terrain/EarthCredits.hpp>
 #include <Poseidon/World/WorldChatInput.hpp>
 #include <Poseidon/World/WorldInputContext.hpp>
 #include <Poseidon/World/Scene/Scene.hpp>
@@ -49,9 +54,12 @@ extern void SDLGamepad_PlayRamp(float beg, float end, float dur);
 
 #include <Poseidon/World/Terrain/Landscape.hpp>
 #include <Poseidon/World/Entities/Infantry/SwimView.hpp>
+#include <Poseidon/World/Terrain/WaterZones.hpp>
 #include <Poseidon/World/Terrain/Visibility.hpp>
 #include <Random/randomGen.hpp>
 #include <Poseidon/World/Scene/Camera/CamEffects.hpp>
+#include <Poseidon/World/Scene/Camera/GameplayDof.hpp>
+#include <Poseidon/World/Entities/Infantry/Person.hpp>
 #include <Poseidon/Game/TitEffects.hpp>
 #include <Poseidon/Game/Scripting/Scripts.hpp>
 #include <Poseidon/Dev/Debug/DebugCheats.hpp>
@@ -83,9 +91,11 @@ extern void SDLGamepad_PlayRamp(float beg, float end, float dur);
 #include <Poseidon/Game/Chat.hpp>
 
 #include <Poseidon/Network/Network.hpp>
+#include <Poseidon/Network/NetworkConfig.hpp>
 
 #include <Poseidon/Foundation/Platform/AppConfig.hpp>
 #include <Poseidon/Graphics/Cursor/ICursorOverlay.hpp>
+#include <Poseidon/World/Entities/Vehicles/Armor/VehicleArmor.hpp> // armour
 #include <Poseidon/UI/Controls/UIControls.hpp>
 #include <Poseidon/UI/Map/UIMap.hpp>
 #include <Poseidon/UI/Map/UIMapCommon.hpp>
@@ -214,8 +224,42 @@ constexpr double kTimeAccMax = 4.0;
 static bool s_triViewActive = false;
 static Matrix4 s_triViewTransform(MIdentity);
 
+static float s_triViewFov = 0; // > 0: the view's fov too (OpDiag diag_camera, from Open Malprave)
+// (integration) diag_camera's view shows the unit's outside model; triSetView keeps the old behaviour (the
+// capture harnesses that park the view at the player's eye must not start seeing his own body)
+static bool s_triViewOutside = false;
+
+// UW-KAMERA (MrDudeX, 2026-11-29): is what the camera follows under water? True when its camera
+// focus (Object::CameraPosition, the point every view of it is built around) is more than half a
+// metre below the sea where there is water -- the margin keeps a floating hull, an amphibian or a
+// wading man's chest at the surface from releasing the sea floor -- or, in 1st person, when the eye
+// itself is under the surface. On land SurfaceYAboveWater is the ground, so this is false there.
+static bool CameraSubjectSubmerged(const Landscape* land, const Object* subject, Vector3Par focus,
+                                   Vector3Par eye, bool firstPerson)
+{
+    if (!land || !subject)
+    {
+        return false;
+    }
+    auto under = [land](Vector3Par p, float margin)
+    {
+        const float bed = land->SurfaceY(p.X(), p.Z());
+        float sea = land->SurfaceYAboveWater(p.X(), p.Z());
+        // WASSER-ZONEN (MrDudeX, 2026-12-02): in a sealed dry zone the water is the zone's, not the sea
+        // above the room -- a man standing in a dock below the waterline is not "submerged".
+        float zoneLevel;
+        if (ZoneWaterAt(p.X(), p.Y(), p.Z(), zoneLevel))
+        {
+            sea = std::max(bed, zoneLevel);
+        }
+        return sea > bed + 0.01f && p.Y() < sea - margin;
+    };
+    return under(focus, 0.5f) || (firstPerson && under(eye, 0.05f));
+}
+
 void World_SetTriViewOverride(Vector3Par pos, Vector3Par dir, Vector3Par up)
 {
+    s_triViewOutside = false; // (diag_camera sets it again right after, through World_SetTriViewFov)
     s_triViewTransform.SetDirectionAndUp(dir, up);
     s_triViewTransform.SetPosition(pos);
     s_triViewActive = true;
@@ -224,6 +268,15 @@ void World_SetTriViewOverride(Vector3Par pos, Vector3Par dir, Vector3Par up)
 void World_ClearTriViewOverride()
 {
     s_triViewActive = false;
+    s_triViewFov = 0;
+    s_triViewOutside = false;
+}
+
+//! diag_camera only (OpDiag9.cpp), right after World_SetTriViewOverride: the fov (0 = keep) and the outside view
+void World_SetTriViewFov(float fov)
+{
+    s_triViewFov = fov;
+    s_triViewOutside = true;
 }
 
 void World::UpdateInputContext()
@@ -266,8 +319,14 @@ void World::TogglePersonView()
     _showMap = false;
 }
 
+namespace Poseidon
+{
+void RunDeferredTriLoad(); // GameStateExtTestAudio.cpp (triLoadGameDeferred)
+}
+
 void World::Simulate(float deltaT, bool& enableDraw)
 {
+    RunDeferredTriLoad(); // a harness load a mission script asked for, before any script runs this frame
     // Frame-phase profiler — feeds the dev panel Perf tab and triPerfStats.
     Dev::FrameProfiler& perf = Dev::GFrameProfiler();
     perf.BeginFrame();
@@ -809,6 +868,21 @@ void World::Simulate(float deltaT, bool& enableDraw)
         }
     }
 
+    {
+        // N in a vehicle seat cycles the vehicle's optics modes (VisionModes.hpp); client-side only
+        AIUnit* seat = FocusOn();
+        EntityAI* seatVehicle = seat && !seat->IsFreeSoldier() ? seat->GetVehicle() : nullptr;
+        const VisionModes::Capability* cap =
+            seatVehicle && seatVehicle->GetType() && seatVehicle->GetType()->GetVisionModes().Any()
+                ? &seatVehicle->GetType()->GetVisionModes()
+                : nullptr;
+        if (VisionModes::Tick(cap) && IsSimulationEnabled() && !_showMap)
+        {
+            enableNV = true;
+            wantNV = true;
+        }
+    }
+
     if (!IsSimulationEnabled() || _showMap || !enableNV)
     {
         wantNV = false;
@@ -1058,6 +1132,8 @@ void World::Simulate(float deltaT, bool& enableDraw)
 #else
         const std::size_t steps = _simulationSteps.Advance(deltaT);
 #endif
+        // the time the weapon countdowns run this frame, before the trigger is read (FireCadence)
+        FireCadence::SetFrameSeconds(static_cast<float>(steps) * fixedDeltaT);
         for (std::size_t step = 0; step < steps; ++step)
         {
             // REN-INTERP-001: remember where every moving entity is BEFORE this tick, so the
@@ -1326,6 +1402,8 @@ void World::Simulate(float deltaT, bool& enableDraw)
             effect->Simulate(deltaT);
 
         LiftStuckBlack();
+        Decoys::Simulate(deltaT); // flares in the air (WP4)
+        VehicleArmor::FrameTick(); // armour: fires behind the plate, their suppression
         if (_titleEffect)
         {
             _titleEffect->Simulate(deltaT);
@@ -1729,10 +1807,13 @@ void World::Simulate(float deltaT, bool& enableDraw)
                         transform.SetOrientation(vehOrient);
                         Vector3 focPos = renderDelta.FastTransform(cameraVehicle->CameraPosition());
                         Vector3 camPos = vehOrient * dist + focPos;
-                        ClipCamera(camPos, cameraVehicle, focPos, _camMaxDist[_camType]);
+                        // MrDudeX-Tunnel: underground in a terrain hole ClipCamera works as a spring arm and keeps
+                        // the camera in the room; the terrain lift below would take it up to the surface
+                        const bool armUnderground = ClipCamera(camPos, cameraVehicle, focPos, _camMaxDist[_camType]);
                         // ClipCamera tests objects only. On steep real-world relief (Whole World) a convex
                         // slope between camera and body hid the player completely; lift the camera until
                         // its line of sight to the focus clears the ground in between.
+                        if (!armUnderground)
                         {
                             float needY = camPos.Y();
                             for (int s = 2; s < 10; ++s)
@@ -1740,7 +1821,10 @@ void World::Simulate(float deltaT, bool& enableDraw)
                                 const float t = s / 10.0f; // fraction of the way from the focus to the camera
                                 const Vector3 p = focPos + (camPos - focPos) * t;
                                 const float groundY = GLandscape->SurfaceY(p.X(), p.Z()) + 0.3f;
-                                if (groundY > p.Y())
+                                // MrDudeX-Tunnel: inside a terrain hole (tunnel, cellar, ramp) there is no ground
+                                // between camera and body -- lifting here put the 3rd person camera of a man in a
+                                // tunnel up on the terrain above him (owner's test, 2026-11-07)
+                                if (groundY > p.Y() && !GLandscape->InTerrainHole(p.X(), p.Z(), nullptr, p.Y()))
                                 {
                                     saturateMax(needY, focPos.Y() + (groundY - focPos.Y()) / t);
                                 }
@@ -1793,8 +1877,16 @@ void World::Simulate(float deltaT, bool& enableDraw)
             const bool diverView = SwimmerDiving(cameraVehicle.GetLink());
             const bool swimView =
                 !mayDive && SwimmerCameraWater(cameraVehicle.GetLink(), camPos.X(), camPos.Z(), swimWaterY);
+            // UW-KAMERA (MrDudeX, 2026-11-29; owner: the swimmer's 3rd person view already goes under
+            // correctly, every vehicle and unit must do the same, 1st and 3rd person, each keeping its
+            // own camera position): a view whose subject is itself under water -- a tank on the sea
+            // bed, a sunk car, a mech wading -- is held only above the bed, like the diver's (W4).
+            // Nothing moves the camera; only the sea stops being its floor.
+            const bool submergedView = !mayDive && !swimView && !diverView &&
+                                       CameraSubjectSubmerged(_scene.GetLandscape(), camFocusObj, camFocus, camPos,
+                                                              _camType == CamInternal);
             float minCamY = _scene.GetLandscape()->CameraFloorY(camPos, camFocusObj ? &camFocus : nullptr,
-                                                                !mayDive && !swimView && !diverView);
+                                                                !mayDive && !swimView && !diverView && !submergedView);
             if (swimView && _camType != CamInternal)
             {
                 minCamY = std::max(minCamY, swimWaterY + 0.15f);
@@ -1809,6 +1901,13 @@ void World::Simulate(float deltaT, bool& enableDraw)
         if (s_triViewActive)
         {
             transform = s_triViewTransform;
+            // (from Open Malprave) the view's own fov - diag_camera's eye views
+            if (s_triViewFov > 0)
+                fov = s_triViewFov;
+            // the test view's eye is outside the unit: his outside model, not the first-person LOD (which has no
+            // head, so the player stood headless in Open Malprave's diag_camera photos of him)
+            if (s_triViewOutside)
+                camInsideVehicle = nullptr;
         }
         // WTR-004 — standard water test harness. Runs after every other camera source (player,
         // camera effect, triView) so an active harness preset owns the view: deterministic camera
@@ -1832,6 +1931,10 @@ void World::Simulate(float deltaT, bool& enableDraw)
                 }
             }
         }
+        // BOOM-SHAKE: a nearby blast's pressure wave jolts whatever is looking (WGR_CAMERA_SHAKE=0: off)
+        ApplyCameraShake(transform, deltaT);
+        // SHOCKWAVE (WGR_SHOCKWAVE): the blast shells run out (game time); the observer's thump
+        BlastWaves::Instance().Simulate(deltaT, transform.Position());
         // A non-finite view draws nothing at all, and every view after it eases from it, so the
         // screen stayed black for good (Old Man after its intro: "camera -nan, -nan, -nan"). Such
         // a frame keeps the last finite view; the first one says where it came from.
@@ -1897,6 +2000,42 @@ void World::Simulate(float deltaT, bool& enableDraw)
         const float cFar = ApplyAerialRange(_scene, camera.Position());
         camera.SetPerspectiveForView(GEngine, cNear, cFar, fov);
         camera.Adjust(GEngine);
+
+        // DOF-GAMEPLAY: the situation decides how much depth of field is allowed (GameplayDof.hpp).
+        {
+            GameplayDofInputs dofIn;
+            dofIn.cameraEffect = _cameraEffect != nullptr;
+            if (_cameraEffect)
+                if (const CameraHolder* holder = dyn_cast<CameraHolder, Object>(_cameraEffect->GetObject()))
+                    dofIn.manualCamera = holder->GetManual();
+            dofIn.menu = HasMap() || HasOptions() || _userDlg != nullptr;
+            dofIn.camType = static_cast<int>(_camType);
+            dofIn.onFoot = dyn_cast<Person, Object>(cameraVehicle.GetLink()) != nullptr;
+            dofIn.throughSights = _camType == CamGunner && camAI && camAI->LooksThroughSights(PlayerOn());
+            dofIn.opticsModel = _camType == CamGunner && camAI && !dofIn.throughSights &&
+                                camAI->GetOpticsModel(PlayerOn()) != nullptr;
+            dofIn.fov = fov;
+            if (cameraVehicle)
+                dofIn.subjectDepth = (cameraVehicle->CameraPosition() - camera.Position()) * camera.Direction();
+            // Autofocus on the weapon cursor, not the screen centre: OFP's free aim moves it
+            // inside a dead zone, and the thing being aimed at is what must be sharp.
+            if (_ui && !_cameraEffect && camera.Left() > 1e-4f && camera.Top() > 1e-4f)
+            {
+                const Vector3 d = _ui->GetCursorDirection();
+                const float fwd = d * camera.Direction();
+                if (fwd > 0.1f)
+                {
+                    const float sx = (d * camera.DirectionAside()) / fwd / camera.Left();
+                    const float sy = (d * camera.DirectionUp()) / fwd / camera.Top();
+                    if (std::isfinite(sx) && std::isfinite(sy))
+                    {
+                        dofIn.focusU = std::clamp(0.5f + 0.5f * sx, 0.05f, 0.95f);
+                        dofIn.focusV = std::clamp(0.5f - 0.5f * sy, 0.05f, 0.95f);
+                    }
+                }
+            }
+            UpdateGameplayDepthOfField(dofIn);
+        }
     }
 
 #if BACKGROUND_AI
@@ -1939,6 +2078,7 @@ void World::Simulate(float deltaT, bool& enableDraw)
         {
             _options->SimulateHUD(nullptr);
         }
+        DrawEarthCredits(); // Whole World data credits (EarthCredits.hpp); nothing outside the Whole World
         Arma2CampaignAutoStep(); // OP_A2_CAMPAIGN only: walk a campaign unattended
         if (!HasOptions() && _cameraOn != nullptr && !_userDlg)
         {
@@ -2005,6 +2145,9 @@ void World::Simulate(float deltaT, bool& enableDraw)
     // of the per-frame 3D lists we skip below, so it needs the suppression signalled explicitly.
     GEngine->SuppressWorldObjects(suppressWorld);
     bool farResidencySupported = false;
+    // 2D drawn after the scene->UI seam (ResolveSceneToDisplay), decided inside the scene draw.
+    bool drawCameraEffect2D = false;
+    bool drawProgress2D = false;
     if (enableDraw)
     {
         PackedColor color(GEngine->FogColor());
@@ -2173,10 +2316,43 @@ void World::Simulate(float deltaT, bool& enableDraw)
                         const char* v = std::getenv("POSEIDON_DRAW_WALK_PREFETCH");
                         return !(v && v[0] == '0');
                     }();
+                    // ALTIS-PERF diagnostic (POSEIDON_DRAW_WALK_STATS=1): the walk's cells / objects / submissions
+                    // and its split against EndObjects, every 256 frames
+                    static const bool walkStats = std::getenv("POSEIDON_DRAW_WALK_STATS") != nullptr;
+                    static uint64_t wsFrames = 0, wsCells = 0, wsLists = 0, wsCulledLists = 0, wsObjects = 0,
+                                    wsSubmitted = 0, wsWalkUs = 0, wsEndUs = 0;
+                    const auto wsNow = [] {
+                        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count());
+                    };
+                    const uint64_t wsBegan = walkStats ? wsNow() : 0;
+                    if (walkStats)
+                        wsCells += static_cast<uint64_t>(zMax - zMin + 1) * static_cast<uint64_t>(xMax - xMin + 1);
+                    // PERF-WALK-BLOCKS (ALTIS-PERF): Altis' view rectangle is ~750k cells (the whole island at A3 view
+                    // distance) of which a few hundred hold a list -- the streamed objects live within ~64 cells. A
+                    // 16x16 block that holds no list is stepped over whole; the cells walked and their order are
+                    // otherwise unchanged. POSEIDON_DRAW_WALK_BLOCKS=0 off, =verify checks every skipped block.
+                    static const int walkBlocks = [] {
+                        const char* v = std::getenv("POSEIDON_DRAW_WALK_BLOCKS");
+                        return v && v[0] == '0' ? 0 : (v && v[0] == 'v' ? 2 : 1);
+                    }();
+                    static uint64_t walkBlockMismatches = 0;
+                    constexpr int blockMask = (1 << Landscape::ObjectBlockShift) - 1;
                     for (z = zMin; z <= zMax; z++)
                     {
                         for (x = xMin; x <= xMax; x++)
                         {
+                            if (walkBlocks && (x == xMin || (x & blockMask) == 0) && GLandscape->ObjectBlockCount(z, x) == 0)
+                            {
+                                const int blockEnd = std::min(xMax, x | blockMask);
+                                if (walkBlocks == 2)
+                                    for (int vx = x; vx <= blockEnd; ++vx)
+                                        if (!GLandscape->GetObjects(z, vx).Null() && (++walkBlockMismatches & 1023) == 1)
+                                            LOG_WARN(World, "PERF-WALK-BLOCKS verify: cell ({}, {}) has a list in a block "
+                                                     "counted empty ({} mismatches)", vx, z, walkBlockMismatches);
+                                x = blockEnd;
+                                continue;
+                            }
                             // build if necessary
                             const ObjectList& list = GLandscape->GetObjects(z, x);
                             if (walkPrefetch && x < xMax)
@@ -2203,6 +2379,12 @@ void World::Simulate(float deltaT, bool& enableDraw)
 #endif
                             ClipFlags orClip = cam.MayBeClipped(bCenter, bRadius, 1);
                             int n = list.Size();
+                            if (walkStats)
+                            {
+                                ++wsLists;
+                                wsObjects += static_cast<uint64_t>(n);
+                                wsCulledLists += andClip ? 1u : 0u;
+                            }
                             constexpr int kPrefetchAhead = 4;
                             if (walkPrefetch)
                             {
@@ -2221,7 +2403,8 @@ void World::Simulate(float deltaT, bool& enableDraw)
                                     PrefetchT0(list[i + kPrefetchAhead]);
                                     PrefetchT0Off(list[i + kPrefetchAhead], 64);
                                 }
-                                if (obj->Invisible())
+                                // (ScriptHidden: Arma 2/3 hideObject, a plain field read)
+                                if (obj->ScriptHidden() || obj->Invisible())
                                 {
                                     continue;
                                 }
@@ -2262,11 +2445,26 @@ void World::Simulate(float deltaT, bool& enableDraw)
                             }
                         }
                     }
+                    const uint64_t wsWalked = walkStats ? wsNow() : 0;
                     for (int i = 0; i < NCloudlets(); i++)
                     {
                         _scene.CloudletForDrawing(GetCloudlet(i));
                     }
                     _scene.EndObjects(); // prepare objects for drawing
+                    if (walkStats)
+                    {
+                        const uint64_t ended = wsNow();
+                        wsWalkUs += wsWalked - wsBegan;
+                        wsEndUs += ended - wsWalked;
+                        if ((++wsFrames & 255) == 0)
+                        {
+                            LOG_INFO(World, "Draw walk stats: cells/frame={:.0f} lists={:.0f} (cell-culled {:.0f}) "
+                                     "objects={:.0f} | ms/frame walk={:.3f} endObjects={:.3f}",
+                                     wsCells / 256.0, wsLists / 256.0, wsCulledLists / 256.0, wsObjects / 256.0,
+                                     wsWalkUs / 256000.0, wsEndUs / 256000.0);
+                            wsCells = wsLists = wsCulledLists = wsObjects = wsSubmitted = wsWalkUs = wsEndUs = 0;
+                        }
+                    }
 
                     GEngine->EnableReorderQueues(true);
                 }
@@ -2289,15 +2487,13 @@ void World::Simulate(float deltaT, bool& enableDraw)
                 perf.Mark(Dev::FrameProfiler::PhaseDrawObjects);
                 GEngine->EnableNightEye(0);
 
-                if (_cameraEffect)
-                {
-                    _cameraEffect->Draw();
-                }
+                // The camera effect's cinema bars and internal-view cockpit are 2D: drawn after
+                // the scene->UI seam below, never into the HDR scene the post chain blurs.
+                drawCameraEffect2D = _cameraEffect != nullptr;
             }
-            if (!IsDisplayEnabled())
-            {
-                ProgressDraw();
-            }
+            // The progress splash ("Get ready", titles, the loading display) is text: after the
+            // seam as well, or depth of field and the tonemap run over it (DOF-GAMEPLAY).
+            drawProgress2D = !IsDisplayEnabled();
         } // if (enableDraw)
         else
         {
@@ -2336,6 +2532,12 @@ void World::Simulate(float deltaT, bool& enableDraw)
     if (GEngine)
         GEngine->ResolveSceneToDisplay();
     Object::FlushDeferredOverlays();
+    // Everything below is display-referred 2D: no post effect (depth of field, bloom, the
+    // tonemap) ever reads it. Keep it that way -- a 2D draw before the seam is blurred.
+    if (drawCameraEffect2D && _cameraEffect)
+        _cameraEffect->Draw();
+    if (drawProgress2D)
+        ProgressDraw();
 
     if (enableDraw)
     {
@@ -2449,11 +2651,31 @@ void World::Simulate(float deltaT, bool& enableDraw)
 
     perf.Mark(Dev::FrameProfiler::PhaseHud);
 
-    if (IsSimulationEnabled())
+    // A multiplayer client that has left the mission (debriefing, the lobby, a lost session)
+    // keeps the mission's world and went on simulating AND hearing it: its beds came back and the
+    // ear's accommodation, with nothing else playing, lifted them toward full scale. Outside the
+    // running mission the world is silent: the beds fade out, its sounds pause (UI sounds are
+    // sticky and still play). "In the mission" = a mission display is up: after an abort the
+    // client's own network state can stay NGSPlay while the server's game goes on. Never on a
+    // dedicated server (no display there; its sounds must run out, see WaveDummy).
+    // VBS1 Remastered 7aa1038; POSEIDON_MP_OUTSIDE_SILENT=0 restores the old behaviour.
+    extern int GMissionDisplaysOpen;
+    static const bool outsideSilent = []
+    {
+        const char* v = std::getenv("POSEIDON_MP_OUTSIDE_SILENT");
+        return !(v && v[0] == '0' && v[1] == 0);
+    }();
+    const bool mpOutsideMission = outsideSilent && _mode == GModeNetware && !IsDedicatedServer() &&
+                                  (GMissionDisplaysOpen <= 0 || GetNetworkManager().GetGameState() < NGSPlay);
+    if (IsSimulationEnabled() && !mpOutsideMission)
     {
         PerformSound(camInsideVehicle, deltaT);
     }
-    GSoundScene->AdvanceAll(deltaT, !IsSimulationEnabled() || quiet); // sort and activate sounds
+    else if (mpOutsideMission && GSoundScene)
+    {
+        GSoundScene->AdvanceEnvSounds(std::max(deltaT, 0.016f)); // no bed renewed: they fade and go
+    }
+    GSoundScene->AdvanceAll(deltaT, !IsSimulationEnabled() || quiet || mpOutsideMission); // sort and activate sounds
     if (GSoundsys)
     {
         GSoundsys->Commit(); // commit deferred settings
@@ -2503,7 +2725,7 @@ void World::Simulate(float deltaT, bool& enableDraw)
     {
         // DIAG-001: frame_slow / perf events, the pollers and diag_camera follow
         const Dev::FrameProfiler::FrameRecord& fr = perf.Frame(0);
-        Dev::OpDiag::OnFrameEnd(fr.totalMs, fr.ms.data(), Dev::FrameProfiler::PhaseCount, fr.drawCalls,
+        Dev::OpDiag::OnFrameEnd(fr.totalMs, fr.ms.data(), Dev::FrameProfiler::PhaseCount, fr.drawCalls, 0, 0,
                                 _scene.GetFogMaxRange());
     }
 #endif
@@ -2584,6 +2806,22 @@ void World::CaptureRenderPrevFrames()
     for (int i = 0; i < _fastVehicles.Size(); i++)
         if (Entity* e = _fastVehicles[i])
             e->CaptureRenderPrev();
+    // The cloudlets too -- smoke puffs, a blast's soil and fragments, sparks, glass. They are
+    // simulated in the same tick and were drawn at their tick positions, one tick on one frame
+    // and two on the next at 35-50 fps while the camera moved smoothly: a barrage's smoke and
+    // debris juddered (feature-reel fire-night, 2026-11-01). Their billboards draw through
+    // RenderFrame like any object; the puff field takes their drawn position
+    // (Cloudlet::SampleShadow).
+    // POSEIDON_INTERP_CLOUDLETS=0: as before (drawn at their tick positions)
+    static const bool cloudlets = []
+    {
+        const char* v = std::getenv("POSEIDON_INTERP_CLOUDLETS");
+        return !(v && v[0] == '0');
+    }();
+    if (cloudlets)
+        for (int i = 0; i < _cloudlets.Size(); i++)
+            if (Entity* e = _cloudlets[i])
+                e->CaptureRenderPrev();
 }
 
 void World::StepSimulation(float deltaT, float noAccDeltaT, Entity* cameraVehicle, bool updateVisibility)

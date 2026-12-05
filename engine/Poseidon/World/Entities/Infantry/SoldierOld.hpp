@@ -360,6 +360,14 @@ class MovesType: public RefCountWithLinks
 	Ref<WeightInfo> _weights;
 	bool _anyAnimation = false;
 
+	struct AnimSetCache
+	{
+		std::string name;                 // lower case
+		std::vector<Ref<AnimationRT>> anims; // per move, null = stock
+	};
+	mutable std::vector<AnimSetCache> _animSets;
+	int BuildAnimSet( RStringB animSet ) const;
+
 	public:
 	MovesType( const MovesTypeName &name );
 	~MovesType() override;
@@ -370,6 +378,10 @@ class MovesType: public RefCountWithLinks
 
 	WeightInfo &GetWeights() const {return *_weights;}
 	AnimationRT *GetAnimation( MoveId move ) const;
+	// VBS1R weapon animation sets (ManAnimSets.hpp): the move's animation from a weapon's set
+	// (CfgVBS1RAnimSets >> set >> replace[] = {stock file, new file, ...}), the stock one where
+	// the set has none or the set is empty
+	AnimationRT *GetAnimation( MoveId move, RStringB animSet ) const;
 	ActionMap *GetActionMap( MoveId move ) const;
 	const MoveInfo *GetMoveInfo( MoveId move ) const;
 
@@ -454,7 +466,7 @@ class ManType: public EntityAIType, public MotionType
 	// Arma 3 dresses a man through placeholder proxies on his model: the identity's head
 	// (the proxy model itself), the class's headgear, vest and backpack (a3Headgear, a3Vest,
 	// a3Backpack, written by the Arma 3 import from linkedItems[] and backpack).
-	enum A3GearSlot { A3GearHead, A3GearHeadgear, A3GearVest, A3GearBackpack, A3GearN };
+	enum A3GearSlot { A3GearHead, A3GearHeadgear, A3GearVest, A3GearBackpack, A3GearGoggles, A3GearNVG, A3GearN };
 	struct A3GearColour
 	{
 		AnimationSection selection;
@@ -500,6 +512,7 @@ class ManType: public EntityAIType, public MotionType
 
 	WeightInfo &GetWeights() const {return _moveType->GetWeights();}
 	AnimationRT *GetAnimation( MoveId move ) const {return _moveType->GetAnimation(move);}
+	AnimationRT *GetAnimation( MoveId move, RStringB animSet ) const {return _moveType->GetAnimation(move, animSet);}
 	ActionMap *GetActionMap( MoveId move ) const;
 	const MoveInfo *GetMoveInfo( MoveId move ) const {return _moveType->GetMoveInfo(move);}
 	void FindSwimLimbs() const; // Sinkhole W3
@@ -587,6 +600,11 @@ class Man: public Person
 	void UpdateLeanReach();
 	Matrix4 LeanTransform(Vector3Par gunAxis, float lean) const;
 	public:
+	// (OP) setLean / jump from a script (owner, 2026-11-01: "show off ... leaning left and right, and maybe jumping"):
+	// what the player's Q/E and jump key do, for any man -- the lean wanted (-1 left .. 1 right; MoveLean eases to it
+	// and stops at walls), and a jump if he can
+	void ScriptLean(float lean) {_leanWanted = lean < -1.0f ? -1.0f : lean > 1.0f ? 1.0f : lean;}
+	bool ScriptJump() {return TryJump();}
 	float GetLean() const {return _lean;}
 	float GetLeanReach(int side) const {return _leanReach[side];}
 	// How far a lean to `side` (0 left, 1 right) would get before the head or shoulder meets
@@ -693,6 +711,16 @@ class Man: public Person
 	bool JumpLiftingOff() const;    // just launched: ground contact does not count yet
 	void KeepJumpMoves();           // airborne in a jump: the take-off, then the in-air pose
 	void PlayJumpSound(float loudness); // the surface's step sound, for a push-off or a landing
+	// VBS1R weapon animations (ManAnimSets.hpp): the animation of a move as this soldier plays it - from
+	// the primary weapon's animation set (WeaponType::_vbs1rAnimSet) where it has one, else the stock one
+	AnimationRT *MoveAnimation(MoveId move) const;
+	RStringB CurrentAnimSet() const;
+	// a reload animation that may carry the magazine bone is playing (the upper-body layer or a reload move)
+	bool ReloadAnimating() const;
+	// the magazine bone ("vbs1r_mag") of the current pose, relative to the weapon bone (zbran), both in the
+	// skeleton's space: where the loose magazine is against the rifle. `state`: ManAnimSets::MagBoneState
+	// `weaponBone`: the bone the weapon is on (the rifle's zbran, a launcher's roura), -1 = the rifle's
+	bool MagazineBoneRelative(Matrix4& rel, int& state, int weaponBone = -1) const;
 	// The landing layer (SoldierOldUpperBody.cpp): a soft touchdown bends the knees and dips the hips for a moment
 	mutable MoveId _jumpLandMove = MoveIdNone;
 	float _landAge = -1;  // seconds since the touchdown, < 0: none
@@ -712,7 +740,10 @@ class Man: public Person
 	bool StartUpperBodyAction(MoveId move, ActionContextBase* context);
 	// RELOAD-LAYER: the player's reload on the upper body (standing or crouched, not swimming), so he
 	// can move while he reloads. `requireMoving` keeps the first rule (only when already moving).
-	bool StartReloadOnUpperBody(const MagazineType* type, ActionContextBase* context, bool requireMoving, bool moving);
+	// `weapon` (may be null) is the weapon being reloaded: one that names its own reload move (WeaponType::_reloadMove)
+	// plays that instead of the magazine's reloadAction
+	bool StartReloadOnUpperBody(const MagazineType* type, ActionContextBase* context, bool requireMoving, bool moving,
+	                            const WeaponType* weapon = nullptr);
 	void SimulateUpperBodyAction(float deltaT);
 	bool UpperBodyLayerActive() const {return _upperMove != MoveIdNone && _upperFactor > 0.001f;}
 	bool PoseLayersActive() const {return UpperBodyLayerActive() || _landAge >= 0;}
@@ -722,9 +753,13 @@ class Man: public Person
 	bool UpperBodyMatrix(Matrix4& mat, const AnimationRTWeight& wgt) const;
 
 	Foundation::Time _whenKilled;
+	// the death move function (MFDead) leaves at most one blood pool per death: with Arma 3 move sets the dead
+	// man re-queues his die move every step and the function ran each time (153 130 pools in Showcase_Combined_Arms)
+	bool _deathBloodDone = false;
 	Foundation::Time _lastMovementTime;
 	Foundation::Time _lastObjectContactTime;
 	Foundation::Time _whenScreamed;
+	Vector3 _grassTrailAt = VZero; // where this man last pressed a trail into the grass (AI men; the player's is the renderer's)
 	MoveId _stillMoveQueueEnd;
 	Foundation::Time _variantTime;
 
@@ -753,6 +788,27 @@ class Man: public Person
 	std::vector<ManType::A3GearColour> _a3GearColour[ManType::A3GearN];
 	RString _a3GearClass[ManType::A3GearN];
 	bool _a3GearSet[ManType::A3GearN] = {};
+	// Arma 3: the uniform a script put him in (forceAddUniform; removeUniform, his class's
+	// nakedUniform): its body model, skinned to his skeleton and drawn in place of his own
+	// (DrawReplacedBody), and the colours of its class. No model keeps his own body.
+	Ref<LODShapeWithShadow> _a3Uniform;
+	Ref<WeightInfo> _a3UniformWeights;
+	std::vector<ManType::A3GearColour> _a3UniformColour;
+	RString _a3UniformClass;
+	bool _a3UniformSet = false;
+	// Arma 3: his assigned small items (map, compass, watch, radio, GPS / terminal) where a script
+	// changed them (linkItem, unlinkItem); else his class's linkedItems
+	std::vector<RString> _a3Items;
+	bool _a3ItemsSet = false;
+	// Arma 3: the items a script put on or took off his weapons (addPrimaryWeaponItem and the
+	// others), per kind (0 rifle, 1 launcher, 2 handgun): the weapon they were set for and what
+	// it wears now, in place of that weapon's LinkedItems (WeaponType::_a3Attachments)
+	struct A3WeaponItems
+	{
+		const WeaponType* weapon = nullptr;
+		std::vector<WeaponType::A3Attachment> items;
+	};
+	A3WeaponItems _a3WeaponItems[3];
 	
 	OLink<Building> _ladderBuilding;
 	// the boat whose deck (roadway LOD) he stands on: it carries him as it moves (Ship::CarryRiders)
@@ -861,7 +917,22 @@ class Man: public Person
 	Ref<LODShapeWithShadow> _a2Head;
 	AnimationSection _a2HeadFace;
 	Ref<WeightInfo> _a2HeadWeights; // its skinning against the man's skeleton
-	void DrawArma2Head(int level, const Matrix4 &transform, float dist2, float z2, const LightList &lights);
+	// --arma2: his glasses (CfgGlasses >> model), modelled like the head in the body's source
+	// coordinates and carried by the head bone
+	Ref<LODShapeWithShadow> _a2Glasses;
+	// --arma2: the face animation of his head for his behaviour (CfgHeads >> Grimaces), its mode
+	Ref<AnimationRT> _a2Grimace;
+	RStringB _a2GrimaceMode;
+	float _a2LidUp = 0.0f, _a2LidDown = 0.0f; // Arma 2 eyelids open by (radians), see Arma2HeadEyelids
+	Ref<AnimationRT> _a2Visemes[8]; // Arma 2 lip sync face RTMs, by .lip value
+	int _a2VisemeCount = -1;          // -1: not looked up yet
+	// Arma 3: the face clip _a2Grimace plays (CfgHeads >> Grimaces >> <mode>Face >> anims[] / animsAI[]),
+	// started at _a3FaceStart, lasting _a3FaceLength seconds; then the next one is drawn
+	Foundation::Time _a3FaceStart;
+	float _a3FaceLength = 0.0f;
+	// arma3Head: an Arma 3 man's head, drawn skinned from his head proxy; false when it is left to the rigid proxy
+	bool DrawArma2Head(int level, const Matrix4 &transform, float dist2, float z2, const LightList &lights,
+	                   bool arma3Head = false);
 	// --arma2: the backpack his class carries (Arrowhead), skinned to his skeleton
 	Ref<LODShapeWithShadow> _a2Backpack;
 	Ref<WeightInfo> _a2BackpackWeights;
@@ -891,6 +962,7 @@ class Man: public Person
 	RString GetFaceTextureName() const {return _head.GetFaceTextureName();}
 	void SetFace(RString name, RString player = "") override;
 	void SetFace(RString name, const PlayerIdentityKey &player) override;
+	void BindArma2Eyes();
 	void SetGlasses(RString name) override;
 	void SetMimic(RStringB name) {_head.SetForceMimic(name);}
 
@@ -1021,6 +1093,10 @@ class Man: public Person
 	//! The current weapon has 3D sights (MuzzleType::_optics3D) and its model the "eye"
 	//! point to look through them from
 	bool Optics3DSelected() const;
+	// The 3D sight's camera, smoothed while he moves (owner, 2026-10-27: the iron sight shook
+	// hard on the move): the held weapon bobs with every step, the eye follows it gently.
+	mutable Vector3 _sightEyeSmooth = VZero, _sightDirSmooth = VForward, _sightUpSmooth = VUp;
+	mutable float _sightSmoothTime = -1;
 	//! Man-space transform `weapon`'s model is drawn with at `level` (DrawProxies' chain
 	//! without the world transform); false when that LOD holds no proxy for it
 	bool HeldWeaponTransform(int level, const WeaponType *weapon, Matrix4 &out) const;
@@ -1047,6 +1123,8 @@ class Man: public Person
 	void DiagInspect(std::string &json) const;
 	void DiagAnimInfo(std::string &json) const;
 	bool DiagSetPose(const char *move, float time); // diag_pose
+	//! diag_skeleton_live (Open Malprave's OpDiagSkeleton): the bone matrices of the pose being drawn
+	void DiagPoseMatrices(int level, Matrix4Array &matrices) const {PrepareCorrectedPose(level, matrices);}
 #endif
     RString GetPrimaryMoveName() const;
     RString GetExternalMoveName() const;
@@ -1234,7 +1312,47 @@ class Man: public Person
 	bool IsDown() const;
 	// Arma 3's headgear / vest / backpack by item class ("" takes it off); the class worn
 	void SetA3Gear(int slot, const RString& itemClass);
-	RString A3GearClass(int slot) const { return slot > 0 && slot < ManType::A3GearN ? _a3GearClass[slot] : RString(); }
+	// Arma 3: put an item on (add) or take it off one of his weapons (kind 0 rifle, 1 launcher,
+	// 2 handgun); false when he has no such weapon or the item fits no slot
+	bool SetA3WeaponItem(int kind, const RString& item, bool add);
+	// what a weapon of his wears: a script's items where it set them, else its LinkedItems
+	const std::vector<WeaponType::A3Attachment>& A3AttachmentsOf(const WeaponType* weapon) const;
+	bool A3WeaponSilenced(const WeaponType* weapon) const override;
+	// Arma 3: the model of the magazine loaded in this weapon, hung at its magazineslot proxy; null if none
+	LODShapeWithShadow* A3LoadedMagazineShape(const WeaponType* weapon) const;
+	// Arma 3: where the optic on a weapon's top slot is looked through from (its model's "eye"),
+	// in the weapon model's coordinates; false without one
+	bool A3OpticEye(const WeaponType* weapon, Vector3& eye) const;
+	// the item class worn in a slot: a script's where it set one, else his class's
+	RString A3GearClass(int slot) const;
+	// Arma 3's uniform by item class (CfgWeapons, ItemInfo >> uniformClass names the body); ""
+	// undresses him to his class's nakedUniform. The class worn, as A3GearClass.
+	void SetA3Uniform(const RString& itemClass);
+	RString A3UniformClass() const;
+	// Open Poseidon's arsenal (UI/OPArsenal) and its self-test: whether what SetA3Gear /
+	// SetA3Uniform put on found a model to draw (false for an empty slot, or a class without one)
+	bool A3GearModelLoaded(int slot) const
+	{
+		return slot > ManType::A3GearHead && slot < ManType::A3GearN && _a3GearShape[slot].NotNull();
+	}
+	bool A3UniformModelLoaded() const { return _a3Uniform.NotNull(); }
+	// Arma 3: the small items assigned to him (map, compass, watch, radio, GPS / terminal), his
+	// class's linkedItems until a script changes them; A3SlotOfItem the slot of one (608 map, 609
+	// compass, 610 watch, 611 radio, 612 GPS), -1 for anything else
+	std::vector<RString> A3Items() const;
+	static int A3SlotOfItem(const RString& item);
+	// put one on (its slot's former item gives way) or take it off; false for no small item
+	bool SetA3Item(const RString& item, bool add);
+	// Arma 3: a soldier whose class wears no goggles gets a random pair of his identity's kind
+	// (identityTypes "G_NATO_default" ..., weighted as CfgGlasses lists them), at Init
+	void PickA3IdentityGoggles();
+	bool DrawReplacedBody(int level, ClipFlags clipFlags, int special, const Matrix4& transform, float dist2,
+	                      float z2, const LightList& lights) override;
+	bool CastReplacedBodyShadow(int level, const Matrix4& transform, float dist2) override;
+	// Arma 3: a vest or backpack skinned to his skeleton as the uniform is, instead of held rigidly on spine3
+	// (straps follow the shoulders, belt pouches the hips); false where it cannot be (then drawn as a proxy)
+	bool DrawSkinnedA3Gear(int gearSlot, LODShapeWithShadow* gear, int level, const Matrix4& transform, float dist2,
+	                       float z2, const LightList& lights);
 	// The current move's stance (ManPos), for the HUD's stance indicator
 	int StanceUpDegree() const {return GetActUpDegree();}
 	bool IsLaunchDown() const;

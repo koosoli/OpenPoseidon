@@ -5,6 +5,7 @@
 #include <Poseidon/Core/Global.hpp>
 #include <Poseidon/Game/Chat.hpp>
 #include <Poseidon/UI/Settings/GameSettingsConfig.hpp>
+#include <Poseidon/UI/Editor/EditorStyle.hpp>
 
 #include <Poseidon/UI/Locale/SupportedLanguages.hpp>
 #include <Poseidon/UI/Locale/LanguageRegistry.hpp>
@@ -23,6 +24,13 @@ void ApplyCurrentMissionViewDistance();
 
 namespace
 {
+// Classic / Vanilla rows: the data packages carry no keys for them, so the text follows the UI language
+// for the two the owner plays in (as GraphicsPage does for its newer rows).
+const char* VanillaText(const char* german, const char* english)
+{
+    return strcmpi(GLanguage, "German") == 0 ? german : english;
+}
+
 int CurrentLanguageIndex(const std::string& language)
 {
     const int idx = CfgLib::FindSupportedLanguageIndex(language);
@@ -136,6 +144,10 @@ const char* GamePage::GameProvider::RowLabel(int row) const
             return LocalizeString("STR_DISP_MAIN_OPT_GAME_SUBTITLES");
         case kRowRadioSubtitles:
             return LocalizeString("STR_DISP_MAIN_OPT_GAME_RADIO_SUBTITLES");
+        case kRowVanillaHeader:
+            return VanillaText("Klassisch / Vanilla", "Classic / Vanilla");
+        case kRowEditorStyle:
+            return VanillaText("Missionseditor", "Mission editor");
         default:
             return "";
     }
@@ -159,6 +171,16 @@ const char* GamePage::GameProvider::RowDescription(int row) const
             return LocalizeString("STR_DISP_MAIN_OPT_GAME_SUBTITLES_DESC");
         case kRowRadioSubtitles:
             return LocalizeString("STR_DISP_MAIN_OPT_GAME_RADIO_SUBTITLES_DESC");
+        case kRowVanillaHeader:
+            return VanillaText("Teile von Open Poseidon auf den Original-Stil von Cold War Assault stellen.",
+                               "Switch parts of Open Poseidon back to the original Cold War Assault style.");
+        case kRowEditorStyle:
+            return VanillaText("Klassisch: der Original-Editor von Cold War Assault. Erweitert: der Editor aus VBS1 "
+                               "Remastered mit Werkzeugleiste, Missionsbaum, Inspektor und NATO-Symbolen. Die "
+                               "Missionen bleiben gleich. Gilt ab dem n\xC3\xA4" "chsten \xC3\x96" "ffnen des Editors.",
+                               "Classic: the original Cold War Assault editor. Extended: the VBS1 Remastered editor "
+                               "with tool rail, mission tree, inspector and NATO symbols. Missions stay the same. "
+                               "Applies the next time the editor opens.");
         default:
             return "";
     }
@@ -188,6 +210,10 @@ OptionsScrollList::RowDef GamePage::GameProvider::RowFor(int row) const
             return {552, m_toggleOptions.data(), 2};
         case kRowRadioSubtitles:
             return {562, m_toggleOptions.data(), 2};
+        case kRowVanillaHeader:
+            return {572, nullptr, 0};
+        case kRowEditorStyle:
+            return {582, m_editorStyleOptions.data(), 2};
         default:
             return {-1, nullptr, 0};
     }
@@ -199,6 +225,10 @@ void GamePage::GameProvider::RefreshToggleTexts() const
     m_toggleText[1] = LocalizeString("STR_ENABLED");
     m_toggleOptions[0] = m_toggleText[0].c_str();
     m_toggleOptions[1] = m_toggleText[1].c_str();
+    m_editorStyleText[EditorStyle::kClassic] = VanillaText("Klassisch (Vanilla)", "Classic (vanilla)");
+    m_editorStyleText[EditorStyle::kExtended] = VanillaText("Erweitert (VBS-Stil)", "Extended (VBS style)");
+    m_editorStyleOptions[0] = m_editorStyleText[0].c_str();
+    m_editorStyleOptions[1] = m_editorStyleText[1].c_str();
 }
 
 int GamePage::GameProvider::RowValue(int row) const
@@ -224,6 +254,8 @@ int GamePage::GameProvider::RowValue(int row) const
             return USER_CONFIG.showTitles ? 1 : 0;
         case kRowRadioSubtitles:
             return GChatList.Enabled() ? 1 : 0;
+        case kRowEditorStyle:
+            return EditorStyle::Setting();
         default:
             return 0;
     }
@@ -231,6 +263,15 @@ int GamePage::GameProvider::RowValue(int row) const
 
 void GamePage::GameProvider::SetRowValue(int row, int value)
 {
+    if (row == kRowVanillaHeader)
+        return;
+    if (row == kRowEditorStyle)
+    {
+        // saved to game.cfg with the page (SaveGameSettings in Unmount); applies at the next editor open
+        if (value == EditorStyle::kClassic || value == EditorStyle::kExtended)
+            EditorStyle::SetSetting(value);
+        return;
+    }
     if (row == kRowBlood || row == kRowSubtitles || row == kRowRadioSubtitles || row == kRowRespectMissionViewDistance)
     {
         if (value < 0 || value >= 2)
@@ -285,6 +326,8 @@ OptionsScrollList::Kind GamePage::GameProvider::RowKind(int row) const
         return OptionsScrollList::KindSlider;
     if (row == kRowBlood || row == kRowSubtitles || row == kRowRadioSubtitles || row == kRowRespectMissionViewDistance)
         return OptionsScrollList::KindBoolean;
+    if (row == kRowVanillaHeader)
+        return OptionsScrollList::KindHeader;
     return OptionsScrollList::Provider::RowKind(row);
 }
 

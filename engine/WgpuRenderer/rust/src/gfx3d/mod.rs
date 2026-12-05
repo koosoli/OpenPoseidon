@@ -5,6 +5,7 @@ use wgpu::util::DeviceExt;
 pub(crate) mod pool;
 pub(crate) mod earth_shadow;
 mod allocation_report;
+mod pipeline_keys;
 mod mesh_facts;
 #[cfg(test)]
 mod object_snow_tests;
@@ -24,11 +25,29 @@ mod muzzle_flash_tests;
 #[cfg(test)]
 mod boot_relief_tests;
 #[cfg(test)]
+mod forest_leaf_look_tests;
+#[cfg(test)]
+mod road_rain_tests;
+#[cfg(test)]
+mod glass_dark_overlay_tests;
+#[cfg(test)]
+mod zone_glass_tests;
+#[cfg(test)]
 mod native_pbr_tests;
 #[cfg(test)]
 mod earth_ground_detail_tests;
 #[cfg(test)]
+mod sand_seas_tests;
+#[cfg(test)]
+mod ww_facade_tests;
+#[cfg(test)]
+mod ww_ground_tests;
+#[cfg(test)]
 mod tidewater_pipeline_tests;
+#[cfg(test)]
+mod shadow_sway_tests;
+#[cfg(test)]
+mod season_leaves_tests;
 mod interior_publication;
 mod weather_cover;
 mod weather_cover_policy;
@@ -51,10 +70,14 @@ use pool::{GeometryPool, MeshAlloc};
 // for now.
 #[allow(dead_code)]
 pub mod cull;
+pub(crate) mod cull_cells; // CULL-CELLS (WGR_CULL_CELLS)
+pub(crate) mod cluster_lod;
+mod shadow_receiver; // SOLSTICE-PORT-2 (b)
 
 // Hi-Z depth pyramid for GPU-driven occlusion culling (docs/gpu-culling-and-depth-plan.md §5).
 mod gtao_depth_mips;
 pub(crate) mod reflect_ssr; // REFLECT-001 phase E
+pub(crate) mod reflect_volume; // REFLECT-VOL
 mod camera_upload;
 mod hiz;
 // AST-012A: GPU mip feedback — the finest mip each bindless slot was actually asked for.
@@ -63,6 +86,16 @@ use mip_feedback::MipFeedback;
 pub mod sky_bake;
 pub mod sky_vis;
 pub mod gi; // REN-GI-001
+pub mod si_bc; // FAR-FOREST-SI BC atlases (WGR_SI_BC)
+pub mod si_bounds; // FAR-FOREST-SI march bounds (WGR_SI_MARCH_BOUNDS)
+pub mod si_impostor; // FAR-FOREST-SI
+pub mod gi_voxel; // REN-GI-011
+pub mod ssgi; // REN-GI-012
+pub mod ssr_all; // SSR-ALL (visual-gap audit item 6)
+pub mod sss_bend; // SSS-BEND-001
+pub(crate) mod rt_scene; // HW-RT phase 1: acceleration structures
+pub(crate) mod rt_shadow; // HW-RT phase 1: ray-traced sun shadows (WGR_RT_SHADOW=1)
+pub(crate) mod rt_gi; // HW-RT phase 2: ray-traced diffuse GI (WGR_RT_GI=1)
 use sky_vis::{SkyVisSettings, SkyVisView};
 
 use crate::ffi::{
@@ -86,6 +119,18 @@ pub(crate) fn reflect1_with_specular_map(reflect1: WgrVec4, spec_slot: u32, samp
     out
 }
 
+/// MAT-LEGACY-RVMAT-SKINNED: the per-draw material's reflect1. A classified section keeps the
+/// REFLECT-001 packing; an unclassified one whose draw carries WGR_DRAW3D_SPECULAR_MAP gets the same
+/// slot/sampler packing in z (source 0), so the shader can scale the highlight by the SMDI map.
+pub(crate) fn direct_reflect1(reflect1: WgrVec4, flags: u32, spec_slot: u32, sampler: u32) -> WgrVec4 {
+    if reflect1[0] <= 0.5 && (flags & crate::ffi::WGR_DRAW3D_SPECULAR_MAP) != 0 && spec_slot != 0 {
+        let mut out = reflect1;
+        out[2] = f32::from_bits((spec_slot << 6) | ((sampler & 7) << 3));
+        return out;
+    }
+    reflect1_with_specular_map(reflect1, spec_slot, sampler)
+}
+
 fn direct_material_flags(flags: u32, misc: u32, late_surface: bool) -> u32 {
     let material_bits = crate::ffi::WGR_DRAW3D_REFLECTIVE
         | crate::ffi::WGR_DRAW3D_NIGHT_EMITTER
@@ -101,7 +146,15 @@ fn direct_material_flags(flags: u32, misc: u32, late_surface: bool) -> u32 {
         // RFG-129: a blend-pass section that is not on a surface (glass, nets). Its texels are
         // not in the depth prepass, so the screen-space AO under it is the AO of whatever is
         // BEHIND it: a pane over a dark room drew black. The shader skips GTAO for these.
-        | crate::ffi::WGR_DRAW3D_BLEND_SECTION;
+        | crate::ffi::WGR_DRAW3D_BLEND_SECTION
+        | crate::ffi::WGR_DRAW3D_GROVE_LEAF
+        // TUNNEL-GLOW / TUNNEL-LAMPGLASS: lamp glass glows under the ground (shader3d.wgsl).
+        | crate::ffi::WGR_DRAW3D_SHINING_GLOW
+        | crate::ffi::WGR_DRAW3D_LIGHT_GLOW_UNDERGROUND
+        // ROAD-ASPHALT2: a stock asphalt road section takes the procedural wear (shader3d.wgsl).
+        | crate::ffi::WGR_DRAW3D_ROAD_ASPHALT
+        // MAT-LEGACY-RVMAT-SKINNED: the SMDI map scales the highlight (shader3d.wgsl).
+        | crate::ffi::WGR_DRAW3D_SPECULAR_MAP;
     ((misc >> 8) & 1) | (flags & material_bits) | (u32::from(late_surface) << 6)
 }
 
@@ -115,8 +168,14 @@ fn direct_normal_channels_keep_flags_and_exclude_red_from_parallax() {
         direct_material_flags(DRAW3D_ON_SURFACE | DRAW3D_ZBIAS_MASK, 0, false),
         0
     );
-    assert_eq!(direct_material_flags(u32::MAX, 0, true), 56574 | crate::ffi::WGR_DRAW3D_BLEND_SECTION);
-    assert_eq!(direct_material_flags(u32::MAX, 0xffff_0100, true), 56575 | crate::ffi::WGR_DRAW3D_BLEND_SECTION);
+    assert_eq!(direct_material_flags(u32::MAX, 0, true), 56574 | crate::ffi::WGR_DRAW3D_BLEND_SECTION
+        | crate::ffi::WGR_DRAW3D_GROVE_LEAF
+        | crate::ffi::WGR_DRAW3D_SHINING_GLOW | crate::ffi::WGR_DRAW3D_LIGHT_GLOW_UNDERGROUND
+        | crate::ffi::WGR_DRAW3D_ROAD_ASPHALT | crate::ffi::WGR_DRAW3D_SPECULAR_MAP);
+    assert_eq!(direct_material_flags(u32::MAX, 0xffff_0100, true), 56575 | crate::ffi::WGR_DRAW3D_BLEND_SECTION
+        | crate::ffi::WGR_DRAW3D_GROVE_LEAF
+        | crate::ffi::WGR_DRAW3D_SHINING_GLOW | crate::ffi::WGR_DRAW3D_LIGHT_GLOW_UNDERGROUND
+        | crate::ffi::WGR_DRAW3D_ROAD_ASPHALT | crate::ffi::WGR_DRAW3D_SPECULAR_MAP);
     assert_eq!(direct_material_flags(crate::ffi::WGR_DRAW3D_NATIVE_CAVITY, 0, false), 1024);
     assert_eq!(direct_material_flags(crate::ffi::WGR_DRAW3D_GROUND_RECEIVER, 0, false), 4096);
     let src = include_str!("shader3d.wgsl");
@@ -212,6 +271,73 @@ const SKY_UBO_SLOT: usize = MAX_CASCADES as usize;
 // Tiles drop 512 -> 256, which for a lamp lighting ~10 m is about 8 cm per texel.
 const MAX_LOCAL_SHADOWS: usize = 24;
 const LOCAL_ATLAS_GRID: u32 = 8; // 8x8 tiles in the one local layer
+
+/// LIGHT-HERO (owner 2026-11-08: a flashlight's shadow on a house wall "sieht sehr schlecht aus",
+/// big square steps). Every local view had a 256^2 tile; a torch held at the eye projects almost
+/// like the screen, so one shadow texel covered 5-6 screen pixels at any distance. With the hero
+/// layout the atlas is a 6x6 grid: view 0 -- the best-scored light, which the snapshot ranks by
+/// distance over range, so the torch in the player's hand -- owns a 3x3 block (1023^2 at 2048, 4x
+/// the linear density), and views 1..23 take the 27 cells around it (341^2, 1.33x). The ENGINE
+/// decides per frame (EngineWgpu::LocalShadowHeroThisFrame: WGR_LOCAL_SHADOW_HERO not "0" and view
+/// 0 a spot) and sends it in `local_flags` bit 2; the shaders get the same verdict in local_ctl.w's
+/// fraction (shaders/lighting.wgsl local_tile_rect). One decision, read by both.
+pub(crate) const LOCAL_FLAG_HERO: u32 = 4;
+pub(crate) fn local_shadow_hero(local_flags: u32) -> bool {
+    local_flags & LOCAL_FLAG_HERO != 0
+}
+
+/// Pixel rectangle (x, y, size) of local view `k` in an atlas layer of `res` texels.
+fn local_tile_rect(k: u32, res: u32, hero: bool) -> (u32, u32, u32) {
+    if !hero {
+        let tile = res / LOCAL_ATLAS_GRID;
+        return ((k % LOCAL_ATLAS_GRID) * tile, (k / LOCAL_ATLAS_GRID) * tile, tile);
+    }
+    let tile = res / 6;
+    if k == 0 {
+        return (0, 0, 3 * tile);
+    }
+    let c = k - 1;
+    let (cx, cy) = if c < 9 { (3 + c % 3, c / 3) } else { ((c - 9) % 6, 3 + (c - 9) / 6) };
+    (cx * tile, cy * tile, tile)
+}
+#[cfg(test)]
+mod local_tile_rect_tests {
+    #[test]
+    fn lights_linear_base_matches_max_lights() {
+        // LIGHT-LIN: the shaders read the linearised half of the light buffer at a constant
+        // offset; it must be the buffer's MAX_LIGHTS, or they read the wrong lights.
+        let wgsl = include_str!("../shaders/lighting.wgsl");
+        assert!(
+            wgsl.contains(&format!("const LIGHTS_LINEAR_BASE: u32 = {}u;", super::MAX_LIGHTS)),
+            "LIGHTS_LINEAR_BASE in lighting.wgsl must equal MAX_LIGHTS"
+        );
+    }
+
+    #[test]
+    fn hero_layout_tiles_do_not_overlap_and_fit() {
+        for res in [1024u32, 2048, 4096] {
+            for hero in [false, true] {
+                let mut used = vec![false; 64];
+                let unit = if hero { res / 6 } else { res / 8 };
+                for k in 0..super::MAX_LOCAL_SHADOWS as u32 {
+                    let (x, y, s) = super::local_tile_rect(k, res, hero);
+                    assert!(x + s <= res && y + s <= res, "view {k} leaves the atlas");
+                    for cy in (y / unit)..((y + s) / unit) {
+                        for cx in (x / unit)..((x + s) / unit) {
+                            let i = (cy * 8 + cx) as usize;
+                            assert!(!used[i], "view {k} overlaps another (res {res}, hero {hero})");
+                            used[i] = true;
+                        }
+                    }
+                }
+                if hero {
+                    assert_eq!(super::local_tile_rect(0, res, true).2, 3 * (res / 6));
+                }
+            }
+        }
+    }
+}
+
 const LOCAL_UBO_SLOT: usize = SKY_UBO_SLOT + sky_vis::DIRECTION_COUNT + 1;
 
 // Local tile k=0 follows active solar views in the cull array. Keep this
@@ -238,7 +364,7 @@ fn local0_count_route_requires_fresh_closed_tile_at_day_and_night() {
 // decals nudge coplanar overlays toward the camera; ZBias overlay faces (signs) get
 // a stronger, level-scaled push; shadows need a much stronger, angle-independent
 // constant bias so ground shadows stay above their surface.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Offset {
     None,
     Decal,
@@ -250,7 +376,7 @@ enum Offset {
 // demand new (blend, depth, offset, cutout-threshold) combinations, keyed here so
 // identical draws share a pipeline. `alpha_ref`/`is_shadow` are baked as
 // pipeline-overridable constants, so the cutout threshold is part of the key.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct PipelineKey {
     blend: u8,           // WgrBlend
     depth: u8,           // WgrDepthMode
@@ -273,7 +399,7 @@ struct PipelineKey {
 // TestWrite), so blend/depth/offset are fixed and drop out of the key — only the VS path
 // (skinned) and the cutout threshold (foliage vs pure opaque) vary. `solid_blend` is the
 // MAT-053 variant for blend-pass sections: depth for their fully solid texels only.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct PrepassKey {
     skinned: bool,
     alpha_ref_bits: u32,
@@ -405,6 +531,141 @@ struct DirectBatchSig {
     pipeline: PipelineKey,
     twin: bool,
     replay: u8,
+    // UMBAU-U1a: the run reads the shared baked skin buffer instead of the geometry pool.
+    baked: bool,
+}
+
+// UMBAU-U1a: compute-baked skinned draws (docs/compute-skin-bake-plan.md) already draw through
+// the RIGID pipeline from the shared baked vertex buffer, whole-bound with the bake's base as
+// base_vertex (draw_one) -- exactly what an indirect arg can carry. They were kept out of
+// WGPU-033 runs only by the `mesh.skin.is_some()` guard, so every figure section was its own
+// draw_indexed. In a run they become members like any other; the multi-draw executes them in
+// the same order, so the image is the same. VS-skinned draws (no bake this frame) stay single.
+// WGR_BATCH_BAKED=1 on, unset/0 = old.
+fn batch_baked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WGR_BATCH_BAKED").is_ok_and(|v| v.trim() == "1"))
+}
+
+// UMBAU-U1c: plan_3d treats every skinned draw as a barrier, so one figure section between two
+// houses splits their instanced run (A4: ~164 splits a frame in the Everon firefight). A BAKED
+// opaque section draws through the rigid opaque pipeline like the run around it, depth-tested and
+// written, so it is order-independent in the same sense as the run's buckets: it joins the run
+// as a single draw (it cannot share a bucket -- its vertices are its own bake), and at the flush
+// the run's baked draws follow its buckets, grouped by (camera, pipeline) in first-seen order, so
+// WGPU-033 + U1a can draw each group as one multi-draw. Only pixels where two draws of one run
+// meet at exactly the same depth can differ (as for the run's buckets themselves).
+// WGR_BAKED_REORDER=1 on, unset/0 = old.
+fn baked_reorder() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WGR_BAKED_REORDER").is_ok_and(|v| v.trim() == "1"))
+}
+
+// UMBAU-U1b: the depth prepass replayed every WGPU-033 member one by one. A run shares the
+// prepass pipeline too (PrepassKey derives from the pipeline key + twin flag, both in the
+// signature) and the replay filters (replay bits), and depth written GreaterEqual is the same
+// whatever the order, so the prepass draws the run as one multi-draw as well.
+// WGR_PREPASS_BATCH=1 on, unset/0 = old.
+pub(crate) fn prepass_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WGR_PREPASS_BATCH").is_ok_and(|v| v.trim() == "1"))
+}
+static DRAW_SW_SKIN_VB_TRACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static DRAW_SW_SKIN_INSTANCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// SKIN-PALETTE-ARRAY: `WGR_SKIN_INSTANCE=0` (polled per frame) keeps every skinned draw / caster on its own while the
+/// palette array stays bound -- the in-launch A/B of the instancing the array allows.
+fn skin_instance_on() -> bool {
+    DRAW_SW_SKIN_INSTANCE.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// SKIN-VB-TRACK (2026-11-22, `WGR_SKIN_VB_TRACK=0` = before, polled per frame): skip re-binding a VS-skinned draw's
+/// skin buffer at vertex slot 1 when the previous draw of the pass bound the same one.
+fn skin_vb_track() -> bool {
+    DRAW_SW_SKIN_VB_TRACK.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// SKIN-VB-TRACK: re-read once per frame (from prepare_shadows), so a shot sequence can flip it inside one launch.
+pub(crate) fn refresh_draw_switches() {
+    let on = |k: &str| !std::env::var(k).is_ok_and(|v| v.trim() == "0");
+    DRAW_SW_SKIN_VB_TRACK.store(on("WGR_SKIN_VB_TRACK"), std::sync::atomic::Ordering::Relaxed);
+    DRAW_SW_SKIN_INSTANCE.store(on("WGR_SKIN_INSTANCE"), std::sync::atomic::Ordering::Relaxed);
+}
+
+// SKIN-PALETTE-ARRAY (2026-11-22, `WGR_SKIN_PALETTE_ARRAY=0` = before, read once): the bone palette is bound as ONE
+// storage array (shaders/skin.wgsl) instead of one 128-matrix uniform block per draw at a dynamic offset, and every
+// skinned draw / caster names its block through a per-slot u32 array (skin_blocks, shadow_skin_blocks). Same matrices
+// and arithmetic, so the skinned vertices are bit-identical; what it buys is that skinned sections sharing mesh,
+// section and pipeline can be ONE instanced draw (plan_3d buckets, shadow caster buckets) -- in the firefight the
+// figures were ~700 colour + ~700 prepass + ~2,000 shadow draws, each on its own.
+pub(crate) fn skin_palette_array() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("WGR_SKIN_PALETTE_ARRAY").is_ok_and(|v| v.trim() == "0"))
+}
+
+// SKIN-PALETTE-ARRAY: both arms of the skinned shaders compose and validate, in both object-group placements, and the
+// array arm reads its block through skin_blocks at binding 12 while the uniform arm has neither.
+#[test]
+fn skin_palette_array_shaders_compose_both_ways() {
+    use naga_oil::compose::{NagaModuleDescriptor, ShaderDefValue};
+    for array in [false, true] {
+        for (name, src) in [
+            ("shader3d", crate::shaders::obj_group_last_source_for_tests(include_str!("shader3d.wgsl"))),
+            ("shader3d group1", include_str!("shader3d.wgsl").to_string()),
+            ("shadow_depth", include_str!("shadow_depth.wgsl").to_string()),
+        ] {
+            let mut composer = crate::shaders::build_composer();
+            let mut defs = crate::shaders::shader_defs();
+            defs.remove("SKIN_PALETTE_ARRAY");
+            if array {
+                defs.insert("SKIN_PALETTE_ARRAY".to_string(), ShaderDefValue::Bool(true));
+            }
+            let module = composer
+                .make_naga_module(NagaModuleDescriptor { source: &src, file_path: name, shader_defs: defs, ..Default::default() })
+                .unwrap_or_else(|e| panic!("{name} array={array}: {}", e.emit_to_string(&composer)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{name} array={array}: {e:?}"));
+            let has = |n: &str| module.global_variables.iter().any(|(_, g)| g.name.as_deref() == Some(n));
+            assert_eq!(has("skin_blocks"), array, "{name}");
+            let has_in = |n: &str| module.global_variables.iter().any(|(_, g)| g.name.as_deref().is_some_and(|m| m.contains(n)));
+            assert_eq!(has_in("palette_all"), array, "{name} (imports are name-mangled)");
+            let b12 = module.global_variables.iter().any(|(_, g)| {
+                g.name.as_deref() == Some("skin_blocks") && g.binding.as_ref().is_some_and(|b| b.binding == 12)
+            });
+            assert_eq!(b12, array, "{name}: the blocks at binding 12");
+        }
+    }
+}
+
+// UMBAU-A4: per-frame breakdown of the replayed Direct ops (WGR_DIRECT_CLASS=1, every 300 frames).
+fn direct_class_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WGR_DIRECT_CLASS").is_ok_and(|v| v.trim() == "1"))
+}
+
+// UMBAU-U1a: where a Direct op's vertices come from when it joins a run, or None if it must stay
+// single. `has_skin` = the mesh carries skin data; `baked_base` = this frame's bake base for the
+// draw's (palette, mesh), None when it is not baked (VS skinning, or no palette: bind pose drawn
+// from the pool by draw_one, which WGPU-033 never batched either).
+fn direct_batch_vertex_source(has_skin: bool, baked_base: Option<u32>, pool_base: u32, allow_baked: bool) -> Option<(bool, u32)> {
+    if !has_skin {
+        return Some((false, pool_base));
+    }
+    if !allow_baked {
+        return None;
+    }
+    baked_base.map(|b| (true, b))
+}
+
+#[test]
+fn umbau_u1a_only_baked_skinned_draws_join_runs() {
+    // rigid: pool, whatever the switch
+    assert_eq!(direct_batch_vertex_source(false, None, 7, false), Some((false, 7)));
+    assert_eq!(direct_batch_vertex_source(false, None, 7, true), Some((false, 7)));
+    // skinned, switch off: single as before
+    assert_eq!(direct_batch_vertex_source(true, Some(40), 7, false), None);
+    // baked: the baked buffer at the bake's base
+    assert_eq!(direct_batch_vertex_source(true, Some(40), 7, true), Some((true, 40)));
+    // skinned without a bake (VS skinning / bind pose): single
+    assert_eq!(direct_batch_vertex_source(true, None, 7, true), None);
 }
 
 // Maximal runs (length >= 2) of consecutive equal `Some` signatures; `None` never joins a run.
@@ -669,6 +930,46 @@ pub(crate) fn object_early_z() -> bool {
         crate::shaders::early_depth_supported()
             && !std::env::var("WGR_OBJECT_EARLY_Z").map(|v| v.trim() == "0").unwrap_or(false)
     })
+}
+
+/// SHADOW-LAYER-KEEP (see prepare_shadows). Default ON, polled per frame; `WGR_SHADOW_LAYER_KEEP=0` = before.
+pub(crate) fn shadow_layer_keep() -> bool {
+    !std::env::var("WGR_SHADOW_LAYER_KEEP").is_ok_and(|v| v.trim() == "0")
+}
+
+// OBJ-DEPTH-EQUAL (default ON since 2026-11-16, WGR_OBJECT_DEPTH_EQUAL=0 off): the prepassed main colour pass of the
+// retained set tests depth EQUAL instead of GreaterEqual, so a cutout card's transparent texels (nearer
+// than the depth behind them) are rejected before the colour shader instead of shaded and discarded.
+// Exact because every colour-drawn fragment has the prepass's depth: when PREPASS-OCCL kept instances
+// out of the prepass (last frame's Hi-Z) that this frame's colour cull admits, a DEPTH REFILL pass
+// (draw_gpu_driven_refill, compare Greater) writes their depth + normal first.
+pub(crate) fn object_depth_equal() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        object_early_z() && std::env::var("WGR_OBJECT_DEPTH_EQUAL").map(|v| v.trim() != "0").unwrap_or(true)
+    })
+}
+
+/// REFILL-MARK: whether the prepass cull keeps its per-cluster Hi-Z test under OBJ-DEPTH-EQUAL
+/// (WGR_DEPTH_EQUAL_MAIN_CLUSTERS, default 1). Off, the prepass draws every cluster of an instance it keeps:
+/// in the Grove forest that cost 0.6-1.3 ms of prepass (2026-11-16, forest M0 poses).
+pub(crate) fn depth_equal_main_clusters() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WGR_DEPTH_EQUAL_MAIN_CLUSTERS").map(|v| v.trim() != "0").unwrap_or(true))
+}
+
+/// OBJ-DEPTH-EQUAL: how the instances the prepass cull left out get drawn. Default (SPLIT-DRAW): through the
+/// depth-writing GreaterEqual colour pipeline, as before. WGR_DEPTH_EQUAL_REFILL=1: a depth refill pass first
+/// (prepass shader, compare Greater) and then EQUAL like the rest -- slower whenever an instance is marked
+/// for one hidden cluster, since the refill redraws it whole (roadside 17.1 M vs 11.6 M prepass fragments).
+pub(crate) fn depth_equal_solid() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WGR_DEPTH_EQUAL_SOLID").map(|v| v.trim() == "1").unwrap_or(false))
+}
+
+pub(crate) fn depth_equal_refill() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WGR_DEPTH_EQUAL_REFILL").map(|v| v.trim() == "1").unwrap_or(false))
 }
 
 pub(crate) fn cutout_mip_alpha() -> f32 {
@@ -955,6 +1256,17 @@ const MATERIAL_SIZE: u64 = 160;
 // active count per frame rides in WgrCamera::cam_pos.w; slots beyond it aren't read.
 const MAX_LIGHTS: u64 = 256;
 
+// shaders/color.wgsl `srgb_to_linear`, per channel, for the linear half of the light buffer.
+// The shader's select() takes `lo` for c <= 0.04045 and the pow otherwise; pow of a negative
+// base is undefined there and only reachable through `lo`, so the branch is the same.
+fn srgb_to_linear_light(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 // One per-draw entry in the world storage buffer, indexed by @builtin(instance_index).
 // The world matrix plus the terrain-conform plane (see WgrDraw3D::conform* and
 // the `Object` struct in shader3d.wgsl). Widened from a bare matrix so vegetation can
@@ -1004,6 +1316,44 @@ mod local_specular_tests {
 
 #[cfg(test)]
 mod reflect_lane_tests {
+    // WGR_WINDOW_GLASS: a building-glass section (class 13, ReflectMaterial.hpp) is glass only on
+    // its translucent texels. Its opaque texels -- the wall of a facade that carries its panes --
+    // are unclassified BEFORE shade(), so they draw exactly as with the switch off, and the
+    // reflection composite is scaled by the same per-texel weight.
+    #[test]
+    fn building_glass_is_masked_by_texel_alpha() {
+        let src = include_str!("shader3d.wgsl");
+        assert!(src.contains("const BUILDING_GLASS_CLASS: u32 = 13u;"));
+        assert!(src.contains("return smoothstep(0.0, 0.02, a) * (1.0 - smoothstep(0.86, 0.96, a));"));
+        let reset = src.find("if (u32(m.refl_b.x + 0.5) == BUILDING_GLASS_CLASS && glass_w <= 0.0) {").unwrap();
+        assert!(reset < src.find("var rgb = shade(").unwrap(), "opaque texels must be unclassified before shade()");
+        assert!(src.contains("let spec = (env_base * fb * (1.0 - fc) + env_coat * fc) * gw;"));
+        assert!(src.contains("* occ_b * (1.0 - clamp(m.refl_a.z, 0.0, 1.0)) * gw);"));
+        assert!(src.contains("case 13u: { return vec3<f32>(0.10, 0.95, 0.45); }"));
+        // The window curve (RFG-164) and the absorbing tint apply to building panes only.
+        assert!(src.contains(
+            "fb = vec3<f32>(GLASS_FRESNEL_BIAS + (1.0 - GLASS_FRESNEL_BIAS) * pow(1.0 - ndv, GLASS_FRESNEL_POWER));"
+        ));
+        assert!(src.contains("film = mix(out_rgb, out_rgb * BUILDING_GLASS_FILM, gw);"));
+        // Breakable panes: the break list rides in the SSR uniform, sized like the Rust side, and
+        // only pane texels (glass_w > 0.5) are cut -- the wall of a facade never is.
+        assert!(src.contains("glass: array<vec4<f32>, 64>,"));
+        assert_eq!(super::reflect_ssr::GLASS_BREAKS_MAX, 64);
+        assert!(src.contains("if (glass_w > 0.5 && building_glass_broken(in.world_pos + frame.cam_pos.xyz)) {"));
+        // FIRE-VEIL: the alpha-blended draws read the fire volumes' veil (group 1, 9/10) behind the
+        // smoke, and only while it is live this frame; the march writes it (fs_fire_veil).
+        assert!(src.contains("@group(1) @binding(9) var fire_veil: texture_2d<f32>;"));
+        assert!(src.contains("@group(1) @binding(10) var fire_veil_at: texture_2d<f32>;"));
+        assert!(src.contains("if (translucent > 0.5 && ssr.tune.w > 0.5 && material.local_specular.w != -1.0) {"));
+        assert!(src.contains("out_rgb = mix(out_rgb, out_rgb * veil.a + veil.rgb, behind);"));
+        let march = include_str!("../fire/fire_march.wgsl");
+        assert!(march.contains("fn fs_fire_veil(") && march.contains("let m = marchRay(frag.xy, ndc, dir);"));
+        let shading = include_str!("../shaders/shading.wgsl");
+        assert!(shading.contains("const REFLECT_CLASS_BUILDING_GLASS: u32 = 13u;"));
+        assert!(shading.contains("spec_r = building_glass_glint(max(spec_r, vec3<f32>(0.0)), 3.0 * max(sun_peak, 1e-3));"));
+        assert!(shading.contains("lamps = building_glass_glint(lamps, 2.0);"));
+    }
+
     // D.1: the specular-map slot rides in reflect1.z; the shader takes the source back out.
     #[test]
     fn specular_map_slot_packs_into_reflect1_z() {
@@ -1016,6 +1366,13 @@ mod reflect_lane_tests {
         assert_eq!(bits & 7, 4);
         // Unclassified (WGR_REFLECT off): untouched zero lanes.
         assert_eq!(super::reflect1_with_specular_map([0.0; 4], 99, 1), [0.0; 4]);
+        // MAT-LEGACY-RVMAT-SKINNED: unclassified + SPECULAR_MAP packs slot and sampler, source 0.
+        let direct = super::direct_reflect1([0.0; 4], crate::ffi::WGR_DRAW3D_SPECULAR_MAP, 99, 1);
+        assert_eq!(direct[2].to_bits(), (99 << 6) | (1 << 3));
+        assert_eq!(super::direct_reflect1([0.0; 4], 0, 99, 1), [0.0; 4]);
+        assert_eq!(super::direct_reflect1([0.0; 4], crate::ffi::WGR_DRAW3D_SPECULAR_MAP, 0, 1), [0.0; 4]);
+        assert_eq!(super::direct_reflect1([3.0, 0.08, 4.0, 0.0], crate::ffi::WGR_DRAW3D_SPECULAR_MAP, 1234, 2),
+                   super::reflect1_with_specular_map([3.0, 0.08, 4.0, 0.0], 1234, 2));
         let src = include_str!("shader3d.wgsl");
         assert!(src.contains("let refl_packed = bitcast<u32>(r1.z);"));
         assert!(src.contains("o.b.z = f32(refl_packed & 7u);"));
@@ -1166,7 +1523,15 @@ struct BakeGroup {
     // The mesh's first vertex in the shared geometry pool: the bake reads its rest-pose
     // source from `pool.vbuf` starting here (docs/gpu-culling-and-depth-plan.md §2.1).
     in_base_vertex: u32,
+    // HW-RT: the camera of the colour draw that planned this group, or BAKE_FROM_CASTER when only a
+    // shadow caster did. Only the main camera's own draws enter the RT scene: a caster group can be
+    // the model's low shadow LOD (a smooth hull, no limbs) or a body the camera does not draw at all
+    // (the player under the freefly camera) -- the flat wedge of 2026-11-29.
+    rt_camera: u32,
 }
+
+/// BakeGroup::rt_camera of a group planned by a shadow caster only.
+pub(crate) const BAKE_FROM_CASTER: u32 = u32::MAX;
 
 // Per-dispatch uniform for the skin bake, mirrored by `BakeParams` in skin_bake.wgsl.
 #[repr(C)]
@@ -1185,6 +1550,9 @@ struct BakeParamsGpu {
 
 // Bytes per baked vertex = one WgrMeshVertex (pos+norm+uv+conform+tangent/binormal).
 const BAKED_VERT_SIZE: u64 = std::mem::size_of::<WgrMeshVertex>() as u64;
+// FAR-FOREST-SI: SectionMaterialGpu::flags bit of an impostor section (gpu_driven.wgsl SECTION_SI_IMPOSTOR).
+// Renderer-internal: register_model clears it from the flags C++ hands over.
+pub const SI_IMPOSTOR_SECTION_FLAG: u32 = 0x8000_0000;
 
 // REN-TEMP-001H: the rigid dynamic-object velocity pass (velocity_obj.wgsl). Owned by
 // Gfx3d because it re-draws pool geometry — the pool, the mesh table and the depth
@@ -1649,12 +2017,29 @@ struct Mesh {
     // only for skinned meshes. Standalone (0-based), bound at vertex slot 1 with
     // base_vertex = 0 alongside the pool vbuf sliced to `vbase`.
     skin: Option<wgpu::Buffer>,
+    // PERF-GPU-PARTS: every vertex rides exactly one bone at full weight -- a vehicle whose
+    // animated parts are skinned (Animation.cpp), not a character. Its rest pose is a valid
+    // picture, so while a skinned pipeline variant is still compiling it draws rigid instead
+    // of not at all.
+    skin_rigid: bool,
     // Model-space AABB, computed once here while the vertices are still on the CPU. The
     // sky-visibility bake (docs/interior-sky-visibility-plan.md §3c) needs a model's extent to
     // place its volume, and this is the only moment the positions are cheaply available —
     // afterwards they live in the GPU pool and recovering them means a readback.
     aabb_min: [f32; 3],
     aabb_max: [f32; 3],
+    // FAR-FOREST-SI: the farthest vertex from the AABB's vertical axis, horizontally (the impostor
+    // frame's crop across, si_impostor.rs SiInfo::layout).
+    reach_xz: f32,
+    // FAR-FOREST-SI disk cache: a hash of the mesh vertices and indices (0 when the baker is off).
+    si_key: u64,
+}
+
+// FAR-FOREST-SI: Mesh::reach_xz of `verts` about the centre of their AABB.
+fn mesh_reach_xz(verts: &[WgrMeshVertex], aabb_min: [f32; 3], aabb_max: [f32; 3]) -> f32 {
+    let cx = (aabb_min[0] + aabb_max[0]) * 0.5;
+    let cz = (aabb_min[2] + aabb_max[2]) * 0.5;
+    verts.iter().map(|v| ((v.pos.x - cx).powi(2) + (v.pos.z - cz).powi(2)).sqrt()).fold(0.0f32, f32::max)
 }
 
 // One GPU-driven section's registration source: the mesh handle it lives in, its mesh-local
@@ -1728,7 +2113,7 @@ mod palette_section_tests {
         let mut meshes: SlotMap<MeshKey, Mesh> = SlotMap::with_key();
         let make_mesh = || Mesh {
             alloc: MeshAlloc { vbase: 2, ibase: 4 }, index_count: 9, vert_count: 3,
-            skin: None, aabb_min: [0.0; 3], aabb_max: [0.0; 3],
+            skin: None, skin_rigid: false, aabb_min: [0.0; 3], aabb_max: [0.0; 3], reach_xz: 0.0, si_key: 0,
         };
         let first = meshes.insert(make_mesh());
         let source = GpuSectionSrc { mesh: first.data().as_ffi(), index_begin: 2,
@@ -1771,6 +2156,45 @@ struct ShadowTarget {
     layers: u32,
 }
 
+/// SHADOW-CACHE: what one static cascade layer was drawn from (see `shadow_static`).
+#[derive(Clone, Copy, PartialEq)]
+struct ShadowStaticKey {
+    layer_gen: u64,     // shadow_static_gen of the layer
+    epoch: u64,         // the retained set's instance epoch
+    canopy_static: bool, // whether the layer holds the canopies too (no dynamic GPU draw)
+    leaf: u32,          // SEASON-LEAVES loss (bits) it was drawn with, when it holds canopies
+    vp: [f32; 16],      // camera-relative light VP it was drawn with ...
+    cam: [f32; 3],      // ... relative to this camera
+}
+
+/// SHADOW-CACHE: the knob that decides per cascade whether its canopies are dynamic. Default 4
+/// = never static: every swaying crown and bush is drawn every frame in every cascade, so wind
+/// sway and falling leaves move exactly as without the cache. `=3` treats cascade 3's canopies as
+/// static (their sway freezes there between static re-draws), `=0` freezes them everywhere.
+fn shadow_cache_canopy_static_from() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("WGR_SHADOW_CACHE_CANOPY_STATIC_FROM")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(4)
+    })
+}
+
+/// SHADOW-CACHE: whether a static layer drawn with `key` is what `vp` (relative to `cam`) samples:
+/// the key's matrix carried to the new camera (vp_old * T(cam - cam_old), as
+/// ShadowMath::CarryCascadeVP) must equal it -- the linear part bit for bit (a carry never touches
+/// it), the translation to 1e-4 NDC (0.1 px at 2048; a refit is at least a whole pixel away).
+fn shadow_static_matches(key: &ShadowStaticKey, vp: &[f32; 16], cam: [f32; 3]) -> bool {
+    if key.vp[..12] != vp[..12] {
+        return false;
+    }
+    let old = glam::Mat4::from_cols_array(&key.vp);
+    let d = glam::Vec3::new(cam[0] - key.cam[0], cam[1] - key.cam[1], cam[2] - key.cam[2]);
+    let carried = (old * glam::Mat4::from_translation(d)).to_cols_array();
+    (12..16).all(|i| (carried[i] - vp[i]).abs() <= 1e-4)
+}
+
 struct ShadowPipelines {
     solid: wgpu::RenderPipeline,
     alpha: wgpu::RenderPipeline,
@@ -1808,6 +2232,57 @@ struct ShadowBucket {
     repr: u32,
     base: u32,
     count: u32,
+    // UMBAU-U1d: 0 = an ordinary bucket; n >= 2 = the first of n baked casters drawn by one
+    // multi_draw_indexed_indirect from `arg_offset` in shadow_batch_args; SHADOW_RUN_MEMBER =
+    // drawn by such a run, skipped by the loop.
+    multi: u32,
+    arg_offset: u32,
+}
+
+const SHADOW_RUN_MEMBER: u32 = u32::MAX;
+
+// UMBAU-U1d: compute-baked casters (figures, part-skinned vehicles) were each their own count-1
+// bucket and draw_indexed in every view they fall in. They all draw through the rigid depth
+// pipeline from the whole-bound baked buffer (base_vertex = bake base, identity world), so the
+// baked casters of one view that share pipeline, texture and sampler become one multi-draw.
+// Depth-only, so the order inside a view does not change the map; they are grouped by that key.
+// Needs state tracking (whole-buffer binding) and first_instance in indirect args.
+// WGR_SHADOW_BATCH_BAKED=1 on, unset/0 = old.
+fn shadow_batch_baked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WGR_SHADOW_BATCH_BAKED").is_ok_and(|v| v.trim() == "1"))
+}
+
+// UMBAU-U1d: group (key, payload) pairs by key in first-seen key order; members keep their order.
+fn group_by_first_seen<K: std::hash::Hash + Eq + Copy, T: Clone>(items: &[(K, T)]) -> Vec<(K, Vec<T>)> {
+    let mut groups: Vec<(K, Vec<T>)> = Vec::new();
+    let mut index: FxHashMap<K, usize> = FxHashMap::default();
+    for (k, t) in items {
+        let gi = *index.entry(*k).or_insert_with(|| {
+            groups.push((*k, Vec::new()));
+            groups.len() - 1
+        });
+        groups[gi].1.push(t.clone());
+    }
+    groups
+}
+
+// UMBAU-U1f: the same for the RIGID caster buckets of a view. Each bucket (one mesh section,
+// possibly instanced) was its own draw_indexed; buckets that share pipeline (alpha), texture and
+// sampler -- the repr's, exactly what the loop binds for it -- become one multi-draw, each arg
+// carrying the bucket's own instance range. On the MGS2 Big Shell that is ~13,700 shadow draws a
+// frame over 4 views (3,655 mostly unique casters). Depth only: the order does not change the map.
+// WGR_SHADOW_MULTI=1 on, unset/0 = old.
+fn shadow_multi_rigid() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WGR_SHADOW_MULTI").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[test]
+fn umbau_u1d_groups_keep_first_seen_order() {
+    let g = group_by_first_seen(&[(1, 'a'), (2, 'b'), (1, 'c'), (3, 'd'), (2, 'e')]);
+    assert_eq!(g, vec![(1, vec!['a', 'c']), (2, vec!['b', 'e']), (3, vec!['d'])]);
+    assert!(group_by_first_seen::<u8, u8>(&[]).is_empty());
 }
 
 // Coalesce key for instanceable (non-skinned) shadow casters. Solid casters sample no
@@ -1830,7 +2305,13 @@ struct ShadowBucketKey {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct ShadowPassUbo {
     light_vp: WgrMat4,
+    // xyz: the camera the casters are relative to; w: SEASON-LEAVES leaf loss (Gfx3d::leaf_loss),
+    // read by vs_gpu_shadow. Zero (no loss) wherever a pass casts no generated tree.
     cam_pos: [f32; 4],
+    // VEG-SWAY-SHADOW: frame.foliaged / frame.foliagee for the retained casters, so a tree's
+    // shadow sways with the tree (gpu_driven_shadow.wgsl). Zero for passes that cast no foliage.
+    sway_d: [f32; 4],
+    sway_e: [f32; 4],
 }
 
 // Group 0 of the lit 3D pipelines: the per-camera UBO (dynamic offset) plus the
@@ -1890,6 +2371,8 @@ impl CameraGroup {
             + 16
             // Stage 2 baked-volume knobs.
             + 16
+            // TUNNEL-OPTIK A3-A5: the `cave` lane (frame.wgsl), between skyvisc and gi.
+            + 16
             // REN-GI-001: the `gi` and `giorigin` lanes (frame.wgsl), before matdbg.
             + 16
             + 16
@@ -1918,7 +2401,7 @@ impl CameraGroup {
             + 96;
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("wgr_3d_camera_layout"),
-            entries: &[
+            entries: &{ let mut entries = vec![
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     // The grass placement compute pass reuses Frame.camera at this
@@ -2155,11 +2638,33 @@ impl CameraGroup {
                     ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Float {filterable:true},view_dimension:wgpu::TextureViewDimension::D3,multisampled:false},count:None},
                 wgpu::BindGroupLayoutEntry {binding:24,visibility:wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
                     ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Float {filterable:false},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None},
-            ],
+            ];
+            // REN-GI-012: the screen-space GI result (gfx3d/ssgi.rs), textureLoad only. Only while
+            // the feature is on: it is the 17th sampled texture of the fragment stage, one past
+            // WebGPU's default limit (the renderer asks the adapter for more; tests do not).
+            if ssgi::enabled_by_env() {
+                entries.push(wgpu::BindGroupLayoutEntry {binding:25,visibility:wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                    ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Float {filterable:false},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None});
+            }
+            // SSS-BEND-001: the screen-space sun-shadow mask (gfx3d/sss_bend.rs), textureLoad only,
+            // gated exactly like SSGI's binding above.
+            if sss_bend::enabled_by_env() {
+                entries.push(wgpu::BindGroupLayoutEntry {binding:26,visibility:wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                    ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Float {filterable:false},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None});
+            }
+            // SSR-ALL: the screen-space reflections for non-classified surfaces (gfx3d/ssr_all.rs),
+            // textureLoad only, gated like the two above.
+            if ssr_all::enabled_by_env() {
+                entries.push(wgpu::BindGroupLayoutEntry {binding:27,visibility:wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                    ty:wgpu::BindingType::Texture {sample_type:wgpu::TextureSampleType::Float {filterable:false},view_dimension:wgpu::TextureViewDimension::D2,multisampled:false},count:None});
+            }
+            entries },
         });
         let lights_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wgr_lights"),
-            size: MAX_LIGHTS * std::mem::size_of::<crate::ffi::WgrLight>() as u64,
+            // Two halves: the lights as the engine sent them, then the same lights with their
+            // colours already in linear light (LIGHT-LIN, upload_lights).
+            size: 2 * MAX_LIGHTS * std::mem::size_of::<crate::ffi::WgrLight>() as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2240,6 +2745,25 @@ impl CameraGroup {
         let n = lights.len().min(MAX_LIGHTS as usize);
         if n > 0 {
             queue.write_buffer(&self.lights_buf, 0, bytemuck::cast_slice(&lights[..n]));
+            // LIGHT-LIN: the HDR path decoded every light's diffuse and ambient from sRGB per
+            // FRAGMENT, before even the reach test -- six pow() per light per pixel, 256 lights,
+            // in the terrain, object and wet-specular loops. On a lit Nogova night that loop was
+            // most of a 10 ms terrain and 16 ms object colour pass. The colours are the same for
+            // every pixel, so decode them once here; the shaders read the second half
+            // (lighting::light_rgb_diffuse / light_rgb_ambient). Same function, so the image does not change.
+            let linear: Vec<crate::ffi::WgrLight> = lights[..n]
+                .iter()
+                .map(|l| {
+                    let mut o = *l;
+                    for c in 0..3 {
+                        o.diffuse[c] = srgb_to_linear_light(l.diffuse[c]);
+                        o.ambient[c] = srgb_to_linear_light(l.ambient[c]);
+                    }
+                    o
+                })
+                .collect();
+            let off = MAX_LIGHTS * std::mem::size_of::<crate::ffi::WgrLight>() as u64;
+            queue.write_buffer(&self.lights_buf, off, bytemuck::cast_slice(&linear));
         }
     }
 
@@ -2262,6 +2786,9 @@ impl CameraGroup {
         cloud_shadow_view: &wgpu::TextureView,
         gi_view: &wgpu::TextureView,
         gi_dist_view: &wgpu::TextureView,
+        ssgi_view: &wgpu::TextureView,
+        sss_view: &wgpu::TextureView,
+        ssr_all_view: &wgpu::TextureView,
         gi_gen: u64,
         weather_view: &wgpu::TextureView,
         weather_dummy: &wgpu::TextureView,
@@ -2302,7 +2829,7 @@ impl CameraGroup {
             let make_bind = |physical_view: &wgpu::TextureView, far_view: &wgpu::TextureView| device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("wgr_3d_camera_bind"),
                 layout: &self.layout,
-                entries: &[
+                entries: &{ let mut entries = vec![
                     wgpu::BindGroupEntry {
                         binding: 0,
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -2395,7 +2922,17 @@ impl CameraGroup {
                     wgpu::BindGroupEntry {binding:22,resource:fog_consumer.as_entire_binding()},
                     wgpu::BindGroupEntry {binding:23,resource:wgpu::BindingResource::TextureView(fog_solar)},
                     wgpu::BindGroupEntry {binding:24,resource:wgpu::BindingResource::TextureView(fog_native)},
-                ],
+                ];
+                if ssgi::enabled_by_env() {
+                    entries.push(wgpu::BindGroupEntry {binding:25,resource:wgpu::BindingResource::TextureView(ssgi_view)});
+                }
+                if sss_bend::enabled_by_env() {
+                    entries.push(wgpu::BindGroupEntry {binding:26,resource:wgpu::BindingResource::TextureView(sss_view)});
+                }
+                if ssr_all::enabled_by_env() {
+                    entries.push(wgpu::BindGroupEntry {binding:27,resource:wgpu::BindingResource::TextureView(ssr_all_view)});
+                }
+                entries },
             });
             let main_bind = make_bind(weather_view, weather_far_view);
             let weather_bind = make_bind(weather_dummy, weather_dummy);
@@ -2479,7 +3016,8 @@ impl DynUbo {
         let buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(self.label),
             size: cap,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            // SKIN-PALETTE-ARRAY binds the palette's blocks as one storage array too
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         self.bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2585,6 +3123,20 @@ impl StorageArray {
 // whole-buffer read-only storage (world @0, material @1), indexed by
 // instance_index and bound once per frame. For the skinned pipeline binding 0 is
 // instead the dynamic-offset bone palette (`slot0_dynamic` = Some(one-block size)).
+/// SKIN-PALETTE-ARRAY: the palette buffer's whole size as a storage binding, clamped to the device limit (a palette
+/// buffer past the limit would leave its last blocks unreadable; at 8 KiB a block the default 128 MiB holds 16,384).
+fn palette_storage_size(device: &wgpu::Device, buf: &wgpu::Buffer) -> u64 {
+    let limit = u64::from(device.limits().max_storage_buffer_binding_size);
+    let size = buf.size().min(limit);
+    if buf.size() > limit {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("[wgr] WARNING SKIN-PALETTE-ARRAY: palette buffer {} B past the storage binding limit {} B", buf.size(), limit);
+        }
+    }
+    size - size % 64
+}
+
 fn build_group1_bind(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -2603,17 +3155,24 @@ fn build_group1_bind(
     ssr_color: &wgpu::TextureView,
     ssr_depth: &wgpu::TextureView,
     ssr: &reflect_ssr::ReflectSsr,
+    // REFLECT-VOL: bindings 12-15 (reflect_volume.rs) -- the half-resolution pass's result and the
+    // voxel scene the panes march.
+    vol: &reflect_volume::ReflectVolume,
+    voxel: &gi_voxel::GiVoxel,
     label: &str,
+    // SKIN-PALETTE-ARRAY: the per-slot palette blocks (binding 12); slot 0 is then the whole palette buffer,
+    // clamped to the device's storage binding limit.
+    skin_blocks: Option<(&wgpu::Buffer, u64)>,
 ) -> wgpu::BindGroup {
     let slot0_binding = wgpu::BufferBinding {
         buffer: slot0,
         offset: 0,
-        size: slot0_dynamic.and_then(wgpu::BufferSize::new),
+        size: match skin_blocks {
+            Some((_, whole)) => wgpu::BufferSize::new(whole),
+            None => slot0_dynamic.and_then(wgpu::BufferSize::new),
+        },
     };
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some(label),
-        layout,
-        entries: &[
+    let mut entries = vec![
             wgpu::BindGroupEntry {
                 binding: 0,
                 resource: wgpu::BindingResource::Buffer(slot0_binding),
@@ -2650,8 +3209,30 @@ fn build_group1_bind(
                 binding: 8,
                 resource: ssr.params.as_entire_binding(),
             },
-        ],
-    })
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: wgpu::BindingResource::TextureView(ssr.veil_views().0),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: wgpu::BindingResource::TextureView(ssr.veil_views().1),
+            },
+            wgpu::BindGroupEntry {
+                binding: 11,
+                resource: wgpu::BindingResource::TextureView(ssr.trace_view()),
+            },
+        ];
+    if reflect_volume::compiled() {
+        // REFLECT-VOL (reflect_volume.rs): bindings 13-16 (12 is SKIN-PALETTE-ARRAY's).
+        entries.push(wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(vol.view()) });
+        entries.push(wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(voxel.amb_view()) });
+        entries.push(wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(voxel.sun_view()) });
+        entries.push(wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(voxel.nrm_view()) });
+    }
+    if let Some((blocks, _)) = skin_blocks {
+        entries.push(wgpu::BindGroupEntry { binding: 12, resource: blocks.as_entire_binding() });
+    }
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout, entries: &entries })
 }
 
 // Group 4 of the lit mesh pipelines: the terrain heightmap + its sampling params, so
@@ -2675,6 +3256,16 @@ struct ConformGroup {
     earth_shadow_dummy: wgpu::TextureView,
     earth_shadow_buf: wgpu::Buffer,
     bound_shadow: u64,
+    // EARTH-COAST: the ocean grid at binding 8 (texture id; 0 = the 1x1 stand-in, which is the switch's "off")
+    bound_ocean: u64,
+    // LAWN on the Whole World ground (lawn::earth_compiled): the layer's numbers, atlas and sampler at bindings
+    // 9..13, stand-ins until the lawn lends its own (Gfx3d::set_lawn_earth); None when not compiled in.
+    lawn_stub: Option<crate::lawn::LawnEarthBind>,
+    bound_lawn: u64,
+    // EARTH-CITIES (earth_city::compiled): the WorldCover mask and the plan's numbers at bindings 14 and 15, and the
+    // plan itself (Gfx3d::set_earth_city_mask); None when not compiled in.
+    city: Option<crate::earth_city::EarthCity>,
+    bound_city: u64,
 }
 
 impl ConformGroup {
@@ -2683,9 +3274,7 @@ impl ConformGroup {
         // (WGR_ROAD_PIXEL_CONFORM) reads the SAME heightmap per fragment to re-seat an
         // OnSurface draw's depth on the terrain. Broadening visibility costs nothing for the
         // shaders that never touch it from the fragment stage.
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("wgr_3d_conform_layout"),
-            entries: &[
+        let base_entries = [
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE, // REN-GI-001: the probe compute reads the heightmap too
@@ -2731,10 +3320,11 @@ impl ConformGroup {
                     },
                     count: None,
                 },
-                // Whole world elevation pyramid: the Terrarium-encoded height atlas and its lookup (conform mode 3).
+                // Whole world elevation pyramid: the Terrarium-encoded height atlas and its lookup (conform mode 3);
+                // the fragment stage reads the shoreline field in the atlas's alpha (EARTH-COAST).
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -2744,7 +3334,7 @@ impl ConformGroup {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -2773,7 +3363,31 @@ impl ConformGroup {
                     },
                     count: None,
                 },
-            ],
+                // EARTH-COAST: the ETOPO ocean grid (EarthOcean.hpp), or a stand-in whose width is the switch.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+        ];
+        let mut layout_entries = base_entries.to_vec();
+        if crate::lawn::earth_compiled() {
+            layout_entries.extend(crate::lawn::Lawn::layout_entries()[..5].iter().map(|e| wgpu::BindGroupLayoutEntry {
+                binding: e.binding + 9,
+                ..*e
+            }));
+        }
+        if crate::earth_city::compiled() {
+            layout_entries.extend(crate::earth_city::EarthCity::layout_entries());
+        }
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("wgr_3d_conform_layout"),
+            entries: &layout_entries,
         });
         let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wgr_3d_conform_params"),
@@ -2894,10 +3508,12 @@ impl ConformGroup {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let lawn_stub = crate::lawn::earth_compiled().then(|| crate::lawn::Lawn::earth_stub(device));
+        let city = crate::earth_city::compiled().then(|| crate::earth_city::EarthCity::new(device));
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("wgr_3d_conform_bind_dummy"),
             layout: &layout,
-            entries: &[
+            entries: &Self::with_lawn(vec![
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: wgpu::BindingResource::TextureView(&earth_shadow_dummy),
@@ -2912,6 +3528,10 @@ impl ConformGroup {
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&earth_dummy),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
                     resource: wgpu::BindingResource::TextureView(&earth_dummy),
                 },
                 wgpu::BindGroupEntry {
@@ -2930,7 +3550,7 @@ impl ConformGroup {
                     binding: 3,
                     resource: dummy_holes.as_entire_binding(),
                 },
-            ],
+            ], lawn_stub.as_ref(), city.as_ref()),
         });
         ConformGroup {
             layout,
@@ -2944,7 +3564,31 @@ impl ConformGroup {
             earth_shadow_dummy,
             earth_shadow_buf,
             bound_shadow: u64::MAX,
+            lawn_stub,
+            bound_lawn: 0,
+            bound_ocean: 0,
+            city,
+            bound_city: 0,
         }
+    }
+
+    /// The bind group entries plus the lawn's (bindings 9..13, after EARTH-COAST's ocean at 8) when the layout has them.
+    fn with_lawn<'a>(mut entries: Vec<wgpu::BindGroupEntry<'a>>, lawn: Option<&'a crate::lawn::LawnEarthBind>,
+                     city: Option<&'a crate::earth_city::EarthCity>) -> Vec<wgpu::BindGroupEntry<'a>> {
+        if let Some(c) = city {
+            entries.extend(c.bind_entries());
+        }
+        if let Some(l) = lawn {
+            entries.push(wgpu::BindGroupEntry { binding: 9, resource: l.params.as_entire_binding() });
+            for k in 0..3 {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 10 + k as u32,
+                    resource: wgpu::BindingResource::TextureView(&l.views[k]),
+                });
+            }
+            entries.push(wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&l.sampler) });
+        }
+        entries
     }
 
     fn make_gpu_bind(device: &wgpu::Device, layout: &wgpu::BindGroupLayout,
@@ -2976,18 +3620,29 @@ impl ConformGroup {
         earth: ([u64; 2], Option<(&wgpu::TextureView, &wgpu::TextureView)>),
         // the terrain sun shadow's front map (its generation, view; None: the stand-in) and its placement
         shadow: (u64, Option<&wgpu::TextureView>, [[f32; 4]; 3]),
+        // EARTH-COAST: the ocean grid (texture id, view; None: the stand-in)
+        ocean: (u64, Option<&wgpu::TextureView>),
+        // LAWN: the layer's binding for the Whole World ground (None: the stand-in, when compiled in)
+        lawn: Option<&crate::lawn::LawnEarthBind>,
     ) {
         queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(params));
         queue.write_buffer(&self.earth_shadow_buf, 0, bytemuck::cast_slice(&shadow.2));
         let shadow_gen = if shadow.1.is_some() { shadow.0 } else { 0 };
-        if self.bind.is_none() || self.bound_gen != generation || self.bound_earth != earth.0 || self.bound_shadow != shadow_gen {
+        let ocean_id = if ocean.1.is_some() { ocean.0 } else { 0 };
+        let lawn = if self.lawn_stub.is_some() { lawn.or(self.lawn_stub.as_ref()) } else { None };
+        let lawn_gen = lawn.map_or(0, |l| l.generation);
+        if self.bind.is_none() || self.bound_gen != generation || self.bound_earth != earth.0 || self.bound_shadow != shadow_gen
+            || self.bound_ocean != ocean_id || self.bound_lawn != lawn_gen
+            || self.bound_city != self.city.as_ref().map_or(0, |c| c.generation)
+        {
+            let ocean_view = ocean.1.unwrap_or(&self.earth_dummy);
             let shadow_view = shadow.1.unwrap_or(&self.earth_shadow_dummy);
             let (earth_atlas, earth_lookup) = earth.1.unwrap_or((&self.earth_dummy, &self.earth_dummy));
             self.gpu_bind = Some(Self::make_gpu_bind(device, &self.gpu_layout, heightmap_view, &self.params_buf, snow, holes));
             self.bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("wgr_3d_conform_bind"),
                 layout: &self.layout,
-                entries: &[
+                entries: &Self::with_lawn(vec![
                     wgpu::BindGroupEntry {
                         binding: 0,
                         resource: wgpu::BindingResource::TextureView(heightmap_view),
@@ -3020,11 +3675,18 @@ impl ConformGroup {
                         binding: 7,
                         resource: self.earth_shadow_buf.as_entire_binding(),
                     },
-                ],
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(ocean_view),
+                    },
+                ], lawn, self.city.as_ref()),
             }));
+            self.bound_city = self.city.as_ref().map_or(0, |c| c.generation);
+            self.bound_ocean = ocean_id;
             self.bound_gen = generation;
             self.bound_earth = earth.0;
             self.bound_shadow = shadow_gen;
+            self.bound_lawn = lawn_gen;
         }
     }
 }
@@ -3223,6 +3885,43 @@ fn gtao_blur_is_edge_aware_on_both_depth_and_normal() {
         src.contains("if (d_centre <= 0.0)"),
         "blur must early-out on sky"
     );
+}
+
+// SSILVB-001: the sector arithmetic of gtao.wgsl `vb_sector_bits`, mirrored. A thin trunk at
+// 3 m in a slice whose normal faces the eye blocks a sliver of the arc; the slab that a WALL
+// becomes (front to back covering the side) blocks that whole side. GTAO's single horizon would
+// have closed everything above the trunk's top edge.
+#[test]
+fn ssilvb_thin_occluders_block_only_their_arc() {
+    use std::f32::consts::PI;
+    fn bits(a0: f32, a1: f32, g: f32) -> u32 {
+        let r0 = (a0.min(a1) - g).clamp(-0.5 * PI, 0.5 * PI);
+        let r1 = (a0.max(a1) - g).clamp(-0.5 * PI, 0.5 * PI);
+        let (x0, x1) = (0.5 + 0.5 * r0.sin(), 0.5 + 0.5 * r1.sin());
+        let start = (x0 * 32.0).floor().clamp(0.0, 31.0) as u32;
+        let count = ((x1 - x0) * 32.0).ceil().clamp(0.0, 32.0) as u32;
+        if count == 0 { 0 } else { (if count < 32 { (1u32 << count) - 1 } else { u32::MAX }) << start }
+    }
+    // Slice coordinates (v toward the eye, w across); a trunk 2.8 m away, 45 degrees up the arc,
+    // slab 0.75 m deep.
+    let v = glam::Vec2::new(1.0, 0.0);
+    let sp = glam::Vec2::new(2.0, 2.0);
+    let back = sp - v * 0.75;
+    let ang = |d: glam::Vec2| d.normalize().dot(v).clamp(-1.0, 1.0).acos();
+    let thin = bits(ang(sp), ang(back), 0.0);
+    assert!(thin.count_ones() <= 6, "thin slab blocked {} of 32 sectors", thin.count_ones());
+    assert!(thin.count_ones() >= 1);
+    // A wall: the union of slabs along the side, from the horizon up, closes that half.
+    let mut wall = 0u32;
+    for k in 0..16 {
+        let a = 0.5 * PI * k as f32 / 16.0;
+        wall |= bits(a, a + 0.15, 0.0);
+    }
+    assert!(wall.count_ones() >= 16, "a wall left {} sectors open on its side", 32 - wall.count_ones());
+    // The shader carries the entry point the pipeline asks for, and no frame term (no TAA here).
+    let src = include_str!("gtao.wgsl");
+    assert!(src.contains("fn cs_gtao_vb("));
+    assert!(!src.contains("frame_index"));
 }
 
 #[test]
@@ -3790,6 +4489,13 @@ pub(crate) fn shadow_cull_skip() -> bool {
     *V.get_or_init(|| std::env::var("WGR_SHADOW_CULL_SKIP").map(|v| v.trim() != "0").unwrap_or(true))
 }
 
+/// PREPASS-OCCL: the prepass cull tests last frame's Hi-Z (WGR_PREPASS_OCCLUSION=1 = on; default OFF so the default look stays the trunk's, owner 2026-11-14).
+/// Grove forest 2026-11-09 (default cluster PX): prepass 59.5 -> 15.8 M triangles, GPU 66 -> 47 ms.
+pub(crate) fn prepass_occlusion() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WGR_PREPASS_OCCLUSION").map(|v| v.trim() == "1").unwrap_or(false))
+}
+
 /// PERF-R3: the shadow-caster loop's state tracking (WGR_SHADOW_STATE_TRACK=0 = re-set every bucket).
 pub(crate) fn shadow_state_track() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3854,6 +4560,10 @@ pub(crate) fn sky_specular() -> f32 {
 /// RFG-050: set when the skin bake had to be skipped because the shared vertex pool
 /// outgrew `max_storage_buffer_binding_size`. Reported from `lib.rs` rather than
 /// logged here, which is this module's convention -- it has no logger of its own.
+/// The skin bake's pool window step (vertices) and the pool vertex size (WgrMeshVertex, 17 words).
+const SKIN_WINDOW_VERTS: u32 = 64;
+const SKIN_VERT_BYTES: u64 = 68;
+
 pub(crate) static SKIN_BAKE_OVER_LIMIT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -3906,6 +4616,55 @@ pub(crate) fn normal_relief_log_line() -> String {
 // RFG-124: the GTAO thickness fade used to scale a receding sample's horizon cosine toward 0
 // (a horizon 90 degrees off the view ray) instead of toward the hemisphere's low horizon, so an
 // occluder far outside the radius still occluded. WGR_GTAO_FADE_LEGACY=1 restores it.
+/// SSILVB-001: `WGR_SSILVB=1` (default off) runs GTAO as the visibility-bitmask formulation
+/// (gtao.wgsl `cs_gtao_vb`): every depth sample is a slab of finite thickness, so thin trunks
+/// and leaves block only the arc they cover. Returns (radius m, slab thickness m), from
+/// `WGR_SSILVB_RADIUS` (4.0: a forest interior needs more reach than GTAO's 2 m, and the bitmask
+/// can afford it without over-darkening) and `WGR_SSILVB_THICKNESS` (0.75). `WGR_SSILVB_AFTER_S`
+/// keeps it off for the first <s> seconds -- the in-launch A/B for look captures.
+pub(crate) fn ssilvb_now() -> Option<(f32, f32)> {
+    static CFG: std::sync::OnceLock<Option<(f32, f32, Option<(std::time::Instant, f32)>)>> = std::sync::OnceLock::new();
+    let cfg = CFG.get_or_init(|| {
+        if std::env::var("WGR_SSILVB").as_deref() != Ok("1") {
+            return None;
+        }
+        let f = |n: &str, d: f32| {
+            std::env::var(n).ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(d)
+        };
+        let r = f("WGR_SSILVB_RADIUS", 4.0).clamp(0.25, 16.0);
+        let t = f("WGR_SSILVB_THICKNESS", 0.75).clamp(0.05, 8.0);
+        let after = std::env::var("WGR_SSILVB_AFTER_S").ok().and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0).map(|s| (std::time::Instant::now(), s));
+        eprintln!("[wgr] SSILVB-001 visibility-bitmask AO: on, radius {r} m, slab {t} m");
+        Some((r, t, after))
+    });
+    let (r, t, after) = (*cfg)?;
+    if let Some((t0, s)) = after {
+        if t0.elapsed().as_secs_f32() < s {
+            return None;
+        }
+    }
+    // `WGR_SSILVB_TOGGLE_S=<p>`: on in the odd <p>-second windows of the WALL CLOCK, off in the
+    // even ones. GTAO keeps no history, so the switch is exact on the next frame: a one-launch
+    // A/B where a screenshot's file time says which arm it is (transitions logged with unix ms).
+    static TOGGLE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    let toggle = *TOGGLE.get_or_init(|| {
+        std::env::var("WGR_SSILVB_TOGGLE_S").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0)
+    });
+    if let Some(p) = toggle {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        let on = ((now / p).floor() as i64) % 2 == 1;
+        static LAST: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+        if LAST.swap(on as i8, std::sync::atomic::Ordering::Relaxed) != on as i8 {
+            eprintln!("[wgr] SSILVB-001 toggle: {} at unix_ms {}", if on { "ON" } else { "OFF" }, (now * 1000.0) as u64);
+        }
+        if !on {
+            return None;
+        }
+    }
+    Some((r, t))
+}
+
 fn gtao_fade_legacy() -> bool {
     static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *LEGACY.get_or_init(|| std::env::var("WGR_GTAO_FADE_LEGACY").as_deref() == Ok("1"))
@@ -3936,6 +4695,59 @@ pub(crate) fn interior_sky_cache() -> bool {
         );
         on
     })
+}
+
+/// GROVE-PERF sky box: a cached interior-sky layer is invalidated only by a retained-content
+/// change whose cull sphere can reach that layer's box (the four side planes the sky cull itself
+/// tests), not by every change on the map. Exact: a row outside the planes is culled from the
+/// layer before and after the change. Default ON; WGR_SKY_CACHE_BOX=0 = the global-epoch rule.
+/// Only with interior publications off (their witness keys on the global epoch).
+pub(crate) fn sky_cache_box() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let on = std::env::var("WGR_SKY_CACHE_BOX").map(|v| v.trim() != "0").unwrap_or(true);
+        eprintln!("[wgr] interior sky cache box invalidation: {} (WGR_SKY_CACHE_BOX)", if on { "on" } else { "OFF, global epoch" });
+        on
+    })
+}
+
+/// GROVE-INVISIBLE 1b: how far (metres, per axis) the camera may move before the interior-sky views are
+/// rebuilt from its new position. WGR_SKY_CAM_STICKY_MM, default 1 mm (a sky texel is 6 cm); 0 = every frame.
+fn sky_cam_sticky_m() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let mm = std::env::var("WGR_SKY_CAM_STICKY_MM").ok().and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(1.0).clamp(0.0, 10.0);
+        eprintln!("[wgr] interior sky camera stickiness: {mm} mm (WGR_SKY_CAM_STICKY_MM, 0 = off)");
+        mm * 1.0e-3
+    })
+}
+
+/// WGR_SKY_CACHE_DIAG=1: once a second, why interior-sky layers were redrawn.
+fn sky_cache_diag() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WGR_SKY_CACHE_DIAG").map(|v| v.trim() == "1").unwrap_or(false))
+}
+
+/// Whether a world sphere can pass the sky cull's frustum test for `view` (absolute view_proj).
+/// Same planes as cull::params_from_shadow_cascade (the ortho near plane is a no-op there), with a
+/// margin for the camera-relative f32 arithmetic on the GPU side.
+fn sky_layer_reaches(view: &SkyVisView, center: glam::Vec3, radius: f32) -> bool {
+    let r = radius * 1.01 + 0.5;
+    !cull::frustum_planes(view.view_proj).iter().any(|p| {
+        glam::Vec3::new(p[0], p[1], p[2]).dot(center) + p[3] < -r
+    })
+}
+
+#[test]
+fn sky_layer_box_reaches_near_rows_not_far_ones() {
+    let cam = glam::Vec3::new(5000.3, 40.0, 6000.7);
+    let s = SkyVisSettings::default();
+    for v in sky_vis::build_views(cam, &s) {
+        assert!(sky_layer_reaches(&v, cam, 1.0), "the camera's own spot is in every layer");
+        assert!(!sky_layer_reaches(&v, cam + glam::Vec3::new(3000.0, 0.0, 3000.0), 10.0),
+            "a tree 4 km away on the ground cannot reach a layer around the camera");
+    }
 }
 
 // A cached layer is useful for lighting but cannot answer a new COUNT request.
@@ -4074,6 +4886,9 @@ const _: () = assert!(std::mem::size_of::<GtaoParams>() == 64);
 // Built but not dispatched yet; the bilateral blur and the ambient consumers come next.
 pub(crate) struct Gtao {
     pipeline: wgpu::ComputePipeline,
+    /// SSILVB-001: the visibility-bitmask variant (gtao.wgsl `cs_gtao_vb`), used while
+    /// `ssilvb_now()` says so. Same layout, same target.
+    pipeline_vb: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
     // The texture as well as its view: a view alone keeps it alive, but the texture handle is
@@ -4151,6 +4966,14 @@ impl Gtao {
             compilation_options: Default::default(),
             cache: crate::pipeline_cache::get(&device),
         });
+        let pipeline_vb = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("wgr_gtao_vb_pipeline"),
+            layout: Some(&pl),
+            module: &module,
+            entry_point: Some("cs_gtao_vb"),
+            compilation_options: Default::default(),
+            cache: crate::pipeline_cache::get(&device),
+        });
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wgr_gtao_params"),
             size: std::mem::size_of::<GtaoParams>() as u64,
@@ -4159,6 +4982,7 @@ impl Gtao {
         });
         Self {
             pipeline,
+            pipeline_vb,
             layout,
             params,
             tex: None,
@@ -4240,7 +5064,7 @@ impl Gtao {
             label: Some("wgr_gtao"),
             timestamp_writes: None,
         });
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(if ssilvb_now().is_some() { &self.pipeline_vb } else { &self.pipeline });
         pass.set_bind_group(0, bind, &[]);
         // One invocation per scale x scale BLOCK. Workgroup is 8x8; round up so edge blocks are
         // covered (the shader bounds-checks every store).
@@ -4750,14 +5574,42 @@ pub struct Gfx3d {
     count_palette_stamp: Option<(u64, u64)>,
     cameras: CameraGroup,
     conform: ConformGroup,
+    // LAWN (lawn/mod.rs) on the Whole World ground: lent by the terrain's lawn every frame (set_lawn_earth)
+    lawn_earth: Option<crate::lawn::LawnEarthBind>,
     // the whole world's elevation pyramid (wgr_earth_heights): atlas and lookup texture ids, 0 = none
     earth_heights: [u64; 2],
+    // EARTH-COVER (wgr_earth_cover): the pyramid's WorldCover atlas, 0 = none; its bindless slot rides the Earth
+    // ground draws' local_specular.w beside the material atlas's (shader3d earth_cover)
+    earth_cover: u64,
+    // EARTH-COAST (wgr_earth_ocean): the ocean grid's texture id, 0 = none
+    earth_ocean: u64,
     // the whole world's terrain sun shadow (earth_shadow.rs)
     pub earth_shadow: earth_shadow::EarthShadow,
     gi: gi::GiProbes, // REN-GI-001
+    pub(crate) ssgi: ssgi::Ssgi, // REN-GI-012
+    pub(crate) sss_bend: sss_bend::SssBend, // SSS-BEND-001
+    pub(crate) rt: rt_scene::RtScene, // HW-RT phase 1 (inert unless RT is active and asked for)
+    rt_shadow: Option<rt_shadow::RtShadow>, // HW-RT, created on first use
+    rt_gi: Option<rt_gi::RtGi>, // HW-RT phase 2, created on first use
+    // HW-RT: this frame's CPU-posed skinned draws (mesh id, camera, camera-relative world), one per mesh
+    // and camera, for the TLAS (rt_scene.rs 4c). Filled in prepare_skin_bake; empty unless RT wants a scene.
+    pub(crate) rt_posed: Vec<(u64, u32, [f32; 16])>,
+    // HW-RT diagnostics of the character paths, this frame: [draws with a palette, draws of a mesh with skin
+    // data but no palette, distinct meshes whose vertices were rewritten, all 3D draws].
+    pub(crate) rt_char_diag: [u32; 8],
+    // The skin bake reads the pool through a per-mesh window (the pool outgrew one storage binding).
+    skin_bake_windowed: bool,
+    pub(crate) ssr_all: ssr_all::SsrAll, // SSR-ALL
     // Per-draw world matrix, one entry per draw slot, read-only storage indexed by
     // instance_index (the draw's base_instance). Uploaded in a single write_buffer.
     world: StorageArray,
+    // SKIN-PALETTE-ARRAY: each draw slot's palette block (binding 12 of the skinned group 1), and the shadow casters'
+    // (binding 12 of the skinned shadow group 1, parallel to the packed casters) with that group's layout and bind.
+    skin_blocks: StorageArray,
+    shadow_skin_blocks: StorageArray,
+    shadow_skin_layout: Option<wgpu::BindGroupLayout>,
+    shadow_skin_bind: Option<wgpu::BindGroup>,
+    shadow_skin_blocks_grew: bool,
     // Skinned draws: one PALETTE_SIZE-matrix block per slot, dynamic-offset UBO.
     palette: DynUbo,
     palette_content_witness: Option<Box<palette_content_witness::PaletteContentWitness>>,
@@ -4782,7 +5634,9 @@ pub struct Gfx3d {
     // reflections (group 1 bindings 5-8). `ssr_bound` = (reflect_ssr.generation, depth_gen) the
     // group-1 binds were built against; either moving rebuilds them.
     pub(crate) reflect_ssr: reflect_ssr::ReflectSsr,
-    ssr_bound: (u64, u64),
+    // REFLECT-VOL: reflection misses through the voxel scene (group 1 bindings 13-16).
+    pub(crate) reflect_volume: reflect_volume::ReflectVolume,
+    ssr_bound: (u64, u64, u64),
     // Generation of the bound env view. u64::MAX = the dummy is still bound. The env
     // texture is created once and never resized, so this flips exactly once.
     env_gen: u64,
@@ -4809,6 +5663,12 @@ pub struct Gfx3d {
     prepass_pipelines: FxHashMap<PrepassKey, wgpu::RenderPipeline>,
     // PERF-PIPE-ASYNC: the background compiler for the two maps above (None = synchronous).
     pipe_worker: Option<PipeWorker>,
+    pipe_wait_last_report: Option<std::time::Instant>,
+    pipe_wait_reported: bool,
+    /// ROAD-LOAD: the keys this machine has drawn with (pipeline_keys.rs), appended as new ones arrive.
+    pipe_key_log: Option<pipeline_keys::KeyLog>,
+    /// ROAD-LOAD: (jobs queued at start-up, jobs still out, when) -- for the one "prewarm done" line.
+    pipe_prewarm: Option<(usize, usize, std::time::Instant)>,
 
     depth: Option<(wgpu::Texture, wgpu::TextureView)>,
     // View-space normal G-buffer, allocated with (and to the same size as) the depth
@@ -4825,6 +5685,9 @@ pub struct Gfx3d {
     // same depth aspect; under MSAA a SEPARATE far-resolve (min under reversed-Z) so A2C foliage /
     // rotor edges don't poison the water column depth into a foam ring. Rebuilt with the depth target.
     water_depth_view: Option<wgpu::TextureView>,
+    // AA-HORIZON: the MSAA depth's own DepthOnly view (None at 1x), for full-screen passes over
+    // the MSAA scene that must tell an edge pixel's sky samples from its geometry samples.
+    msaa_depth_view: Option<wgpu::TextureView>,
     // Bumped whenever the sampleable depth views are (re)created (resize), so external consumers that
     // build their own bind group over them (e.g. Water) rebuild only when they actually changed.
     depth_gen: u64,
@@ -4867,6 +5730,9 @@ pub struct Gfx3d {
     render_scale_lane: [f32; 4],
     snow_surface: [f32; 4],
     ground_weather: [f32; 4],
+    /// TUNNEL-OPTIK A3-A5: frame.wgsl `cave` (fill gain, fill reach mult, local AO, SSGI kept),
+    /// premultiplied by the camera's underground factor. All zero = today's image.
+    cave_lane: [f32; 4],
     layer_fog_requested: bool,
     world_max_height: f32,
     // PERF-COVER-LOCAL-SNOW: the terrain's block maxima, so each weather-cover map judges
@@ -4891,6 +5757,8 @@ pub struct Gfx3d {
     // separately-chosen camera is how AO ends up subtly offset from the depth it is reading.
     // `near` is the whole linearisation: stored reversed-Z depth d gives view z = near / d.
     cam_gtao_proj: Vec<[f32; 3]>,
+    /// REFLECT-001 R.6: (proj, view) per camera, for the reflection trace pass.
+    cam_ssr_mats: Vec<([f32; 16], [f32; 16])>,
     // WGR_GTAO=0: hard-disable screen-space AO for an ablation arm. Deliberately NOT a field of
     // GtaoSettings, for exactly the reason `gtao_scale` above is not — C++ pushes that struct
     // every frame (Engine::AoSettings), so anything living in it is frame-0-only from the
@@ -4919,6 +5787,12 @@ pub struct Gfx3d {
     // the main frustum-cull args (identical to the pre-occlusion behaviour).
     hiz: hiz::HiZ,
     occlusion_enabled: bool,
+    // PREPASS-OCCL: this frame's camera-relative proj*view + eye + Hi-Z size (set in prepare),
+    // promoted to `occl_prev` when build_hiz fills the pyramid from it; the next frame's main
+    // cull tests against that pyramid. `take()`n each frame, so a frame without a Hi-Z build
+    // leaves the next one unoccluded rather than reading a stale pyramid.
+    occl_cur: Option<(glam::Mat4, glam::Vec3, (u32, u32))>,
+    occl_prev: Option<(glam::Mat4, glam::Vec3, (u32, u32))>,
 
     shadow_pass_ubo: DynUbo, // one ShadowPassUbo per cascade
     // Per-caster data as one whole-buffer storage array (indexed by base_instance),
@@ -4930,6 +5804,9 @@ pub struct Gfx3d {
     // Per-cascade instanced draw plan over `shadow_caster_ssbo` (built in prepare_shadows,
     // replayed in render_shadow_passes). Indexed [cascade][bucket].
     shadow_plan: Vec<Vec<ShadowBucket>>,
+    // UMBAU-U1d: indirect args of the views' baked-caster multi-draws; grow-only.
+    shadow_batch_args: Option<wgpu::Buffer>,
+    shadow_batch_args_cap: u64,
     // LGT-010: how many local light views this frame has, and which depth-array layer they
     // start at. Both are read by the render pass and by the sampling side, so they are state
     // rather than arguments -- and `local_shadow_count == 0` is the single, well-defined
@@ -4962,6 +5839,30 @@ pub struct Gfx3d {
     // stored by prepare_shadows) and the cascades whose cull cull_dispatch_shadows skipped.
     shadow_keep_mask: std::cell::Cell<u32>,
     shadow_cull_skipped_mask: std::cell::Cell<u32>,
+    // SOLSTICE-PORT-2 (b): the receiver planes each sun cascade's layer was last culled with
+    // (shadow_receiver.rs). A kept layer whose planes no longer hold this frame's slice is
+    // re-rendered: prepare_cull clears its bit in shadow_keep_mask.
+    shadow_receiver_stamps: [Option<shadow_receiver::Stamp>; 4],
+    // SHADOW-CACHE x SOLSTICE-PORT-2: the receiver planes each split cascade's STATIC layer was
+    // drawn with. The static layer outlives the frame it was culled for, exactly as a kept layer
+    // does, so it is re-drawn when its planes no longer hold this frame's slice.
+    shadow_static_receiver_stamps: [Option<shadow_receiver::Stamp>; 4],
+    // SHADOW-CACHE (EngineWgpu::UpdateShadowStaticCache, WgrShadowPass::cascade_keep_mask bits
+    // 8..11/16..19). `shadow_static` holds each split cascade's static layer (the retained set
+    // without canopies); every frame it is copied into the cascade and the dynamic casters are
+    // drawn over it. split = cascades drawn that way this frame, dynamic = those whose canopies
+    // are drawn per frame (all of them unless WGR_SHADOW_CACHE_CANOPY_STATIC_FROM says otherwise),
+    // refresh = static layers re-drawn first. The key is what a static layer was drawn from; it is
+    // re-drawn whenever this frame's matrix is not that one carried to the new camera, so the
+    // renderer can never sample a static layer through a matrix it was not drawn with.
+    shadow_static: Option<ShadowTarget>,
+    shadow_static_gen: u64,
+    shadow_split_mask: std::cell::Cell<u32>,
+    shadow_split_dynamic: std::cell::Cell<u32>,
+    shadow_static_refresh: std::cell::Cell<u32>,
+    shadow_static_key: [std::cell::Cell<Option<ShadowStaticKey>>; 4],
+    // (split cascade-frames, static re-draws, of which the renderer forced) since the last log line.
+    shadow_static_stats: std::cell::Cell<[u32; 3]>,
     // One opt-in cascade-0 depth-draw closure. A prepared view or cull dispatch
     // alone cannot authorize an absence readback.
     shadow_target_draw_closed_mask: std::cell::Cell<u32>,
@@ -5037,12 +5938,32 @@ pub struct Gfx3d {
     sky_bake: Option<sky_bake::SkyBake>,
     // Model index -> (volume, padded model-space AABB, stable GPU atlas offset).
     sky_volumes: FxHashMap<u32, (Vec<[f32; 4]>, [f32; 3], [f32; 3], usize)>,
+    // RFG-LIGHT 2 (update_sky_hosts): the sliced host scan.
+    sky_host_scan: SkyHostScan,
     sky_volume_uploads: Vec<u32>,
     sky_volume_voxels: usize,
     sky_volume_free: Vec<usize>,
     // Diagnostics awaiting a log sink (sky bake, staging refusals); drained by lib.rs each
     // frame. Gfx3d has no log sink of its own, and `eprintln!` never reaches --log-file.
     queued_log: Vec<String>,
+    // FAR-FOREST-SI (si_impostor.rs, WGR_FAR_FOREST_SI=1): the impostor baker (none when off, so the
+    // default build creates no extra pipeline), the models a tree / bush / forest-tree instance has named
+    // and that wait for their bake (model, frames waited), each model's state (1 queued, 2 baked,
+    // 3 refused), the baked atlases (the bindless array holds their views), their bytes, the shared
+    // impostor quad (pool mesh handle, 0 = not made yet), and the decisions for the summary line
+    // (baked, no foliage, over budget, textures never resident, no geometry).
+    si_baker: Option<si_impostor::SiBaker>,
+    si_queue: Vec<(u32, u32)>,
+    si_state: FxHashMap<u32, u8>,
+    si_atlases: Vec<si_impostor::SiAtlas>,
+    si_bytes: u64,
+    si_quad: u64,
+    si_counts: [u32; 5],
+    si_counts_logged: [u32; 5],
+    // WGR_SI_BC disk cache: encoded atlases being read back for writing, and the load statistics
+    // (cache hits, their ms, cold bakes, their ms on the render thread).
+    si_cache_pending: Vec<SiCachePending>,
+    si_cache_stats: [f64; 4],
     // How many per-frame staging uploads wgpu has refused (out of memory) since start, per
     // buffer. Counted rather than printed per occurrence: the failure mode is one OOM followed
     // by every subsequent frame failing the same way, so an unthrottled line is thousands of
@@ -5101,6 +6022,15 @@ pub struct Gfx3d {
     interior_pending_views: [Option<(SkyVisView, u64, u64)>; sky_vis::DIRECTION_COUNT],
     interior_publication_rows: u8,
     interior_sky_cursor: usize,
+    // GROVE-PERF sky box: a retained change reached this layer's box since it was last drawn.
+    interior_sky_dirty: [bool; sky_vis::DIRECTION_COUNT],
+    /// PERF-EARTH-SNOW: this frame's retained changes (centre, radius; None = anything), drained ONCE from the
+    /// cull's log for every cache that keys on them (the interior sky layers, the weather cover maps).
+    retained_changes: Vec<Option<(glam::Vec3, f32)>>,
+    // GROVE-INVISIBLE 1b: the camera position the interior-sky views were last built from.
+    interior_sky_cam: Option<glam::Vec3>,
+    // WGR_SKY_CACHE_DIAG counters: [view, box_dirty, epoch_only (old rule would redraw), all, rows, rows_hit, globals, cam_held]
+    interior_sky_diag: (Option<std::time::Instant>, [u64; 8]),
     // The layers to cull and draw this frame.
     interior_sky_refresh: Vec<usize>,
     // Group-1 draw binds over each sky cull view's records (same layout as the cascade ones).
@@ -5215,8 +6145,23 @@ pub struct Gfx3d {
     // RFG-188: double-sided twins for the cutout variant (None = WGR_CROWN_DOUBLE_SIDED=0).
     gpu_pipeline_cutout: Option<wgpu::RenderPipeline>,
     gpu_pipeline_early_cutout: Option<wgpu::RenderPipeline>,
+    /// OBJ-DEPTH-EQUAL: the depth refill (prepass shader, compare Greater) and its double-sided twin.
+    gpu_prepass_refill: Option<wgpu::RenderPipeline>,
+    /// OBJ-DEPTH-EQUAL SPLIT-DRAW: the pre-EQUAL early colour pipelines (forced early depth, GreaterEqual, no
+    /// depth write) for the instances the prepass cull left out, and the double-sided twin.
+    gpu_pipeline_early_ge: Option<wgpu::RenderPipeline>,
+    gpu_pipeline_early_ge_cutout: Option<wgpu::RenderPipeline>,
+    gpu_prepass_refill_cutout: Option<wgpu::RenderPipeline>,
     gpu_prepass_pipeline_cutout: Option<wgpu::RenderPipeline>,
     gpu_reflection_pipeline_cutout: Option<wgpu::RenderPipeline>,
+    // The double-sided twins above serve Enfusion crowns only: every other cutout section's
+    // back faces are discarded in the fragment shader anyway (cutout_back_face_rejected, crown
+    // bit 0x2000 of far_normals). Until a crown section is registered the cutout variant is
+    // drawn with the culled pipeline: same picture, no rasterised-then-discarded back faces.
+    // Measured 2026-11-06 (ptree-1s-ce93020, Everon, no crowns): -2.4 ms at the forest edge with
+    // generated trees, -1.2 ms with the stock ones; the pictures identical. Counts registered
+    // crown sections (append-only, like the models).
+    crown_sections: u32,
     // Mirrored-view variant of gpu_pipeline. Reflection reverses triangle winding, so it
     // deliberately uses the opposite front face while retaining back-face culling.
     gpu_reflection_pipeline: wgpu::RenderPipeline,
@@ -5232,8 +6177,19 @@ pub struct Gfx3d {
     // GPU-driven cascade shadow depth pipeline (§6 multi-view, vs_gpu_shadow / fs_gpu_shadow):
     // the retained set cast into each cascade's depth map. Group 0 = the shadow pass UBO.
     gpu_shadow_pipeline: wgpu::RenderPipeline,
+    // FOREST-TREES paired cutouts (variant 2): the culled shadow twin; None = WGR_PAIRED_CUTOUT=0.
+    gpu_shadow_pipeline_paired: Option<wgpu::RenderPipeline>,
+    // SHADOW-SOLID-DEPTH-ONLY: variant 0 (solid) without a fragment stage (cull::shadow_solid_depth_only).
+    gpu_shadow_pipeline_solid: wgpu::RenderPipeline,
     gpu_rsm_pipeline: wgpu::RenderPipeline, // REN-GI-002: the sun proxy
     sun_dir: glam::Vec3,                   // unit direction TO the sun (sky runtime)
+    // VEG-SWAY-SHADOW: this frame's sway lanes (frame.foliaged, frame.foliagee) for ShadowPassUbo.
+    shadow_sway: [[f32; 4]; 2],
+    // SEASON-LEAVES (wgr_set_leaf_season): the share of a generated tree's leaves the season has
+    // taken (0 = the summer crown; frame.relief.z for the views, ShadowPassUbo.cam_pos.w for the
+    // casters) and how far the rest have coloured (frame.relief.w, colour pass only).
+    leaf_loss: f32,
+    leaf_turn: f32,
     gpu_group1_layout: wgpu::BindGroupLayout,
     gpu_group1_bind: Option<wgpu::BindGroup>,
     gpu_reflection_group1_bind: Option<wgpu::BindGroup>,
@@ -5322,11 +6278,23 @@ fn mesh_content_key_separates_geometry_and_matches_copies() {
     assert_ne!(a, mesh_content_key(&[v(1.0), v(2.0), v(3.0)], &[0, 2, 1]));
 }
 
+/// A BC bake whose blocks are being read back for the disk cache (gfx3d/si_bc.rs).
+struct SiCachePending {
+    key: u64,
+    info: si_impostor::SiInfo,
+    bufs: [wgpu::Buffer; 4],
+    done: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
 /// STREAM-HITCH probe (WGR_PIPELINE_TIMING=1): a lazily created pipeline is compiled on the render
 /// thread mid-frame; log every creation with its cost.
-struct PipelineCreateTimer(&'static str, std::time::Instant);
+struct PipelineCreateTimer(&'static str, std::time::Instant, String);
 impl PipelineCreateTimer {
-    fn new(kind: &'static str) -> Self { Self(kind, std::time::Instant::now()) }
+    fn new(kind: &'static str) -> Self { Self(kind, std::time::Instant::now(), String::new()) }
+    /// ROAD-LOAD: the key, so a slow compile says WHICH variant was late (a road is `offset: Decal`).
+    fn keyed(kind: &'static str, key: impl std::fmt::Debug) -> Self {
+        Self(kind, std::time::Instant::now(), format!(" {key:?}"))
+    }
 }
 impl Drop for PipelineCreateTimer {
     fn drop(&mut self) {
@@ -5334,7 +6302,7 @@ impl Drop for PipelineCreateTimer {
         let ms = self.1.elapsed().as_secs_f64() * 1e3;
         let on = *ON.get_or_init(|| std::env::var_os("WGR_PIPELINE_TIMING").is_some());
         if on {
-            eprintln!("[wgr] pipeline created at runtime: {} {ms:.1} ms", self.0);
+            eprintln!("[wgr] pipeline created at runtime: {} {ms:.1} ms{}", self.0, self.2);
         }
         // eprintln reaches nothing in the windowed game, so a slow compile (or every one with
         // WGR_PIPELINE_TIMING) also goes to the log file, through Gfx3d::prepare's queued_log.
@@ -5342,12 +6310,17 @@ impl Drop for PipelineCreateTimer {
             let thread = std::thread::current().name().unwrap_or("?").to_string();
             if let Ok(mut q) = PIPELINE_TIMING_LOG.lock() {
                 if q.len() < 64 {
-                    q.push(format!("pipeline created at runtime: {} {ms:.1} ms on thread {thread}", self.0));
+                    q.push(format!("pipeline created at runtime: {} {ms:.1} ms on thread {thread}{}", self.0, self.2));
                 }
             }
         }
     }
 }
+/// ROAD-LOAD: colour draws left out because their pipeline set was still compiling, since the
+/// last report (all, and the OnSurface ones -- roads and decals). Reported by
+/// `report_pipeline_waits`; a run whose pipelines were all ready logs nothing.
+static PIPE_WAIT_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PIPE_WAIT_SURFACE_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// A runtime pipeline compile at least this long is always logged (PipelineCreateTimer).
 const SLOW_PIPELINE_MS: f64 = 40.0;
 static PIPELINE_TIMING_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -5394,6 +6367,32 @@ fn below_normal_priority() {
     }
 }
 
+/// PIPE-WARM-WAIT (2026-12-01): object pipelines queued or being compiled, all renderers together.
+/// Raised in `PipeWorker::submit`, lowered when a worker has built a job or a closing queue drops
+/// it. The mission loading screen waits on it (`wgr_pipelines_pending`): after a `shader3d.wgsl`
+/// change every variant misses the Vulkan cache, and a draw without its pipeline is left out, so
+/// the first mission start showed half the world -- the MGS4 RAY body among it -- for 2 minutes.
+pub(crate) static PIPE_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// PIPE-WARM-WAIT: while set (the loading screen is waiting), the extra boost workers compile too.
+pub(crate) static PIPE_BOOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn pipe_job_count(job: &PipeJob) -> usize {
+    job.mains.len() + job.prepass.len()
+}
+
+/// PIPE-WARM-WAIT: workers beyond the two everyday ones, used only while PIPE_BOOST is set.
+/// `WGR_PIPELINE_BOOST_WORKERS` overrides (0 = none); default half the hardware threads minus two,
+/// at most six (24 threads -> 6, 8 in all).
+fn pipe_boost_workers() -> usize {
+    if let Ok(v) = std::env::var("WGR_PIPELINE_BOOST_WORKERS") {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            return n.min(32);
+        }
+    }
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    (threads / 2).saturating_sub(2).min(6)
+}
+
 fn pipe_async_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("WGR_PIPELINE_ASYNC").as_deref() != Ok("0"))
@@ -5404,15 +6403,28 @@ struct PipeJob {
     device: wgpu::Device,
     mains: Vec<PipelineKey>,
     prepass: Vec<PrepassKey>,
+    /// ROAD-LOAD: queued at start-up from the key list, not by a draw (see PipelinePrewarm).
+    prewarm: bool,
 }
 
 struct PipeDone {
     mains: Vec<(PipelineKey, wgpu::RenderPipeline)>,
     prepass: Vec<(PrepassKey, wgpu::RenderPipeline)>,
+    prewarm: bool,
+}
+
+/// ROAD-LOAD: the workers' job queue. A job a draw is waiting for (`urgent`) is always taken
+/// before a start-up prewarm job (`warm`); a draw that wants a key still sitting in `warm` moves
+/// that job to the front of `urgent` (`promote`).
+#[derive(Default)]
+struct PipeQueue {
+    urgent: std::collections::VecDeque<PipeJob>,
+    warm: std::collections::VecDeque<PipeJob>,
+    closed: bool,
 }
 
 struct PipeWorker {
-    job_tx: std::sync::mpsc::Sender<PipeJob>,
+    queue: std::sync::Arc<(std::sync::Mutex<PipeQueue>, std::sync::Condvar)>,
     done_rx: std::sync::mpsc::Receiver<PipeDone>,
     pending_main: rustc_hash::FxHashSet<PipelineKey>,
     pending_prepass: rustc_hash::FxHashSet<PrepassKey>,
@@ -5420,40 +6432,112 @@ struct PipeWorker {
 
 impl PipeWorker {
     fn new() -> Self {
-        let (job_tx, job_rx) = std::sync::mpsc::channel::<PipeJob>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<PipeDone>();
-        let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
-        for _ in 0..2 {
-            let job_rx = job_rx.clone();
+        let queue = std::sync::Arc::new((std::sync::Mutex::new(PipeQueue::default()), std::sync::Condvar::new()));
+        // PIPE-WARM-WAIT: two everyday workers as before, plus boost workers that only take jobs while
+        // the loading screen waits (PIPE_BOOST); in play they sleep, so a running game keeps two.
+        let boost = pipe_boost_workers();
+        for index in 0..2 + boost {
+            let boost_only = index >= 2;
+            let queue = queue.clone();
             let done_tx = done_tx.clone();
-            let _ = std::thread::Builder::new().name("wgr-pipeline".into()).spawn(move || {
+            let name = if boost_only { "wgr-pipeline-boost" } else { "wgr-pipeline" };
+            let _ = std::thread::Builder::new().name(name.into()).spawn(move || {
                 below_normal_priority();
                 loop {
-                // The lock is held only to take a job; the channel closing (renderer gone) ends it.
-                let job = match job_rx.lock() {
-                    Ok(rx) => rx.recv(),
-                    Err(_) => return,
-                };
-                let Ok(job) = job else { return };
-                let done = PipeDone {
-                    mains: job.mains.iter().map(|&k| (k, build_main_pipeline(&job.ctx, &job.device, k))).collect(),
-                    prepass: job
-                        .prepass
-                        .iter()
-                        .map(|&k| (k, build_prepass_pipeline(&job.ctx, &job.device, k)))
-                        .collect(),
-                };
-                if done_tx.send(done).is_err() {
-                    return;
-                }
+                    // The lock is held only to take a job; a closed queue (renderer gone) ends it.
+                    let job = {
+                        let (lock, ready) = &*queue;
+                        let Ok(mut q) = lock.lock() else { return };
+                        loop {
+                            if q.closed {
+                                return;
+                            }
+                            let may_take =
+                                !boost_only || PIPE_BOOST.load(std::sync::atomic::Ordering::Relaxed);
+                            if may_take {
+                                if let Some(job) = q.urgent.pop_front().or_else(|| q.warm.pop_front()) {
+                                    break job;
+                                }
+                            }
+                            // A boost worker cannot be woken by the flag itself: it looks again often.
+                            q = if boost_only {
+                                match ready.wait_timeout(q, std::time::Duration::from_millis(100)) {
+                                    Ok((q, _)) => q,
+                                    Err(_) => return,
+                                }
+                            } else {
+                                match ready.wait(q) {
+                                    Ok(q) => q,
+                                    Err(_) => return,
+                                }
+                            };
+                        }
+                    };
+                    let count = pipe_job_count(&job);
+                    let done = PipeDone {
+                        mains: job.mains.iter().map(|&k| (k, build_main_pipeline(&job.ctx, &job.device, k))).collect(),
+                        prepass: job
+                            .prepass
+                            .iter()
+                            .map(|&k| (k, build_prepass_pipeline(&job.ctx, &job.device, k)))
+                            .collect(),
+                        prewarm: job.prewarm,
+                    };
+                    PIPE_PENDING.fetch_sub(count, std::sync::atomic::Ordering::AcqRel);
+                    if done_tx.send(done).is_err() {
+                        return;
+                    }
                 }
             });
         }
-        Self { job_tx, done_rx, pending_main: Default::default(), pending_prepass: Default::default() }
+        Self { queue, done_rx, pending_main: Default::default(), pending_prepass: Default::default() }
     }
 
     fn submit(&mut self, job: PipeJob) {
-        let _ = self.job_tx.send(job);
+        let (lock, ready) = &*self.queue;
+        if let Ok(mut q) = lock.lock() {
+            PIPE_PENDING.fetch_add(pipe_job_count(&job), std::sync::atomic::Ordering::AcqRel);
+            if job.prewarm {
+                q.warm.push_back(job);
+            } else {
+                q.urgent.push_back(job);
+            }
+            ready.notify_one();
+        }
+    }
+
+    /// ROAD-LOAD: a draw needs these keys now; any prewarm job holding one of them jumps the queue.
+    fn promote(&mut self, mains: &[PipelineKey], prepass: &[PrepassKey]) {
+        let (lock, _) = &*self.queue;
+        let Ok(mut q) = lock.lock() else { return };
+        let q = &mut *q;
+        let mut i = 0;
+        while i < q.warm.len() {
+            let hit = q.warm[i].mains.iter().any(|k| mains.contains(k))
+                || q.warm[i].prepass.iter().any(|k| prepass.contains(k));
+            if hit {
+                if let Some(job) = q.warm.remove(i) {
+                    q.urgent.push_front(job);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+impl Drop for PipeWorker {
+    fn drop(&mut self) {
+        let (lock, ready) = &*self.queue;
+        if let Ok(mut q) = lock.lock() {
+            q.closed = true;
+            let dropped: usize = q.urgent.iter().chain(q.warm.iter()).map(pipe_job_count).sum();
+            PIPE_PENDING.fetch_sub(dropped, std::sync::atomic::Ordering::AcqRel);
+            q.urgent.clear();
+            q.warm.clear();
+        }
+        ready.notify_all();
     }
 }
 
@@ -5472,7 +6556,7 @@ struct PipeCtx {
 }
 
 fn build_main_pipeline(ctx: &PipeCtx, device: &wgpu::Device, key: PipelineKey) -> wgpu::RenderPipeline {
-    let _pipe_timer = PipelineCreateTimer::new("main");
+    let _pipe_timer = PipelineCreateTimer::keyed("main", key);
 
     let module = &ctx.shader;
     let (vs_entry, layout) = if key.skinned {
@@ -5744,7 +6828,7 @@ fn build_main_pipeline(ctx: &PipeCtx, device: &wgpu::Device, key: PipelineKey) -
 // the view-space normal into NORMAL_FORMAT via fs_prepass. All prepassed draws have
 // offset None, so depth_bias is 0 here, matching their colour VS exactly.
 fn build_prepass_pipeline(ctx: &PipeCtx, device: &wgpu::Device, key: PrepassKey) -> wgpu::RenderPipeline {
-    let _pipe_timer = PipelineCreateTimer::new("prepass");
+    let _pipe_timer = PipelineCreateTimer::keyed("prepass", key);
     let module = &ctx.shader;
     let (vs_entry, layout) = if key.skinned {
         ("vs_skinned", &ctx.skinned_layout)
@@ -5862,7 +6946,8 @@ impl Gfx3d {
             device,
             composer,
             "wgr_3d_shader",
-            include_str!("shader3d.wgsl"),
+            // UMBAU-B1: per-draw group at 5 unless WGR_OBJ_GROUP_LAST=0 (shaders::shader3d_source).
+            crate::shaders::shader3d_source(),
             "gfx3d/shader3d.wgsl",
         );
 
@@ -5871,7 +6956,9 @@ impl Gfx3d {
         // palette is one PALETTE_SIZE-matrix block per skinned draw (dynamic offset).
         let cameras = CameraGroup::new(device);
         let conform = ConformGroup::new(device);
-        let gi = gi::GiProbes::new(device, composer, &cameras.layout, &conform.layout);
+        let mut gi = gi::GiProbes::new(device, composer, &cameras.layout, &conform.layout);
+        let ssgi = ssgi::Ssgi::new(device, composer, &cameras.layout); // REN-GI-012
+        let reflect_volume = reflect_volume::ReflectVolume::new(device, composer, &cameras.layout); // REFLECT-VOL
         let world = StorageArray::new("wgr_3d_world_ssbo");
         let palette = DynUbo::new(
             device,
@@ -5918,8 +7005,15 @@ impl Gfx3d {
         // instance-indexed, whole-buffer); the skinned pipeline binds the
         // dynamic-offset bone palette UBO. `slot0_dynamic` selects between them. The
         // shadow-depth pipelines keep their own palette layout, so are unaffected.
-        let group1_layout = |label: &str, slot0_dynamic: Option<u64>| {
+        // SKIN-PALETTE-ARRAY: `skin_array` = the skinned layout with the palette as one read-only storage array and the
+        // per-slot palette blocks at binding 12.
+        let group1_layout = |label: &str, slot0_dynamic: Option<u64>, skin_array: bool| {
             let slot0 = match slot0_dynamic {
+                Some(_) if skin_array => wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<WgrMat4>() as u64),
+                },
                 Some(size) => wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
@@ -5931,9 +7025,7 @@ impl Gfx3d {
                     min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<ObjectGpu>() as u64),
                 },
             };
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some(label),
-                entries: &[
+            let mut entries = vec![
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
                         visibility: wgpu::ShaderStages::VERTEX,
@@ -6029,41 +7121,122 @@ impl Gfx3d {
                         },
                         count: None,
                     },
-                ],
-            })
+                    // FIRE-VEIL (fire_march.wgsl fs_fire_veil): the fire volumes' half-resolution
+                    // (radiance, transmittance) and smoke distance, for the blended draws.
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 9,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 10,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                                        view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    // R.6: the trace pass' hits (reflect_ssr_trace.wgsl), Rg32Uint, textureLoad.
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 11,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                ];
+            if reflect_volume::compiled() {
+                // REFLECT-VOL (reflect_volume.rs): the half-resolution volume answer for opaque
+                // reflective pixels (Rgba32Uint, textureLoad), and the voxel scene's three volumes for
+                // the panes' own march (sampled with binding 7's sampler). Bindings 13-16: 12 is
+                // SKIN-PALETTE-ARRAY's. Off, the layout is exactly the old entries.
+                let tex = |binding: u32, sample_type: wgpu::TextureSampleType, view_dimension: wgpu::TextureViewDimension| {
+                    wgpu::BindGroupLayoutEntry {
+                        binding,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture { sample_type, view_dimension, multisampled: false },
+                        count: None,
+                    }
+                };
+                let f3d = wgpu::TextureSampleType::Float { filterable: true };
+                entries.push(tex(13, wgpu::TextureSampleType::Uint, wgpu::TextureViewDimension::D2));
+                entries.push(tex(14, f3d, wgpu::TextureViewDimension::D3));
+                entries.push(tex(15, f3d, wgpu::TextureViewDimension::D3));
+                entries.push(tex(16, f3d, wgpu::TextureViewDimension::D3));
+            }
+            if skin_array {
+                entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(4),
+                    },
+                    count: None,
+                });
+            }
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries: &entries })
         };
-        let group1_plain_layout = group1_layout("wgr_3d_group1_plain_layout", None);
+        let group1_plain_layout = group1_layout("wgr_3d_group1_plain_layout", None, false);
         let group1_skinned_layout = group1_layout(
             "wgr_3d_group1_skinned_layout",
             Some((PALETTE_SIZE * std::mem::size_of::<WgrMat4>()) as u64),
+            skin_palette_array(),
         );
 
         // Groups 2/3 are the BINDLESS object-texture array + the 8-variant sampler array
         // (docs/bindless-textures-plan.md), bound once for the whole lit-mesh + prepass;
         // the per-instance texture/sampler indices ride the material array. The shadow
         // pipelines keep their own single-texture layouts.
+        // UMBAU-B1 (crate::shaders::obj_group_last): the per-draw group goes LAST (group 5, group 1
+        // empty), so re-setting it per skinned draw no longer makes wgpu-core re-walk the bindless
+        // array; `false` = the old order with it at group 1.
+        fn obj_layouts<'a>(
+            camera: &'a wgpu::BindGroupLayout,
+            group1: &'a wgpu::BindGroupLayout,
+            bindless: &'a wgpu::BindGroupLayout,
+            samplers: &'a wgpu::BindGroupLayout,
+            conform: &'a wgpu::BindGroupLayout,
+        ) -> Vec<Option<&'a wgpu::BindGroupLayout>> {
+            if crate::shaders::obj_group_last() {
+                vec![Some(camera), None, Some(bindless), Some(samplers), Some(conform), Some(group1)]
+            } else {
+                vec![Some(camera), Some(group1), Some(bindless), Some(samplers), Some(conform)]
+            }
+        }
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("wgr_3d_pipeline_layout"),
-            bind_group_layouts: &[
-                Some(&cameras.layout),
-                Some(&group1_plain_layout),
-                Some(&textures.bindless_layout),
-                Some(&textures.sampler_array_layout),
-                Some(&conform.layout),
-            ],
+            bind_group_layouts: &obj_layouts(
+                &cameras.layout,
+                &group1_plain_layout,
+                &textures.bindless_layout,
+                &textures.sampler_array_layout,
+                &conform.layout,
+            ),
             immediate_size: 0,
         });
-        // Skinned layout swaps the per-draw world matrix (group 1 binding 0) for the
+        // Skinned layout swaps the per-draw world matrix (group-1 binding 0) for the
         // bone palette; groups 0/2/3 (camera/textures/samplers) are identical.
         let skinned_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("wgr_3d_skinned_pipeline_layout"),
-            bind_group_layouts: &[
-                Some(&cameras.layout),
-                Some(&group1_skinned_layout),
-                Some(&textures.bindless_layout),
-                Some(&textures.sampler_array_layout),
-                Some(&conform.layout),
-            ],
+            bind_group_layouts: &obj_layouts(
+                &cameras.layout,
+                &group1_skinned_layout,
+                &textures.bindless_layout,
+                &textures.sampler_array_layout,
+                &conform.layout,
+            ),
             immediate_size: 0,
         });
 
@@ -6125,12 +7298,29 @@ impl Gfx3d {
             immediate_size: 0,
         });
         // Skinned depth pipelines swap the caster UBO (group 1) for the bone palette.
+        // SKIN-PALETTE-ARRAY: the palette as one storage array (binding 0) + the casters' blocks (binding 12).
+        let shadow_skin_layout = skin_palette_array().then(|| {
+            let ro = |binding: u32, min: u64| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(min),
+                },
+                count: None,
+            };
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("wgr_shadow_skin_array_layout"),
+                entries: &[ro(0, std::mem::size_of::<WgrMat4>() as u64), ro(12, 4)],
+            })
+        });
         let shadow_skinned_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("wgr_shadow_skinned_pipeline_layout"),
                 bind_group_layouts: &[
                     Some(&shadow_pass_ubo.layout),
-                    Some(&palette.layout),
+                    Some(shadow_skin_layout.as_ref().unwrap_or(&palette.layout)),
                     Some(&textures.texture_layout),
                     Some(&textures.sampler_layout),
                     Some(&conform.layout),
@@ -6381,11 +7571,37 @@ impl Gfx3d {
                     wgpu::FrontFace::Cw,
                     true,
                     Some(wgpu::Face::Back),
-                )
-                .0,
+                ),
             )
         } else {
             None
+        };
+        let build_early_ge = |device: &wgpu::Device, composer: &mut naga_oil::compose::Composer, cull_face: Option<wgpu::Face>| {
+            cull::build_gpu_pipeline_with(
+                device,
+                composer,
+                &cameras.layout,
+                &gpu_group1_layout,
+                &textures.bindless_layout,
+                &textures.sampler_array_layout,
+                &conform.gpu_layout,
+                surface_format,
+                sample_count,
+                foliage_a2c,
+                wgpu::FrontFace::Cw,
+                true,
+                cull_face,
+                false,
+            )
+            .0
+        };
+        let gpu_pipeline_early_ge = (object_early_z() && object_depth_equal())
+            .then(|| build_early_ge(device, composer, Some(wgpu::Face::Back)));
+        let gpu_pipeline_early_ge_cutout = (object_early_z() && object_depth_equal() && crown_double_sided)
+            .then(|| build_early_ge(device, composer, None));
+        let (gpu_pipeline_early, gpu_prepass_refill) = match gpu_pipeline_early {
+            Some((c, r)) => (Some(c), object_depth_equal().then_some(r)),
+            None => (None, None),
         };
         let gpu_pipeline_early_cutout = if object_early_z() && crown_double_sided {
             Some(
@@ -6403,11 +7619,14 @@ impl Gfx3d {
                     wgpu::FrontFace::Cw,
                     true,
                     None,
-                )
-                .0,
+                ),
             )
         } else {
             None
+        };
+        let (gpu_pipeline_early_cutout, gpu_prepass_refill_cutout) = match gpu_pipeline_early_cutout {
+            Some((c, r)) => (Some(c), object_depth_equal().then_some(r)),
+            None => (None, None),
         };
         let (gpu_reflection_pipeline, _) = cull::build_gpu_pipeline(
             device,
@@ -6461,10 +7680,43 @@ impl Gfx3d {
             &textures.sampler_array_layout,
             &conform.gpu_layout,
         );
+        // FOREST-TREES paired cutouts: the culled twin for variant 2 (WGR_PAIRED_CUTOUT=0: none).
+        let gpu_shadow_pipeline_paired = if std::env::var("WGR_PAIRED_CUTOUT").map(|v| v.trim() != "0").unwrap_or(true) {
+            Some(cull::build_gpu_shadow_pipeline_cull(
+                device,
+                composer,
+                &shadow_pass_ubo.layout,
+                &gpu_group1_layout,
+                &textures.bindless_layout,
+                &textures.sampler_array_layout,
+                &conform.gpu_layout,
+                Some(wgpu::Face::Back),
+            ))
+        } else {
+            None
+        };
+        let gpu_shadow_pipeline_solid = cull::build_gpu_shadow_pipeline_depth_only(
+            device,
+            composer,
+            &shadow_pass_ubo.layout,
+            &gpu_group1_layout,
+            &textures.bindless_layout,
+            &textures.sampler_array_layout,
+            &conform.gpu_layout,
+        );
         let gpu_rsm_pipeline = cull::build_gpu_rsm_pipeline(
             device,
             composer,
             &shadow_pass_ubo.layout,
+            &gpu_group1_layout,
+            &textures.bindless_layout,
+            &textures.sampler_array_layout,
+            &conform.gpu_layout,
+        );
+        // REN-GI-011: the voxel scene's raster, on the same layouts behind its own group 0.
+        gi.voxel.build_raster_pipeline(
+            device,
+            composer,
             &gpu_group1_layout,
             &textures.bindless_layout,
             &textures.sampler_array_layout,
@@ -6495,7 +7747,7 @@ impl Gfx3d {
         } else if std::env::var("WGR_GEOMETRY_LOCAL0_PUBLICATION").as_deref() == Ok("1") {
             1
         } else { 0 };
-        Gfx3d {
+        let mut g = Gfx3d {
             mesh_ack_enabled: std::env::var("WGR_GEOMETRY_MESH_ACK").is_ok_and(|v| v == "1"),
             registered_mesh_refs_enabled: std::env::var("WGR_GEOMETRY_REGISTERED_REFS").is_ok_and(|v| v == "1"),
             mesh_ack: None,
@@ -6506,9 +7758,17 @@ impl Gfx3d {
             cameras,
             conform,
             earth_heights: [0, 0],
+            earth_cover: 0,
+            lawn_earth: None,
+            earth_ocean: 0,
             earth_shadow: earth_shadow::EarthShadow::new(device),
             gi,
             world,
+            skin_blocks: StorageArray::new("wgr_3d_skin_blocks"),
+            shadow_skin_blocks: StorageArray::new("wgr_shadow_skin_blocks"),
+            shadow_skin_layout,
+            shadow_skin_bind: None,
+            shadow_skin_blocks_grew: false,
             palette,
             palette_content_witness: (std::env::var("WGR_GEOMETRY_PALETTE_CONTENT_WITNESS").as_deref() == Ok("1"))
                 .then(|| Box::new(palette_content_witness::PaletteContentWitness::default())),
@@ -6519,8 +7779,18 @@ impl Gfx3d {
             group1_skinned_bind: None,
             env_view: dummy_env_view,
             env_sampler,
-            reflect_ssr: reflect_ssr::ReflectSsr::new(device),
-            ssr_bound: (u64::MAX, u64::MAX),
+            reflect_ssr: reflect_ssr::ReflectSsr::new(device, composer),
+            ssgi,
+            sss_bend: sss_bend::SssBend::new(device),
+            rt: rt_scene::RtScene::new(),
+            rt_shadow: None,
+            rt_gi: None,
+            rt_posed: Vec::new(),
+            rt_char_diag: [0; 8],
+            skin_bake_windowed: false,
+            ssr_all: ssr_all::SsrAll::new(device, composer),
+            reflect_volume,
+            ssr_bound: (u64::MAX, u64::MAX, u64::MAX),
             env_gen: u64::MAX,
             shader,
             plain_layout: pipeline_layout,
@@ -6533,12 +7803,17 @@ impl Gfx3d {
             pipelines: FxHashMap::default(),
             prepass_pipelines: FxHashMap::default(),
             pipe_worker: None,
+            pipe_wait_last_report: None,
+            pipe_wait_reported: false,
+            pipe_key_log: None,
+            pipe_prewarm: None,
             depth: None,
             normal: None,
             depth_size: (0, 0),
             gpu_color_group1_bind: None,
             depth_sample_view: None,
             water_depth_view: None,
+            msaa_depth_view: None,
             depth_gen: 0,
             depth_resolve,
             depth_resolve_far,
@@ -6566,6 +7841,7 @@ impl Gfx3d {
             render_scale_lane: [0.0; 4],
             snow_surface: [0.0, -1.0, 0.0, 0.0],
             ground_weather: [0.0; 4],
+            cave_lane: [0.0, 1.0, 0.0, 0.0],
             layer_fog_requested: false,
             world_max_height: f32::NAN,
             terrain_height_blocks: None,
@@ -6578,6 +7854,7 @@ impl Gfx3d {
                 .ok()
                 .and_then(|v| v.parse::<f32>().ok()),
             cam_gtao_proj: Vec::new(),
+            cam_ssr_mats: Vec::new(),
             ui_depth: None,
             ui_depth_size: (0, 0),
             velocity_obj: None,
@@ -6588,9 +7865,13 @@ impl Gfx3d {
                 && std::env::var("WGR_GPU_OCCLUSION")
                     .map(|v| v != "0")
                     .unwrap_or(true),
+            occl_cur: None,
+            occl_prev: None,
             shadow_pass_ubo,
             shadow_caster_ssbo,
             shadow_plan: Vec::new(),
+            shadow_batch_args: None,
+            shadow_batch_args_cap: 0,
             local_shadow_count: 0,
             local_shadow_first_layer: 0,
             geometry_pass_facts: if std::env::var("WGR_GEOMETRY_PAGE_FIXTURE").as_deref()==Ok("1") {
@@ -6599,6 +7880,15 @@ impl Gfx3d {
             geometry_shadow_cull_mask: std::cell::Cell::new(0),
             shadow_keep_mask: std::cell::Cell::new(0),
             shadow_cull_skipped_mask: std::cell::Cell::new(0),
+            shadow_receiver_stamps: [None, None, None, None],
+            shadow_static_receiver_stamps: [None, None, None, None],
+            shadow_static: None,
+            shadow_static_gen: 0,
+            shadow_split_mask: std::cell::Cell::new(0),
+            shadow_split_dynamic: std::cell::Cell::new(0),
+            shadow_static_refresh: std::cell::Cell::new(0),
+            shadow_static_key: Default::default(),
+            shadow_static_stats: std::cell::Cell::new([0; 3]),
             shadow_target_draw_closed_mask: std::cell::Cell::new(0),
             local0_target_draw_closed: std::cell::Cell::new(false),
             gi_target_draw_closed: std::cell::Cell::new(false),
@@ -6653,12 +7943,32 @@ impl Gfx3d {
             sky_bake: None,
             sky_bakes_pending: Vec::new(),
             sky_volumes: FxHashMap::default(),
+            sky_host_scan: SkyHostScan::default(),
             sky_volume_uploads: Vec::new(),
             sky_volume_voxels: 0,
             sky_volume_free: Vec::new(),
             // Announced through the GAME log (drained by lib.rs into the LogSink on the first
             // frame) so a captured road screenshot can be matched to which arm produced it.
             queued_log: vec![road_pixel_conform_log_line()],
+            si_baker: si_impostor::enabled_from_env().then(|| {
+                si_impostor::SiBaker::new(
+                    device,
+                    composer,
+                    &textures.bindless_layout,
+                    &textures.sampler_array_layout,
+                    BAKED_VERT_SIZE,
+                    si_impostor::SiSettings::from_env(),
+                )
+            }),
+            si_queue: Vec::new(),
+            si_state: FxHashMap::default(),
+            si_atlases: Vec::new(),
+            si_bytes: 0,
+            si_quad: 0,
+            si_counts: [0; 5],
+            si_counts_logged: [0; 5],
+            si_cache_pending: Vec::new(),
+            si_cache_stats: [0.0; 4],
             staging_refusals: FxHashMap::default(),
             sky_volume_meta: StorageArray::new("wgr_sky_volume_meta"),
             sky_volume_data: StorageArray::new("wgr_sky_volume_data"),
@@ -6696,6 +8006,10 @@ impl Gfx3d {
             interior_pending_views: [None; sky_vis::DIRECTION_COUNT],
             interior_publication_rows: 0,
             interior_sky_cursor: 0,
+            interior_sky_dirty: [false; sky_vis::DIRECTION_COUNT],
+            retained_changes: Vec::new(),
+            interior_sky_cam: None,
+            interior_sky_diag: (None, [0; 8]),
             interior_sky_refresh: Vec::new(),
             gpu_sky_group1: Vec::new(),
             dummy_interior_sky_view,
@@ -6740,8 +8054,13 @@ impl Gfx3d {
             gpu_pipeline_early,
             gpu_pipeline_cutout,
             gpu_pipeline_early_cutout,
+            gpu_prepass_refill,
+            gpu_prepass_refill_cutout,
+            gpu_pipeline_early_ge,
+            gpu_pipeline_early_ge_cutout,
             gpu_prepass_pipeline_cutout,
             gpu_reflection_pipeline_cutout,
+            crown_sections: 0,
             gpu_reflection_pipeline,
             gpu_prepass_pipeline,
             gpu_velocity_pipeline,
@@ -6750,8 +8069,13 @@ impl Gfx3d {
             gpu_vel_bind: None,
             gpu_vel_bound_gen: u64::MAX,
             gpu_shadow_pipeline,
+            gpu_shadow_pipeline_paired,
+            gpu_shadow_pipeline_solid,
             gpu_rsm_pipeline,
             sun_dir: glam::Vec3::Y,
+            shadow_sway: [[0.0; 4]; 2],
+            leaf_loss: 0.0,
+            leaf_turn: 0.0,
             gpu_group1_layout,
             gpu_group1_bind: None,
             gpu_reflection_group1_bind: None,
@@ -6761,7 +8085,9 @@ impl Gfx3d {
             cull_debug_bind: None,
             meshes: SlotMap::with_key(),
             shared_meshes: SharedMeshes::default(),
-        }
+        };
+        g.start_pipeline_prewarm(device);
+        g
     }
 
     // Blend state for a WgrBlend id (None = opaque, no colour blend).
@@ -6857,8 +8183,11 @@ impl Gfx3d {
         if mains.is_empty() && prepass.is_empty() {
             return;
         }
-        let Some(w) = self.pipe_worker.as_ref() else { return };
+        let Some(w) = self.pipe_worker.as_mut() else { return };
         if mains.iter().all(|k| w.pending_main.contains(k)) && prepass.iter().all(|k| w.pending_prepass.contains(k)) {
+            // ROAD-LOAD: queued already -- possibly as a start-up prewarm job behind others; a draw
+            // is waiting for it now, so it goes first.
+            w.promote(&mains, &prepass);
             return;
         }
         let ctx = self.pipe_ctx();
@@ -6866,7 +8195,7 @@ impl Gfx3d {
         let mains: Vec<PipelineKey> = mains.into_iter().filter(|k| w.pending_main.insert(*k)).collect();
         let prepass: Vec<PrepassKey> = prepass.into_iter().filter(|k| w.pending_prepass.insert(*k)).collect();
         if !mains.is_empty() || !prepass.is_empty() {
-            w.submit(PipeJob { ctx, device: device.clone(), mains, prepass });
+            w.submit(PipeJob { ctx, device: device.clone(), mains, prepass, prewarm: false });
         }
     }
 
@@ -6877,12 +8206,92 @@ impl Gfx3d {
             for (k, p) in done.mains {
                 w.pending_main.remove(&k);
                 self.pipelines.insert(k, p);
+                if let Some(log) = self.pipe_key_log.as_mut() {
+                    log.note(pipeline_keys::AnyKey::Main(k));
+                }
             }
             for (k, p) in done.prepass {
                 w.pending_prepass.remove(&k);
                 self.prepass_pipelines.insert(k, p);
+                if let Some(log) = self.pipe_key_log.as_mut() {
+                    log.note(pipeline_keys::AnyKey::Prepass(k));
+                }
+            }
+            if done.prewarm {
+                if let Some((total, left, began)) = self.pipe_prewarm.as_mut() {
+                    *left = left.saturating_sub(1);
+                    if *left == 0 {
+                        self.queued_log.push(format!(
+                            "pipeline prewarm: {total} recorded variants built in {:.1} s (WGR_PIPELINE_PREWARM)",
+                            began.elapsed().as_secs_f64()
+                        ));
+                    }
+                }
             }
         }
+    }
+
+    /// ROAD-LOAD: create the background compile workers with the object renderer, and queue every
+    /// pipeline variant an earlier run recorded (pipeline_keys.rs), so they compile during the menu
+    /// and the world load rather than after the world is on screen.
+    fn start_pipeline_prewarm(&mut self, device: &wgpu::Device) {
+        // Unit tests build renderers on headless devices: no workers, no machine-wide key list.
+        if cfg!(test) || !pipe_async_enabled() {
+            return;
+        }
+        if self.pipe_worker.is_none() {
+            self.pipe_worker = Some(PipeWorker::new());
+        }
+        if !pipeline_keys::enabled() {
+            self.queued_log.push("pipeline prewarm: off (WGR_PIPELINE_PREWARM=0)".to_string());
+            return;
+        }
+        let path = pipeline_keys::default_path();
+        let keys = path.as_deref().map(pipeline_keys::load).unwrap_or_default();
+        self.pipe_key_log = Some(pipeline_keys::KeyLog::new(path.clone(), &keys));
+        let ctx = self.pipe_ctx();
+        let Some(w) = self.pipe_worker.as_mut() else { return };
+        let mut jobs = 0;
+        for key in &keys {
+            // One key per job, so both workers share the list.
+            let (mains, prepass) = match *key {
+                pipeline_keys::AnyKey::Main(k) if w.pending_main.insert(k) => (vec![k], Vec::new()),
+                pipeline_keys::AnyKey::Prepass(k) if w.pending_prepass.insert(k) => (Vec::new(), vec![k]),
+                _ => continue,
+            };
+            w.submit(PipeJob { ctx: ctx.clone(), device: device.clone(), mains, prepass, prewarm: true });
+            jobs += 1;
+        }
+        if jobs > 0 {
+            self.pipe_prewarm = Some((jobs, jobs, std::time::Instant::now()));
+        }
+        self.queued_log.push(format!(
+            "pipeline prewarm: {jobs} recorded variants queued from {} (WGR_PIPELINE_PREWARM=0 = off)",
+            path.as_deref().map_or_else(|| "(no cache directory)".into(), |p| p.display().to_string())
+        ));
+    }
+
+    /// ROAD-LOAD: once a second while draws are being left out for compiling pipelines, one log
+    /// line with the counts; one more when the last pending pipeline has arrived.
+    fn report_pipeline_waits(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = std::time::Instant::now();
+        if self.pipe_wait_last_report.is_some_and(|t| now.duration_since(t).as_secs_f32() < 1.0) {
+            return;
+        }
+        let pending = self.pipe_worker.as_ref().map_or(0, |w| w.pending_main.len() + w.pending_prepass.len());
+        let waited = PIPE_WAIT_DRAWS.swap(0, Relaxed);
+        let surface = PIPE_WAIT_SURFACE_DRAWS.swap(0, Relaxed);
+        if waited > 0 {
+            self.pipe_wait_reported = true;
+            self.queued_log.push(format!(
+                "pipeline wait: {waited} colour draws ({surface} on-surface: roads/decals) left out in the last second, {pending} pipelines still compiling (PERF-PIPE-ASYNC)"
+            ));
+        } else if self.pipe_wait_reported && pending == 0 {
+            self.pipe_wait_reported = false;
+            self.queued_log.push("pipeline wait: none -- every requested pipeline is built".to_string());
+        }
+        self.pipe_wait_last_report = Some(now);
     }
 
     /// PERF-PIPE-ASYNC: every pipeline this draw's passes use exists. A draw whose set is still
@@ -6986,13 +8395,22 @@ impl Gfx3d {
                 aabb_max[a] = aabb_max[a].max(p[a]);
             }
         }
+        let reach_xz = mesh_reach_xz(verts, aabb_min, aabb_max);
         let key = self.meshes.insert(Mesh {
             alloc,
             index_count: indices.len() as u32,
             vert_count: verts.len() as u32,
             skin: None,
+            skin_rigid: false,
             aabb_min,
             aabb_max,
+            reach_xz,
+            si_key: if self.si_baker.is_some() {
+                let k = mesh_content_key(verts, indices);
+                k[0] ^ k[1].rotate_left(1)
+            } else {
+                0
+            },
         });
         // New full-generational identity can change a formerly missing source.
         let created = key.data().as_ffi();
@@ -7090,13 +8508,17 @@ impl Gfx3d {
                     aabb_max[a] = aabb_max[a].max(p[a]);
                 }
             }
+            let reach_xz = mesh_reach_xz(verts, aabb_min, aabb_max);
             let key = self.meshes.insert(Mesh {
                 alloc,
                 index_count: indices.len() as u32,
                 vert_count: verts.len() as u32,
                 skin: None,
+                skin_rigid: false,
                 aabb_min,
                 aabb_max,
+                reach_xz,
+                si_key: content[0] ^ content[1].rotate_left(1),
             });
             self.shared_meshes.of_mesh.insert(key, content);
             self.shared_meshes.hits += 1;
@@ -7282,6 +8704,7 @@ impl Gfx3d {
         if bones.len() < n * 4 || weights.len() < n * 4 {
             return;
         }
+        mesh.skin_rigid = (0..n).all(|v| weights[v * 4] == 255);
         // Interleave to 8 bytes/vertex: [b0 b1 b2 b3 w0 w1 w2 w3].
         let mut data = Vec::with_capacity(n * 8);
         for v in 0..n {
@@ -7469,6 +8892,38 @@ impl Gfx3d {
     ) {
         self.bake_groups.clear();
         self.skin_base_vertex.clear();
+        // HW-RT: the CPU-posed characters (skinned meshes drawn without a palette) for the RT scene.
+        self.rt_posed.clear();
+        if crate::rt::active() {
+            // The meshes whose vertices were rewritten since the last frame: CPU-animated characters.
+            let updated: rustc_hash::FxHashSet<u64> = crate::rt::take_mesh_updates().into_iter().collect();
+            {
+                let meshes = &self.meshes;
+                let palette = draws.iter().filter(|d| d.palette_slot != NO_PALETTE).count() as u32;
+                let skin_np = draws
+                    .iter()
+                    .filter(|d| d.palette_slot == NO_PALETTE && meshes.get(KeyData::from_ffi(d.mesh).into()).is_some_and(|m| m.skin.is_some()))
+                    .count() as u32;
+                // [4] palette draws whose mesh is missing, [5] whose mesh has no skin data; [6]/[7] below.
+                let pal_missing = draws
+                    .iter()
+                    .filter(|d| d.palette_slot != NO_PALETTE && meshes.get(KeyData::from_ffi(d.mesh).into()).is_none())
+                    .count() as u32;
+                let pal_noskin = draws
+                    .iter()
+                    .filter(|d| d.palette_slot != NO_PALETTE && meshes.get(KeyData::from_ffi(d.mesh).into()).is_some_and(|m| m.skin.is_none()))
+                    .count() as u32;
+                self.rt_char_diag = [palette, skin_np, updated.len() as u32, draws.len() as u32, pal_missing, pal_noskin, 0, 0];
+            }
+            if self.rt.wanted {
+                let meshes = &self.meshes;
+                self.rt_posed = rt_scene::select_posed(draws, NO_PALETTE, |id| {
+                    meshes
+                        .get(KeyData::from_ffi(id).into())
+                        .is_some_and(|m| m.vert_count > 0 && (m.skin.is_some() || updated.contains(&id)))
+                });
+            }
+        }
         // bake_bind_cache persists across frames (mesh-keyed); it is invalidated only on
         // buffer growth (below) or mesh destroy/reskin, not rebuilt per frame.
         if !self.skin_bake_enabled {
@@ -7488,7 +8943,7 @@ impl Gfx3d {
         // (body, head, weapon), each of which needs its own baked slice against the
         // same block. Deduping by slot alone corrupts every sibling mesh.
         let mut out_base: u32 = 0;
-        let mut consider = |mesh_id: u64, palette_slot: u32, this: &mut Self| {
+        let mut consider = |mesh_id: u64, palette_slot: u32, rt_camera: u32, this: &mut Self| {
             if palette_slot == NO_PALETTE {
                 return;
             }
@@ -7510,14 +8965,17 @@ impl Gfx3d {
                 instance_count: 1,
                 vert_count: mesh.vert_count,
                 in_base_vertex: mesh.alloc.vbase,
+                rt_camera,
             });
             out_base += mesh.vert_count;
         };
         for d in draws {
-            consider(d.mesh, d.palette_slot, self);
+            consider(d.mesh, d.palette_slot, d.camera, self);
         }
+        // HW-RT diagnostics: the groups planned from the draws, before the casters and the buffer checks.
+        self.rt_char_diag[6] = self.bake_groups.len() as u32;
         for c in casters {
-            consider(c.mesh, c.palette_slot, self);
+            consider(c.mesh, c.palette_slot, BAKE_FROM_CASTER, self);
         }
         if self.bake_groups.is_empty() {
             return;
@@ -7547,7 +9005,8 @@ impl Gfx3d {
             self.skinned_vbuf = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("wgr_skinned_vbuf"),
                 size: cap,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX,
+                // HW-RT: skinned soldiers' BLAS are built from the baked vertices (empty unless RT is active).
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX | crate::rt::blas_input_usage(),
                 mapped_at_creation: false,
             }));
             self.skinned_cap = cap;
@@ -7564,6 +9023,20 @@ impl Gfx3d {
         // min_uniform_buffer_offset_alignment). Building the whole strided region in a
         // scratch buffer and writing it once replaces the per-group write_buffer that
         // showed up in captures as a copy-per-group.
+        // HW-RT diagnostics: the groups that reached the upload (casters included).
+        self.rt_char_diag[7] = self.bake_groups.len() as u32;
+        // The pool can outgrow one storage binding (2 GiB on the 3070; 2.28 GB on Everon with the Grove trees).
+        // The bake used to stop there -- characters fell back to VS skinning, and nothing posed reached the
+        // RT scene (HW-RT skinned=0, 2026-11-29). Instead each mesh reads the pool through its own window,
+        // starting at a vertex that is a multiple of SKIN_WINDOW_VERTS (68-byte vertices: 64 of them are
+        // 4352 bytes = 17 x 256, so the offset meets any storage-offset alignment up to 256). A pool that fits
+        // keeps the whole-pool binding and the old base vertex exactly.
+        let windowed = self.pool.vbuf().size() > device.limits().max_storage_buffer_binding_size as u64;
+        if windowed != self.skin_bake_windowed {
+            self.skin_bake_windowed = windowed;
+            self.bake_bind_cache.clear();
+            self.bake_bind_cache_prev.clear();
+        }
         self.skin_bake_params.ensure(device, self.bake_groups.len());
         let pbuf = self.skin_bake_params.buf.as_ref().unwrap();
         let stride = self.skin_bake_params.stride as usize;
@@ -7574,7 +9047,7 @@ impl Gfx3d {
                 instance_count: g.instance_count,
                 palette_base: g.palette_base,
                 out_base_vertex: g.out_base_vertex,
-                in_base_vertex: g.in_base_vertex,
+                in_base_vertex: if windowed { g.in_base_vertex % SKIN_WINDOW_VERTS } else { g.in_base_vertex },
                 _pad: [0; 3],
             };
             let off = i * stride;
@@ -7611,12 +9084,15 @@ impl Gfx3d {
         // line names the number that has to come down. Checked here rather than at pool
         // growth because this is the only place the whole pool is bound.
         let max_binding = device.limits().max_storage_buffer_binding_size as u64;
-        if pool_vbuf.size() > max_binding {
+        let align = u64::from(device.limits().min_storage_buffer_offset_alignment.max(1));
+        if windowed && (SKIN_WINDOW_VERTS as u64 * SKIN_VERT_BYTES) % align != 0 {
+            // A device whose offset alignment does not divide the window step: the old refusal.
             SKIN_BAKE_OVER_LIMIT.store(pool_vbuf.size(), std::sync::atomic::Ordering::Relaxed);
             self.bake_groups.clear();
             self.skin_base_vertex.clear();
             return;
         }
+        let _ = max_binding;
 
         let mut new_binds: Vec<(MeshKey, wgpu::BindGroup)> = Vec::new();
         for g in &self.bake_groups {
@@ -7637,7 +9113,17 @@ impl Gfx3d {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: pool_vbuf.as_entire_binding(),
+                        resource: if windowed {
+                            let start = (g.in_base_vertex / SKIN_WINDOW_VERTS) as u64 * SKIN_WINDOW_VERTS as u64;
+                            let verts = g.in_base_vertex as u64 - start + g.vert_count as u64;
+                            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: pool_vbuf,
+                                offset: start * SKIN_VERT_BYTES,
+                                size: std::num::NonZeroU64::new(verts * SKIN_VERT_BYTES),
+                            })
+                        } else {
+                            pool_vbuf.as_entire_binding()
+                        },
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -7744,7 +9230,9 @@ impl Gfx3d {
                 .depth_resolve_far
                 .as_mut()
                 .map(|dr_far| dr_far.resize(device, size.0, size.1, &depth_aspect));
+            self.msaa_depth_view = Some(depth_aspect);
         } else {
+            self.msaa_depth_view = None;
             // 1x: consumers sample the depth target's own depth aspect directly (exact — a single
             // sample, so no A2C edge poisoning; water and Hi-Z share it).
             self.depth_sample_view = Some(depth_aspect.clone());
@@ -7852,6 +9340,12 @@ impl Gfx3d {
 
     pub fn water_depth_view(&self) -> Option<&wgpu::TextureView> {
         self.water_depth_view.as_ref()
+    }
+
+    /// The multisampled scene depth (DepthOnly aspect) under MSAA, None at 1x. Same lifetime and
+    /// generation as `water_depth_view` (both are rebuilt by ensure_depth only).
+    pub fn msaa_depth_view(&self) -> Option<&wgpu::TextureView> {
+        self.msaa_depth_view.as_ref()
     }
 
     // Optional post-processing snapshot: nearest covered sample, refreshed at
@@ -8220,9 +9714,11 @@ impl Gfx3d {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: SHADOW_FORMAT,
+            // COPY_DST: SHADOW-CACHE copies a cascade's static layer in before its dynamic casters.
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let layer_views = (0..layers)
@@ -8249,6 +9745,71 @@ impl Gfx3d {
             layers,
         });
         self.shadow_gen += 1;
+        if std::env::var("WGR_SHADOW_TARGET_TRACE").is_ok_and(|v| v.trim() == "1") {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n % 20 == 0 {
+                self.queued_log.push(format!("[wgr] shadow target (re)allocated #{}: {res}^2 x {layers}", n + 1));
+            }
+        }
+    }
+
+    /// SHADOW-CACHE: the static cascade layers, one per sun cascade, same size and format as
+    /// the cascade target (copied into it whole every frame). Created on first use only; a
+    /// reallocation bumps `shadow_static_gen`, which invalidates every key.
+    fn ensure_shadow_static(&mut self, device: &wgpu::Device, res: u32, layers: u32) {
+        if let Some(t) = &self.shadow_static {
+            if t.res == res && t.layers == layers {
+                return;
+            }
+        }
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("wgr_shadow_static"),
+            size: wgpu::Extent3d { width: res, height: res, depth_or_array_layers: layers },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SHADOW_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let layer_views = (0..layers)
+            .map(|l| {
+                tex.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("wgr_shadow_static_layer"),
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: l,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let sample_view = tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("wgr_shadow_static_all"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        self.shadow_static = Some(ShadowTarget { tex, layer_views, sample_view, res, layers });
+        self.shadow_static_gen += 1;
+    }
+
+    /// SHADOW-CACHE: this frame's (split, dynamic) cascade masks from the engine's request. Split
+    /// needs the retained set (the static layer IS the retained set); without it there is nothing
+    /// to cache and the cascade renders as before.
+    fn shadow_split_plan(&self, pass: &WgrShadowPass, count: u32) -> (u32, u32) {
+        if !self.gpu_driven_enabled || count == 0 {
+            return (0, 0);
+        }
+        let split = (pass.cascade_keep_mask >> 8) & 0xF & ((1u32 << count.min(4)) - 1);
+        let sway = self.shadow_sway[0][0] > 0.0;
+        let from = shadow_cache_canopy_static_from();
+        let mut dynamic = 0;
+        for c in 0..count.min(4) {
+            if (split >> c) & 1 != 0 && sway && c < from {
+                dynamic |= 1 << c;
+            }
+        }
+        (split, dynamic)
     }
 
     fn ensure_shadow_pipelines(&mut self, device: &wgpu::Device) {
@@ -8403,8 +9964,7 @@ impl Gfx3d {
             tracker.capture(indices::CASCADES.start+c,row);
         }
         for k in 0..(shadow.local_count as usize).min(MAX_LOCAL_SHADOWS) {
-            let tile=shadow_res.unwrap_or(0)/LOCAL_ATLAS_GRID;
-            let origin_x=(k as u32%LOCAL_ATLAS_GRID)*tile;let origin_y=(k as u32/LOCAL_ATLAS_GRID)*tile;
+            let (origin_x,origin_y,tile)=local_tile_rect(k as u32,shadow_res.unwrap_or(0),local_shadow_hero(shadow.local_flags));
             let mut row=demand::combined_row(demand::LOCAL,3,shadow.local_vp[k],shadow.cam_pos,
                 (tile,tile,origin_x,origin_y),0);
             if shadow_res!=Some(shadow.resolution)||k>=self.local_shadow_count {row.status=5;}
@@ -8685,8 +10245,13 @@ impl Gfx3d {
         palette: &[WgrMat4],
         grass: &Grass,
     ) {
+        refresh_draw_switches();
         let count = pass.count.min(MAX_CASCADES);
-        self.shadow_keep_mask.set(if count > 0 { pass.cascade_keep_mask } else { 0 });
+        // Bits 0..3 only: the SHADOW-CACHE bits above them are read through shadow_split_plan.
+        self.shadow_keep_mask.set(if count > 0 { pass.cascade_keep_mask & 0xF } else { 0 });
+        self.shadow_split_mask.set(0);
+        self.shadow_split_dynamic.set(0);
+        self.shadow_static_refresh.set(0);
         // LGT-010: local views are work too. At night the sun has no cascades (count == 0)
         // and this used to return immediately -- so a spot light's shadow was impossible for
         // exactly the hours a spot light exists for.
@@ -8721,7 +10286,65 @@ impl Gfx3d {
         self.local_shadow_count = local;
         self.local_shadow_first_layer = count as usize;
         // LGT-015: the local views share ONE layer, tiled. `+1` not `+local`.
-        self.ensure_shadow_target(device, pass.resolution, count + u32::from(local > 0));
+        // SHADOW-LAYER-KEEP (2026-11-22, `WGR_SHADOW_LAYER_KEEP=0` = before): the local views' layer, once
+        // allocated, stays while the resolution does. A daylight point light that blinks (a muzzle flash) used to
+        // resize the array every time it came and went -- a new texture, every sun cascade re-rendered (shadow_gen)
+        // and the local layer drawn into fresh, uninitialised memory. An unused layer is never sampled (local_ctl.x
+        // is the light count), so keeping it changes no pixel; it costs one layer of VRAM after the first light.
+        let want_layers = count + u32::from(local > 0);
+        let layers = match &self.shadow_target {
+            Some(t) if shadow_layer_keep() && t.res == pass.resolution && t.layers == want_layers + 1 && local == 0 => t.layers,
+            _ => want_layers,
+        };
+        self.ensure_shadow_target(device, pass.resolution, layers);
+        // SHADOW-CACHE: which cascades split this frame, and which of their static layers must be
+        // re-drawn first -- the engine's reasons (bits 16..19) plus the renderer's own: a new
+        // layer, a changed retained set, a changed canopy partition, or a matrix that is not the
+        // layer's own carried to this camera.
+        let (split, dynamic) = self.shadow_split_plan(pass, count);
+        self.shadow_split_mask.set(split);
+        self.shadow_split_dynamic.set(dynamic);
+        let mut refresh = 0u32;
+        if split != 0 {
+            self.ensure_shadow_static(device, pass.resolution, count);
+            let epoch = self.cull.instance_epoch();
+            let cam = [pass.cam_pos[0], pass.cam_pos[1], pass.cam_pos[2]];
+            let mut forced = 0u32;
+            for c in 0..count.min(4) as usize {
+                if (split >> c) & 1 == 0 {
+                    self.shadow_static_key[c].set(None);
+                    continue;
+                }
+                let asked = (pass.cascade_keep_mask >> (16 + c)) & 1 != 0;
+                let canopy_static = (dynamic >> c) & 1 == 0;
+                let leaf = if canopy_static { self.leaf_loss.to_bits() } else { 0 };
+                let valid = self.shadow_static_key[c].get().is_some_and(|k| {
+                    k.layer_gen == self.shadow_static_gen && k.epoch == epoch && k.canopy_static == canopy_static &&
+                        k.leaf == leaf && shadow_static_matches(&k, &pass.light_vp[c], cam)
+                });
+                if asked || !valid {
+                    refresh |= 1 << c;
+                    forced += u32::from(!asked);
+                }
+            }
+            let mut st = self.shadow_static_stats.get();
+            st[0] += split.count_ones();
+            st[1] += refresh.count_ones();
+            st[2] += forced;
+            if st[0] >= 1800 {
+                self.queued_log.push(format!(
+                    "[wgr] shadow cache: {} of {} split cascade-frames re-drew the static layer ({} on the renderer's \
+                     own check: new layer, retained-set change or matrix mismatch); canopies dynamic mask 0x{:X}",
+                    st[1], st[0], st[2], dynamic));
+                st = [0; 3];
+            }
+            self.shadow_static_stats.set(st);
+        } else {
+            for k in &self.shadow_static_key {
+                k.set(None);
+            }
+        }
+        self.shadow_static_refresh.set(refresh);
         self.ensure_shadow_pipelines(device);
         self.ensure_local_tile_clear(device);
         self.plan_local_cache(pass, casters, palette, count as usize, local);
@@ -8732,7 +10355,9 @@ impl Gfx3d {
         for c in 0..count as usize {
             let entry = ShadowPassUbo {
                 light_vp: pass.light_vp[c],
-                cam_pos: pass.cam_pos,
+                cam_pos: [pass.cam_pos[0], pass.cam_pos[1], pass.cam_pos[2], self.shadow_season_lane()],
+                sway_d: self.shadow_sway[0],
+                sway_e: self.shadow_sway[1],
             };
             queue.write_buffer(
                 buf,
@@ -8743,7 +10368,9 @@ impl Gfx3d {
         for k in 0..local {
             let entry = ShadowPassUbo {
                 light_vp: pass.local_vp[k],
-                cam_pos: pass.cam_pos,
+                cam_pos: [pass.cam_pos[0], pass.cam_pos[1], pass.cam_pos[2], self.shadow_season_lane()],
+                sway_d: self.shadow_sway[0],
+                sway_e: self.shadow_sway[1],
             };
             queue.write_buffer(
                 buf,
@@ -8768,7 +10395,22 @@ impl Gfx3d {
         // bucket); a caster in several cascades is packed once per cascade (its data is
         // cascade-independent, but its bucket position isn't).
         let mut caster_gpu: Vec<ShadowCasterGpu> = Vec::with_capacity(casters.len());
+        // SKIN-PALETTE-ARRAY: each packed caster's palette block (0 for a rigid one), and the skinned casters' own
+        // buckets: with the palette as one array they instance like rigid ones (mesh, section, alpha, texture).
+        let skin_array = skin_palette_array();
+        let mut caster_blocks: Vec<u32> = Vec::with_capacity(if skin_array { casters.len() } else { 0 });
+        let mut skin_bucket_index: FxHashMap<ShadowBucketKey, usize> = FxHashMap::default();
         let mut bucket_index: FxHashMap<ShadowBucketKey, usize> = FxHashMap::default();
+        // UMBAU-U1d (see shadow_batch_baked)
+        let u1d = shadow_batch_baked() && shadow_state_track() && self.indirect_enabled && self.skinned_vbuf.is_some();
+        let mut baked_list: Vec<((bool, u64, usize), (u32, u32))> = Vec::new();
+        let mut shadow_args: Vec<DrawIndexedIndirectArgs> = Vec::new();
+        // UMBAU-U1f (see shadow_multi_rigid): same gates as U1d
+        let u1f = shadow_multi_rigid() && shadow_state_track() && self.indirect_enabled;
+        let mut rigid_multi: Vec<(usize, u32, u32)> = Vec::new();
+        // UMBAU-A4: [bucket draws without U1d, draw calls now] over all views, plus baked casters
+        let class_on = direct_class_on();
+        let mut shadow_class = [0u32; 2];
         // LGT-010: views, not cascades. 0..count are the sun's; count..count+local are the
         // spot lights'. A caster's mask bit is its VIEW index throughout -- C++ sets bit
         // count+k for the lights whose volume it falls in -- so one plan and one loop serve
@@ -8777,6 +10419,8 @@ impl Gfx3d {
             // Buckets in first-seen order + their member caster indices.
             let mut buckets: Vec<(u32, Vec<u32>)> = Vec::new();
             bucket_index.clear();
+            let mut skin_buckets: Vec<(u32, Vec<u32>)> = Vec::new();
+            skin_bucket_index.clear();
             let mut cascade: Vec<ShadowBucket> = Vec::new();
             for (i, caster) in casters.iter().enumerate() {
                 if caster.cascade_mask & (1 << c) == 0 || caster.index_count == 0 {
@@ -8798,7 +10442,21 @@ impl Gfx3d {
                 };
                 let skinned =
                     caster.palette_slot != NO_PALETTE && mesh.skin.is_some() && baked.is_none();
-                if skinned {
+                if skinned && skin_array && skin_instance_on() {
+                    let key = ShadowBucketKey {
+                        mesh: caster.mesh,
+                        index_begin: caster.index_begin,
+                        index_count: caster.index_count,
+                        alpha,
+                        texture_id: if alpha { caster.texture_id } else { 0 },
+                        sampler: if alpha { caster.sampler.0 } else { 0 },
+                    };
+                    let bi = *skin_bucket_index.entry(key).or_insert_with(|| {
+                        skin_buckets.push((i as u32, Vec::new()));
+                        skin_buckets.len() - 1
+                    });
+                    skin_buckets[bi].1.push(i as u32);
+                } else if skinned {
                     // Skinned casters read the bone palette, not the SSBO; base_instance is
                     // unused by their shader, but pack an entry so the array stays dense.
                     let base = caster_gpu.len() as u32;
@@ -8807,11 +10465,19 @@ impl Gfx3d {
                         conform0: caster.conform0,
                         conform2: caster.conform2,
                     });
+                    // SKIN-PALETTE-ARRAY with WGR_SKIN_INSTANCE=0: one caster, its own block
+                    if skin_array { caster_blocks.push(caster.palette_slot); }
                     cascade.push(ShadowBucket {
                         repr: i as u32,
                         base,
                         count: 1,
+                        multi: 0,
+                        arg_offset: 0,
                     });
+                } else if let Some(bv) = baked.filter(|_| u1d) {
+                    // UMBAU-U1d: grouped below, after the view's casters are walked.
+                    let tex = if alpha { caster.texture_id } else { 0 };
+                    baked_list.push(((alpha, tex, caster.sampler.index()), (i as u32, bv)));
                 } else if baked.is_some() {
                     // Baked caster: the rigid vs_solid/vs_alpha reads casters[instance].world,
                     // so pack an IDENTITY world (the pose's world is folded into the palette,
@@ -8823,10 +10489,13 @@ impl Gfx3d {
                         conform0: [0.0; 4],
                         conform2: [0.0; 4],
                     });
+                    if skin_array { caster_blocks.push(0); }
                     cascade.push(ShadowBucket {
                         repr: i as u32,
                         base,
                         count: 1,
+                        multi: 0,
+                        arg_offset: 0,
                     });
                 } else {
                     let key = ShadowBucketKey {
@@ -8844,6 +10513,48 @@ impl Gfx3d {
                     buckets[bi].1.push(i as u32);
                 }
             }
+            // UMBAU-U1f: rigid buckets grouped by what the loop binds for them.
+            let buckets: Vec<(u32, Vec<u32>)> = if u1f && buckets.len() > 1 {
+                let keyed: Vec<((bool, u64, usize), (u32, Vec<u32>))> = buckets
+                    .into_iter()
+                    .map(|(repr, members)| {
+                        let c = &casters[repr as usize];
+                        let alpha = c.alpha_ref > 0.0;
+                        ((alpha, if alpha { c.texture_id } else { 0 }, c.sampler.index()), (repr, members))
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(keyed.len());
+                // where the flush below will pack the next bucket
+                let mut packed = caster_gpu.len() as u32;
+                for (_, group) in group_by_first_seen(&keyed) {
+                    let n = group.len() as u32;
+                    let arg_offset = (shadow_args.len() as u64 * INDIRECT_ARG_SIZE) as u32;
+                    for (k, (repr, members)) in group.into_iter().enumerate() {
+                        let base = packed;
+                        packed += members.len() as u32;
+                        if n >= 2 {
+                            let c = &casters[repr as usize];
+                            let (ibase, vbase) = self
+                                .meshes
+                                .get(KeyData::from_ffi(c.mesh).into())
+                                .map_or((0, 0), |m| (m.alloc.ibase, m.alloc.vbase));
+                            shadow_args.push(DrawIndexedIndirectArgs {
+                                index_count: c.index_count,
+                                instance_count: members.len() as u32,
+                                first_index: ibase + c.index_begin,
+                                base_vertex: vbase as i32,
+                                first_instance: base,
+                            });
+                            rigid_multi.push((out.len(), if k == 0 { n } else { SHADOW_RUN_MEMBER }, arg_offset));
+                        }
+                        out.push((repr, members));
+                    }
+                }
+                out
+            } else {
+                buckets
+            };
+            let flush_start = cascade.len();
             // Flush the cascade's coalesced buckets: pack each contiguously.
             for (repr, members) in buckets {
                 let base = caster_gpu.len() as u32;
@@ -8855,14 +10566,94 @@ impl Gfx3d {
                         conform0: caster.conform0,
                         conform2: caster.conform2,
                     });
+                    if skin_array { caster_blocks.push(0); }
                 }
                 cascade.push(ShadowBucket {
                     repr,
                     base,
                     count: bcount,
+                    multi: 0,
+                    arg_offset: 0,
                 });
             }
+            for (i, multi, arg_offset) in rigid_multi.drain(..) {
+                cascade[flush_start + i].multi = multi;
+                cascade[flush_start + i].arg_offset = arg_offset;
+            }
+            // SKIN-PALETTE-ARRAY: the skinned buckets, each one instanced draw over its members' records.
+            for (repr, members) in skin_buckets {
+                let base = caster_gpu.len() as u32;
+                for &mi in &members {
+                    let caster = &casters[mi as usize];
+                    caster_gpu.push(ShadowCasterGpu { world: caster.world, conform0: caster.conform0, conform2: caster.conform2 });
+                    caster_blocks.push(caster.palette_slot);
+                }
+                cascade.push(ShadowBucket { repr, base, count: members.len() as u32, multi: 0, arg_offset: 0 });
+            }
+            // UMBAU-U1d: this view's baked casters, one multi-draw per (alpha, texture, sampler).
+            for (_, members) in group_by_first_seen(&baked_list) {
+                let n = members.len() as u32;
+                let arg_offset = (shadow_args.len() as u64 * INDIRECT_ARG_SIZE) as u32;
+                for (k, &(mi, bv)) in members.iter().enumerate() {
+                    let caster = &casters[mi as usize];
+                    let base = caster_gpu.len() as u32;
+                    caster_gpu.push(ShadowCasterGpu {
+                        world: IDENTITY_MAT4,
+                        conform0: [0.0; 4],
+                        conform2: [0.0; 4],
+                    });
+                    if skin_array { caster_blocks.push(0); }
+                    let multi = if n < 2 { 0 } else if k == 0 { n } else { SHADOW_RUN_MEMBER };
+                    if n >= 2 {
+                        // the mesh was resolved when the caster was bucketed a moment ago
+                        let ibase = self.meshes.get(KeyData::from_ffi(caster.mesh).into()).map_or(0, |m| m.alloc.ibase);
+                        shadow_args.push(DrawIndexedIndirectArgs {
+                            index_count: caster.index_count,
+                            instance_count: 1,
+                            first_index: ibase + caster.index_begin,
+                            base_vertex: bv as i32,
+                            first_instance: base,
+                        });
+                    }
+                    cascade.push(ShadowBucket { repr: mi, base, count: 1, multi, arg_offset });
+                }
+            }
+            baked_list.clear();
+            if class_on {
+                // without U1d every bucket is one call; with it a run's members are not
+                shadow_class[0] += cascade.len() as u32;
+                shadow_class[1] += cascade.iter().filter(|b| b.multi != SHADOW_RUN_MEMBER).count() as u32;
+            }
             self.shadow_plan.push(cascade);
+        }
+        // UMBAU-U1d: the views' baked-caster runs.
+        if !shadow_args.is_empty() {
+            let bytes = shadow_args.len() as u64 * INDIRECT_ARG_SIZE;
+            if self.shadow_batch_args_cap < bytes || self.shadow_batch_args.is_none() {
+                let cap = bytes.next_power_of_two().max(4096);
+                self.shadow_batch_args = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("wgr_shadow_batch_args"),
+                    size: cap,
+                    usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.shadow_batch_args_cap = cap;
+            }
+            queue.write_buffer(self.shadow_batch_args.as_ref().unwrap(), 0, bytemuck::cast_slice(&shadow_args));
+        }
+        if class_on {
+            static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 300 == 0 {
+                let baked = casters.iter().filter(|c| {
+                    self.meshes.get(KeyData::from_ffi(c.mesh).into()).is_some_and(|m| m.skin.is_some())
+                        && self.baked_draw_base(c.palette_slot, c.mesh).is_some()
+                }).count();
+                self.queued_log.push(format!(
+                    "[wgr] UMBAU-A4 shadow class: {} views, {} casters ({} baked) | bucket draws {} -> draw calls {} (U1d {}, U1f {})",
+                    count as usize + local, casters.len(), baked, shadow_class[0], shadow_class[1],
+                    if u1d { "on" } else { "off" }, if u1f { "on" } else { "off" }
+                ));
+            }
         }
         // Upload the whole reordered array in ONE write_buffer (indexed in-shader by
         // base_instance) — replaces the per-caster dynamic-UBO write loop.
@@ -8872,6 +10663,16 @@ impl Gfx3d {
         let buf = self.shadow_caster_ssbo.buf.as_ref().unwrap();
         if !caster_gpu.is_empty() {
             queue.write_buffer(buf, 0, bytemuck::cast_slice(&caster_gpu));
+        }
+        if skin_array {
+            debug_assert_eq!(caster_blocks.len(), caster_gpu.len());
+            self.shadow_skin_blocks_grew |= self.shadow_skin_blocks.ensure(device, (caster_blocks.len().max(1) * 4) as u64);
+            if let Some(b) = self.shadow_skin_blocks.buf.as_ref() {
+                if !caster_blocks.is_empty() {
+                    queue.write_buffer(b, 0, bytemuck::cast_slice(&caster_blocks));
+                }
+            }
+            self.shadow_skin_blocks_grew |= grew;
         }
         if grew || self.shadow_caster_bind.is_none() {
             self.shadow_caster_bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -8941,7 +10742,7 @@ impl Gfx3d {
         // view count -- clamping `total_views` to it would have silently dropped every local
         // view past the first.
         let total_views = count as usize + local;
-        let local_tile = target.res / LOCAL_ATLAS_GRID;
+        let local_hero = local_shadow_hero(pass.local_flags);
         // LGT-026: one bracket around the whole local block (see the region choice below).
         let mut local_timer_open = false;
         for c in 0..total_views {
@@ -8965,7 +10766,9 @@ impl Gfx3d {
             }
             // PERF 2026-10-14: a far sun cascade the engine kept from an earlier frame is the
             // same saving -- its layer already holds depth for the box it is sampled with.
-            if !is_local && c < 32 && (pass.cascade_keep_mask >> c) & 1 != 0 &&
+            // shadow_keep_mask, not pass.cascade_keep_mask: prepare_cull may have vetoed a keep
+            // whose receiver planes no longer cover the slice (SOLSTICE-PORT-2 (b)).
+            if !is_local && c < 32 && (self.shadow_keep_mask.get() >> c) & 1 != 0 &&
                 self.shadow_gen_rendered.get() == self.shadow_gen {
                 continue;
             }
@@ -8974,10 +10777,14 @@ impl Gfx3d {
                 self.cull.dispatch_shadow(encoder, c);
                 self.shadow_cull_skipped_mask.set(self.shadow_cull_skipped_mask.get() & !(1 << c));
             }
+            // SHADOW-CACHE: a split cascade starts from its static layer rather than a clear.
+            let split_c = !is_local && c < 4 && (self.shadow_split_mask.get() >> c) & 1 != 0 &&
+                self.shadow_static.as_ref().is_some_and(|s| s.res == target.res && (c as u32) < s.layers);
+            let dynamic_c = split_c && (self.shadow_split_dynamic.get() >> c) & 1 != 0;
             // LGT-026: and so a local view can no longer CLEAR THE LAYER, because the tiles it
             // would wipe are the cached ones it is being run beside. Every local view loads and
             // resets only its own tile, with the clear-quad below.
-            let depth_load = if is_local {
+            let depth_load = if is_local || split_c {
                 wgpu::LoadOp::Load
             } else {
                 wgpu::LoadOp::Clear(1.0)
@@ -9007,6 +10814,64 @@ impl Gfx3d {
                 timers.cpu_begin(r);
                 timers.begin(encoder, r);
             }
+            // SHADOW-CACHE, inside the cascade's timer region so its cost is this cascade's:
+            // (1) re-draw the static layer when asked -- the retained set under the STATIC
+            // partition (no canopies, or everything when the canopies count as static here),
+            // nothing else; (2) copy it into the cascade; (3) cull the canopies for the dynamic
+            // draw below. The CPU casters and grass then draw over it exactly as into a cleared
+            // layer, with the same matrix the static layer was drawn with.
+            if split_c {
+                let st = self.shadow_static.as_ref().unwrap();
+                let off = (ubo_slot as u64 * self.shadow_pass_ubo.stride) as u32;
+                if (self.shadow_static_refresh.get() >> c) & 1 != 0 {
+                    self.cull.dispatch_shadow_alt(encoder, c);
+                    {
+                        let mut sp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("wgr_shadow_static"),
+                            color_attachments: &[],
+                            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                                view: &st.layer_views[c],
+                                depth_ops: Some(wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(1.0),
+                                    store: wgpu::StoreOp::Store,
+                                }),
+                                stencil_ops: None,
+                            }),
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        self.draw_gpu_driven_shadow(&mut sp, textures, off, c);
+                    }
+                    let canopy_static = !dynamic_c;
+                    self.shadow_static_key[c].set(Some(ShadowStaticKey {
+                        layer_gen: self.shadow_static_gen,
+                        epoch: self.cull.instance_epoch(),
+                        canopy_static,
+                        leaf: if canopy_static { self.leaf_loss.to_bits() } else { 0 },
+                        vp: pass.light_vp[c],
+                        cam: [pass.cam_pos[0], pass.cam_pos[1], pass.cam_pos[2]],
+                    }));
+                }
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &st.tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: 0, y: 0, z: c as u32 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &target.tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: 0, y: 0, z: c as u32 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d { width: target.res, height: target.res, depth_or_array_layers: 1 },
+                );
+                if dynamic_c {
+                    self.cull.dispatch_shadow(encoder, c);
+                }
+            }
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("wgr_shadow_cascade"),
                 color_attachments: &[],
@@ -9031,8 +10896,7 @@ impl Gfx3d {
                 // This view's tile. The scissor matters as much as the viewport: a viewport
                 // only maps NDC, it does not stop a triangle that lands outside the tile from
                 // writing into a neighbour's depth.
-                let tx = (local_index as u32 % LOCAL_ATLAS_GRID) * local_tile;
-                let ty = (local_index as u32 / LOCAL_ATLAS_GRID) * local_tile;
+                let (tx, ty, local_tile) = local_tile_rect(local_index as u32, target.res, local_hero);
                 rp.set_viewport(tx as f32, ty as f32, local_tile as f32, local_tile as f32, 0.0, 1.0);
                 rp.set_scissor_rect(tx, ty, local_tile, local_tile);
                 // LGT-026: reset THIS tile and nothing else. The attachment loaded, because the
@@ -9068,7 +10932,12 @@ impl Gfx3d {
                 let mut b4_set = false;
                 let mut ibuf_set = false;
                 let mut last_v0: (*const wgpu::Buffer, u64) = (std::ptr::null(), u64::MAX);
+                let mut last_v1: usize = 0; // SKIN-VB-TRACK
                 for bucket in plan {
+                    // UMBAU-U1d: drawn by its run's first bucket.
+                    if bucket.multi == SHADOW_RUN_MEMBER {
+                        continue;
+                    }
                     let caster = &casters[bucket.repr as usize];
                     let Some(mesh) = self.meshes.get(KeyData::from_ffi(caster.mesh).into()) else {
                         continue;
@@ -9092,15 +10961,23 @@ impl Gfx3d {
                         last_pipe = pipe;
                     }
                     if let Some(skin) = skin {
-                        let Some(palette_bind) = self.palette.bind.as_ref() else {
+                        // SKIN-PALETTE-ARRAY: the array bind, no offset (the block rides skin_blocks[instance])
+                        let array = skin_palette_array();
+                        let Some(palette_bind) = (if array { self.shadow_skin_bind.as_ref() } else { self.palette.bind.as_ref() }) else {
                             continue;
                         };
-                        let off = caster.palette_slot as u64 * self.palette.stride;
+                        let off = if array { u64::MAX - 2 } else { caster.palette_slot as u64 * self.palette.stride };
                         if !track || !std::ptr::eq(palette_bind, last_b1.0) || off != last_b1.1 {
-                            rp.set_bind_group(1, palette_bind, &[off as u32]);
+                            let o = off as u32;
+                            let offsets: &[u32] = if array { &[] } else { std::slice::from_ref(&o) };
+                            rp.set_bind_group(1, palette_bind, offsets);
                             last_b1 = (palette_bind, off);
                         }
-                        rp.set_vertex_buffer(1, skin.slice(..));
+                        let skin_id = skin as *const wgpu::Buffer as usize;
+                        if !track || !skin_vb_track() || last_v1 != skin_id {
+                            rp.set_vertex_buffer(1, skin.slice(..));
+                            last_v1 = skin_id;
+                        }
                     } else {
                         // Whole-buffer storage bound once; each instance's slot travels as
                         // base_instance (read via @builtin(instance_index)) — no dynamic offset.
@@ -9153,6 +11030,14 @@ impl Gfx3d {
                         rp.set_index_buffer(self.pool.ibuf().slice(..), wgpu::IndexFormat::Uint32);
                         ibuf_set = true;
                     }
+                    // UMBAU-U1d: a baked run -- bound exactly as its first caster (whole baked
+                    // buffer, rigid pipeline, its texture/sampler, which every member shares).
+                    if bucket.multi >= 2 {
+                        if let Some(args) = self.shadow_batch_args.as_ref() {
+                            rp.multi_draw_indexed_indirect(args, bucket.arg_offset as u64, bucket.multi);
+                        }
+                        continue;
+                    }
                     let first = mesh.alloc.ibase + caster.index_begin;
                     rp.draw_indexed(
                         first..(first + caster.index_count),
@@ -9164,7 +11049,13 @@ impl Gfx3d {
 
             // GPU-driven retained set casts into this cascade (no-op when GPU-driven is off,
             // or when the cascade has no survivors). Drawn last into the same depth attachment.
-            let gpu_depth_draw_recorded = self.draw_gpu_driven_shadow(&mut rp, textures, pass_ubo_off, c);
+            // SHADOW-CACHE: a split cascade's retained casters are in its static layer, except the
+            // canopies it draws per frame (culled above under the DYNAMIC partition).
+            let gpu_depth_draw_recorded = if split_c && !dynamic_c {
+                false
+            } else {
+                self.draw_gpu_driven_shadow(&mut rp, textures, pass_ubo_off, c)
+            };
             // GRASS SHADOWS ARE THE ENTIRE SHADOW COST, AND MOST OF IT IS SPENT OFF-SCREEN.
             //
             // draw_shadow has no cascade awareness: it submits the near-ring blade instances
@@ -9306,6 +11197,8 @@ impl Gfx3d {
         let pass_entry = ShadowPassUbo {
             light_vp: *light_vp,
             cam_pos: [0.0; 4],
+            sway_d: self.shadow_sway[0],
+            sway_e: self.shadow_sway[1],
         };
         queue.write_buffer(
             self.shadow_pass_ubo.buf.as_ref().unwrap(),
@@ -9404,9 +11297,36 @@ impl Gfx3d {
         true
     }
 
+    /// LAWN: the parallax grass layer's atlas and numbers for the Whole World ground (lawn::earth_compiled).
+    pub fn set_lawn_earth(&mut self, lawn: Option<crate::lawn::LawnEarthBind>) {
+        self.lawn_earth = lawn;
+    }
+
     /// The whole world's elevation pyramid: its atlas and lookup textures (ids from the texture registry; 0 = none).
     pub fn set_earth_heights(&mut self, atlas: u64, lookup: u64) {
         self.earth_heights = [atlas, lookup];
+    }
+
+    /// EARTH-COVER: the elevation pyramid's WorldCover atlas (a texture id; 0 = none).
+    pub fn set_earth_cover(&mut self, atlas: u64) {
+        self.earth_cover = atlas;
+    }
+
+    /// EARTH-CITIES: a new WorldCover mask round the camera (earth_city/mod.rs); false when the towns are not
+    /// compiled in (WGR_EARTH_CITIES unset).
+    pub fn set_earth_city_mask(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mask: crate::earth_city::CityMask) -> bool {
+        match self.conform.city.as_mut() {
+            Some(c) => {
+                c.set_mask(device, queue, mask);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// EARTH-COAST: the ocean grid's texture id (EarthOcean.hpp), 0 = none (the coast is off).
+    pub fn set_earth_ocean(&mut self, texture: u64) {
+        self.earth_ocean = texture;
     }
 
     /// The whole world's terrain sun shadow: the next rows of a map under way (before the scene's passes).
@@ -9418,7 +11338,10 @@ impl Gfx3d {
         let atlas = textures.texture_view(self.earth_heights[0]);
         let lookup = textures.texture_view(self.earth_heights[1]);
         let to_sun = self.sun_dir;
-        self.earth_shadow.update(device, queue, encoder, Some((self.earth_heights, &atlas, &lookup)), to_sun);
+        // EARTH-CANOPY-SHADOW: the WorldCover atlas beside the heights (same slots); only a live one
+        let cover = (self.earth_cover != 0 && textures.is_live(self.earth_cover))
+            .then(|| (self.earth_cover, textures.texture_view(self.earth_cover)));
+        self.earth_shadow.update(device, queue, encoder, Some((self.earth_heights, &atlas, &lookup)), cover, to_sun);
     }
 
     pub fn set_surface_rays(&self, queue: &wgpu::Queue, params: &[[f32; 4]; 4]) {
@@ -9475,20 +11398,30 @@ impl Gfx3d {
         // per-camera gate in the upload loop below.
         gtao_camera: usize,
     ) {
+        self.shadow_sway = [
+            [foliage.sway_strength, foliage.sway_speed, foliage.wind_dir_x, foliage.wind_dir_z],
+            [foliage.sway_time, foliage.wind_gust, foliage.sway_leaf, foliage.sway_stiffness],
+        ];
         // Lend the terrain heightmap + its sampling params to the mesh conform group
         // (group 4) so vs_main can conform ClipLand vegetation to SurfaceY per vertex.
         let earth_views = (self.earth_heights[0] != 0 && self.earth_heights[1] != 0)
             .then(|| (textures.texture_view(self.earth_heights[0]), textures.texture_view(self.earth_heights[1])));
         let (shadow_view, shadow_params) = self.earth_shadow.front();
+        let ocean_view = (self.earth_ocean != 0).then(|| textures.texture_view(self.earth_ocean));
         let shadow_live = earth_views.is_some() && shadow_params[2][1] > 0.5;
         self.conform.ensure(device, queue, heightmap_view, heightmap_gen, conform_params, snow, holes,
                             (if earth_views.is_some() { self.earth_heights } else { [0, 0] }, earth_views),
-                            (self.earth_shadow.generation, shadow_live.then_some(shadow_view), shadow_params));
+                            (self.earth_shadow.generation, shadow_live.then_some(shadow_view), shadow_params),
+                            (self.earth_ocean, ocean_view),
+                            self.lawn_earth.as_ref());
         // DZ-003: take Sky's reflection env map. The env texture is created once and never
         // resized, so gen 0 binds it exactly once and this is a no-op every frame after.
         // Both the per-draw group-1 binds (below) and the GPU-driven group-1 binds
         // (rebuild_gpu_group1) borrow it, so a change forces both to rebuild.
-        let env_changed = self.set_env_view(env_view, 0);
+        // R.5: which env the objects read follows the runtime reflection level (Sky's own 256x128
+        // map while off, the objects' 1024x512 bake while on), so its generation does too: the
+        // group(1) binds are rebuilt when the level crosses Off.
+        let env_changed = self.set_env_view(env_view, if crate::sky::env_prefilter::enabled() { 2 } else { 1 });
         if env_changed {
             self.gpu_group1_bind = None;
         }
@@ -9512,6 +11445,14 @@ impl Gfx3d {
             // structure, so every camera in the frame reads the same one correctly.
             let main = cameras.get(gtao_camera).unwrap_or(&cameras[0]);
             let sky_cam = glam::Vec3::new(main.cam_pos[0], main.cam_pos[1], main.cam_pos[2]);
+            {
+                let mut changes = std::mem::take(&mut self.retained_changes);
+                changes.clear();
+                self.cull.drain_sky_changes(|c| changes.push(c));
+                self.weather_cover.mark_changes(&changes);
+                self.weather_cover_far.mark_changes(&changes);
+                self.retained_changes = changes;
+            }
             self.prepare_interior_sky(device, sky_cam);
             // Snow that can reach a surface on this world, not every configured snowline -- and,
             // per map, a surface INSIDE that map (PERF-COVER-LOCAL-SNOW): nothing reads a cover map
@@ -9548,6 +11489,8 @@ impl Gfx3d {
                 .is_some_and(|cell| cell.get().needs_retry());
             let (gi_origin, gi_spacing) = self.gi.prepare(queue, sky_cam, self.sun_dir, epoch,
                 gi_retry);
+            // REFLECT-VOL: the panes' march reads the grid where THIS frame's shaders find it.
+            self.reflect_ssr.set_volume_lanes(queue, reflect_volume::shader_lanes(self.gi.voxel.lanes()));
             if let Some(cell) = &self.gi_rsm_publication {
                 let mut state = cell.get();
                 if !self.gi.rsm_eligible.get() {
@@ -9577,6 +11520,10 @@ impl Gfx3d {
                 .as_ref()
                 .map(|(_, _, v)| v)
                 .unwrap_or(&self.dummy_interior_sky_view);
+            // REN-GI-012: the screen-space GI target follows the scene depth's size.
+            self.ssgi.ensure(device, self.depth_size);
+            self.sss_bend.ensure(device, self.depth_size);
+            self.ssr_all.ensure(device, self.depth_size);
             self.cameras.ensure(
                 device,
                 cameras.len(),
@@ -9594,7 +11541,11 @@ impl Gfx3d {
                 cloud_shadow_view,
                 &self.gi.view,
                 &self.gi.dist_view,
-                self.gi.generation,
+                self.ssgi.view(),
+                self.sss_bend.view(),
+                self.ssr_all.view(),
+                self.gi.generation ^ (self.ssgi.generation << 32) ^ (self.sss_bend.generation << 48)
+                    ^ (self.ssr_all.generation << 56),
                 self.weather_cover.target.as_ref().map(|(_,v)|v).unwrap_or(&self.weather_cover.dummy),
                 &self.weather_cover.dummy,
                 self.weather_cover.generation,
@@ -9633,6 +11584,13 @@ impl Gfx3d {
                     self.cam_gtao_proj.resize(i + 1, [1.0, 1.0, 0.1]);
                 }
                 self.cam_gtao_proj[i] = [c.proj[0], c.proj[5], -c.proj[14]];
+                // REFLECT-001 R.6: the trace pass marches in this camera's view space.
+                if self.cam_ssr_mats.len() <= i {
+                    self.cam_ssr_mats.resize(i + 1, ([0.0; 16], [0.0; 16]));
+                }
+                self.cam_ssr_mats[i] = (c.proj, c.view);
+                // HW-RT: the TLAS is built camera-relative, so it needs each camera's world position.
+                self.rt.note_camera(i, c.cam_pos);
                 // Foliage knobs (frame.foliage / frame.foliageb) after inv_view_proj — same
                 // append pattern; 32 B, matching the +32 in CameraGroup::new's bind_size.
                 camera_upload.write_buffer(
@@ -9722,7 +11680,12 @@ impl Gfx3d {
                     sv.strength,
                     sv.floor,
                 ];
-                let knobs_b = [kernel_uv, bias_ndc, sv.directional, 0.0];
+                // .w (spare until FOREST-VOX-DEFAULT): the LOD metric per metre the object cull uses
+                // this frame, k = lod_inv_width * lod_scale -- level L is drawn from r_L / k metres on.
+                // The forest-vox hand-over band (gpu_driven.wgsl vox_fade_rejected, vox.wgsl) starts
+                // where the voxel-replaced level does, which this is the only way for a shader to know.
+                let vox_k = self.cull_inputs.lod_inv_width * self.cull_inputs.lod_scale;
+                let knobs_b = [kernel_uv, bias_ndc, sv.directional, if vox_k.is_finite() { vox_k } else { 0.0 }];
                 let sky_base = base
                     + std::mem::size_of::<WgrCamera>() as u64
                     + 64
@@ -9756,6 +11719,8 @@ impl Gfx3d {
                     gs.basis as f32,
                 ];
                 let gi_origin_lane = [gi_origin.x, gi_origin.y, gi_origin.z, gi_spacing];
+                // TUNNEL-OPTIK A3-A5 (frame.wgsl `cave`), unconditional: all zero above ground.
+                camera_upload.write_buffer(buf, base + self.cameras.bind_size - 352, bytemuck::cast_slice(&self.cave_lane));
                 camera_upload.write_buffer(buf, base + self.cameras.bind_size - 336, bytemuck::cast_slice(&gi_lane));
                 camera_upload.write_buffer(buf, base + self.cameras.bind_size - 320, bytemuck::cast_slice(&gi_origin_lane));
                 // Material Debug (frame.wgsl `matdbg`). Written unconditionally and derived
@@ -9789,7 +11754,8 @@ impl Gfx3d {
                 // view and the planar reflection must all shade their normal-mapped surfaces the
                 // same way the main view does. Gating a surface property on the GTAO camera is
                 // how you get a rifle whose receiver is flat while the wall behind it is not.
-                let relief = [normal_cavity(), sky_specular(), 0.0f32, 0.0f32];
+                // z, w: SEASON-LEAVES leaf loss and turn, the same for every view (frame.wgsl `relief`).
+                let relief = [normal_cavity(), sky_specular(), self.leaf_loss, self.leaf_turn];
                 camera_upload.write_buffer(
                     buf,
                     base + self.cameras.bind_size - 272,
@@ -9848,6 +11814,7 @@ impl Gfx3d {
         // Track buffer regrowth so the combined group-1 bind groups (which borrow
         // these buffers) are rebuilt only when one actually moved.
         let mut world_grew = false;
+        let mut skin_blocks_grew = false;
         let mut palette_grew = false;
         let mut material_grew = false;
         if !order.is_empty() {
@@ -9906,6 +11873,20 @@ impl Gfx3d {
                 }
             }
 
+            // SKIN-PALETTE-ARRAY: each slot's palette block, read by vs_skinned (0 for every other slot).
+            if skin_palette_array() {
+                let blocks: Vec<u32> = order
+                    .iter()
+                    .map(|&i| {
+                        let p = draws[i as usize].palette_slot;
+                        if p == NO_PALETTE { 0 } else { p }
+                    })
+                    .collect();
+                skin_blocks_grew = self.skin_blocks.ensure(device, (blocks.len() * 4) as u64);
+                if let Some(b) = self.skin_blocks.buf.as_ref() {
+                    queue.write_buffer(b, 0, bytemuck::cast_slice(&blocks));
+                }
+            }
             const MAT_SZ: usize = std::mem::size_of::<MaterialUbo>();
             let mat_bytes = (n * MAT_SZ) as u64;
             material_grew = self.material.ensure(device, mat_bytes);
@@ -9925,6 +11906,7 @@ impl Gfx3d {
                     self.group1_skinned_bind = None;
                     self.note_staging_refusal("material", mat_bytes, n);
                 }
+                let earth_cover_slot = textures.texture_slot(self.earth_cover);
                 if let Some(mut view) = staged {
                     let (chunks, _rem) = view.slice(..).into_chunks::<MAT_SZ>();
                     chunks.write_iter(order.iter().enumerate().map(|(material_slot, &i)| {
@@ -9940,6 +11922,16 @@ impl Gfx3d {
                         emissive[3] = f32::from_bits(packed);
                         let normal_slot = textures.texture_slot(d.normal_texture_id);
                         let normal_packed = (normal_slot << 3) | (d.sampler.index() as u32 & 0x7);
+                        // FABLEFLIGHT WP2: the Earth ground draws' material atlas rides local_specular.w
+                        // (the Earth branch of shader3d returns before that lane's other readers).
+                        let mut local_specular = d.mat_local_specular;
+                        if d.earth_material_texture_id != 0 {
+                            // bits 3..15 the material atlas's slot, 16..31 EARTH-COVER's (0 = none; object_cap 8192)
+                            local_specular[3] = f32::from_bits(
+                                ((textures.texture_slot(d.earth_material_texture_id) & 0x1fff) << 3)
+                                    | ((earth_cover_slot & 0xffff) << 16),
+                            );
+                        }
                         bytemuck::cast::<MaterialUbo, [u8; MAT_SZ]>(MaterialUbo {
                             emissive,
                             sun_ambient: d.mat_sun_ambient,
@@ -9947,10 +11939,11 @@ impl Gfx3d {
                             light_diffuse: d.mat_light_diffuse,
                             light_ambient: d.mat_light_ambient,
                             specular: d.mat_specular,
-                            local_specular: d.mat_local_specular,
+                            local_specular,
                             reflect0: d.mat_reflect0,
-                            reflect1: reflect1_with_specular_map(
+                            reflect1: direct_reflect1(
                                 d.mat_reflect1,
+                                d.flags,
                                 textures.texture_slot(d.reflect_specular_texture_id),
                                 d.sampler.index() as u32,
                             ),
@@ -10032,8 +12025,13 @@ impl Gfx3d {
         // frame's bind is recoverable, an object draw with no bind at all is not.
         let mipfb_moved = self.mip_feedback_grew;
         let mipfb = self.mip_feedback.buffer().cloned();
-        // REFLECT-001 phase E: the SSR inputs moved (prev-colour realloc, depth resize).
-        let ssr_key = (self.reflect_ssr.generation, self.depth_gen);
+        // REFLECT-001 phase E: the SSR inputs moved (prev-colour realloc, depth resize). R.6: the
+        // trace pass' hit target follows the depth size and the level's resolution; a new one
+        // bumps the generation, so it is (re)made here, before the binds.
+        self.reflect_ssr.ensure_trace(device, self.depth_size);
+        // REFLECT-VOL: its half-resolution target follows the depth size too.
+        self.reflect_volume.ensure(device, self.depth_size);
+        let ssr_key = (self.reflect_ssr.generation, self.depth_gen, self.reflect_volume.generation);
         let ssr_moved = ssr_key != self.ssr_bound;
         let ssr_color = self.reflect_ssr.color_view().clone();
         let ssr_depth = self
@@ -10059,7 +12057,10 @@ impl Gfx3d {
                     &ssr_color,
                     &ssr_depth,
                     &self.reflect_ssr,
+                    &self.reflect_volume,
+                    &self.gi.voxel,
                     "wgr_3d_group1_plain_bind",
+                    None,
                 ));
             }
         }
@@ -10068,7 +12069,15 @@ impl Gfx3d {
             self.palette.buf.as_ref(),
             self.material.buf.as_ref(),
         ) {
-            if palette_grew || material_grew || env_changed || mipfb_moved || ssr_moved || self.group1_skinned_bind.is_none() {
+            let skin_array = if skin_palette_array() {
+                self.skin_blocks.buf.as_ref().map(|b| (b, palette_storage_size(device, pal_buf)))
+            } else {
+                None
+            };
+            if (skin_palette_array() && skin_array.is_none()) {
+                self.group1_skinned_bind = None;
+            } else if palette_grew || material_grew || env_changed || mipfb_moved || ssr_moved || skin_blocks_grew
+                || self.group1_skinned_bind.is_none() {
                 self.group1_skinned_bind = Some(build_group1_bind(
                     device,
                     &self.group1_skinned_layout,
@@ -10081,8 +12090,35 @@ impl Gfx3d {
                     &ssr_color,
                     &ssr_depth,
                     &self.reflect_ssr,
+                    &self.reflect_volume,
+                    &self.gi.voxel,
                     "wgr_3d_group1_skinned_bind",
+                    skin_array,
                 ));
+            }
+        }
+        // SKIN-PALETTE-ARRAY: the skinned shadow casters' group 1 (palette array + their blocks), rebuilt with the palette.
+        if let (Some(layout), Some(pal_buf), Some(blocks)) =
+            (self.shadow_skin_layout.as_ref(), self.palette.buf.as_ref(), self.shadow_skin_blocks.buf.as_ref())
+        {
+            if palette_grew || self.shadow_skin_blocks_grew || self.shadow_skin_bind.is_none() {
+                let whole = palette_storage_size(device, pal_buf);
+                self.shadow_skin_bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("wgr_shadow_skin_array_bind"),
+                    layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: pal_buf,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(whole),
+                            }),
+                        },
+                        wgpu::BindGroupEntry { binding: 12, resource: blocks.as_entire_binding() },
+                    ],
+                }));
+                self.shadow_skin_blocks_grew = false;
             }
         }
         // A bind skipped above (its buffers not yet allocated) is None and builds against the
@@ -10096,20 +12132,25 @@ impl Gfx3d {
             self.pipe_worker = Some(PipeWorker::new());
         }
         self.poll_pipelines();
+        self.report_pipeline_waits();
         if let Ok(mut q) = PIPELINE_TIMING_LOG.lock() {
             self.queued_log.append(&mut q);
         }
         for d in draws {
-            let has_skin = self
+            let (has_skin, rigid_skin) = self
                 .meshes
                 .get(KeyData::from_ffi(d.mesh).into())
-                .is_some_and(|m| m.skin.is_some());
+                .map_or((false, false), |m| (m.skin.is_some(), m.skin.is_some() && m.skin_rigid));
             // A baked draw draws through the RIGID pipeline (identity world + baked verts),
             // so build the plain variant for it, not the skinned one.
             let baked = self.baked_draw_base(d.palette_slot, d.mesh).is_some() && has_skin;
             let skinned = d.palette_slot != NO_PALETTE && has_skin && !baked;
             if self.pipe_worker.is_some() {
                 self.request_pipelines(device, d, skinned);
+                // PERF-GPU-PARTS: the rest-pose stand-in while the skinned set compiles.
+                if skinned && rigid_skin {
+                    self.request_pipelines(device, d, false);
+                }
                 continue;
             }
             let (mains, prepass) = required_pipelines(d, skinned);
@@ -10141,6 +12182,21 @@ impl Gfx3d {
                 if self.weather_cover_far.view.is_some() { self.weather_cover_far.direct.push((*d,slot as u32)); }
             }
         }
+        // PERF-EARTH-SNOW: draw each cover map again only when what it shows can have changed.
+        {
+            let cam = cameras.get(gtao_camera).or(cameras.first()).map_or([0.0; 3], |c| [c.cam_pos[0], c.cam_pos[1], c.cam_pos[2]]);
+            let retained = self.gpu_driven_enabled && self.cull.instance_count() > 0;
+            for far in [false, true] {
+                let map = if far { &self.weather_cover_far } else { &self.weather_cover };
+                if map.view.is_none() { continue; }
+                let dynamic = self.cull.dynamic_hash_in(map.bounds);
+                let map = if far { &mut self.weather_cover_far } else { &mut self.weather_cover };
+                let mut keys = std::mem::take(&mut map.frame_direct);
+                weather_cover::direct_keys(&map.direct, cam, &mut keys);
+                map.frame_direct = keys;
+                map.decide_reuse(dynamic, retained);
+            }
+        }
     }
 
     // Build the frame's instancing plan from the command stream. Consecutive
@@ -10162,10 +12218,33 @@ impl Gfx3d {
         // (draws indices), and a key->bucket map to coalesce.
         let mut buckets: Vec<(u32, Vec<u32>)> = Vec::new();
         let mut bucket_index: FxHashMap<BucketKey, usize> = FxHashMap::default();
+        // UMBAU-U1c: the current run's baked opaque draws ((camera, pipeline), draws index).
+        let mut baked_run: Vec<((u32, PipelineKey), u32)> = Vec::new();
+        let reorder_baked = baked_reorder();
 
         // Emit the current run's buckets (each becomes one instanced draw over a
         // contiguous slot range) and reset it. Called at every barrier.
         fn flush_run(
+            order: &mut Vec<u32>,
+            ops: &mut Vec<Plan3dOp>,
+            buckets: &mut Vec<(u32, Vec<u32>)>,
+            bucket_index: &mut FxHashMap<BucketKey, usize>,
+            baked: &mut Vec<((u32, PipelineKey), u32)>,
+        ) {
+            flush_buckets(order, ops, buckets, bucket_index);
+            // UMBAU-U1c: the run's baked draws, after its buckets, grouped by (camera, pipeline).
+            if !baked.is_empty() {
+                for (_, members) in group_by_first_seen(baked) {
+                    for arg in members {
+                        let base = order.len() as u32;
+                        order.push(arg);
+                        ops.push(Plan3dOp::Draw3D { draw: arg, base, count: 1, kind: DrawKind::Direct });
+                    }
+                }
+                baked.clear();
+            }
+        }
+        fn flush_buckets(
             order: &mut Vec<u32>,
             ops: &mut Vec<Plan3dOp>,
             buckets: &mut Vec<(u32, Vec<u32>)>,
@@ -10206,10 +12285,18 @@ impl Gfx3d {
                 }
                 let skinned = d.palette_slot != NO_PALETTE && mesh.skin.is_some();
                 let pkey = PipelineKey::from_draw(d, false);
-                let instanceable = !skinned
-                    && d.blend == WgrBlend::Opaque
+                let opaque_tw = d.blend == WgrBlend::Opaque
                     && pkey.offset == Offset::None
                     && d.depth == WgrDepthMode::TestWrite;
+                // SKIN-PALETTE-ARRAY: a VS-skinned opaque section instances too -- each instance reads its own
+                // palette block (skin_blocks[instance]) and material. Like the rigid buckets it leaves its place in
+                // the run: only pixels where two draws of one run meet at exactly the same depth can differ.
+                let skin_instanced = skinned
+                    && opaque_tw
+                    && skin_palette_array()
+                    && skin_instance_on()
+                    && self.baked_draw_base(d.palette_slot, d.mesh).is_none();
+                let instanceable = (!skinned && opaque_tw) || skin_instanced;
                 if instanceable {
                     let key = BucketKey {
                         mesh: d.mesh,
@@ -10217,16 +12304,26 @@ impl Gfx3d {
                         index_count: d.index_count,
                         camera: d.camera,
                         pipeline: pkey,
+                        skinned,
                     };
                     let bi = *bucket_index.entry(key).or_insert_with(|| {
                         buckets.push((cmd.arg, Vec::new()));
                         buckets.len() - 1
                     });
                     buckets[bi].1.push(cmd.arg);
+                } else if reorder_baked
+                    && skinned
+                    && d.blend == WgrBlend::Opaque
+                    && pkey.offset == Offset::None
+                    && d.depth == WgrDepthMode::TestWrite
+                    && self.baked_draw_base(d.palette_slot, d.mesh).is_some()
+                {
+                    // UMBAU-U1c: a baked opaque section stays in the run (see baked_reorder).
+                    baked_run.push(((d.camera, pkey), cmd.arg));
                 } else {
                     // Barrier draw: keep its position by flushing the run first, then
                     // emit it standalone (its own slot, count 1).
-                    flush_run(&mut order, &mut ops, &mut buckets, &mut bucket_index);
+                    flush_run(&mut order, &mut ops, &mut buckets, &mut bucket_index, &mut baked_run);
                     let base = order.len() as u32;
                     order.push(cmd.arg);
                     ops.push(Plan3dOp::Draw3D {
@@ -10239,26 +12336,26 @@ impl Gfx3d {
                     });
                 }
             } else if cmd.kind == WgrCmdKind::Draw2D as u32 {
-                flush_run(&mut order, &mut ops, &mut buckets, &mut bucket_index);
+                flush_run(&mut order, &mut ops, &mut buckets, &mut bucket_index, &mut baked_run);
                 ops.push(Plan3dOp::Draw2D(cmd.arg));
             } else if cmd.kind == WgrCmdKind::DrawTerrain as u32 {
-                flush_run(&mut order, &mut ops, &mut buckets, &mut bucket_index);
+                flush_run(&mut order, &mut ops, &mut buckets, &mut bucket_index, &mut baked_run);
                 ops.push(Plan3dOp::Terrain(cmd.arg));
             } else if cmd.kind == WgrCmdKind::DrawWater as u32 {
-                flush_run(&mut order, &mut ops, &mut buckets, &mut bucket_index);
+                flush_run(&mut order, &mut ops, &mut buckets, &mut bucket_index, &mut baked_run);
                 ops.push(Plan3dOp::Water(cmd.arg));
             } else if cmd.kind == WgrCmdKind::DrawGrass as u32 {
-                flush_run(&mut order, &mut ops, &mut buckets, &mut bucket_index);
+                flush_run(&mut order, &mut ops, &mut buckets, &mut bucket_index, &mut baked_run);
                 ops.push(Plan3dOp::Grass(cmd.arg));
             } else if cmd.kind == WgrCmdKind::ClearDepth as u32 {
-                flush_run(&mut order, &mut ops, &mut buckets, &mut bucket_index);
+                flush_run(&mut order, &mut ops, &mut buckets, &mut bucket_index, &mut baked_run);
                 ops.push(Plan3dOp::ClearDepth);
             } else if cmd.kind == WgrCmdKind::Resolve as u32 {
-                flush_run(&mut order, &mut ops, &mut buckets, &mut bucket_index);
+                flush_run(&mut order, &mut ops, &mut buckets, &mut bucket_index, &mut baked_run);
                 ops.push(Plan3dOp::Resolve);
             }
         }
-        flush_run(&mut order, &mut ops, &mut buckets, &mut bucket_index);
+        flush_run(&mut order, &mut ops, &mut buckets, &mut bucket_index, &mut baked_run);
         Plan3d { order, ops }
     }
 
@@ -10300,6 +12397,12 @@ impl Gfx3d {
                 *kind = DrawKind::Direct;
                 continue;
             };
+            // SKIN-PALETTE-ARRAY: a skinned bucket binds its own skin stream at slot 1 and its vertices sliced from the
+            // mesh's base, which an indirect arg over the whole pool cannot express: it stays an instanced draw_one.
+            if d.palette_slot != NO_PALETTE && mesh.skin.is_some() {
+                *kind = DrawKind::Direct;
+                continue;
+            }
             let offset = args.len() as u64 * INDIRECT_ARG_SIZE;
             args.push(DrawIndexedIndirectArgs {
                 index_count: d.index_count,
@@ -10342,7 +12445,13 @@ impl Gfx3d {
     // Only Direct ops whose draw_one would take the plain rigid path with the whole pool vertex
     // buffer (no skin buffer, not baked) can share an args buffer; `mode` Exact keeps twin draws
     // out. Mirrors draw_one's own guards so a batch never holds a draw draw_one would drop.
-    fn direct_batch_sig(&self, op: &Plan3dOp, draws: &[WgrDraw3D], mode: DirectBatchMode) -> Option<DirectBatchSig> {
+    // UMBAU-U1a: baked skinned draws join too when `allow_baked` (see batch_baked).
+    fn direct_batch_sig(&self, op: &Plan3dOp, draws: &[WgrDraw3D], mode: DirectBatchMode, allow_baked: bool) -> Option<DirectBatchSig> {
+        Some(self.direct_batch_member(op, draws, mode, allow_baked)?.0)
+    }
+
+    // The signature plus the member's base_vertex in the buffer its run binds.
+    fn direct_batch_member(&self, op: &Plan3dOp, draws: &[WgrDraw3D], mode: DirectBatchMode, allow_baked: bool) -> Option<(DirectBatchSig, u32)> {
         let Plan3dOp::Draw3D { draw, count, kind: DrawKind::Direct, .. } = op else {
             return None;
         };
@@ -10351,19 +12460,106 @@ impl Gfx3d {
             return None;
         }
         let mesh = self.meshes.get(KeyData::from_ffi(d.mesh).into())?;
-        if mesh.skin.is_some() || d.index_begin + d.index_count > mesh.index_count {
+        if d.index_begin + d.index_count > mesh.index_count {
             return None;
+        }
+        let has_skin = mesh.skin.is_some();
+        let baked_base = if has_skin { self.baked_draw_base(d.palette_slot, d.mesh) } else { None };
+        let (baked, vbase) = direct_batch_vertex_source(has_skin, baked_base, mesh.alloc.vbase, allow_baked)?;
+        if baked && self.skinned_vbuf.is_none() {
+            return None; // draw_one drops it
         }
         let twin = draw_solid_blend_prepassed(d);
         if twin && mode != DirectBatchMode::All {
             return None;
         }
-        Some(DirectBatchSig {
+        Some((DirectBatchSig {
             camera: d.camera,
             pipeline: PipelineKey::from_draw(d, false),
             twin,
             replay: direct_batch_replay_bits(d),
-        })
+            baked,
+        }, vbase))
+    }
+
+    // UMBAU-A4: what the Direct ops of this frame's plan are, and how many draw calls the colour
+    // pass and the prepass issue for them now / with baked draws batched (U1a) / with the prepass
+    // batched (U1b). `islands` = runs of consecutive skinned ops with an instanced op on both
+    // sides: each one split a plan_3d bucket run (plan_3d treats every skinned draw as a barrier).
+    fn direct_class_log(&mut self, draws: &[WgrDraw3D], ops: &[Plan3dOp], mode: DirectBatchMode) {
+        static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 300 != 0 {
+            return;
+        }
+        let mode = if mode == DirectBatchMode::Off { DirectBatchMode::All } else { mode };
+        // [instanced ops, direct, baked prepassed, baked other, vs-skinned, rigid prepassed, rigid other]
+        let mut c = [0u32; 7];
+        let mut islands = 0u32;
+        // 0 = no instanced op since the last barrier, 1 = instanced op seen, 2 = inside a skinned
+        // island that followed an instanced op
+        let mut island_state = 0u8;
+        let prepass_drawn = |d: &WgrDraw3D| PipelineKey::from_draw(d, false).prepassed() || draw_solid_blend_prepassed(d);
+        for op in ops {
+            let Plan3dOp::Draw3D { draw, kind, .. } = op else {
+                island_state = 0;
+                continue;
+            };
+            let Some(d) = draws.get(*draw as usize) else { continue };
+            if matches!(kind, DrawKind::IndirectEligible | DrawKind::Indirect(_)) {
+                c[0] += 1;
+                if island_state == 2 {
+                    islands += 1;
+                }
+                island_state = 1;
+                continue;
+            }
+            c[1] += 1;
+            let has_skin = self.meshes.get(KeyData::from_ffi(d.mesh).into()).is_some_and(|m| m.skin.is_some());
+            let skinned = has_skin && d.palette_slot != NO_PALETTE;
+            let baked = has_skin && self.baked_draw_base(d.palette_slot, d.mesh).is_some();
+            let pre = draw_is_prepassed(d);
+            c[match (skinned, baked, pre) {
+                (true, true, true) => 2,
+                (true, true, false) => 3,
+                (true, false, _) => 4,
+                (false, _, true) => 5,
+                (false, _, false) => 6,
+            }] += 1;
+            island_state = match (skinned, island_state) {
+                (true, 1) | (true, 2) => 2,
+                (true, _) => 0,
+                (false, _) => 0,
+            };
+        }
+        // Draw calls for the direct ops: every op is one call, a run of n saves n - 1.
+        let calls = |allow_baked: bool, prepass: bool| -> (u32, u32) {
+            let sigs: Vec<Option<DirectBatchSig>> =
+                ops.iter().map(|op| self.direct_batch_sig(op, draws, mode, allow_baked)).collect();
+            let drawn = |i: usize| match &ops[i] {
+                Plan3dOp::Draw3D { draw, kind: DrawKind::Direct, .. } => {
+                    draws.get(*draw as usize).is_some_and(|d| !prepass || prepass_drawn(d))
+                }
+                _ => false,
+            };
+            let all = (0..ops.len()).filter(|&i| drawn(i)).count() as u32;
+            let saved: u32 = direct_batch_runs(&sigs)
+                .into_iter()
+                .filter(|r| drawn(r.start))
+                .map(|r| (r.end - r.start - 1) as u32)
+                .sum();
+            (all, all - saved)
+        };
+        let (colour_all, colour_now) = calls(false, false);
+        let (_, colour_baked) = calls(true, false);
+        let (prepass_all, prepass_rigid) = calls(false, true);
+        let (_, prepass_baked) = calls(true, true);
+        self.queued_log.push(format!(
+            "[wgr] UMBAU-A4 direct class: instanced ops {} | direct {} (baked prepassed {}, baked other {}, \
+             vs-skinned {}, rigid prepassed {}, rigid other {}) | skinned islands splitting runs {} | \
+             colour calls {} -> WGPU-033 now {} -> +baked {} | prepass calls {} -> batched {} -> +baked {} ({mode:?})",
+            c[0], c[1], c[2], c[3], c[4], c[5], c[6], islands,
+            colour_all, colour_now, colour_baked, prepass_all, prepass_rigid, prepass_baked
+        ));
     }
 
     // WGPU-033: fold runs of consecutive Direct ops with one signature into a DirectBatch op
@@ -10378,11 +12574,16 @@ impl Gfx3d {
         ops: &mut [Plan3dOp],
     ) {
         let mode = direct_batch_mode();
+        if direct_class_on() {
+            self.direct_class_log(draws, ops, mode);
+        }
         if mode == DirectBatchMode::Off || !self.indirect_enabled || !vb_whole() {
             return;
         }
-        let sigs: Vec<Option<DirectBatchSig>> =
-            ops.iter().map(|op| self.direct_batch_sig(op, draws, mode)).collect();
+        let allow_baked = batch_baked();
+        let members: Vec<Option<(DirectBatchSig, u32)>> =
+            ops.iter().map(|op| self.direct_batch_member(op, draws, mode, allow_baked)).collect();
+        let sigs: Vec<Option<DirectBatchSig>> = members.iter().map(|m| m.map(|(s, _)| s)).collect();
         let runs_found = direct_batch_runs(&sigs);
         let mut args: Vec<DrawIndexedIndirectArgs> = Vec::new();
         let (mut runs, mut twin_runs) = (0u32, 0u32);
@@ -10390,19 +12591,21 @@ impl Gfx3d {
             let (i, j) = (run.start, run.end);
             let twin = sigs[i].is_some_and(|s| s.twin);
             let arg_offset = (args.len() as u64 * INDIRECT_ARG_SIZE) as u32;
-            for op in ops[i..j].iter_mut() {
+            for (k, op) in ops[i..j].iter_mut().enumerate() {
                 let Plan3dOp::Draw3D { draw, base, count, kind } = op else {
                     unreachable!("direct_batch_sig accepts Draw3D ops only");
                 };
                 let d = &draws[*draw as usize];
-                // direct_batch_sig resolved this mesh a moment ago; nothing ran in between.
+                // direct_batch_member resolved this mesh a moment ago; nothing ran in between.
                 let key: MeshKey = KeyData::from_ffi(d.mesh).into();
                 let mesh = &self.meshes[key];
+                // UMBAU-U1a: the pool's vbase, or the bake's base in the baked buffer.
+                let vbase = members[i + k].map_or(mesh.alloc.vbase, |(_, v)| v);
                 args.push(DrawIndexedIndirectArgs {
                     index_count: d.index_count,
                     instance_count: *count,
                     first_index: mesh.alloc.ibase + d.index_begin,
-                    base_vertex: mesh.alloc.vbase as i32,
+                    base_vertex: vbase as i32,
                     first_instance: *base,
                 });
                 *kind = DrawKind::Batched;
@@ -10489,9 +12692,26 @@ impl Gfx3d {
         if baked.is_some() && self.skinned_vbuf.is_none() {
             return;
         }
-        let skinned = d.palette_slot != NO_PALETTE && mesh.skin.is_some() && baked.is_none();
+        let mut skinned = d.palette_slot != NO_PALETTE && mesh.skin.is_some() && baked.is_none();
+        let weather = matches!(mode, Pass3dMode::Weather | Pass3dMode::WeatherFar);
+        // PERF-GPU-PARTS: a vehicle's first draws through the skinned path need skinned variants
+        // of its materials, compiled off the render thread (~1-1.7 s each, 2026-10-31: a driving
+        // Peugeot was invisible for ten seconds, its shadow there). Until they arrive a rigid-
+        // parts mesh draws its rest pose with the rigid variant -- the vertex buffer holds exactly
+        // that, placed by the draw's own world -- so at worst a wheel stands still for a moment.
+        if skinned && !weather && mesh.skin_rigid && !self.draw_ready(d, true) && self.draw_ready(d, false) {
+            skinned = false;
+        }
         let base_key = PipelineKey::from_draw(d, skinned);
-        if !matches!(mode, Pass3dMode::Weather | Pass3dMode::WeatherFar) && !self.draw_ready(d, skinned) {
+        if !weather && !self.draw_ready(d, skinned) {
+            // ROAD-LOAD: counted, so a run says how many draws a compile kept off screen
+            // (OnSurface = roads and decals, separately: the owner's "road loads late").
+            if matches!(mode, Pass3dMode::Color { .. }) {
+                PIPE_WAIT_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if d.flags & DRAW3D_ON_SURFACE != 0 {
+                    PIPE_WAIT_SURFACE_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             return;
         }
         if matches!(mode, Pass3dMode::Color { .. }) && draw_solid_blend_prepassed(d) {
@@ -10590,15 +12810,28 @@ impl Gfx3d {
         // Group 1: plain = whole-buffer world/material (frame-constant, bind once);
         // skinned = bone palette at a per-draw dynamic offset.
         if skinned {
-            let off = (d.palette_slot as u64 * self.palette.stride) as u32;
+            // SKIN-PALETTE-ARRAY: one bind for every skinned draw (the block rides skin_blocks[instance]).
+            let array = skin_palette_array();
+            let off = if array { u32::MAX } else { (d.palette_slot as u64 * self.palette.stride) as u32 };
             if st.skinned_off != Some(off) {
-                pass.set_bind_group(1, self.group1_skinned_bind.as_ref().unwrap(), &[off]);
+                // UMBAU-B1: group 5 by default (crate::shaders::obj_group).
+                bind_stat(2); // UMBAU-A3
+                let offsets: &[u32] = if array { &[] } else { std::slice::from_ref(&off) };
+                pass.set_bind_group(crate::shaders::obj_group(), self.group1_skinned_bind.as_ref().unwrap(), offsets);
                 st.skinned_off = Some(off);
             }
             st.group1_plain = false;
-            pass.set_vertex_buffer(1, mesh.skin.as_ref().unwrap().slice(..));
+            // SKIN-VB-TRACK: a figure's sections are consecutive draws of one mesh, so its skin buffer was re-set
+            // for every section; only the slot-1 binding is skipped, the draw is the same.
+            let skin = mesh.skin.as_ref().unwrap();
+            let skin_id = skin as *const wgpu::Buffer as usize;
+            if !skin_vb_track() || st.vbuf1 != Some(skin_id) {
+                pass.set_vertex_buffer(1, skin.slice(..));
+                st.vbuf1 = Some(skin_id);
+            }
         } else if !st.group1_plain {
-            pass.set_bind_group(1, self.group1_plain_bind.as_ref().unwrap(), &[]);
+            bind_stat(2); // UMBAU-A3
+            pass.set_bind_group(crate::shaders::obj_group(), self.group1_plain_bind.as_ref().unwrap(), &[]);
             st.group1_plain = true;
             st.skinned_off = None;
         }
@@ -10607,6 +12840,7 @@ impl Gfx3d {
         // frame-constant, bound once per run — the per-instance texture/sampler indices
         // ride the material array, so these are no longer per-draw.
         if !st.bindless {
+            bind_stat(0); // UMBAU-A3
             pass.set_bind_group(2, textures.bindless_bind(), &[]);
             pass.set_bind_group(3, textures.sampler_array_bind(), &[]);
             st.bindless = true;
@@ -10714,7 +12948,7 @@ impl Gfx3d {
             }
         };
 
-        self.bind_plain_whole(pass, textures, d, pipeline, camera_bind, group1_plain, conform_bind, st);
+        self.bind_plain_whole(pass, textures, d, pipeline, camera_bind, group1_plain, conform_bind, st, self.pool.vbuf());
         pass.draw_indexed_indirect(args, arg_offset as u64);
     }
 
@@ -10733,6 +12967,7 @@ impl Gfx3d {
         group1_plain: &wgpu::BindGroup,
         conform_bind: &wgpu::BindGroup,
         st: &mut Pass3dState,
+        vbuf: &wgpu::Buffer,
     ) {
         // A skinned->plain switch invalidated bind groups 1..=4 (different group-1 pipeline
         // layout); mirror draw_one so the shared Pass3dState stays coherent across paths.
@@ -10758,11 +12993,13 @@ impl Gfx3d {
             st.cam_off = Some(cam_off);
         }
         if !st.group1_plain {
-            pass.set_bind_group(1, group1_plain, &[]);
+            bind_stat(2); // UMBAU-A3
+            pass.set_bind_group(crate::shaders::obj_group(), group1_plain, &[]);
             st.group1_plain = true;
             st.skinned_off = None;
         }
         if !st.bindless {
+            bind_stat(0); // UMBAU-A3
             pass.set_bind_group(2, textures.bindless_bind(), &[]);
             pass.set_bind_group(3, textures.sampler_array_bind(), &[]);
             st.bindless = true;
@@ -10774,7 +13011,8 @@ impl Gfx3d {
 
         // Pool buffers bound WHOLE (offset 0): the args' base_vertex/first_index address
         // the mesh's slice, so slicing per sub-draw is neither possible nor needed.
-        let vbuf = self.pool.vbuf();
+        // `vbuf` = the pool, or the baked skin buffer for a UMBAU-U1a run (same whole binding
+        // and (buffer, 0) state id as draw_one gives a baked draw).
         let vbuf_id = (vbuf as *const wgpu::Buffer as usize, 0u64);
         if st.vbuf != Some(vbuf_id) {
             pass.set_vertex_buffer(0, vbuf.slice(..));
@@ -10804,9 +13042,6 @@ impl Gfx3d {
         st: &mut Pass3dState,
         mode: Pass3dMode,
     ) {
-        let Pass3dMode::Color { depth_write_off } = mode else {
-            return;
-        };
         let (Some(camera_bind), Some(conform_bind), Some(args), Some(group1_plain)) = (
             self.cameras.bind.as_ref(),
             self.conform.bind.as_ref(),
@@ -10815,6 +13050,15 @@ impl Gfx3d {
         ) else {
             return;
         };
+        // UMBAU-U1a: a baked run (the signature makes every member agree) reads the baked
+        // buffer; draw_one would bind exactly that for each member.
+        let baked = self.meshes.get(KeyData::from_ffi(d.mesh).into()).is_some_and(|m| m.skin.is_some());
+        let vbuf = if baked {
+            let Some(b) = self.skinned_vbuf.as_ref() else { return };
+            b
+        } else {
+            self.pool.vbuf()
+        };
         let base_key = PipelineKey::from_draw(d, false);
         // PERF-PIPE-ASYNC: draw_one skips a draw whose pipeline set is still compiling. That set
         // depends only on the pipeline key and the twin flag (required_pipelines), both part of
@@ -10822,9 +13066,30 @@ impl Gfx3d {
         if !self.draw_ready(d, false) {
             return;
         }
+        let depth_write_off = match mode {
+            Pass3dMode::Color { depth_write_off } => depth_write_off,
+            // UMBAU-U1b: the prepass pipeline draw_one picks for each member (plain, never
+            // skinned: rigid or baked), from the same key the whole run shares.
+            Pass3dMode::Prepass => {
+                let pkey = if base_key.prepassed() {
+                    PrepassKey { skinned: false, alpha_ref_bits: base_key.alpha_ref_bits, solid_blend: false }
+                } else if draw_solid_blend_prepassed(d) {
+                    PrepassKey { skinned: false, alpha_ref_bits: SOLID_BLEND_ALPHA.to_bits(), solid_blend: true }
+                } else {
+                    return;
+                };
+                let Some(p) = self.prepass_pipelines.get(&pkey) else {
+                    return;
+                };
+                self.bind_plain_whole(pass, textures, d, p, camera_bind, group1_plain, conform_bind, st, vbuf);
+                pass.multi_draw_indexed_indirect(args, arg_offset as u64, draws);
+                return;
+            }
+            _ => return,
+        };
         if draw_solid_blend_prepassed(d) {
             if let Some(p) = self.pipelines.get(&solid_blend_write_key(base_key)) {
-                self.bind_plain_whole(pass, textures, d, p, camera_bind, group1_plain, conform_bind, st);
+                self.bind_plain_whole(pass, textures, d, p, camera_bind, group1_plain, conform_bind, st, vbuf);
                 pass.multi_draw_indexed_indirect(args, arg_offset as u64, draws);
             }
         }
@@ -10836,7 +13101,7 @@ impl Gfx3d {
         let Some(p) = self.pipelines.get(&key) else {
             return;
         };
-        self.bind_plain_whole(pass, textures, d, p, camera_bind, group1_plain, conform_bind, st);
+        self.bind_plain_whole(pass, textures, d, p, camera_bind, group1_plain, conform_bind, st, vbuf);
         pass.multi_draw_indexed_indirect(args, arg_offset as u64, draws);
     }
 
@@ -11064,6 +13329,17 @@ impl Gfx3d {
         }
         let gpu_sections: Vec<cull::SectionGpu> =
             srcs.iter().map(|s| self.resolve_section(s)).collect();
+        // RFG-188: a crown (Enfusion tree crown, far_normals bit 13) is the only cutout whose back
+        // faces show; the first one switches the cutout variant to its double-sided twins.
+        let crowns = materials.iter().filter(|m| m.far_normals & 0x2000 != 0).count() as u32;
+        if crowns != 0 {
+            if self.crown_sections == 0 && self.gpu_pipeline_cutout.is_some() {
+                self.queued_log.push(format!(
+                    "[wgr] RFG-188: first crown sections ({crowns}, model={}): cutouts now drawn double-sided",
+                    name.unwrap_or("(unnamed)")));
+            }
+            self.crown_sections = self.crown_sections.saturating_add(crowns);
+        }
         // Invalidate before append, including any exceptional partial mutation. Incremental
         // (PERF-SECTION-INCREMENTAL): the rows below are resolved right here, so only they are
         // recorded -- a full refresh of every section in the world per registered model was
@@ -11086,7 +13362,7 @@ impl Gfx3d {
             .iter()
             .zip(sections.iter())
             .map(|(m, s)| {
-                let mut flags = s.flags;
+                let mut flags = s.flags & !SI_IMPOSTOR_SECTION_FLAG;
                 let mut srgb_bcr_slots = [0; 4];
                 if flags & NATIVE_PBR_SRGB != 0 && flags & NATIVE_PBR != 0 {
                     srgb_admission.0 += 1;
@@ -11155,6 +13431,7 @@ impl Gfx3d {
                     global_normal_uv: m.global_normal_uv,
                     detail_normal_strength: m.detail_normal_strength,
                     global_overlay,
+                    ofp_pbr: [m.ofp_pbr[0], m.ofp_pbr[1], 0, 0],
                     layer_mask: std::array::from_fn(|i| {
                         let slot = textures.texture_slot(m.layer_mask_texture_id[i]);
                         debug_assert!(slot < 0x8000_0000);
@@ -11411,6 +13688,16 @@ impl Gfx3d {
         self.sky_volumes_dirty = true;
     }
 
+    /// CLUSTER-LOD: attach a registered model's cluster DAG (see cluster_lod.rs). Returns the
+    /// clusters accepted (0 = the model keeps drawing its ordinary LOD 0).
+    pub fn set_model_clusters(&mut self, model: u32, clusters: &[crate::ffi::WgrModelCluster]) -> u32 {
+        let accepted = self.cull.set_model_clusters(model, clusters);
+        if accepted == 0 && cluster_lod::enabled() && !clusters.is_empty() {
+            self.queued_log.push(format!("[wgr] CLUSTER-LOD refused for model {model} ({} clusters)", clusters.len()));
+        }
+        accepted
+    }
+
     pub fn retire_model(&mut self, model: u32) {
         // Retired rows are zeroed in both tables by clear_retired_sections; no other row moves.
         if !(self.section_mesh_rows_valid && section_incremental_enabled() && self.cull.section_reuse_active()) {
@@ -11432,7 +13719,414 @@ impl Gfx3d {
     }
 
     pub fn instance_add(&mut self, inst: &WgrInstance) -> u32 {
+        self.si_note_instance(inst.model, inst.flags);
         self.cull.instance_add(instance_to_gpu(inst))
+    }
+
+    // FAR-FOREST-SI: the instance flags are where the renderer learns a model is a plant (C++ classifies
+    // by MapType): a model is queued for its impostor the first time a tree, bush or forest-tree instance
+    // names it. A FOREST-PROXY block (an empty LOD 0) is refused at bake time.
+    fn si_note_instance(&mut self, model: u32, flags: u32) {
+        if self.si_baker.is_none() {
+            return;
+        }
+        // WgrInstanceFlags (wgpu_renderer.hpp): CANOPY_BUSH 1, CANOPY_TREE 2, CANOPY_FOREST 4, FOREST_NEAR 512.
+        // Trees and forest trees; bushes only with WGR_SI_BUSHES=1 (a far bush is a few pixels, and the
+        // atlas budget goes to the trees that make the far forest).
+        static BUSHES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let bushes = *BUSHES.get_or_init(|| std::env::var("WGR_SI_BUSHES").as_deref().map(str::trim) == Ok("1"));
+        let forest_tree = flags & 512 != 0;
+        if !forest_tree && flags & 2 == 0 && !(bushes && flags & 1 != 0) {
+            return;
+        }
+        let state = self.si_state.entry(model).or_insert(0);
+        if *state == 0 {
+            *state = 1;
+            // the far forest's own trees first: they replace the voxel volume
+            if forest_tree {
+                self.si_queue.insert(0, (model, 0));
+            } else {
+                self.si_queue.push((model, 0));
+            }
+        }
+    }
+
+    /// WGR_SI_BC disk cache: write the species whose encoded blocks have arrived (the file write is
+    /// off the render thread).
+    fn si_cache_poll(&mut self, device: &wgpu::Device) {
+        if self.si_cache_pending.is_empty() {
+            return;
+        }
+        let _ = device.poll(wgpu::PollType::Poll);
+        let pending = std::mem::take(&mut self.si_cache_pending);
+        for p in pending {
+            let n = p.done.load(std::sync::atomic::Ordering::Acquire);
+            if n < 4 {
+                self.si_cache_pending.push(p);
+                continue;
+            }
+            if n != 4 {
+                continue; // a failed map: no cache file for this species
+            }
+            let lv = si_bc::BcLevels::of(&p.info);
+            let data: Vec<Vec<u8>> =
+                p.bufs.iter().map(|b| b.slice(..).get_mapped_range().map(|r| r.to_vec()).unwrap_or_default()).collect();
+            if data.iter().any(|d| d.len() < lv.total_blocks as usize * 16) {
+                continue;
+            }
+            let (key, info) = (p.key, p.info);
+            std::thread::spawn(move || {
+                let file = si_bc::cache_encode(key, &info, &lv, [&data[0], &data[1], &data[2], &data[3]]);
+                if let Some(path) = si_bc::cache_path(key) {
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let tmp = path.with_extension("tmp");
+                    if std::fs::write(&tmp, &file).is_ok() {
+                        let _ = std::fs::rename(&tmp, &path);
+                    }
+                }
+            });
+        }
+    }
+
+    /// FAR-FOREST-SI: bake the impostors whose inputs are ready, a few per frame. Call after the
+    /// bindless array is current for this frame (the bake samples through it); true when a new atlas
+    /// entered the array, which the caller must then rebuild. A model is ready when its finest
+    /// resident LOD's geometry is in the pool and every texture it names is resident (an empty slot
+    /// reads the white fallback, and a bake of that is a white tree for the session).
+    pub fn process_si_impostor_bakes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        textures: &mut SharedTextures,
+    ) -> bool {
+        if self.si_baker.is_none() {
+            return false;
+        }
+        self.si_cache_poll(device);
+        let baker = self.si_baker.as_ref().expect("checked above");
+        if self.si_queue.is_empty() {
+            return false;
+        }
+        let settings = *baker.settings();
+        const BAKED: usize = 0;
+        const NO_FOLIAGE: usize = 1;
+        const BUDGET: usize = 2;
+        const GAVE_UP: usize = 3;
+        const NO_GEOMETRY: usize = 4;
+        // Thirty seconds at 60 fps of a texture or a level that never becomes resident is one that is
+        // not coming; the model keeps its meshes.
+        const MAX_WAIT_FRAMES: u32 = 1800;
+        struct Job {
+            model: u32,
+            ranges: Vec<si_impostor::BakeRange>,
+            info: si_impostor::SiInfo,
+            from_level: u32,
+            // the disk-cache key (None = not cacheable) and the cached file when there is one
+            key: Option<u64>,
+            cached: Option<Vec<u8>>,
+        }
+        let use_cache = baker.bc_on() && !si_impostor::rt_bake_wanted();
+        let mut bake_jobs = 0u32;
+        let mut jobs: Vec<Job> = Vec::new();
+        let mut refused: Vec<(u32, usize)> = Vec::new();
+        let mut keep: Vec<(u32, u32)> = Vec::new();
+        let mut planned = self.si_bytes;
+        for (model, waited) in std::mem::take(&mut self.si_queue) {
+            if bake_jobs >= settings.per_frame || jobs.len() >= 12 {
+                keep.push((model, waited));
+                continue;
+            }
+            let Some(m) = self.cull.model_row(model) else {
+                refused.push((model, NO_GEOMETRY));
+                continue;
+            };
+            let Some(lod0) = self.cull.lod_row(m.lod_base) else {
+                refused.push((model, NO_GEOMETRY));
+                continue;
+            };
+            if m.lod_count == 0 || lod0.section_count == 0 {
+                // a FOREST-PROXY block (its trees are their own instances) or an empty model
+                refused.push((model, NO_GEOMETRY));
+                continue;
+            }
+            // the finest drawable level whose geometry is resident (LOD-STREAM evicts far trees' LOD 0)
+            let mut level_rows = None;
+            for level in 0..m.lod_count {
+                let Some(lod) = self.cull.lod_row(m.lod_base + level) else { break };
+                if lod.is_decal & 1 != 0 || lod.section_count == 0 {
+                    continue;
+                }
+                if lod.is_decal & 2 == 0 {
+                    level_rows = Some(lod);
+                    break;
+                }
+            }
+            let Some(lod) = level_rows else {
+                if waited + 1 > MAX_WAIT_FRAMES {
+                    refused.push((model, GAVE_UP));
+                } else {
+                    keep.push((model, waited + 1));
+                }
+                continue;
+            };
+            let mut ranges = Vec::new();
+            let mut ready = true;
+            let mut foliage = false;
+            let mut skey = si_bc::mix(0x5349_4243, u64::from(si_impostor::BC_CACHE_VERSION));
+            let mut key_ok = use_cache;
+            let (mut lo, mut hi, mut reach) = ([f32::MAX; 3], [f32::MIN; 3], 0.0f32);
+            for gsec in lod.section_base..lod.section_base + lod.section_count {
+                let (Some(sec), Some(mat), Some(src)) =
+                    (self.cull.section_row(gsec), self.cull.section_material_row(gsec), self.gpu_section_src.get(gsec as usize))
+                else {
+                    ready = false;
+                    break;
+                };
+                let key: MeshKey = KeyData::from_ffi(src.mesh).into();
+                let Some(mesh) = self.meshes.get(key) else {
+                    ready = false;
+                    break;
+                };
+                if mesh.vert_count == 0 || (mat.texture_slot != 0 && !textures.slot_bound(mat.texture_slot)) {
+                    ready = false;
+                    break;
+                }
+                // SECTION_GROVE_TWIG | SECTION_GROVE_LEAF: Grove's twig cards and opaque leaf pieces
+                let tex_content = if mat.texture_slot != 0 { textures.slot_content(mat.texture_slot) } else { 1 };
+                key_ok &= tex_content != 0 && mesh.si_key != 0;
+                for w in [
+                    mesh.si_key,
+                    tex_content,
+                    u64::from(sec.index_count),
+                    u64::from(mat.sampler),
+                    u64::from(mat.alpha_ref.to_bits()),
+                    u64::from(mat.flags),
+                    u64::from(mat.layer_uv[0][0].to_bits()),
+                    u64::from(mat.layer_uv[0][1].to_bits()),
+                    u64::from(mat.layer_uv[0][2].to_bits()),
+                    u64::from(mat.layer_uv[0][3].to_bits()),
+                    u64::from(mat.layer_colour[0][0].to_bits()),
+                    u64::from(mat.layer_colour[0][1].to_bits()),
+                    u64::from(mat.layer_colour[0][2].to_bits()),
+                    u64::from(mat.layer_colour[0][3].to_bits()),
+                ] {
+                    skey = si_bc::mix(skey, w);
+                }
+                foliage |= mat.alpha_ref > 0.0 || mat.flags & (4096 | 16_777_216) != 0;
+                for a in 0..3 {
+                    lo[a] = lo[a].min(mesh.aabb_min[a]);
+                    hi[a] = hi[a].max(mesh.aabb_max[a]);
+                }
+                reach = reach.max(mesh.reach_xz);
+                ranges.push(si_impostor::BakeRange {
+                    first_index: sec.first_index,
+                    index_count: sec.index_count,
+                    base_vertex: sec.base_vertex as i32,
+                    texture_slot: mat.texture_slot,
+                    sampler: mat.sampler,
+                    alpha_ref: mat.alpha_ref,
+                    flags: mat.flags,
+                    uv0: mat.layer_uv[0],
+                    colour0: mat.layer_colour[0],
+                });
+            }
+            if !ready || lo[0] > hi[0] {
+                if waited + 1 > MAX_WAIT_FRAMES {
+                    refused.push((model, GAVE_UP));
+                } else {
+                    keep.push((model, waited + 1));
+                }
+                continue;
+            }
+            if !foliage {
+                refused.push((model, NO_FOLIAGE));
+                continue;
+            }
+            let info = si_impostor::SiInfo::layout(&settings, lo, hi, reach);
+            if info.radius > 40.0 {
+                // a merged forest patch, not a plant
+                refused.push((model, NO_GEOMETRY));
+                continue;
+            }
+            let bytes = baker.bytes_of(&info);
+            if planned + bytes > settings.budget_bytes {
+                refused.push((model, BUDGET));
+                continue;
+            }
+            planned += bytes;
+            let mut key = key_ok.then_some(skey);
+            if let Some(k) = key.as_mut() {
+                for v in [
+                    u64::from(settings.frames),
+                    u64::from(settings.texel.to_bits()),
+                    u64::from(settings.max_res),
+                    u64::from(settings.ss),
+                    u64::from(settings.ao_rays),
+                    u64::from(settings.ao_range.to_bits()),
+                    u64::from(settings.vis_rays),
+                    u64::from(cutout_mip_alpha().to_bits()),
+                ] {
+                    *k = si_bc::mix(*k, v);
+                }
+                for v in lo.iter().chain(hi.iter()).chain([reach].iter()) {
+                    *k = si_bc::mix(*k, u64::from(v.to_bits()));
+                }
+            }
+            let cached = key.and_then(si_bc::cache_path).and_then(|p| std::fs::read(p).ok());
+            if cached.is_none() {
+                bake_jobs += 1;
+            }
+            jobs.push(Job { model, ranges, info, from_level: m.lod_count - 1, key, cached });
+        }
+        self.si_queue = keep;
+        for (model, why) in refused {
+            self.si_state.insert(model, 3);
+            self.si_counts[why] += 1;
+        }
+        let mut adopted = false;
+        if !jobs.is_empty() && self.si_quad == 0 {
+            // the unit quad every impostor section draws: corners at +-1, both windings (the colour
+            // pass keeps the face turned towards it, whatever the pipeline's cull mode)
+            let corner = |x: f32, y: f32| WgrMeshVertex {
+                pos: glam::Vec3::new(x, y, 0.0),
+                norm: glam::Vec3::new(0.0, 0.0, 1.0),
+                uv: glam::Vec2::new(x * 0.5 + 0.5, 0.5 - y * 0.5),
+                conform: 0,
+                tangent: glam::Vec3::ZERO,
+                binormal: glam::Vec3::ZERO,
+                uv1: glam::Vec2::new(x * 0.5 + 0.5, 0.5 - y * 0.5),
+            };
+            let verts = [corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)];
+            let indices = [0u32, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2];
+            self.si_quad = self.mesh_create(device, queue, &verts, &indices);
+        }
+        // HW-RT impostor bake (WGR_SI_RT=1): the compute twin of the bindless array the any-hit test samples.
+        let rt_tex = if si_impostor::rt_bake_wanted() {
+            let (l, b, _) = textures.rt_compute_bind(device);
+            Some((l.clone(), b.clone()))
+        } else {
+            None
+        };
+        for job in jobs {
+            let t0 = std::time::Instant::now();
+            let model_tlas = if rt_tex.is_some() { self.rt_model_tlas(device, queue, job.model) } else { None };
+            let si_rt = match (&model_tlas, &rt_tex) {
+                (Some(m), Some((l, b))) => Some(si_impostor::SiRt {
+                    tlas: &m.tlas,
+                    geoms: &m.geoms,
+                    pool_v: self.pool.vbuf(),
+                    pool_i: self.pool.ibuf(),
+                    tex_layout: l,
+                    tex_bind: b,
+                }),
+                _ => None,
+            };
+            let baker = self.si_baker.as_ref().expect("checked above");
+            let warm = match (&job.cached, job.key) {
+                (Some(file), Some(key)) => baker.from_cache(device, queue, job.info, key, file),
+                _ => None,
+            };
+            let was_hit = warm.is_some();
+            let atlas = match warm {
+                Some(a) => a,
+                None => baker.bake(
+                    device,
+                    queue,
+                    textures.bindless_bind(),
+                    textures.sampler_array_bind(),
+                    self.pool.vbuf(),
+                    self.pool.ibuf(),
+                    &job.ranges,
+                    job.info,
+                    si_rt.as_ref(),
+                    job.key.is_some(),
+                ),
+            };
+            self.si_cache_stats[if was_hit { 0 } else { 2 }] += 1.0;
+            self.si_cache_stats[if was_hit { 1 } else { 3 }] += t0.elapsed().as_secs_f64() * 1e3;
+            if rt_tex.is_some() {
+                eprintln!(
+                    "[wgr] HW-RT impostor bake: model {} {} ({} BLAS tris)",
+                    job.model,
+                    if si_rt.is_some() { "traced" } else { "voxel march (no BLAS)" },
+                    model_tlas.as_ref().map_or(0, |m| m.tris)
+                );
+            }
+            let slots: Vec<u32> = atlas.views.iter().map(|v| textures.adopt_view(v.clone())).collect();
+            // WGR_SI_MARCH_BOUNDS: the per-frame bounds table of the depth + coverage atlas (0 = the full march)
+            let bounds_slot = baker.bounds_view(device, queue, &atlas).map_or(0, |v| textures.adopt_view(v));
+            if slots.contains(&0) || self.si_quad == 0 {
+                // the bindless array is full: the mesh stays
+                self.si_state.insert(job.model, 3);
+                self.si_counts[BUDGET] += 1;
+                continue;
+            }
+            adopted = true;
+            let info = job.info;
+            let mut mat = <cull::SectionMaterialGpu as bytemuck::Zeroable>::zeroed();
+            mat.texture_slot = slots[0];
+            // uncompressed: (normal + depth + coverage, visibility); BC: (normal, visibility, depth + coverage)
+            mat.layer_slot = if atlas.bc { [slots[1], slots[3], slots[2]] } else { [slots[1], slots[2], 0] };
+            // point<<2 | clampV<<1 | clampU: linear, clamped (si_atlas_uv's inset keeps the filter in a frame)
+            mat.sampler = 3;
+            mat.alpha_ref = 0.5;
+            mat.flags = SI_IMPOSTOR_SECTION_FLAG;
+            mat.diffuse = [1.0; 4];
+            mat.ambient = [1.0; 4];
+            mat.layer_uv = [
+                [1.0, 1.0, 0.0, 0.0],
+                [info.centre[0], info.centre[1], info.centre[2], info.radius],
+                [info.frames as f32, info.res[0] as f32, info.res[1] as f32, info.mips as f32],
+                [info.ext[0], info.ext[1], info.square as f32, if atlas.bc { 1.0 } else { 0.0 }],
+            ];
+            mat.layer_colour = [
+                [1.0; 4],
+                [info.bmin[0], info.bmin[1], info.bmin[2], 0.0],
+                [info.bmax[0], info.bmax[1], info.bmax[2], 0.0],
+                [bounds_slot as f32, 0.0, 0.0, 0.0],
+            ];
+            mat.normal_power = 1.0;
+            let src = GpuSectionSrc { mesh: self.si_quad, index_begin: 0, index_count: 12, variant: 1 };
+            let resolved = self.resolve_section(&src);
+            self.gpu_section_src.push(src);
+            let section = self.cull.append_section(resolved, mat);
+            self.cull.set_model_impostor(job.model, section, job.from_level);
+            self.si_state.insert(job.model, 2);
+            self.si_counts[BAKED] += 1;
+            let atlas_bytes = if atlas.bc { info.bytes_bc() } else { info.bytes() };
+            self.si_bytes += atlas_bytes;
+            if self.si_counts[BAKED] <= 6 {
+                self.queued_log.push(format!(
+                    "[wgr] FAR-FOREST-SI impostor baked: model {} ({} sections, r {:.1} m, frames {}x{} of {}x{} px (square {}), {} mips, {:.1} MB, replaces level {}+) in {:.1} ms",
+                    job.model, job.ranges.len(), info.radius, info.frames, info.frames, info.res[0], info.res[1],
+                    info.square, info.mips, atlas_bytes as f64 / 1_048_576.0, job.from_level,
+                    t0.elapsed().as_secs_f64() * 1e3));
+            }
+            let mut atlas = atlas;
+            if let (Some(bufs), Some(key)) = (atlas.readback.take(), job.key) {
+                let done = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+                for b in &bufs {
+                    let d = done.clone();
+                    b.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                        d.fetch_add(if r.is_ok() { 1 } else { 100 }, std::sync::atomic::Ordering::Release);
+                    });
+                }
+                self.si_cache_pending.push(SiCachePending { key, info: job.info, bufs, done });
+            }
+            self.si_atlases.push(atlas);
+        }
+        if self.si_queue.is_empty() && self.si_counts != self.si_counts_logged {
+            self.si_counts_logged = self.si_counts;
+            let c = self.si_counts;
+            self.queued_log.push(format!(
+                "[wgr] FAR-FOREST-SI impostors: {} baked ({:.1} MB, {}), refused {} no foliage, {} over budget, {} never resident, {} no plant geometry; load: {} cold bakes {:.0} ms, {} cache hits {:.0} ms",
+                c[BAKED], self.si_bytes as f64 / 1_048_576.0, if self.si_baker.as_ref().is_some_and(|b| b.bc_on()) { "BC3/BC5" } else { "Rgba8/Rgba16F" },
+                c[NO_FOLIAGE], c[BUDGET], c[GAVE_UP], c[NO_GEOMETRY],
+                self.si_cache_stats[2], self.si_cache_stats[3], self.si_cache_stats[0], self.si_cache_stats[1]));
+        }
+        adopted
     }
 
     pub fn instance_update(&mut self, slot: u32, inst: &WgrInstance) {
@@ -11608,6 +14302,8 @@ impl Gfx3d {
         );
         drop(rp);
         timers.end(encoder, crate::gpu_timers::Region::GiRsm);
+        // REN-GI-011: the voxel scene, from the same cull output (its box lies inside this view).
+        self.render_gi_voxel_raster(encoder, textures, timers, i);
         // The ordinary path treats even a cleared, draw-less RSM as valid. The
         // opt-in publication witness requires an actual indirect draw and waits
         // for final submit/FFI success before advancing the cached generation.
@@ -11634,6 +14330,56 @@ impl Gfx3d {
             if n < 3 || n % 600 == 0 {
                 eprintln!("[wgr] GI sun proxy drawn (redraw {})", n + 1);
             }
+        }
+    }
+
+    // REN-GI-011: rasterise the retained set into the voxel grid along each axis, reusing the sun
+    // proxy's cull view `i` (its frustum holds the grid). Same budget as the sun proxy: called only
+    // where that pass actually drew.
+    fn render_gi_voxel_raster(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        textures: &SharedTextures,
+        timers: &crate::gpu_timers::GpuTimers,
+        i: usize,
+    ) {
+        let vox = &self.gi.voxel;
+        let Some(pipeline) = vox.raster_pipeline.as_ref() else {
+            return;
+        };
+        timers.begin(encoder, crate::gpu_timers::Region::GiVoxelRaster);
+        vox.clear_accum(encoder);
+        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("wgr_gi_voxel_raster"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &vox.raster_depth_view,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let mut drew = true;
+        for k in 0..3 {
+            let (w, h) = gi_voxel::GiVoxel::viewport(k);
+            rp.set_viewport(0.0, 0.0, w, h, 0.0, 1.0);
+            drew &= self.draw_gpu_driven_group0(
+                &mut rp,
+                pipeline,
+                textures,
+                &vox.raster_bind,
+                gi_voxel::GiVoxel::raster_offset(k),
+                self.gpu_sky_group1.get(i).and_then(|b| b.as_ref()),
+                self.cull.sky_out_args(i),
+                self.cull.sky_counter_buf(i),
+            );
+        }
+        drop(rp);
+        timers.end(encoder, crate::gpu_timers::Region::GiVoxelRaster);
+        if drew {
+            vox.mark_rastered();
         }
     }
 
@@ -11676,6 +14422,8 @@ impl Gfx3d {
     // args, so with the CPU path there is nothing to render into it. Silently inert rather than
     // half-working — a map containing only some of the world would darken by accident.
     fn select_interior_sky_refresh(&mut self, i: usize, view: SkyVisView, epoch: u64) {
+        // the redraw sees every retained change so far (the cull uploads after this, same frame)
+        self.interior_sky_dirty[i] = false;
         if let Some(caches) = &mut self.interior_cached_counts { caches[i].invalidate(); }
         self.interior_sky_views[i] = view;
         if let Some(cells) = &self.interior_publications {
@@ -11749,6 +14497,18 @@ impl Gfx3d {
         }
         if let Some(cell)=&self.geometry_pass_facts {let mut f=cell.get();f.required|=geometry_pass_facts::INTERIOR;
             if self.gi.settings.enabled {f.required|=geometry_pass_facts::GI;}cell.set(f);}
+        // GROVE-INVISIBLE 1b: a parked camera whose position wobbles by float noise across a texel-snap
+        // boundary re-snapped a layer every few frames (inside pose: 11-15 view redraws/s). Build the views
+        // from the last position used while the camera stays within WGR_SKY_CAM_STICKY_MM of it: each map
+        // is then one the old rule draws for a camera that much away, and a parked camera redraws nothing.
+        let sticky = sky_cam_sticky_m();
+        let cam_pos = match self.interior_sky_cam {
+            Some(p) if sticky > 0.0 && (p - cam_pos).abs().max_element() <= sticky => {
+                if p != cam_pos && sky_cache_diag() { self.interior_sky_diag.1[7] += 1; }
+                p
+            }
+            _ => { self.interior_sky_cam = Some(cam_pos); cam_pos }
+        };
         let fresh = sky_vis::build_views(cam_pos, &self.interior_sky);
         // Round-robin refresh may leave an older image in use. Its COUNT
         // cannot describe a newly requested view, even before that layer draws.
@@ -11762,7 +14522,33 @@ impl Gfx3d {
         let epoch = self.cull.instance_epoch();
         self.interior_sky_refresh.clear();
         let n = sky_vis::DIRECTION_COUNT;
+        // GROVE-PERF sky box: fold this frame's retained changes into per-layer dirty bits, each
+        // tested against the view the layer was last DRAWN with (the image now in the map).
+        let boxed = sky_cache_box() && self.interior_publications.is_none();
+        let diag = sky_cache_diag();
+        if boxed {
+            let rendered = self.interior_sky_rendered;
+            let dirty = &mut self.interior_sky_dirty;
+            let (mut hit, mut globals) = (0u64, 0u64);
+            let changes = std::mem::take(&mut self.retained_changes);
+            let rows = changes.len();
+            for &c in &changes {
+                let mut any = false;
+                for i in 0..n {
+                    let reach = match (c, rendered[i]) {
+                        (_, None) => false, // never drawn: redrawn whole below anyway
+                        (None, Some(_)) => true,
+                        (Some((ctr, r)), Some((v, _))) => sky_layer_reaches(&v, ctr, r),
+                    };
+                    if reach { dirty[i] = true; any = true; }
+                }
+                if c.is_none() { globals += 1; } else if any { hit += 1; }
+            }
+            self.retained_changes = changes;
+            if diag { let d = &mut self.interior_sky_diag.1; d[4] += rows as u64; d[5] += hit; d[6] += globals; }
+        }
         if !interior_sky_cache() || self.interior_sky_rendered.iter().any(|r| r.is_none()) {
+            if diag { self.interior_sky_diag.1[3] += n as u64; }
             // Cache off (the A/B), or a layer that has never been drawn: every layer this
             // frame, as before REN-SKY-003. An undrawn layer must not be sampled.
             self.interior_sky_views = fresh;
@@ -11775,7 +14561,15 @@ impl Gfx3d {
             for k in 0..n {
                 let i = (self.interior_sky_cursor + k) % n;
                 let stale = match self.interior_sky_rendered[i] {
-                    Some((v, e)) => !same_sky_view(v, fresh[i]) || e != epoch,
+                    Some((v, e)) => {
+                        let view_moved = !same_sky_view(v, fresh[i]);
+                        let content = if boxed { self.interior_sky_dirty[i] } else { e != epoch };
+                        if diag && !view_moved && e != epoch && !content { self.interior_sky_diag.1[2] += 1; }
+                        if diag && (view_moved || content) {
+                            self.interior_sky_diag.1[if view_moved { 0 } else { 1 }] += 1;
+                        }
+                        view_moved || content
+                    }
                     None => true,
                 };
                 let stale = interior_sky_refresh_needed(stale,
@@ -11790,6 +14584,16 @@ impl Gfx3d {
         }
         if let Some(cell)=&self.geometry_pass_facts {let mut f=cell.get();for &i in &self.interior_sky_refresh {f.invalidate_interior(i);}cell.set(f);}
         self.interior_sky_view = Some(self.interior_sky_views[0]);
+        if diag {
+            let now = std::time::Instant::now();
+            let t0 = *self.interior_sky_diag.0.get_or_insert(now);
+            if now.duration_since(t0).as_secs_f32() >= 1.0 {
+                let d = std::mem::take(&mut self.interior_sky_diag.1);
+                eprintln!("[wgr] sky-cache 1s: redraw view={} content={} all={} | skipped_far_epoch={} | rows={} rows_in_box={} global={} box={} cam_held={}",
+                    d[0], d[1], d[3], d[2], d[4], d[5], d[6], boxed, d[7]);
+                self.interior_sky_diag.0 = Some(now);
+            }
+        }
     }
 
     // Record the sky-visibility cull. Recorded before render_interior_sky_pass so wgpu barriers
@@ -11801,7 +14605,13 @@ impl Gfx3d {
     ) {
         // These current-frame physical weather maps are separate from the
         // directional interior-sky refreshes below. Attribute each cascade once.
-        if self.weather_cover.view.is_some() && self.gpu_driven_enabled && self.cull.instance_count() > 0 {
+        // PERF-EARTH-SNOW: a republished map keeps the cull output (and COUNT) it was drawn with.
+        for weather in [&self.weather_cover, &self.weather_cover_far] {
+            if weather.reuse && weather.view.is_some() {
+                let mut p = weather.publication.get(); p.cull_recorded(); weather.publication.set(p);
+            }
+        }
+        if self.weather_cover.view.is_some() && !self.weather_cover.reuse && self.gpu_driven_enabled && self.cull.instance_count() > 0 {
             timers.begin(encoder, crate::gpu_timers::Region::WeatherCoverNearCull);
             if self.cull.dispatch_sky(encoder, weather_cover::CULL_VIEW) {
                 let mut p = self.weather_cover.publication.get(); p.cull_recorded();
@@ -11809,7 +14619,7 @@ impl Gfx3d {
             }
             timers.end(encoder, crate::gpu_timers::Region::WeatherCoverNearCull);
         }
-        if self.weather_cover_far.view.is_some() && self.gpu_driven_enabled && self.cull.instance_count() > 0 {
+        if self.weather_cover_far.view.is_some() && !self.weather_cover_far.reuse && self.gpu_driven_enabled && self.cull.instance_count() > 0 {
             timers.begin(encoder, crate::gpu_timers::Region::WeatherCoverFarCull);
             if self.cull.dispatch_sky(encoder, weather_cover::FAR_CULL_VIEW) {
                 let mut p = self.weather_cover_far.publication.get(); p.cull_recorded();
@@ -11857,6 +14667,21 @@ impl Gfx3d {
         let args = self.cull.sky_out_args(i);
         let counts = self.cull.sky_counter_buf(i);
         let cap = self.cull.variant_capacity();
+        if weather.reuse {
+            // PERF-EARTH-SNOW: the target already holds exactly this map (Map::decide_reuse); publish it again,
+            // with the COUNT its cull left (no cull ran since for this view).
+            if retained && counts.is_none() { weather.invalidate(Some(buffer)); return; }
+            let mut state = weather.publication.get(); state.depth_recorded(true);
+            let ready = state.readable(weather.identity); weather.publication.set(state);
+            for &offset in &weather.ready_offsets {
+                queue.write_buffer(buffer,offset,bytemuck::cast_slice(&weather.params(ready)));
+                if retained {
+                    encoder.copy_buffer_to_buffer(counts.unwrap(),0,buffer,offset+16,12);
+                    queue.write_buffer(buffer,offset+28,bytemuck::bytes_of(&cap));
+                }
+            }
+            return;
+        }
         if self.cull.instance_epoch() != weather.identity.instance_epoch || !weather.direct_complete ||
             (retained && (group.is_none() || args.is_none() || cap == 0 ||
                 counts.is_none())) {
@@ -11892,6 +14717,7 @@ impl Gfx3d {
             pass.set_pipeline(if far {&self.weather_far_gpu_pipeline} else {&self.weather_gpu_pipeline});
             pass.set_bind_group(0,camera_bind,&[weather.camera_offset]);
             pass.set_bind_group(1,group.unwrap(),&[]);
+            bind_stat(3); // UMBAU-A3
             pass.set_bind_group(2,textures.bindless_bind(),&[]);
             pass.set_bind_group(3,textures.sampler_array_bind(),&[]);
             pass.set_bind_group(4,conform,&[]);
@@ -11910,6 +14736,7 @@ impl Gfx3d {
         timers.end(encoder, region);
         let mut state = weather.publication.get(); state.depth_recorded(true);
         let ready = state.readable(weather.identity); weather.publication.set(state);
+        weather.drawn.set(if ready { weather.wanted } else { None });
         // This write is ordered before the encoder's submission. The recorded map
         // precedes main colour in that encoder; no old VP/new texture alias is sampled.
         for &offset in &weather.ready_offsets {
@@ -12091,6 +14918,8 @@ impl Gfx3d {
         if !self.gpu_driven_enabled {
             return;
         }
+        // CULL-ARGS-NOCLEAR: only with GPU-counted draws (every reader of the args stops at counters[v]).
+        self.cull.set_args_clear_skip(self.multi_draw_count_enabled && cull::cull_args_noclear());
         if lod_census_enabled() {
             static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 600 == 599 {
@@ -12124,6 +14953,17 @@ impl Gfx3d {
         let view = glam::Mat4::from_cols_array(&cam.view);
         let proj = glam::Mat4::from_cols_array(&cam.proj);
         let cam_pos = glam::Vec3::new(cam.cam_pos[0], cam.cam_pos[1], cam.cam_pos[2]);
+        // CLUSTER-LOD: the per-cluster cut's error budget is in pixels of the larger of the render
+        // target and the output (under DLSS/FSR the output pixel is the smaller one).
+        let out_h = if self.ui_depth.is_some() { self.ui_depth_size.1 } else { 0 };
+        let cluster_h = self.depth_size.1.max(out_h) as f32;
+        self.cull.set_cluster_px_scale(cluster_lod::px_scale(proj.col(1).y.abs(), cluster_h));
+        // FAR-FOREST-SI: a tree switches to its impostor once its sphere projects under the frame's
+        // texels (cull.wgsl classify), measured in the same pixels.
+        self.cull.set_si_impostor_scale(match self.si_baker.as_ref() {
+            Some(b) => cluster_h * 0.5 * proj.col(1).y.abs() / b.settings().max_res as f32,
+            None => 0.0,
+        });
         self.cull.set_params(cull::params_from_camera(
             view,
             proj,
@@ -12155,7 +14995,7 @@ impl Gfx3d {
             let (vw, vh) = self.depth_size;
             self.hiz.ensure(device, vw, vh);
             self.cull.set_hiz(self.hiz.view().cloned());
-            self.cull.set_color_params(cull::params_from_camera_occlude(
+            let mut color_params = cull::params_from_camera_occlude(
                 view,
                 proj,
                 cam_pos,
@@ -12163,9 +15003,32 @@ impl Gfx3d {
                 [vw as f32, vh as f32],
                 self.hiz.mips(),
                 true,
-            ));
+            );
+            color_params.sway_pad = cull::sway_pad_bits(self.shadow_sway, cull::leaf_flutter(), cull::branch_wind());
+            self.cull.set_color_params(color_params);
+            // PREPASS-OCCL: the prepass cull against last frame's pyramid. Gated to small camera
+            // moves: what it keeps out of the prepass is drawn by the colour pass (re-culled
+            // against this frame's pyramid) without writing depth, so after a cut or a fast turn
+            // it would hand most of the scene to that path for a frame. Objects wholly outside
+            // last frame's view are never judged hidden (cull.wgsl occluded()).
+            let prev = self.occl_prev.take();
+            let vp = proj * view;
+            let occl = prev.and_then(|(pvp, pcam, size)| {
+                let moved = (cam_pos - pcam).length();
+                let fwd = |m: glam::Mat4| glam::Vec3::new(m.row(3).x, m.row(3).y, m.row(3).z).normalize_or_zero();
+                let turn = fwd(vp).dot(fwd(pvp));
+                (prepass_occlusion() && size == (vw, vh) && moved < 4.0 && turn > 0.985)
+                    .then(|| (pvp * glam::Mat4::from_translation(cam_pos - pcam), [vw as f32, vh as f32], self.hiz.mips()))
+            });
+            self.cull.set_main_occlusion(occl);
+            let sway_pad = cull::sway_pad_bits(self.shadow_sway, cull::leaf_flutter(), cull::branch_wind());
+            self.cull.set_sway_pad(sway_pad);
+            self.occl_cur = Some((vp, cam_pos, (vw, vh)));
         } else {
             self.cull.set_hiz(None);
+            self.cull.set_main_occlusion(None);
+            self.occl_cur = None;
+            self.occl_prev = None;
         }
         // Shadow-cascade cull views (§6 multi-view): one per active cascade, each culling the
         // retained scene against that cascade's light frustum (LOD from the main view). The GPU
@@ -12187,22 +15050,112 @@ impl Gfx3d {
         let lod_floor = env_f32("WGR_DEPTH_VIEW_LOD_FLOOR", 1.0);
         let lod_floor_from = env_f32("WGR_SHADOW_LOD_FLOOR_FROM", 2.0).max(0.0) as usize;
         let main_width = self.depth_size.0 as f32;
+        // SOLSTICE-PORT-2 (b): receiver planes per frustum tier (shadow_receiver.rs).
+        let recv_fwd = glam::Vec3::new(cam.shadow.cam_fwd[0], cam.shadow.cam_fwd[1], cam.shadow.cam_fwd[2]);
+        let recv_rays = if shadow_receiver::enabled() && n_cascades > 0 {
+            shadow_receiver::corner_rays(proj * view, recv_fwd)
+        } else {
+            None
+        };
+        let keep_in = if self.shadow_gen_rendered.get() == self.shadow_gen { self.shadow_keep_mask.get() } else { 0 };
+        let mut keep_veto = 0u32;
+        // SHADOW-CACHE partitions: a split cascade's main cull takes the canopies (its per-frame
+        // dynamic draw), its alt cull the rest (the static layer) -- or everything when its
+        // canopies count as static, with no main cull at all. Every other view is unpartitioned.
+        let (split, dynamic) = self.shadow_split_plan(shadow, n_cascades as u32);
+        for c in 0..n_cascades + n_local {
+            let (part, alt) = if c < 4 && (split >> c) & 1 != 0 {
+                if (dynamic >> c) & 1 != 0 {
+                    (cull::CULL_PART_DYNAMIC, Some(cull::CULL_PART_STATIC))
+                } else {
+                    (0, Some(0))
+                }
+            } else {
+                (0, None)
+            };
+            self.cull.set_shadow_partition(c, part, alt);
+        }
         for c in 0..n_cascades {
             let lvp = glam::Mat4::from_cols_array(&shadow.light_vp[c]);
             let mut p = cull::params_from_shadow_cascade(lvp, scam, self.cull_inputs);
             if c >= lod_floor_from {
                 p = cull::with_texel_lod_floor(p, lvp, shadow.resolution, main_width, lod_floor);
             }
+            if shadow_receiver::enabled() {
+                let omni_n = cam.shadow.ctl[1].max(0.0) as usize;
+                let kept = (keep_in >> c) & 1 != 0;
+                let splits = cam.shadow.splits;
+                let stamp = if c < omni_n || c >= 4 {
+                    None
+                } else if let Some(rays) = recv_rays.as_ref() {
+                    let far = splits[c];
+                    // As tier c-1's blend partner this layer is read back to 15 % of that tier's
+                    // span before its split (shadow.wgsl shadow_strength_lod); the first frustum
+                    // tier also serves the frustum corners inside the omni radius: no near plane.
+                    let near = (c > omni_n).then(|| {
+                        let prev = if c >= 2 { splits[c - 2] } else { 0.0 };
+                        splits[c - 1] - 0.15 * (splits[c - 1] - prev)
+                    });
+                    let region = shadow_receiver::tier_region(rays, recv_fwd, near, far);
+                    let row0 = glam::Vec3::new(lvp.x_axis.x, lvp.y_axis.x, lvp.z_axis.x).length();
+                    let texel = if row0 > 0.0 && shadow.resolution > 0 { 2.0 / (row0 * shadow.resolution as f32) } else { 1.0 };
+                    let slope = cam.shadow.sun_dir[3].max(0.0);
+                    // PCSS search/disk reach 100 m x slope; tent, bilinear and normal offset a
+                    // few texels; 1 m for jitter and the sway the caster radius may not hold.
+                    let footprint = 1.0 + 150.0 * slope + (8.0 + 2.0 * cam.shadow.ctlb[2].max(0.0)) * texel;
+                    let pad = footprint + shadow_receiver::slack_fraction() * far;
+                    let sun = glam::Vec3::new(cam.shadow.sun_dir[0], cam.shadow.sun_dir[1], cam.shadow.sun_dir[2]);
+                    let planes = shadow_receiver::caster_planes(&region, sun, pad);
+                    if kept {
+                        let ok = self.shadow_receiver_stamps[c]
+                            .as_ref()
+                            .is_some_and(|s| shadow_receiver::stamp_covers(s, &region.corners, cam_pos));
+                        if !ok {
+                            keep_veto |= 1 << c;
+                        }
+                    }
+                    if c < 4 && (split >> c) & 1 != 0 && (self.shadow_static_refresh.get() >> c) & 1 == 0 {
+                        // SHADOW-CACHE: the static layer was culled with older planes.
+                        let ok = self.shadow_static_receiver_stamps[c]
+                            .as_ref()
+                            .is_some_and(|s| shadow_receiver::stamp_covers(s, &region.corners, cam_pos));
+                        if !ok {
+                            self.shadow_static_refresh.set(self.shadow_static_refresh.get() | (1 << c));
+                        }
+                    }
+                    p = cull::with_extra_planes(p, &shadow_receiver::rebase(&planes, cam_pos, scam));
+                    Some(shadow_receiver::Stamp { planes, cam: cam_pos, footprint })
+                } else {
+                    // No usable view frustum this frame: this cascade culls as before, so its
+                    // layer holds every caster in its box.
+                    Some(shadow_receiver::Stamp { planes: Vec::new(), cam: cam_pos, footprint: 0.0 })
+                };
+                if c < 4 && (split >> c) & 1 != 0 && (self.shadow_static_refresh.get() >> c) & 1 != 0 {
+                    // SHADOW-CACHE: this frame's alt cull re-draws the static layer with these planes.
+                    self.shadow_static_receiver_stamps[c] = stamp.clone();
+                }
+                if c < 4 && (!kept || (keep_veto >> c) & 1 != 0) {
+                    self.shadow_receiver_stamps[c] = stamp;
+                }
+            }
             self.cull.set_shadow_params(c, p);
+            // GROVE-CASCADE: a farther sun cascade takes a coarser cluster cut (its texels are
+            // larger, so the finer clusters only add triangles it cannot resolve).
+            self.cull.coarsen_shadow_cut(c, cluster_lod::shadow_cascade_step().powi(c as i32));
+        }
+        if keep_veto != 0 {
+            self.shadow_keep_mask.set(self.shadow_keep_mask.get() & !keep_veto);
         }
         for k in 0..n_local {
             // Same helper as a cascade: it takes a view-projection and builds frustum planes
             // from it, and a perspective VP has six perfectly good planes like an ortho one.
             let lvp = glam::Mat4::from_cols_array(&shadow.local_vp[k]);
-            self.cull.set_shadow_params(
-                n_cascades + k,
-                cull::params_from_shadow_cascade(lvp, scam, self.cull_inputs),
-            );
+            let mut p = cull::params_from_shadow_cascade(lvp, scam, self.cull_inputs);
+            // LOCAL-DEPTH-PLANES: the light's own near/far, which a perspective view needs (exact; cull.rs)
+            if cull::local_depth_planes_on() {
+                p = cull::with_view_depth_planes(p, lvp, 1.0);
+            }
+            self.cull.set_shadow_params(n_cascades + k, p);
         }
         // Interior sky-visibility view: its own ortho frustum over the same retained set. The
         // view itself was built in prepare() (the camera UBO needed it); here it becomes a cull
@@ -12224,10 +15177,14 @@ impl Gfx3d {
             {
                 let i = sky_vis::DIRECTION_COUNT;
                 let vp_rel = self.gi.rsm_view.view_proj * glam::Mat4::from_translation(cam_pos);
+                // REN-GI-011: the voxel raster's three axis projections, relative to the same camera.
+                self.gi.voxel.write_raster_ubo(queue, cam_pos);
                 if let Some(buf) = self.shadow_pass_ubo.buf.as_ref() {
                     let entry = ShadowPassUbo {
                         light_vp: vp_rel.to_cols_array(),
-                        cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 0.0],
+                        cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, self.shadow_season_lane()],
+                        sway_d: self.shadow_sway[0],
+                        sway_e: self.shadow_sway[1],
                     };
                     queue.write_buffer(
                         buf,
@@ -12246,7 +15203,9 @@ impl Gfx3d {
                 if let Some(buf) = self.shadow_pass_ubo.buf.as_ref() {
                     let entry = ShadowPassUbo {
                         light_vp: vp_rel.to_cols_array(),
-                        cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 0.0],
+                        cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, self.shadow_season_lane()],
+                        sway_d: self.shadow_sway[0],
+                        sway_e: self.shadow_sway[1],
                     };
                     queue.write_buffer(
                         buf,
@@ -12282,6 +15241,7 @@ impl Gfx3d {
         if self.sky_volume_meta.buf.is_none() {
             self.sky_volumes_dirty = true;
         }
+        self.update_sky_hosts(cam_pos);
         let volumes_grew = self.upload_sky_volumes(device, queue);
         let pc_t1 = std::time::Instant::now();
         let grew = self.cull.prepare(device, queue) || volumes_grew;
@@ -12317,6 +15277,189 @@ impl Gfx3d {
     // a 3D texture caps out (2048 on the largest axis, so ~128 models at 16 voxels deep) and an
     // R8Unorm 3D storage texture is not a core format anyway. A buffer has neither limit, and
     // eight fetches is a small price for a term that only modulates ambient.
+    // RFG-LIGHT 2: link every retained row near the camera to the BAKED building volume it stands in.
+    //
+    // A model's sky volume (LIT-020 Stage 2) is baked from that model alone, so it darkens only the
+    // model's own surfaces. An OFP house carries its furniture in the house model; a Reforger building
+    // is a shell plus separate entities -- doors, windows, furniture, props -- and every one of them
+    // read the open sky (WGR_INTERIOR_SKY_DEBUG: shell at the floor, props white), so a dark garage
+    // held a brightly lit workbench. The host is the smallest baked model whose bake box holds the
+    // row's centre; the shader (gpu_driven.wgsl sky_host) samples that volume at the fragment and
+    // takes the darker of it and the row's own. Shading only: the lane rides `_pad` and does not
+    // advance the retained epoch. Rows past SKY_HOST_RADIUS keep their last link (the shader checks
+    // containment, so a stale link reads nothing). WGR_SKY_HOST=0 = off (pass and shader).
+    fn update_sky_hosts(&mut self, cam: glam::Vec3) {
+        const SKY_HOST_RADIUS: f32 = 96.0;
+        const CELL: f32 = 32.0;
+        // Rows visited per frame. A streamed Everon holds ~200k retained rows, and one pass over all of them
+        // measured 4-7 ms on the render thread; sliced, the pass costs a fraction of that per frame and a full
+        // cycle (collect hosts, then link) takes about a second.
+        const SLICE: usize = 8192;
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("WGR_SKY_HOST").map(|v| v != "0").unwrap_or(true)) {
+            return;
+        }
+        if !self.interior_sky.baked || self.sky_volumes.is_empty() {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        let epoch = self.cull.instance_epoch();
+        let volumes = self.sky_volumes.len();
+        let scan = &mut self.sky_host_scan;
+        if scan.phase == 0 {
+            // Idle: start a cycle when the retained set, the kept volumes or the camera (a quarter radius) moved.
+            let moved = scan.cam.distance(cam) > SKY_HOST_RADIUS * 0.25;
+            if scan.started && scan.epoch == epoch && scan.volumes == volumes && !moved {
+                return;
+            }
+            scan.started = true;
+            scan.phase = 1;
+            scan.cursor = 0;
+            scan.grid.clear();
+            scan.cam = cam;
+            scan.epoch = epoch;
+            scan.volumes = volumes;
+            scan.linked = 0;
+            scan.changed = 0;
+        }
+        let c = scan.cam;
+        let r2 = SKY_HOST_RADIUS * SKY_HOST_RADIUS;
+        let dims = sky_bake::BakeSettings::default().dims;
+        let cell_of = |x: f32| (x / CELL).floor() as i32;
+        let rows = self.cull.instance_rows();
+        let end = (scan.cursor + SLICE).min(rows.len());
+        let mut writes: Vec<(u32, u32)> = Vec::new();
+        if scan.phase == 1 {
+            // Hosts: rows of a baked model near the camera, binned by the xz extent of their bake box.
+            for slot in scan.cursor..end {
+                let row = &rows[slot];
+                // Distance first: it rejects most of a streamed world before any hash lookup.
+                let (dx, dz) = (row.world[12] - c.x, row.world[14] - c.z);
+                if row.model == cull::INVALID_MODEL || dx * dx + dz * dz > r2 * 1.5 {
+                    continue;
+                }
+                let Some((_, lo, hi, _)) = self.sky_volumes.get(&row.model) else { continue; };
+                let w = glam::Mat4::from_cols_array(&row.world);
+                let (mut mn, mut mx) = (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN));
+                for k in 0..8 {
+                    let corner = glam::Vec3::new(
+                        if k & 1 == 0 { lo[0] } else { hi[0] },
+                        if k & 2 == 0 { lo[1] } else { hi[1] },
+                        if k & 4 == 0 { lo[2] } else { hi[2] },
+                    );
+                    let p = w.transform_point3(corner);
+                    mn = mn.min(p);
+                    mx = mx.max(p);
+                }
+                if (mx.x - mn.x) > 512.0 || (mx.z - mn.z) > 512.0 {
+                    continue;
+                }
+                for cx in cell_of(mn.x)..=cell_of(mx.x) {
+                    for cz in cell_of(mn.z)..=cell_of(mx.z) {
+                        scan.grid.entry((cx, cz)).or_default().push(slot as u32);
+                    }
+                }
+            }
+        } else {
+            for slot in scan.cursor..end {
+                let row = &rows[slot];
+                if row.model == cull::INVALID_MODEL {
+                    continue;
+                }
+                let centre = glam::Vec3::new(row.center[0], row.center[1], row.center[2]);
+                let d = centre - c;
+                if d.x * d.x + d.z * d.z > r2 {
+                    continue;
+                }
+                let mut best = 0u32;
+                let mut best_vis = f32::MAX;
+                if let Some(cands) = scan.grid.get(&(cell_of(centre.x), cell_of(centre.z))) {
+                    for &h in cands {
+                        if h as usize == slot || h as usize >= rows.len() {
+                            continue;
+                        }
+                        let hr = &rows[h as usize];
+                        let Some((vis_data, lo, hi, _)) = self.sky_volumes.get(&hr.model) else { continue; };
+                        let w = &hr.world;
+                        let c0 = glam::Vec3::new(w[0], w[1], w[2]);
+                        let c1 = glam::Vec3::new(w[4], w[5], w[6]);
+                        let c2 = glam::Vec3::new(w[8], w[9], w[10]);
+                        let rel = centre - glam::Vec3::new(w[12], w[13], w[14]);
+                        let p = glam::Vec3::new(
+                            rel.dot(c0) / c0.length_squared().max(1e-12),
+                            rel.dot(c1) / c1.length_squared().max(1e-12),
+                            rel.dot(c2) / c2.length_squared().max(1e-12),
+                        );
+                        // Half a metre of slack: a door or window frame sits in the shell's wall, its centre on or
+                        // just past the bake box's face (the shader samples in front of each surface and checks
+                        // the box itself).
+                        if !(0..3).all(|a| p[a] >= lo[a] - 0.5 && p[a] <= hi[a] + 0.5) {
+                            continue;
+                        }
+                        // Of several baked models around the centre (a room, and a shelf or stair beside the
+                        // prop), the one that ENCLOSES it most answers "does sky reach here": the lowest baked
+                        // visibility at the centre (nearest voxel) wins -- the room over its furniture.
+                        let mut idx = [0usize; 3];
+                        for a in 0..3 {
+                            let t = ((p[a] - lo[a]) / (hi[a] - lo[a]).max(1e-4)).clamp(0.0, 0.9999);
+                            idx[a] = (t * dims[a] as f32) as usize;
+                        }
+                        let vis = vis_data
+                            .get(idx[0] + idx[1] * dims[0] as usize + idx[2] * (dims[0] * dims[1]) as usize)
+                            .map_or(1.0, |v| v[3]);
+                        if vis < best_vis {
+                            best_vis = vis;
+                            best = h + 1;
+                        }
+                    }
+                }
+                if row._pad != best {
+                    writes.push((slot as u32, best));
+                }
+            }
+        }
+        let total = rows.len();
+        scan.cursor = end;
+        scan.changed += writes.len();
+        scan.linked += writes.iter().filter(|w| w.1 != 0).count();
+        let mut finished = false;
+        if scan.cursor >= total {
+            scan.cursor = 0;
+            if scan.phase == 1 {
+                scan.phase = 2;
+            } else {
+                scan.phase = 0;
+                finished = true;
+            }
+        }
+        let (cells, changed, linked) = (scan.grid.len(), scan.changed, scan.linked);
+        for (slot, host) in writes {
+            self.cull.set_instance_host(slot, host);
+        }
+        // Announced so a capture can show the pass ran and what it cost: the first cycles, and any slow slice.
+        static CYCLES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let ms = t0.elapsed().as_secs_f32() * 1e3;
+        if finished {
+            let n = CYCLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 6 {
+                self.queued_log.push(format!(
+                    "[wgr] sky host cycle #{n}: {total} rows, {} hosts in {cells} cells, {changed} lanes rewritten ({linked} to a host)",
+                    self.sky_volumes.len()
+                ));
+            }
+        }
+        static SLICES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static MICROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SLICES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let us = MICROS.fetch_add((ms * 1000.0) as u64, std::sync::atomic::Ordering::Relaxed) + (ms * 1000.0) as u64;
+        if ms > 1.0 || n % 2000 == 0 {
+            self.queued_log.push(format!(
+                "[wgr] sky host slice: {ms:.3} ms (mean {:.3} ms over {n} slices)",
+                us as f64 / 1000.0 / n as f64
+            ));
+        }
+    }
+
     fn upload_sky_volumes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         if !self.sky_volumes_dirty {
             return false;
@@ -13295,6 +16438,20 @@ impl Gfx3d {
         timers.cpu_end(crate::gpu_timers::Region::ObjCullMain);
     }
 
+    /// FOREST-VOX: the main view's cull inputs for forest_vox's selection pass.
+    pub fn vox_cull_inputs(&self) -> Option<(&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer, u32)> {
+        if !self.gpu_driven_enabled {
+            return None;
+        }
+        self.cull.vox_inputs()
+    }
+
+    /// FOREST-VOX: flag `model`'s levels from `far_level` up for the voxel volume; returns the
+    /// first flagged level's LOD resolution (where the hand-over band starts), None if refused.
+    pub fn set_vox_levels(&mut self, model: u32, far_level: u32) -> Option<f32> {
+        self.cull.set_vox_levels(model, far_level)
+    }
+
     pub fn cull_dispatch_reflection(&self, encoder: &mut wgpu::CommandEncoder) -> bool {
         self.gpu_driven_enabled && self.cull.dispatch_reflection(encoder)
     }
@@ -13326,6 +16483,7 @@ impl Gfx3d {
         // (depth_sample_view is the depth target's own aspect, already current).
         self.resolve_depth_sample(encoder);
         self.hiz.build(device, encoder, &depth);
+        self.occl_prev = self.occl_cur.take();
     }
 
     // MSAA depth -> single-sample nearest (depth_sample_view). No-op at 1x, where
@@ -13383,6 +16541,24 @@ impl Gfx3d {
 
     pub fn mip_bias_effective(&self) -> f32 {
         self.render_scale_lane[0]
+    }
+
+    /// SEASON-LEAVES: the share of a generated tree's leaves autumn or winter has taken, 0..1
+    /// (veg_sway.wgsl season_leaf_gone), and how far the rest have coloured (gpu_driven.wgsl fs_gpu).
+    /// Clamped; NaN reads as 0 (the summer crown).
+    /// GROVE-SEASONS: `turn` may be negative (-1..0 = the spring freshness of new leaves); the generated
+    /// trees' fs_gpu only reads turn > 0, so a negative turn leaves them green.
+    pub fn set_leaf_season(&mut self, loss: f32, turn: f32) {
+        let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        self.leaf_loss = unit(loss);
+        self.leaf_turn = if turn.is_finite() { turn.clamp(-1.0, 1.0) } else { 0.0 };
+    }
+
+    /// The cascades' season lane (ShadowPassUbo cam_pos.w): the loss, NEGATIVE in spring (turn < 0) so the
+    /// shadow shader knows which way a tree's own timing shifts it (veg_sway.wgsl grove_season_loss);
+    /// gpu_driven_shadow.wgsl reads abs() for the loss.
+    fn shadow_season_lane(&self) -> f32 {
+        if self.leaf_turn < 0.0 { -self.leaf_loss } else { self.leaf_loss }
     }
 
     pub fn set_render_scale_lane(&mut self, scale: f32) {
@@ -13505,6 +16681,11 @@ impl Gfx3d {
             capacities:[if retained {self.cull.variant_capacity()}else{0};2],
         }
     }
+    /// TUNNEL-OPTIK A3-A5: this frame's underground local-light lane (frame.wgsl `cave`).
+    pub fn set_cave_lane(&mut self, lane: [f32; 4]) {
+        self.cave_lane = lane;
+    }
+
     pub fn set_ground_weather(&mut self, params: [f32; 4]) {
         self.ground_weather = params;
     }
@@ -13553,6 +16734,8 @@ impl Gfx3d {
         encoder: &mut wgpu::CommandEncoder,
         camera: usize,
         timers: &crate::gpu_timers::GpuTimers,
+        // HW-RT: the bindless textures, for the ray query's alpha test (only touched with RT active).
+        textures: &mut crate::textures::SharedTextures,
     ) {
         let s = self.gtao_settings;
         if !s.enabled || self.gtao_force_off {
@@ -13587,9 +16770,27 @@ impl Gfx3d {
         // produce a level nothing reads (at the shipped max_mip = 0 that is the whole reduce
         // chain) nor stop short of one the march would sample.
         let top_mip = s.max_mip.min(self.gtao_depth_mips.mips().saturating_sub(1));
+        // REFLECT-001 R.5b: the reflection march walks this chain hierarchically up to level 6
+        // (64-pixel tiles, shader3d.wgsl reflect_ssr). GTAO alone builds nothing above its own
+        // top (none at the shipped default), and an unbuilt level reads zero there -- the march
+        // then never skipped a tile and spent its budget climbing and descending in place: half
+        // the reach, so far ground and buildings went missing from the paint (test 2026-10-31,
+        // 151ab46). Building to 6 is six small dispatches; GTAO is still told its own top.
+        let ssr_top = if (crate::gfx3d::reflect_ssr::ssr_level_marches(crate::sky::env_prefilter::level())
+            && crate::gfx3d::reflect_ssr::ssr_enabled_by_env())
+            // REN-GI-012: the screen-space GI rays walk the same pyramid.
+            || self.ssgi.enabled
+            // SSR-ALL walks it too.
+            || self.ssr_all.enabled
+        {
+            6
+        } else {
+            0
+        };
+        let build_top = top_mip.max(ssr_top).min(self.gtao_depth_mips.mips().saturating_sub(1));
         if let Some(depth) = self.depth_sample_view.clone() {
             self.gtao_depth_mips
-                .build(device, queue, encoder, &depth, near, top_mip);
+                .build(device, queue, encoder, &depth, near, build_top);
         }
         timers.end(encoder, crate::gpu_timers::Region::GtaoPrep);
         self.gtao.upload(
@@ -13603,14 +16804,16 @@ impl Gfx3d {
                     1.0 / h.max(1) as f32,
                 ],
                 tuning: [
-                    s.radius_m.max(0.01),
+                    // SSILVB-001 brings its own reach (see ssilvb_now).
+                    ssilvb_now().map_or(s.radius_m, |v| v.0).max(0.01),
                     s.strength.max(0.0),
                     s.slices.max(1) as f32,
                     s.steps.max(1) as f32,
                 ],
                 limits: [
                     s.max_radius_px.max(2.0),
-                    s.thickness.max(0.01),
+                    // SSILVB-001: the slab thickness, in place of GTAO's thickness falloff.
+                    ssilvb_now().map_or(s.thickness, |v| v.1).max(0.01),
                     // Must match the `scale` handed to `dispatch` below — see its comment.
                     self.gtao_scale.max(1) as f32,
                     // RFG-124: 1 = the old fade toward a 90-degree horizon (WGR_GTAO_FADE_LEGACY=1).
@@ -13632,6 +16835,128 @@ impl Gfx3d {
         timers.begin(encoder, crate::gpu_timers::Region::GtaoBlur);
         self.gtao_blur.dispatch(encoder, w, h);
         timers.end(encoder, crate::gpu_timers::Region::GtaoBlur);
+        // REFLECT-001 R.6: the reflection march, once per pixel, off the same chain and normal.
+        if let (Some(mips), Some(normal), Some((proj, view))) = (
+            self.gtao_depth_mips.view().cloned(),
+            self.normal_sample_view
+                .clone()
+                .or_else(|| self.normal.as_ref().map(|(_, v)| v.clone())),
+            self.cam_ssr_mats.get(camera).copied(),
+        ) {
+            self.reflect_ssr
+                .dispatch_trace(device, queue, encoder, &mips, &normal, self.depth_gen, &proj, &view);
+            // SSS-BEND-001: the screen-space sun-shadow mask, off the same chain, before the colour pass.
+            if self.sss_bend.enabled {
+                self.sss_bend.dispatch(device, queue, encoder, &mips, &normal, self.depth_gen, proj_xx, proj_yy, near, &view, self.sun_dir);
+                // HW-RT phase 1: the acceleration structures + the ray-traced tightening of that mask.
+                // Inert (nothing created or dispatched) unless RT is active and a consumer is on.
+                self.rt_after_sss(device, queue, encoder, camera, &mips, &normal, proj_xx, proj_yy, near, &view, textures);
+            }
+            // SSR-ALL: the reflections of every non-classified surface, off the same chain, normal
+            // and previous image, before the colour pass. Timed by FrameTotal A/B (no own row:
+            // a new region would change the C ABI's region count).
+            if self.ssr_all.enabled {
+                self.ssr_all.dispatch(
+                    device,
+                    queue,
+                    encoder,
+                    &mips,
+                    &normal,
+                    self.depth_gen,
+                    self.reflect_ssr.color_view(),
+                    self.reflect_ssr.generation,
+                    self.reflect_ssr.prev_ready(),
+                    self.reflect_ssr.prev_mips(),
+                    &proj,
+                    &view,
+                );
+            }
+            // REFLECT-VOL: what the opaque reflective pixels' rays meet in the voxel scene, at half
+            // resolution, where the screen-space march may not answer (the colour pass decides).
+            if self.reflect_volume.enabled && self.reflect_ssr.march_on() {
+                if let Some(camera_bind) = self.cameras.bind.as_ref() {
+                    let cam_off = (camera as u64 * self.cameras.stride) as u32;
+                    self.reflect_volume.dispatch(
+                        device,
+                        queue,
+                        encoder,
+                        camera_bind,
+                        cam_off,
+                        &mips,
+                        &normal,
+                        self.depth_gen,
+                        &self.gi.voxel,
+                        &proj,
+                        &view,
+                    );
+                }
+            }
+            // REN-GI-012: the screen-space GI, off the same chain and normal, before the colour pass.
+            if self.ssgi.enabled {
+                if let Some(camera_bind) = self.cameras.bind.as_ref() {
+                    let cam_off = (camera as u64 * self.cameras.stride) as u32;
+                    // HW-RT phase 2 (rt_gi.rs): with WGR_RT_GI=1 and this frame's RT scene built, rays
+                    // against the TLAS replace the screen-space march; everything after is SSGI's.
+                    let rt_ready = rt_gi::on_this_frame() && self.rt.tlas().is_some() && self.rt.geom_buffer().is_some();
+                    let mut rt_fn;
+                    let rt_trace: Option<&mut dyn FnMut(&mut wgpu::CommandEncoder, ssgi::RtTraceFrame<'_>)> = if rt_ready {
+                        let (tex_layout, tex_bind, _) = textures.rt_compute_bind(device);
+                        let rt_gi = &mut self.rt_gi;
+                        let rt = &self.rt;
+                        let pool = &self.pool;
+                        let cameras_layout = &self.cameras.layout;
+                        let (mips_r, normal_r) = (&mips, &normal);
+                        let depth_gen = self.depth_gen;
+                        let prev_color = self.reflect_ssr.color_view();
+                        let prev_gen = self.reflect_ssr.generation;
+                        let prev_ok = self.reflect_ssr.prev_ready();
+                        let to_sun_world = self.sun_dir;
+                        let full = self.depth_size;
+                        let (proj_r, view_r) = (&proj, &view);
+                        rt_fn = move |enc: &mut wgpu::CommandEncoder, f: ssgi::RtTraceFrame<'_>| {
+                            let g = rt_gi.get_or_insert_with(|| rt_gi::RtGi::new(device, cameras_layout, tex_layout));
+                            let scene = rt_gi::RtGiScene {
+                                tlas: rt.tlas().unwrap(),
+                                tlas_gen: rt.tlas_generation,
+                                geoms: rt.geom_buffer().unwrap(),
+                                geoms_gen: rt.geom_generation,
+                                pool_v: pool.vbuf(),
+                                pool_i: pool.ibuf(),
+                                pool_gen: pool.generation(),
+                                tex_bind,
+                                to_sun_world,
+                            };
+                            g.trace(
+                                device, queue, enc, camera_bind, cam_off, &scene, mips_r, normal_r, depth_gen, prev_color, prev_gen,
+                                prev_ok, f.sampler, f.raw, f.raw_gen, f.dims, proj_r, f.reproj_view, f.inv_view, view_r, full, f.frame,
+                                f.prev_mip,
+                            );
+                        };
+                        Some(&mut rt_fn)
+                    } else {
+                        None
+                    };
+                    self.ssgi.dispatch(
+                        device,
+                        queue,
+                        encoder,
+                        camera_bind,
+                        cam_off,
+                        &mips,
+                        &normal,
+                        self.depth_gen,
+                        self.reflect_ssr.color_view(),
+                        self.reflect_ssr.generation,
+                        self.reflect_ssr.prev_ready(),
+                        &proj,
+                        &view,
+                        self.depth_size,
+                        timers,
+                        rt_trace,
+                    );
+                }
+            }
+        }
     }
 
     // Record the color-pass occlusion cull (main_occlude), reading this frame's Hi-Z. Recorded
@@ -13687,6 +17012,11 @@ impl Gfx3d {
             }
             if c < n_cascades && c < 32 && (keep >> c) & 1 != 0 {
                 skipped |= 1 << c;
+                continue;
+            }
+            // SHADOW-CACHE: a split cascade culls inside render_shadow_passes, in the order its
+            // two partitions are drawn (static re-draw first, then the canopies).
+            if c < n_cascades && c < 4 && (self.shadow_split_mask.get() >> c) & 1 != 0 {
                 continue;
             }
             let dispatched = self.cull.dispatch_shadow(encoder, c);
@@ -13746,7 +17076,15 @@ impl Gfx3d {
         args: Option<&wgpu::Buffer>,
         counters: Option<&wgpu::Buffer>,
     ) -> bool {
-        self.draw_gpu_driven_with(pass, &self.gpu_shadow_pipeline, textures, pass_ubo_off, group1, args, counters)
+        let Some(pass_bind) = self.shadow_pass_ubo.bind.as_ref() else {
+            return false;
+        };
+        // FOREST-TREES paired cutouts (variant 2): both faces of a pair cast the same depth, so the
+        // culled twin casts one of them. Every other variant keeps the unculled shadow pipeline.
+        // SHADOW-SOLID-DEPTH-ONLY: solids (variant 0, alpha_ref 0) need no fragment stage at all.
+        let solid = if cull::shadow_solid_depth_only() { Some(&self.gpu_shadow_pipeline_solid) } else { None };
+        self.draw_gpu_driven_variants(pass, &self.gpu_shadow_pipeline, solid, self.gpu_shadow_pipeline_paired.as_ref(),
+            textures, pass_bind, pass_ubo_off, group1, args, counters)
     }
 
     // The depth draw over a cull view's records with the given pipeline (the shadow one, or
@@ -13762,19 +17100,74 @@ impl Gfx3d {
         args: Option<&wgpu::Buffer>,
         counters: Option<&wgpu::Buffer>,
     ) -> bool {
+        let Some(pass_bind) = self.shadow_pass_ubo.bind.as_ref() else {
+            return false;
+        };
+        self.draw_gpu_driven_group0(pass, pipeline, textures, pass_bind, pass_ubo_off, group1, args, counters)
+    }
+
+    /// `draw_gpu_driven_with` over a caller's own group 0 (REN-GI-011's voxel raster binds its
+    /// accumulation there beside the pass data).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_gpu_driven_group0(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        pipeline: &wgpu::RenderPipeline,
+        textures: &SharedTextures,
+        group0: &wgpu::BindGroup,
+        group0_off: u32,
+        group1: Option<&wgpu::BindGroup>,
+        args: Option<&wgpu::Buffer>,
+        counters: Option<&wgpu::Buffer>,
+    ) -> bool {
+        self.draw_gpu_driven_group0_paired(pass, pipeline, None, textures, group0, group0_off, group1, args, counters)
+    }
+
+    /// `draw_gpu_driven_group0` with an optional twin pipeline for the paired-cutout variant.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_gpu_driven_group0_paired(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        pipeline: &wgpu::RenderPipeline,
+        paired: Option<&wgpu::RenderPipeline>,
+        textures: &SharedTextures,
+        group0: &wgpu::BindGroup,
+        group0_off: u32,
+        group1: Option<&wgpu::BindGroup>,
+        args: Option<&wgpu::Buffer>,
+        counters: Option<&wgpu::Buffer>,
+    ) -> bool {
+        self.draw_gpu_driven_variants(pass, pipeline, None, paired, textures, group0, group0_off, group1, args, counters)
+    }
+
+    /// `draw_gpu_driven_group0_paired` with an optional own pipeline for variant 0 (solid) as well
+    /// (SHADOW-SOLID-DEPTH-ONLY); `pipeline` then draws variant 1 and, without `paired`, variant 2.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_gpu_driven_variants(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        pipeline: &wgpu::RenderPipeline,
+        solid: Option<&wgpu::RenderPipeline>,
+        paired: Option<&wgpu::RenderPipeline>,
+        textures: &SharedTextures,
+        group0: &wgpu::BindGroup,
+        group0_off: u32,
+        group1: Option<&wgpu::BindGroup>,
+        args: Option<&wgpu::Buffer>,
+        counters: Option<&wgpu::Buffer>,
+    ) -> bool {
         if !self.gpu_driven_enabled {
             return false;
         }
-        let (Some(pass_bind), Some(group1), Some(args)) =
-            (self.shadow_pass_ubo.bind.as_ref(), group1, args)
-        else {
+        let (Some(group1), Some(args)) = (group1, args) else {
             return false;
         };
         let cap = self.cull.variant_capacity();
         if cap == 0 { return false; }
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, pass_bind, &[pass_ubo_off]);
+        pass.set_pipeline(solid.unwrap_or(pipeline));
+        pass.set_bind_group(0, group0, &[group0_off]);
         pass.set_bind_group(1, group1, &[]);
+        bind_stat(1); // UMBAU-A3
         pass.set_bind_group(2, textures.bindless_bind(), &[]);
         pass.set_bind_group(3, textures.sampler_array_bind(), &[]);
         if let Some(conform_bind) = self.conform.gpu_bind.as_ref() {
@@ -13787,11 +17180,27 @@ impl Gfx3d {
                 return false;
             };
             for v in 0..cull::CULL_VARIANT_COUNT {
+                if v == 1 && solid.is_some() {
+                    pass.set_pipeline(pipeline);
+                }
+                if v == cull::CULL_VARIANT_PAIRED {
+                    if let Some(p) = paired {
+                        pass.set_pipeline(p);
+                    }
+                }
                 let offset = v as u64 * cap as u64 * INDIRECT_ARG_SIZE;
                 pass.multi_draw_indexed_indirect_count(args, offset, counters, v as u64 * 4, cap);
             }
         } else {
             for v in 0..cull::CULL_VARIANT_COUNT {
+                if v == 1 && solid.is_some() {
+                    pass.set_pipeline(pipeline);
+                }
+                if v == cull::CULL_VARIANT_PAIRED {
+                    if let Some(p) = paired {
+                        pass.set_pipeline(p);
+                    }
+                }
                 let offset = v as u64 * cap as u64 * INDIRECT_ARG_SIZE;
                 pass.multi_draw_indexed_indirect(args, offset, cap);
             }
@@ -13826,16 +17235,16 @@ impl Gfx3d {
                 self.cull.counter_buf(),
             )
         };
-        self.draw_gpu_driven_impl(
+        let drawn = self.draw_gpu_driven_impl_at(
             pass,
             textures,
             cam_off,
             self.gpu_pipeline_early.as_ref().unwrap_or(&self.gpu_pipeline),
-            if self.gpu_pipeline_early.is_some() {
+            self.crown_twin(if self.gpu_pipeline_early.is_some() {
                 self.gpu_pipeline_early_cutout.as_ref()
             } else {
                 self.gpu_pipeline_cutout.as_ref()
-            },
+            }),
             args,
             group1,
             counters,
@@ -13846,7 +17255,52 @@ impl Gfx3d {
                     crate::gpu_timers::Region::ObjColorAlpha,
                 ],
             )),
-        )
+            0,
+            // OBJ-DEPTH-EQUAL is for the cutouts (the transparent card texels it rejects); the solid variant has
+            // no discard, gains nothing and keeps the GreaterEqual early pipeline (WGR_DEPTH_EQUAL_SOLID=1: EQUAL).
+            if depth_equal_solid() { None } else { self.gpu_pipeline_early_ge.as_ref() },
+        );
+        // OBJ-DEPTH-EQUAL SPLIT-DRAW: the colour cull filed the instances the prepass cull left out (whole or a
+        // cluster of them) into their own args (cull.wgsl REFILL-SPLIT; the args above cover only the rest).
+        // They have no prepass depth to be EQUAL to, so they draw exactly as before OBJ-DEPTH-EQUAL: the early-depth
+        // GreaterEqual colour pipeline without depth writes (the depth-writing late-Z pipeline shaded 10x the
+        // fragments at the roadside pose). Same pixels: a fragment of theirs is shaded where it passes
+        // GreaterEqual against the prepass depth, last writer wins among equal depths, as before.
+        // (WGR_DEPTH_EQUAL_REFILL=1: the refill gave them the depth, so they draw EQUAL like the rest.)
+        if self.occlusion_active() && self.cull.refill_split_armed() {
+            let refilled = depth_equal_refill() && self.gpu_pipeline_early.is_some();
+            self.draw_gpu_driven_impl_at(
+                pass,
+                textures,
+                cam_off,
+                if refilled {
+                    self.gpu_pipeline_early.as_ref().unwrap_or(&self.gpu_pipeline)
+                } else {
+                    self.gpu_pipeline_early_ge.as_ref().unwrap_or(&self.gpu_pipeline)
+                },
+                self.crown_twin(if refilled {
+                    self.gpu_pipeline_early_cutout.as_ref()
+                } else if self.gpu_pipeline_early_ge.is_some() {
+                    self.gpu_pipeline_early_ge_cutout.as_ref()
+                } else {
+                    self.gpu_pipeline_cutout.as_ref()
+                }),
+                args,
+                group1,
+                counters,
+                // COLOUR-UNTIMED: this draw had no row; it is the colour of every instance the prepass cull left out.
+                Some((
+                    timers,
+                    [
+                        crate::gpu_timers::Region::ObjColorRefillSolid,
+                        crate::gpu_timers::Region::ObjColorRefillAlpha,
+                    ],
+                )),
+                self.cull.refill_args_offset(),
+                None,
+            );
+        }
+        drawn
     }
 
     // Draw only the reflected view's independently culled retained opaque scene. The mirrored
@@ -13862,7 +17316,7 @@ impl Gfx3d {
             textures,
             cam_off,
             &self.gpu_reflection_pipeline,
-            self.gpu_reflection_pipeline_cutout.as_ref(),
+            self.crown_twin(self.gpu_reflection_pipeline_cutout.as_ref()),
             self.cull.reflection_out_args(),
             self.gpu_reflection_group1_bind.as_ref(),
             self.cull
@@ -13870,6 +17324,42 @@ impl Gfx3d {
                 .unwrap_or(self.cull.counter_buf()),
             None,
         )
+    }
+
+    /// OBJ-DEPTH-EQUAL: whether the depth refill must run before this frame's colour pass (the colour
+    /// draw tests EQUAL and the colour args come from the Hi-Z cull, which may admit instances the
+    /// prepass skipped).
+    pub fn depth_refill_needed(&self) -> bool {
+        // REFILL-MARK: only when this frame's prepass cull left instances out (cull.main_occlusion_armed);
+        // the refill's vs_gpu then draws only the instances that cull marked.
+        depth_equal_refill() && self.gpu_prepass_refill.is_some() && self.occlusion_active() && prepass_occlusion()
+            && self.cull.refill_split_armed()
+    }
+
+    /// OBJ-DEPTH-EQUAL depth refill: the colour args through the prepass shader, depth compare Greater
+    /// (only what is nearer than the prepass depth writes depth + normal). Recorded after the colour
+    /// cull, before the colour pass, into a pass with the prepass's normal target + depth loaded.
+    pub fn draw_gpu_driven_refill(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        textures: &SharedTextures,
+        cam_off: u32,
+    ) {
+        let Some(refill) = self.gpu_prepass_refill.as_ref() else { return };
+        self.draw_gpu_driven_impl_at(
+            pass,
+            textures,
+            cam_off,
+            refill,
+            self.crown_twin(self.gpu_prepass_refill_cutout.as_ref()),
+            self.cull.color_out_args(),
+            self.gpu_color_group1_bind.as_ref(),
+            self.cull.color_counter_buf(),
+            None,
+            // REFILL-SPLIT: the colour cull's second args set, over the marked instances only.
+            self.cull.refill_args_offset(),
+            None,
+        );
     }
 
     // GPU-driven depth+normal PREPASS draw (fs_gpu_prepass): the MAIN (frustum-only, occluder)
@@ -13888,7 +17378,7 @@ impl Gfx3d {
             textures,
             cam_off,
             &self.gpu_prepass_pipeline,
-            self.gpu_prepass_pipeline_cutout.as_ref(),
+            self.crown_twin(self.gpu_prepass_pipeline_cutout.as_ref()),
             self.cull.out_args(),
             self.gpu_group1_bind.as_ref(),
             self.cull.counter_buf(),
@@ -13971,6 +17461,7 @@ impl Gfx3d {
         pass.set_pipeline(&self.gpu_velocity_pipeline);
         pass.set_bind_group(0, camera_bind, &[cam_off]);
         pass.set_bind_group(1, group1, &[]);
+        bind_stat(1); // UMBAU-A3
         pass.set_bind_group(2, textures.bindless_bind(), &[]);
         pass.set_bind_group(3, self.gpu_vel_bind.as_ref().expect("built above"), &[]);
         pass.set_bind_group(4, conform_bind, &[]);
@@ -13991,7 +17482,34 @@ impl Gfx3d {
     }
 
     #[allow(clippy::too_many_arguments)]
+    // RFG-188 twin only while a crown is registered (see crown_sections); None draws the cutout
+    // variant with the pass's culled pipeline.
+    fn crown_twin<'a>(&self, twin: Option<&'a wgpu::RenderPipeline>) -> Option<&'a wgpu::RenderPipeline> {
+        if self.crown_sections != 0 { twin } else { None }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_gpu_driven_impl(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        textures: &SharedTextures,
+        cam_off: u32,
+        pipeline: &wgpu::RenderPipeline,
+        cutout_pipeline: Option<&wgpu::RenderPipeline>,
+        args: Option<&wgpu::Buffer>,
+        group1: Option<&wgpu::BindGroup>,
+        counters: &wgpu::Buffer,
+        regions: Option<(
+            &crate::gpu_timers::GpuTimers,
+            [crate::gpu_timers::Region; 2],
+        )>,
+    ) -> bool {
+        self.draw_gpu_driven_impl_at(pass, textures, cam_off, pipeline, cutout_pipeline, args, group1, counters, regions, 0, None)
+    }
+
+    // draw_gpu_driven_impl with the variants' args starting `args_base` bytes into `args` (REFILL-SPLIT).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_gpu_driven_impl_at(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         textures: &SharedTextures,
@@ -14011,6 +17529,9 @@ impl Gfx3d {
             &crate::gpu_timers::GpuTimers,
             [crate::gpu_timers::Region; 2],
         )>,
+        args_base: u64,
+        // OBJ-DEPTH-EQUAL: the solid variant's own pipeline (None = `pipeline`).
+        solid_pipeline: Option<&wgpu::RenderPipeline>,
     ) -> bool {
         if !self.gpu_driven_enabled {
             return false;
@@ -14020,9 +17541,10 @@ impl Gfx3d {
         else {
             return false;
         };
-        pass.set_pipeline(pipeline);
+        pass.set_pipeline(solid_pipeline.unwrap_or(pipeline));
         pass.set_bind_group(0, camera_bind, &[cam_off]);
         pass.set_bind_group(1, group1, &[]);
+        bind_stat(1); // UMBAU-A3
         pass.set_bind_group(2, textures.bindless_bind(), &[]);
         pass.set_bind_group(3, textures.sampler_array_bind(), &[]);
         // Group 4: terrain-conform heightmap — vs_gpu conforms ClipLand instances to SurfaceY.
@@ -14032,46 +17554,43 @@ impl Gfx3d {
         pass.set_vertex_buffer(0, self.pool.vbuf().slice(..));
         pass.set_index_buffer(self.pool.ibuf().slice(..), wgpu::IndexFormat::Uint32);
         let cap = self.cull.variant_capacity();
-        if self.multi_draw_count_enabled {
-            // Trim the no-op tail: draw min(counter[v], cap) sub-draws per variant, the GPU
-            // count buffer supplying the actual survivor count (3b-4). Avoids dispatching the
-            // full conservative capacity of instance_count = 0 no-ops each frame.
-            for v in 0..cull::CULL_VARIANT_COUNT {
-                let offset = v as u64 * cap as u64 * INDIRECT_ARG_SIZE;
-                if v == 1 {
-                    if let Some(cp) = cutout_pipeline {
-                        pass.set_pipeline(cp);
-                    }
+        // Variant 0 solid and 2 paired cutout draw with the back-face-culled `pipeline`; variant 1
+        // with the cutout's double-sided twin when there is one. The timer regions are [solid,
+        // alpha]: the alpha region spans variants 1 and 2 (both are alpha-tested foliage), so it
+        // opens at v == 1 and closes after the last variant.
+        let last = cull::CULL_VARIANT_COUNT - 1;
+        for v in 0..cull::CULL_VARIANT_COUNT {
+            let offset = args_base + v as u64 * cap as u64 * INDIRECT_ARG_SIZE;
+            if v == 1 {
+                if let Some(cp) = cutout_pipeline {
+                    pass.set_pipeline(cp);
                 }
-                let r = regions.and_then(|(t, rs)| rs.get(v as usize).map(|r| (t, *r)));
-                if let Some((t, r)) = r {
+            } else if v == cull::CULL_VARIANT_PAIRED && (cutout_pipeline.is_some() || solid_pipeline.is_some()) {
+                pass.set_pipeline(pipeline);
+            }
+            if v == 1 && cutout_pipeline.is_none() && solid_pipeline.is_some() {
+                pass.set_pipeline(pipeline);
+            }
+            let region = regions.and_then(|(t, rs)| rs.get(v.min(1) as usize).map(|r| (t, *r)));
+            if v <= 1 {
+                if let Some((t, r)) = region {
                     t.cpu_begin(r);
                     t.begin_pass(pass, r);
-                }
-                pass.multi_draw_indexed_indirect_count(args, offset, counters, v as u64 * 4, cap);
-                if let Some((t, r)) = r {
-                    t.end_pass(pass, r);
-                    t.cpu_end(r);
                 }
             }
-        } else {
-            // Conservative fallback (e.g. Metal, no MULTI_DRAW_INDIRECT_COUNT): one multi_draw
-            // of `capacity` sub-draws per variant, the unfilled tail being instance_count = 0
-            // no-ops.
-            for v in 0..cull::CULL_VARIANT_COUNT {
-                let offset = v as u64 * cap as u64 * INDIRECT_ARG_SIZE;
-                if v == 1 {
-                    if let Some(cp) = cutout_pipeline {
-                        pass.set_pipeline(cp);
-                    }
-                }
-                let r = regions.and_then(|(t, rs)| rs.get(v as usize).map(|r| (t, *r)));
-                if let Some((t, r)) = r {
-                    t.cpu_begin(r);
-                    t.begin_pass(pass, r);
-                }
+            if self.multi_draw_count_enabled {
+                // Trim the no-op tail: draw min(counter[v], cap) sub-draws per variant, the GPU
+                // count buffer supplying the actual survivor count (3b-4). Avoids dispatching the
+                // full conservative capacity of instance_count = 0 no-ops each frame.
+                pass.multi_draw_indexed_indirect_count(args, offset, counters, v as u64 * 4, cap);
+            } else {
+                // Conservative fallback (e.g. Metal, no MULTI_DRAW_INDIRECT_COUNT): one multi_draw
+                // of `capacity` sub-draws per variant, the unfilled tail being instance_count = 0
+                // no-ops.
                 pass.multi_draw_indexed_indirect(args, offset, cap);
-                if let Some((t, r)) = r {
+            }
+            if v == 0 || v == last {
+                if let Some((t, r)) = region {
                     t.end_pass(pass, r);
                     t.cpu_end(r);
                 }
@@ -14085,6 +17604,21 @@ impl Gfx3d {
 
 // Convert an FFI retained instance to the GPU layout. Converted field-by-field (rather than
 // transmuted) to keep the FFI + GPU structs decoupled.
+// RFG-LIGHT 2: state of Gfx3d::update_sky_hosts between frames. phase 0 = idle, 1 = collecting hosts,
+// 2 = linking rows; `cam`, `epoch` and `volumes` are what the current / last cycle was started for.
+#[derive(Default)]
+struct SkyHostScan {
+    started: bool,
+    phase: u8,
+    cursor: usize,
+    grid: FxHashMap<(i32, i32), Vec<u32>>,
+    cam: glam::Vec3,
+    epoch: u64,
+    volumes: usize,
+    changed: usize,
+    linked: usize,
+}
+
 fn instance_to_gpu(inst: &WgrInstance) -> cull::InstanceGpu {
     cull::InstanceGpu {
         world: inst.world,
@@ -14112,6 +17646,8 @@ struct BucketKey {
     index_count: u32,
     camera: u32,
     pipeline: PipelineKey,
+    // SKIN-PALETTE-ARRAY: a bucket of VS-skinned draws (one instanced draw_one; never the indirect path)
+    skinned: bool,
 }
 
 // How a Draw3D op is submitted (docs/gpu-culling-and-depth-plan.md Stage 2).
@@ -14248,6 +17784,7 @@ pub struct Pass3dState {
     conform: bool,              // group-4 conform heightmap currently bound
     vbuf: Option<(usize, u64)>, // vertex buffer at slot 0 (pointer identity + slice byte offset)
     ibuf: Option<usize>,        // index buffer (pointer identity)
+    vbuf1: Option<usize>,       // SKIN-VB-TRACK: the skin buffer at slot 1 (pointer identity, whole buffer)
 }
 
 // MAT-048. The layer NORMALS travel four layouts that no compiler checks against each other:
@@ -14260,7 +17797,7 @@ fn multi_layer_normals_keep_every_layout_in_step() {
     // Mirrors the C++ static_assert in include/wgpu_renderer.hpp.
     assert_eq!(
         std::mem::size_of::<WgrModelMaterial>(),
-        464,
+        472,
         "WgrModelMaterial includes native PBR scales; wgpu_renderer.hpp must agree"
     );
     assert_eq!(
@@ -14293,7 +17830,7 @@ fn multi_layer_normals_keep_every_layout_in_step() {
         std::mem::offset_of!(cull::SectionMaterialGpu, layer_colour),
         192
     );
-    assert_eq!(std::mem::size_of::<cull::SectionMaterialGpu>(), 432);
+    assert_eq!(std::mem::size_of::<cull::SectionMaterialGpu>(), 448);
     assert_eq!(std::mem::offset_of!(cull::SectionMaterialGpu, native_pbr_scales), 304);
     assert_eq!(std::mem::offset_of!(cull::SectionMaterialGpu, layer_mask), 320);
     assert_eq!(std::mem::offset_of!(cull::SectionMaterialGpu, srgb_bcr_slots), 368);
@@ -14339,7 +17876,7 @@ fn multi_layer_normals_keep_every_layout_in_step() {
                 "{name} needs three pad words after normal_power for the 16 stride"
             );
         }
-        for field in ["crown_ao_p0: vec4<f32>,", "crown_ao_p1: vec4<f32>,", "native_pbr_scales: vec4<f32>,", "layer_mask: array<vec4<f32>, 3>,", "srgb_bcr_slots: vec4<u32>,", "global_normal_uv: vec4<f32>,", "detail_normal_strength: vec4<f32>,", "global_overlay: vec4<f32>,"] {
+        for field in ["crown_ao_p0: vec4<f32>,", "crown_ao_p1: vec4<f32>,", "native_pbr_scales: vec4<f32>,", "layer_mask: array<vec4<f32>, 3>,", "srgb_bcr_slots: vec4<u32>,", "global_normal_uv: vec4<f32>,", "detail_normal_strength: vec4<f32>,", "global_overlay: vec4<f32>,", "ofp_pbr: vec4<u32>,"] {
             assert!(
                 src.contains(field),
                 "{name} must mirror SectionMaterialGpu::{field}"
@@ -14981,6 +18518,7 @@ fn normal_relief_knobs_reach_the_shader_and_the_game_log() {
     // them alone looks right.
     let src = include_str!("mod.rs");
     for (offset, payload) in [
+        ("bind_size - 352", "cast_slice(&self.cave_lane)"),
         ("bind_size - 336", "cast_slice(&gi_lane)"),
         ("bind_size - 320", "cast_slice(&gi_origin_lane)"),
         ("bind_size - 304", "cast_slice(&matdbg)"),
@@ -15112,7 +18650,7 @@ fn road_pixel_conform_reseats_onsurface_depth_per_fragment() {
     assert!(
         shader.contains("@location(7) conform_w: f32,")
             && shader.contains("conform_w = 1.0;")
-            && shader.contains("vec3<f32>(0.0), vec3<f32>(0.0), uv, instance, 0.0, vec2<f32>(0.0));"),
+            && shader.contains("tangent_ws, binormal_ws, uv, instance, 0.0, vec2<f32>(0.0), vec2<f32>(0.0));"),
         "conform_w must be 1 for pinned (conform_sel 2) vertices and 0 for skinned draws"
     );
     // Pipeline selection: Offset::Decal, plain path, knob on -> fs_surface; nothing else.
@@ -15128,8 +18666,10 @@ fn road_pixel_conform_reseats_onsurface_depth_per_fragment() {
         "prepassed() must keep excluding Offset::Decal, or the prepass depth would disagree"
     );
     // The heightmap group must be visible to the fragment stage, or wgpu rejects the pipeline.
+    // (LAWN: the entries are listed first, as `base_entries`, so the Whole World lawn's can be appended)
     let conform_layout = this
-        .find("label: Some(\"wgr_3d_conform_layout\"),")
+        .find("impl ConformGroup {")
+        .and_then(|at| this[at..].find("let base_entries = [").map(|k| at + k))
         .expect("conform layout");
     let conform_layout = &this[conform_layout..conform_layout + 1200];
     assert_eq!(
@@ -15450,6 +18990,151 @@ fn sky_bake_cache_write(path: &std::path::Path, vis: &[[f32; 4]], bmin: &[f32; 3
 // off-screen under DLSS. These tests hold the seam so routing and packing cannot
 // disagree silently again.
 #[cfg(test)]
+mod skin_bake_window_tests {
+    // HW-RT round 5: the posed vertices the RT scene builds its soldier BLAS from, checked on a real device.
+    // A mesh at pool vertex 130 (not on a window boundary), skinned with two bones; the bake through the
+    // whole-pool binding and through the per-mesh window must both equal the CPU linear blend.
+    #[test]
+    fn windowed_skin_bake_matches_the_cpu_reference() {
+        let Some((device, queue)) = crate::gfx3d::cull::tests::headless() else {
+            return;
+        };
+        use wgpu::util::DeviceExt;
+        const W: usize = 17;
+        let vbase = 130u32;
+        let count = 5u32;
+        let pool_verts = 260usize;
+        let mut pool = vec![0u32; pool_verts * W];
+        let mut src = Vec::new();
+        for v in 0..count as usize {
+            let p = [0.1 + v as f32, 1.5 - 0.2 * v as f32, -0.3 * v as f32];
+            let n = [0.0f32, 1.0, 0.0];
+            let o = (vbase as usize + v) * W;
+            for k in 0..3 {
+                pool[o + k] = p[k].to_bits();
+                pool[o + 3 + k] = n[k].to_bits();
+            }
+            pool[o + 6] = (0.25f32 * v as f32).to_bits();
+            src.push(p);
+        }
+        // bones 0 and 1, weights 0.75 / 0.25 (Unorm8: 191 / 64)
+        let skin: Vec<u32> = (0..count).flat_map(|_| [0u32 | (1 << 8), 191u32 | (64 << 8)]).collect();
+        let m0 = glam::Mat4::from_rotation_y(0.7) * glam::Mat4::from_translation(glam::Vec3::new(2.0, 0.0, -1.0));
+        let m1 = glam::Mat4::from_translation(glam::Vec3::new(0.0, 3.0, 0.5)) * glam::Mat4::from_scale(glam::Vec3::splat(1.5));
+        let mut palette = vec![glam::Mat4::IDENTITY; 128];
+        palette[0] = m0;
+        palette[1] = m1;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("t_skin_bake"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("skin_bake.wgsl").into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let pool_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&pool), usage: wgpu::BufferUsages::STORAGE });
+        let skin_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&skin), usage: wgpu::BufferUsages::STORAGE });
+        let pal: Vec<f32> = palette.iter().flat_map(|m| m.to_cols_array()).collect();
+        let pal_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&pal), usage: wgpu::BufferUsages::STORAGE });
+        let run = |windowed: bool| -> Vec<u32> {
+            let out = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: (count as u64) * super::SKIN_VERT_BYTES,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let start = (vbase / super::SKIN_WINDOW_VERTS) as u64 * super::SKIN_WINDOW_VERTS as u64;
+            let in_res = if windowed {
+                wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &pool_buf,
+                    offset: start * super::SKIN_VERT_BYTES,
+                    size: std::num::NonZeroU64::new((vbase as u64 - start + count as u64) * super::SKIN_VERT_BYTES),
+                })
+            } else {
+                pool_buf.as_entire_binding()
+            };
+            let p = super::BakeParamsGpu {
+                vert_count: count,
+                instance_count: 1,
+                palette_base: 0,
+                out_base_vertex: 0,
+                in_base_vertex: if windowed { vbase % super::SKIN_WINDOW_VERTS } else { vbase },
+                _pad: [0; 3],
+            };
+            let ubo = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::bytes_of(&p), usage: wgpu::BufferUsages::UNIFORM });
+            let b0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: in_res },
+                    wgpu::BindGroupEntry { binding: 1, resource: skin_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: pal_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: out.as_entire_binding() },
+                ],
+            });
+            let b1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(1),
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: ubo.as_entire_binding() }],
+            });
+            let read = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: out.size(),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let mut cp = enc.begin_compute_pass(&Default::default());
+                cp.set_pipeline(&pipeline);
+                cp.set_bind_group(0, &b0, &[]);
+                cp.set_bind_group(1, &b1, &[]);
+                cp.dispatch_workgroups(1, 1, 1);
+            }
+            enc.copy_buffer_to_buffer(&out, 0, &read, 0, out.size());
+            queue.submit([enc.finish()]);
+            read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            let v: Vec<u32> = bytemuck::cast_slice(&read.slice(..).get_mapped_range().expect("mapped")).to_vec();
+            v
+        };
+        let whole = run(false);
+        let window = run(true);
+        assert_eq!(whole, window, "the window must read the same source vertices bit for bit");
+        let (w0, w1) = (191.0f32 / 255.0, 64.0f32 / 255.0);
+        for v in 0..count as usize {
+            let p = glam::Vec3::from(src[v]).extend(1.0);
+            let want = (m0 * p) * w0 + (m1 * p) * w1;
+            let o = v * W;
+            let got = glam::Vec3::new(f32::from_bits(window[o]), f32::from_bits(window[o + 1]), f32::from_bits(window[o + 2]));
+            assert!((got - want.truncate()).length() < 1e-4, "vertex {v}: got {got} want {}", want.truncate());
+            assert_eq!(window[o + 6], (0.25f32 * v as f32).to_bits(), "uv passes through");
+        }
+    }
+
+    // The windowed skin bake (pool past one storage binding): the window starts on a 256-byte boundary, holds
+    // the whole mesh, and the shader's (in_base_vertex + v) lands on the same source vertex.
+    #[test]
+    fn the_window_is_aligned_and_covers_the_mesh() {
+        assert_eq!(super::SKIN_VERT_BYTES, std::mem::size_of::<crate::ffi::WgrMeshVertex>() as u64);
+        for (vbase, count) in [(0u32, 10u32), (63, 1), (64, 500), (33_554_431, 4000), (31_000_123, 2)] {
+            let start = (vbase / super::SKIN_WINDOW_VERTS) as u64 * super::SKIN_WINDOW_VERTS as u64;
+            let offset = start * super::SKIN_VERT_BYTES;
+            assert_eq!(offset % 256, 0);
+            let local = vbase % super::SKIN_WINDOW_VERTS;
+            assert_eq!(start + local as u64, vbase as u64, "same source vertex");
+            let size = (vbase as u64 - start + count as u64) * super::SKIN_VERT_BYTES;
+            assert!(offset + size >= (vbase as u64 + count as u64) * super::SKIN_VERT_BYTES);
+            assert!(size <= (count as u64 + 63) * super::SKIN_VERT_BYTES);
+        }
+    }
+}
+
+#[cfg(test)]
 mod baked_world_packing {
     use super::*;
 
@@ -15522,8 +19207,9 @@ mod baked_world_packing {
 mod vegetation_flutter_tests {
     #[test]
     fn colour_and_both_motion_paths_bound_the_same_leaf_only_term() {
+        // VEG-SWAY: the colour formula lives in veg_sway.wgsl (frame.wgsl only wraps it).
         for source in [
-            include_str!("../shaders/frame.wgsl"),
+            include_str!("../shaders/veg_sway.wgsl"),
             include_str!("gpu_driven.wgsl"),
             include_str!("velocity_obj.wgsl"),
         ] {
@@ -15531,6 +19217,20 @@ mod vegetation_flutter_tests {
             assert!(!source.contains("(amp * hs * 0.22 * f * gust)"));
             assert!(source.contains("var bend = dir * (amp * hs * s * gust);"));
         }
+    }
+
+    // BRANCH-WIND (Grove): colour + prepass, both motion lanes and the cascades move a branch the same way.
+    #[test]
+    fn grove_branch_wind_reaches_every_retained_vertex_path() {
+        let gpu = include_str!("gpu_driven.wgsl");
+        assert!(gpu.contains("grove_branch_wind_with(uv1, rot, phase_xz, branch_wind, frame.foliaged, frame.foliagee)"));
+        assert!(gpu.contains("grove_branch_wind_with(uv1, vrot, phase_xz, branch_wind, frame.foliaged, frame.foliagee)"));
+        assert!(gpu.contains("grove_branch_wind_at(uv1, vrot, phase_xz, branch_wind, velp.sway_prev.x"));
+        assert!(gpu.contains("l_prev + g_prev"));
+        let shadow = include_str!("gpu_driven_shadow.wgsl");
+        assert!(shadow.contains("phase_xz, branch_wind, pass_data.sway_d, pass_data.sway_e)"));
+        let cull = include_str!("cull.rs");
+        assert_eq!(cull.matches("(\"branch_wind\", branch_wind())").count(), 3);
     }
 
     #[test]
@@ -15581,6 +19281,27 @@ mod sky_atlas_tests {
         assert_eq!(&values[1024..1028], &second);
         assert!(values[4..1024].iter().all(|&x| x == 0.0));
         assert!(values[1028..].iter().all(|&x| x == 0.0));
+    }
+}
+
+/// UMBAU-A3 (measuring tool): `WGR_BIND_STATS=1` counts, per frame, how often the bindless
+/// object-texture array is bound explicitly -- [0] direct path (draw_one / bind_plain_whole),
+/// [1] GPU-driven draws, [3] weather cover -- and how often the per-draw object group is set [2].
+/// Every bindless set makes wgpu-core register every texture of the array at `finish()`
+/// (docs/verification/wgpu-umbau-20261102.md A.7). lib.rs logs the means every 300 frames.
+/// Off = no counting.
+pub(crate) static BIND_STATS: [std::sync::atomic::AtomicU32; 4] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 4];
+
+pub(crate) fn bind_stats_on() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var("WGR_BIND_STATS").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[inline]
+fn bind_stat(i: usize) {
+    if bind_stats_on() {
+        BIND_STATS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

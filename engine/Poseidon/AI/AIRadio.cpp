@@ -5,6 +5,7 @@
 #include <Poseidon/AI/Path/AIDefs.hpp>
 
 #include <Poseidon/AI/AIRadio.hpp>
+#include <Poseidon/Audio/IAudioSystem.hpp>
 #include <Poseidon/Audio/GameVoiceMute.hpp>
 #include <Poseidon/AI/UnitNumberList.hpp>
 
@@ -1493,6 +1494,7 @@ void RadioChannel::Say(RString waveName, AIUnit* sender, RString senderName, RSt
         {
             // start queue
             _saying = wave;
+            _sayingSince = Glob.time.toFloat();
             if (_saying)
             {
                 _saying->Play(); // start playback (once)
@@ -1629,6 +1631,25 @@ void RadioChannel::SilentProcess()
             msg->Transmitted();
         }
     }
+}
+
+RString RadioChannel::DiagState() const
+{
+    char buf[512];
+    const RadioMessage* first = _messageQueue.Size() > 0 ? _messageQueue[0].GetRef() : nullptr;
+    AIUnit* sender = first ? first->GetSender() : nullptr;
+    snprintf(buf, sizeof(buf),
+             "queue=%d actual=%d(%s) saying=%d(term=%d) noise=%d(term=%d) pause=%.2f audible=%d first=%d(%s) "
+             "firstSender=%s timeoutIn=%.0f speakingRadio=%d speakingDirect=%d",
+             _messageQueue.Size(), _actualMsg ? _actualMsg->GetType() : -1,
+             _actualMsg ? _actualMsg.GetRef()->GetPriorityClass() : "-", _saying ? 1 : 0,
+             _saying ? (int)_saying.GetRef()->IsTerminated() : -1, _noise ? 1 : 0, _noise ? (int)_noise.GetRef()->IsTerminated() : -1,
+             _pauseAfterMessage, (int)_audible, first ? first->GetType() : -1,
+             first ? const_cast<RadioMessage*>(first)->GetPriorityClass() : "-",
+             sender ? (const char*)sender->GetDebugName() : "-",
+             first ? first->GetTimeOut().toFloat() - Glob.time.toFloat() : 0.0f, (int)IsSpeakingRadio(sender),
+             (int)IsSpeakingDirect(sender));
+    return RString(buf);
 }
 
 void RadioChannel::NextMessage()

@@ -12,6 +12,12 @@
 #include <Poseidon/Asset/Formats/P3D/OdolRevision.hpp>
 #include <Poseidon/Asset/Formats/Material/EmatSource.hpp>
 #include <Poseidon/IO/Streams/QStream.hpp>
+#include <Poseidon/World/Model/Model.hpp>
+#include <Poseidon/World/Model/ShapeAdapter.hpp>
+#include <Poseidon/Graphics/Rendering/Shape/ShapeOdolExport.hpp>
+#include <Poseidon/Graphics/Dummy/TextBankDummy.hpp>
+#include <Poseidon/IO/FileServer.hpp>
+#include <Poseidon/IO/FileServerMT.hpp>
 #include <map>
 #include <memory>
 #include <Poseidon/Graphics/Textures/PAADecoder.hpp>
@@ -243,24 +249,80 @@ static void setupModelConvert(CLI::App& model)
     auto* cmd = model.add_subcommand("convert", "Convert P3D model formats (MLOD/ODOL)");
     static std::string inputPath;
     static std::string outputPath;
+    static std::string texRoot;
     static bool verbose = false;
 
     cmd->add_option("input", inputPath, "Input P3D file path")->required()->check(CLI::ExistingFile);
     cmd->add_option("output", outputPath, "Output P3D file path")->required();
+    cmd->add_option("--texroot", texRoot,
+                    "Directory the model's textures are read from for their alpha flags (recursive basename "
+                    "match; defaults to the model's directory)");
     cmd->add_flag("-v,--verbose", verbose, "Verbose output");
 
     cmd->callback(
         [&]()
         {
+            namespace fs = std::filesystem;
             if (verbose)
                 std::cout << "Converting: " << inputPath << " -> " << outputPath << std::endl;
 
+            // The model names its textures by their in-game path (op_tunfab\m12.paa); the files lie loose
+            // beside it. Their headers decide each face's IsAlpha/IsTransparent bits -- and with them that
+            // FindSections sorts the alpha faces last -- exactly as the game's own MLOD load does. Without
+            // them every face was compiled opaque.
+            // Reading a texture header goes through GFileServer (TextureSourcePac::Init), which the game creates at
+            // start-up and this tool never did: every model whose textures were found crashed in the first texture
+            // open (0xC0000005, no output -- the Fab tunnel, 2026-11-21). Same lazy set-up as `sound` and AssetInfo.
+            if (!Poseidon::GFileServer)
+                Poseidon::GFileServer = new Poseidon::FileServerST(0);
+            const fs::path modelDir = fs::path(inputPath).parent_path();
+            auto resolved = std::make_shared<std::map<std::string, std::string>>();
+            Poseidon::TextBankDummy::SetSourceResolver(
+                [resolved, modelDir](const char* name) -> std::string
+                {
+                    const std::string key(name);
+                    if (const auto it = resolved->find(key); it != resolved->end())
+                        return it->second;
+                    const fs::path p = resolveTexture(key, texRoot, modelDir);
+                    std::string found = p.empty() ? std::string() : p.string();
+                    resolved->emplace(key, found);
+                    return found;
+                });
+
             auto* shape = new LODShapeWithShadow();
-            if (!shape->LoadOptimized(inputPath.c_str()))
+            // ODOL as it is; an MLOD the way the GAME reads it (LoadMlodLikeGame): all-SP3X through the legacy
+            // loader, P3DM through ModelCache + ShapeAdapter. Converting an SP3X model through the adapter (the
+            // route until 2026-11-18) compiled a shape the game never builds from that file.
+            const bool odol = shape->LoadOptimized(inputPath.c_str());
+            if (!odol)
             {
-                std::cerr << "Error: Failed to load " << inputPath << std::endl;
                 delete shape;
-                throw CLI::RuntimeError(1);
+                std::string error;
+                shape = Poseidon::LoadMlodLikeGame(inputPath, &error);
+                if (!shape)
+                {
+                    Poseidon::TextBankDummy::SetSourceResolver({});
+                    std::cerr << "Error: Failed to load " << inputPath << (error.empty() ? "" : ": ") << error
+                              << std::endl;
+                    throw CLI::RuntimeError(1);
+                }
+            }
+
+            // a licence-restricted model (rule 1g: op_licence=fab-standard) is never exported. Compiling the owner's
+            // own MLOD of it into ODOL is how the compiled-only pack is made (Build-FabForest.ps1 -Rebuild, EULA 4(c)
+            // "object code"); a compiled one -- what the pack ships -- is refused.
+            for (int i = 0; odol && i < shape->NLevels(); ++i)
+            {
+                const Shape* lod = shape->Level(i);
+                if (lod && Poseidon::IsLicenceRestrictedProperty(
+                               static_cast<const char*>(lod->PropertyValue("op_licence"))))
+                {
+                    std::cerr << "Error: " << inputPath << " cannot be converted. " << Poseidon::LicenceRestrictedMessage
+                              << std::endl;
+                    delete shape;
+                    Poseidon::TextBankDummy::SetSourceResolver({});
+                    throw CLI::RuntimeError(3);
+                }
             }
 
             if (verbose)
@@ -272,21 +334,57 @@ static void setupModelConvert(CLI::App& model)
                     Shape* lod = shape->Level(i);
                     if (lod)
                     {
-                        std::cout << "  LOD " << i << " (res=" << shape->Resolution(i) << "): " << lod->NPoints()
-                                  << " points, " << lod->NFaces() << " faces, " << lod->NTextures() << " textures, "
-                                  << lod->NNamedSel() << " selections" << std::endl;
+                        std::cout << "  LOD " << i << " (" << Poseidon::OdolLodName(shape->Resolution(i))
+                                  << "): " << lod->NPoints() << " points, " << lod->NVertex() << " vertices, "
+                                  << lod->NFaces() << " faces, " << lod->NTextures() << " textures, "
+                                  << lod->NSections() << " sections, " << lod->NNamedSel() << " selections"
+                                  << std::endl;
                     }
                 }
             }
 
-            shape->SaveOptimized(outputPath.c_str());
+            // ODOL v7 indices are 16-bit. Refuse what does not fit, by LOD, before anything is written:
+            // a truncated index used to produce a file that loaded broken (LZW checksum on the big roadway
+            // LODs) instead of an error here.
+            const std::vector<std::string> issues = Poseidon::CheckOdolV7Limits(*shape);
+            if (!issues.empty())
+            {
+                std::cerr << "Error: " << inputPath << " does not fit ODOL v7:" << std::endl;
+                for (const std::string& issue : issues)
+                    std::cerr << "  " << issue << std::endl;
+                delete shape;
+                Poseidon::TextBankDummy::SetSourceResolver({});
+                throw CLI::RuntimeError(4);
+            }
+
+            // Written to a temporary file first: a failed save must not leave a half-written ODOL under the
+            // output name for the packer to pick up.
+            const std::string tempPath = outputPath + ".part";
+            const bool saved = shape->SaveOptimized(tempPath.c_str());
+            delete shape;
+            Poseidon::TextBankDummy::SetSourceResolver({});
+            std::error_code ec;
+            if (!saved)
+            {
+                fs::remove(tempPath, ec);
+                std::cerr << "Error: writing " << outputPath << " failed (see the log above); nothing written"
+                          << std::endl;
+                throw CLI::RuntimeError(1);
+            }
+            fs::remove(outputPath, ec);
+            ec.clear();
+            fs::rename(tempPath, outputPath, ec);
+            if (ec)
+            {
+                std::cerr << "Error: cannot move " << tempPath << " to " << outputPath << ": " << ec.message()
+                          << std::endl;
+                throw CLI::RuntimeError(1);
+            }
 
             if (verbose)
                 std::cout << "Saved successfully as ODOL v7" << std::endl;
             else
                 std::cout << "Converted: " << inputPath << " -> " << outputPath << std::endl;
-
-            delete shape;
         });
 }
 

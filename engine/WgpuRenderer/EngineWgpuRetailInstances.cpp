@@ -1,4 +1,5 @@
 #include "EngineWgpu.hpp"
+#include "RendererOwnerCheck.hpp" // thread-role check on direct wgr_* calls
 #include <cstring>
 
 namespace Poseidon
@@ -13,7 +14,7 @@ render::RetailPageInstanceObservation::InstanceEvidence EngineWgpu::GetRetailIns
     result.mappingExists = producer < _instSlotOf.size() && _instSlotOf[producer] != UINT32_MAX;
     result.rendererHandle = result.mappingExists ? _instSlotOf[producer] : request.previousRenderer;
     WgrInstanceCpuFact fact{};
-    const auto status = wgr_instance_cpu_fact(_renderer,result.rendererHandle,&fact,sizeof(fact),1);
+    const auto status = wgr_instance_cpu_fact(WGR_OWNED(_renderer),result.rendererHandle,&fact,sizeof(fact),1);
     result.getterSucceeded = (status == 1 || status == 2) && fact.status == status &&
         fact.version == 1 && fact.bytes == sizeof(fact) && fact.queried_handle == result.rendererHandle &&
         !fact.reserved;
@@ -41,7 +42,7 @@ void EngineWgpu::ObserveRetailInstanceDrain(const InstanceOp& op)
     evidence.frameAttempt = ++_retailInstanceFrameAttempt;
     evidence.instance = GetRetailInstanceEvidence(*op.retailReceipt);
     WgrMainCameraTuple before{};
-    _retailInstanceCameraBefore = wgr_main_camera_tuple(_renderer,&before,sizeof(before),1) == 1 ? before.generation : 0;
+    _retailInstanceCameraBefore = wgr_main_camera_tuple(WGR_OWNED(_renderer),&before,sizeof(before),1) == 1 ? before.generation : 0;
     if (op.retailReceipt->Consume(evidence)) _retailInstanceReturn = op.retailReceipt;
 }
 
@@ -55,7 +56,7 @@ void EngineWgpu::ObserveRetailInstanceReturned(const WgrFrame& frame, uint32_t r
     evidence.frameAttempt = _retailInstanceFrameAttempt;
     evidence.renderReturnStatus = static_cast<int32_t>(renderStatus);
     evidence.instance = GetRetailInstanceEvidence(*receipt);
-    evidence.cameraGetterSucceeded = wgr_main_camera_tuple(_renderer,&evidence.camera,sizeof(evidence.camera),1) == 1 &&
+    evidence.cameraGetterSucceeded = wgr_main_camera_tuple(WGR_OWNED(_renderer),&evidence.camera,sizeof(evidence.camera),1) == 1 &&
         evidence.camera.generation > _retailInstanceCameraBefore;
     if (frame.cameras.data && evidence.camera.camera_index < frame.cameras.length)
     {

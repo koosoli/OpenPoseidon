@@ -4,6 +4,8 @@
 #include <Poseidon/Foundation/Framework/Log.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <cctype>
 #include <filesystem>
 
@@ -125,8 +127,46 @@ bool EnfusionMount::Read(const std::string& virtualPath, std::vector<uint8_t>& o
     return request->Read(out, error);
 }
 
+namespace
+{
+//! RFG-HOUSE fault door: POSEIDON_ENFUSION_FAULT_READ="<substring>[:<count>]" makes the first
+//! <count> (default 1) reads of any archive entry whose path contains <substring> fail, as a read
+//! under memory or disk pressure can. It is how "the shell is missing, its furniture is not" is
+//! reproduced on demand: a transient failure on ONE model, and what the stream does with it.
+bool InjectedReadFault(const std::string& key)
+{
+    static const auto spec = []
+    {
+        std::pair<std::string, int> out{"", 0};
+        if (const char* env = std::getenv("POSEIDON_ENFUSION_FAULT_READ"); env && *env)
+        {
+            std::string text = env;
+            const size_t colon = text.rfind(':');
+            int count = 1;
+            if (colon != std::string::npos && colon + 1 < text.size() &&
+                std::isdigit(static_cast<unsigned char>(text[colon + 1])))
+            {
+                count = std::max(1, std::atoi(text.c_str() + colon + 1));
+                text.resize(colon);
+            }
+            out = {Lower(text), count};
+        }
+        return out;
+    }();
+    if (spec.first.empty() || key.find(spec.first) == std::string::npos)
+        return false;
+    static std::atomic<int> remaining{spec.second};
+    if (remaining.fetch_sub(1, std::memory_order_relaxed) <= 0)
+        return false;
+    LOG_WARN(Core, "RFG-HOUSE fault door: read of '{}' failed on purpose (POSEIDON_ENFUSION_FAULT_READ)", key);
+    return true;
+}
+} // namespace
+
 std::optional<PakReadRequest> EnfusionMount::MakeReadRequest(const std::string& virtualPath) const
 {
+    if (InjectedReadFault(Lower(virtualPath)))
+        return std::nullopt;
     std::shared_lock lock(_mutex);
     const auto hit = _index.find(Lower(virtualPath));
     if (hit == _index.end())

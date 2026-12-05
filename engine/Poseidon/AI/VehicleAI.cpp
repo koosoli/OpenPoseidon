@@ -498,6 +498,7 @@ void EntityAIType::Load(const ParamEntry& par)
 
     GET_PAR(irScanGround);
     GET_PAR(nightVision);
+    _visionModes = VisionModes::ParseConfig(par, _nightVision);
 
     GET_PAR(laserScanner);
     GET_PAR(laserTarget);
@@ -1023,7 +1024,9 @@ void EntityAIType::DeinitShape()
 
 float EntityAIType::GetIRScanRange() const
 {
-    float eyeRange = ENGINE_CONFIG.tacticalZ;
+    // AI-DESIGN-RANGE: the AI's view distance, not the rendered one -- armour's IR range is clamp(VD, 500, 4000),
+    // which at this fork's 50 km view distance gave every tank and APC 4 km in a mission built for 900 m.
+    float eyeRange = TACTICAL_VISIBILITY;
     float irRange = eyeRange * _irScanToEyeFactor;
     saturate(irRange, _irScanRangeMin, _irScanRangeMax);
     return irRange;
@@ -1321,11 +1324,11 @@ bool EntityAI::EmptySlot(const MagazineSlot& slot) const
         return false;
     }
     const MagazineType* type = magazine->_type;
-    if (!type || slot._mode < 0 || slot._mode >= type->_modes.Size())
+    if (!type || !SlotMode(type, slot._muzzle, slot._mode))
     {
         return true;
     }
-    if (!magazine->_type->_modes[slot._mode]->_ammo)
+    if (!SlotMode(magazine->_type, slot._muzzle, slot._mode)->_ammo)
     {
         return false;
     }

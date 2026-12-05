@@ -125,6 +125,15 @@ function(stage_assets TARGET)
     if(NOT IS_DIRECTORY "${_assets}")
         return()
     endif()
+    # Every staging target copies into the same ${DIST_DIR}/assets. Two of them linking at once
+    # (PoseidonGame and PoseidonGameDemo) raced there: "Error copying directory from assets to
+    # dist/.../assets: No such file or directory" failed the Linux CI build (2026-11-19). Order each
+    # staging target after the one registered before it, so the copies never overlap.
+    get_property(_previous GLOBAL PROPERTY POSEIDON_LAST_ASSET_STAGING_TARGET)
+    if(_previous AND TARGET ${_previous})
+        add_dependencies(${TARGET} ${_previous})
+    endif()
+    set_property(GLOBAL PROPERTY POSEIDON_LAST_ASSET_STAGING_TARGET ${TARGET})
     add_custom_command(TARGET ${TARGET} POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
             "${_assets}" "$<TARGET_FILE_DIR:${TARGET}>/assets"

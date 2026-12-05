@@ -178,7 +178,10 @@ bool EnumModDirectories(ModDirectoryCallback callback, void* context)
 
 static bool ParseAddonConfigCallback(QFBank* bank, BankContextBase* context)
 {
-    return AddonSystem::ParseAddonConfig(bank->GetPrefix());
+    const bool own = AddonSystem::IsOwnFeaturePack(bank->GetOpenName());
+    LOG_INFO(Config, "Addon archive {} (prefix {}){}", (const char*)bank->GetOpenName(), (const char*)bank->GetPrefix(),
+             own ? ": the project's own feature pack" : "");
+    return AddonSystem::ParseAddonConfig(bank->GetPrefix(), own);
 }
 
 static void LoadBanks(const char* path, const char* fullPath, bool emptyPrefix, bool parseConfig = false)
@@ -306,6 +309,19 @@ static void LoadAddonArchiveRoots()
     }
     LoadBanks("addons", entry, true, true);
 }
+
+namespace Poseidon::GroveCache
+{
+// GROVE-INGAME-GEN: a pack generated after the banks were mounted (the first start's Grove trees), or its staged
+// fallback when generation failed, goes in now. Appended only: GFileBanks keeps its existing banks in place (a bank
+// deleted from the middle would move the ones after it under the file server).
+void MountPack(const std::string& modDir)
+{
+    const std::filesystem::path addons = std::filesystem::path(modDir) / "AddOns";
+    LoadBanks("addons", addons.string().c_str(), true, true);
+    LOG_INFO(Core, "Grove: mounted {}", addons.string().c_str());
+}
+} // namespace Poseidon::GroveCache
 
 void Globals::Init()
 {

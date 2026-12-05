@@ -14,6 +14,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <Poseidon/Core/TaskPool.hpp>
+#include <Poseidon/Core/LaneVerify.hpp>
+#include <Poseidon/Foundation/Threads/ThreadRole.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -318,4 +320,141 @@ TEST_CASE("TaskPool ParallelFor large N stress", "[task_pool][stress]")
         sum += hits[i].load();
     }
     REQUIRE(sum == static_cast<int>(N));
+}
+
+// ---- VBS1 Remastered job-system ports (c600e3d): handles, serial and stress modes ----
+
+TEST_CASE("TaskPool::Submit handle Wait blocks until the job ran", "[task_pool][submit][handle]")
+{
+    TaskPool pool;
+    std::atomic<int> value{0};
+    Poseidon::TaskHandle h = pool.Submit(
+        [&]()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            value.store(42);
+        });
+    REQUIRE(h.Valid());
+    h.Wait();
+    REQUIRE(h.IsDone());
+    REQUIRE(value.load() == 42);
+    REQUIRE(Poseidon::TaskHandle().IsDone()); // an empty handle counts as done
+}
+
+TEST_CASE("ParseTaskPoolModes reads POSEIDON_JOBS=0 and POSEIDON_JOBS_STRESS", "[task_pool][config]")
+{
+    REQUIRE_FALSE(Poseidon::ParseTaskPoolModes(nullptr, nullptr).serial);
+    REQUIRE(Poseidon::ParseTaskPoolModes("0", nullptr).serial);
+    REQUIRE_FALSE(Poseidon::ParseTaskPoolModes("4", nullptr).serial);
+    REQUIRE_FALSE(Poseidon::ParseTaskPoolModes("", nullptr).serial);
+    REQUIRE(Poseidon::ParseTaskPoolModes(nullptr, "1").stress);
+    REQUIRE_FALSE(Poseidon::ParseTaskPoolModes(nullptr, "0").stress);
+}
+
+TEST_CASE("TaskPool serial mode runs everything on the caller", "[task_pool][serial]")
+{
+    TaskPool pool;
+    pool.SetModes({true, false});
+    const auto self = std::this_thread::get_id();
+    std::atomic<int> foreign{0};
+    std::vector<int> hits(1000, 0);
+    pool.ParallelFor(1000,
+                     [&](uint32_t s, uint32_t e)
+                     {
+                         if (std::this_thread::get_id() != self)
+                             foreign.fetch_add(1);
+                         for (uint32_t i = s; i < e; ++i)
+                             hits[i]++;
+                     });
+    bool ran = false;
+    Poseidon::TaskHandle h = pool.Submit([&]() { ran = std::this_thread::get_id() == self; });
+    REQUIRE(ran);          // already ran, inline, before Submit returned
+    REQUIRE(h.IsDone());
+    REQUIRE(foreign.load() == 0);
+    for (int v : hits)
+        REQUIRE(v == 1);
+}
+
+TEST_CASE("TaskPool stress mode still covers every index exactly once", "[task_pool][stress]")
+{
+    TaskPool pool;
+    pool.SetModes({false, true});
+    for (uint32_t n : {2u, 7u, 64u, 65u, 5000u})
+    {
+        std::vector<std::atomic<int>> hits(n);
+        pool.ParallelFor(n,
+                         [&](uint32_t s, uint32_t e)
+                         {
+                             for (uint32_t i = s; i < e; ++i)
+                                 hits[i].fetch_add(1, std::memory_order_relaxed);
+                         });
+        for (auto& v : hits)
+            REQUIRE(v.load() == 1);
+    }
+    std::atomic<int> jobs{0};
+    std::vector<Poseidon::TaskHandle> handles;
+    for (int i = 0; i < 20; ++i)
+        handles.push_back(pool.Submit([&]() { jobs.fetch_add(1); }));
+    for (auto& h : handles)
+        h.Wait();
+    REQUIRE(jobs.load() == 20);
+}
+
+// ---- thread roles (ThreadRole.hpp) and the lane verify convention (LaneVerify.hpp) ----
+
+TEST_CASE("Thread roles: TaskPool workers carry the Worker role", "[task_pool][thread_role]")
+{
+    TaskPool pool(4);
+    std::atomic<int> workerSeen{0};
+    std::atomic<int> otherThreads{0};
+    const auto self = std::this_thread::get_id();
+    pool.ParallelFor(256,
+                     [&](uint32_t, uint32_t)
+                     {
+                         if (std::this_thread::get_id() == self)
+                             return;
+                         otherThreads.fetch_add(1);
+                         if (Poseidon::Threads::IsWorkerThread())
+                             workerSeen.fetch_add(1);
+                     });
+    REQUIRE(workerSeen.load() == otherThreads.load());
+    REQUIRE_FALSE(Poseidon::Threads::IsWorkerThread());
+}
+
+TEST_CASE("Thread roles: a violation is counted once per site and does not stop", "[thread_role]")
+{
+    const uint8_t saved = Poseidon::Threads::g_threadChecks;
+    Poseidon::Threads::g_threadChecks = 1;
+    const uint32_t before = Poseidon::Threads::ThreadViolationCount();
+    const uint32_t sitesBefore = Poseidon::Threads::ThreadViolationSites();
+    for (int i = 0; i < 3; ++i)
+        POSEIDON_ASSERT_ROLE(false, "unit test: deliberate violation");
+    POSEIDON_ASSERT_ROLE(true, "unit test: passes");
+    REQUIRE(Poseidon::Threads::ThreadViolationCount() == before + 3);
+    REQUIRE(Poseidon::Threads::ThreadViolationSites() == sitesBefore + 1);
+    Poseidon::Threads::g_threadChecks = 0;
+    POSEIDON_ASSERT_ROLE(false, "unit test: checks off");
+    REQUIRE(Poseidon::Threads::ThreadViolationCount() == before + 3);
+    Poseidon::Threads::g_threadChecks = saved;
+}
+
+TEST_CASE("Lane verify: ParseLaneMode and the counters", "[lane_verify]")
+{
+    using Poseidon::Lanes::LaneMode;
+    using Poseidon::Lanes::ParseLaneMode;
+    REQUIRE(ParseLaneMode(nullptr, LaneMode::On) == LaneMode::On);
+    REQUIRE(ParseLaneMode("", LaneMode::Off) == LaneMode::Off);
+    REQUIRE(ParseLaneMode("0", LaneMode::On) == LaneMode::Off);
+    REQUIRE(ParseLaneMode("1", LaneMode::Off) == LaneMode::On);
+    REQUIRE(ParseLaneMode("VERIFY", LaneMode::Off) == LaneMode::Verify);
+    REQUIRE(ParseLaneMode("2", LaneMode::Off) == LaneMode::Verify);
+    REQUIRE(ParseLaneMode("banana", LaneMode::On) == LaneMode::On);
+
+    Poseidon::Lanes::LaneVerifyStats stats("unit-test");
+    stats.Record(100, 0);
+    stats.Record(50, 2);
+    REQUIRE(stats.Runs() == 2);
+    REQUIRE(stats.Items() == 150);
+    REQUIRE(stats.Mismatches() == 2);
+    REQUIRE(stats.MismatchRuns() == 1);
 }

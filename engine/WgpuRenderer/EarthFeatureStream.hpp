@@ -1,6 +1,7 @@
 #pragma once
 #include "EarthBuildingStream.hpp"
 #include "EarthTreeMesh.hpp"
+#include "EarthRoads2.hpp"
 #include <array>
 
 namespace Poseidon
@@ -54,6 +55,8 @@ class EarthFeatureStream
         std::array<Batch, KindCount> batches;
         size_t skipped = 0, forestSamples = 0;
         std::string error;
+        // EARTH-ROADS2 / EARTH-TRAFFIC (EarthRoads2.hpp): built only while armed
+        EarthRoads2::Output roads2;
     };
     static Mesh BuildCell(const std::string& json, const Ground& ground, Cell cell);
     static Mesh BuildNeighborhood(const std::filesystem::path& cache, const Ground& ground, Cell centre,

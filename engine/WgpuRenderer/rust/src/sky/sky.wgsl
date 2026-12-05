@@ -90,6 +90,14 @@ struct Sky {
     moon_centre: vec4<f32>,
     ecef_x: vec4<f32>,
     ecef_z: vec4<f32>,
+    // (OP, RAIN-DECK) x: the weather's rain density 0..1, eased (renderer-written); y: CLOUD-SHADE
+    // dark-base strength 0..1 (Sky tab "Dark bases"); z: OVERCAST-GLOOM 0..1 (Sky tab); w: CIRRUS-PATCHES on (WGR_CIRRUS_PATCHES=1)
+    weather: vec4<f32>,
+    // (OP, LIGHTNING-002) a light INSIDE the cloud deck while a flash is alive. Renderer-written
+    // (lightning.rs). flash0 = world x, y, z of the discharge, w = its power (0 = no flash);
+    // flash1 = x: how far its light spreads through the cloud (m), y: on (1) / off (0).
+    flash0: vec4<f32>,
+    flash1: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> sky: Sky;
@@ -632,6 +640,10 @@ override CLOUD_STEPS: f32 = 128.0;
 override CLOUD_LIGHT_STEPS: i32 = 4;
 // REN-SKY-002: 1 = the light march samples cloud_density_light (two taps), 0 = the full density.
 override CLOUD_LIGHT_COARSE: f32 = 1.0;
+// REFLECT-001 R.1: fs_sky_env's cloud step multiplier. 1 for the shared 256x128 env (unchanged);
+// the objects' 1024x512 reflection env bakes with 2 so its four-times-finer texels do not show
+// the march's steps as rings in a mirror-like clear coat.
+override ENV_STEP_SCALE: f32 = 1.0;
 // Volumetric march distance cap (m) along the view ray, measured from the shell entry. Grazing / in-
 // deck rays otherwise traverse tens of km of shell, which at the fixed step cap undersamples the
 // vertical structure into a bright band across the horizon (worst where cloud masses overlap). Bounding
@@ -659,6 +671,32 @@ fn hg(cos_t: f32, g: f32) -> f32 {
     let g2 = g * g;
     return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cos_t, 1e-4), 1.5));
 }
+
+#ifdef CLOUD_DRAINE
+// (OP, CLOUD-DRAINE, WGR_CLOUD_DRAINE = droplet diameter in micrometres, default off) the water droplet's phase function
+// of Jendersie and d'Eon, "An Approximate Mie Scattering Function for Fog and Cloud Rendering" (SIGGRAPH 2023 Talks,
+// NVIDIA; eqs. 2-7, the fit for 5 <= d <= 50 um): a blend of an HG forward peak with Draine's phase function, which
+// carries the fogbow and the glory a two-lobe HG has not. Normalised to 1 over the sphere (checked in sky/mod.rs).
+// Suggested by SamG-Coder/SmartImposter (MIT), clouds.glsl, via design notes WP4.
+// HG for an eccentricity near 1: the droplet's forward peak has g ~ 0.99, where hg()'s 1e-4 floor on the denominator
+// (1 + g^2 - 2 g cos) cut the peak and lost ~5 % of the light (d = 15 um). Written as (1 - g)^2 + 2 g (1 - cos), which
+// keeps its precision in f32 next to the peak.
+fn hg_peak(cos_t: f32, g: f32) -> f32 {
+    let denom = (1.0 - g) * (1.0 - g) + 2.0 * g * (1.0 - cos_t);
+    return (1.0 - g * g) / (4.0 * PI * pow(max(denom, 1e-12), 1.5));
+}
+fn draine(cos_t: f32, g: f32, alpha: f32) -> f32 {
+    return hg_peak(cos_t, g) * (1.0 + alpha * cos_t * cos_t) / (1.0 + alpha * (1.0 + 2.0 * g * g) / 3.0);
+}
+fn cloud_droplet_phase(cos_t: f32) -> f32 {
+    let d = clamp(f32(#{CLOUD_DRAINE}), 5.0, 50.0);
+    let g_hg = exp(-0.0990567 / (d - 1.67154));
+    let g_d = exp(-2.20679 / (d + 3.91029) - 0.428934);
+    let alpha = exp(3.62489 - 8.29288 / (d + 5.52825));
+    let w_d = exp(-0.599085 / (d - 0.641583) - 0.665888);
+    return (1.0 - w_d) * hg_peak(cos_t, g_hg) + w_d * draine(cos_t, g_d, alpha);
+}
+#endif
 
 // World-anchored sample position (metres) for a planet-centred `p`: camera world xz + the
 // camera-relative ray xz MINUS the CPU-wrapped wind WORLD offset (cloud1.xy, bounded so the scaled
@@ -741,6 +779,19 @@ fn cloud_weather(world_xz: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(cov, smoothstep(0.30, 0.70, bfield));
 }
 
+#ifdef CLOUD_WORLEY
+// (OP, CLOUD-WORLEY; WGR_CLOUD_WORLEY=1, default off; the volume's B / A channels are baked by sky/cloud_worley.rs, a port of
+// cloud-surfing, MIT, Copyright (c) 2026 Lumaris) the volume has a full mip chain and the cumulus shape / detail taps pick
+// their level from the pixel footprint at the sample's distance, in noise texels: log2(distance x pixel angle x texels per
+// metre). Far cloud then reads the filtered volume instead of aliasing, near cloud stays at level 0. Same taps, same count.
+const CLOUD_PIXEL_ANGLE: f32 = 0.0012; // ~ vertical fov / height at 1080p, a little coarse for the half-res march
+const CLOUD_LOD_MAX: f32 = 6.0;
+fn cloud_noise_lod(p: vec3<f32>, freq: f32) -> f32 {
+    let texels = length(p.xz) * CLOUD_PIXEL_ANGLE * freq * 128.0;
+    return clamp(log2(max(texels, 1.0)), 0.0, CLOUD_LOD_MAX);
+}
+#endif
+
 // Cloud density fraction [0,1] at a planet-centred position, given the ray's local coverage. Anti-
 // repetition: a low-frequency DOMAIN WARP of the horizontal position (kills the grid regularity that
 // makes tiling legible), then SHAPE (large tile, R) and DETAIL (small tile, G) sampled at
@@ -813,7 +864,11 @@ fn cloud_density(p: vec3<f32>) -> f32 {
     // several times over. Drifting y with world xz turns the period into the lcm of the xz and y
     // periods. Rates differ from the coverage field's so the two do not come back into phase.
     ws.y += sky.cloud4.x * sky.cloud1.z + (w.x * 0.31830989 + w.z * 0.53190563) * sky.cloud1.z * 0.31;
+#ifdef CLOUD_WORLEY
+    let shape = textureSampleLevel(cloud_noise, cloud_samp, ws, cloud_noise_lod(p, sky.cloud1.z)).b;
+#else
     let shape = textureSampleLevel(cloud_noise, cloud_samp, ws, 0.0).r;
+#endif
     let n = max(shape, smoothstep(0.55, 1.0, cov));
     let base = clamp((n - (1.0 - cov)) / max(cov, 1e-3), 0.0, 1.0);
     var d = base * grad;
@@ -825,7 +880,11 @@ fn cloud_density(p: vec3<f32>) -> f32 {
     // horizon (many tiles visible at once). The true far-field 2D layer is a later phase.
     var wd = w * sky.cloud1.w;
     wd.y += sky.cloud4.y * sky.cloud1.w;
+#ifdef CLOUD_WORLEY
+    let detail = textureSampleLevel(cloud_noise, cloud_samp, wd, cloud_noise_lod(p, sky.cloud1.w)).a;
+#else
     let detail = textureSampleLevel(cloud_noise, cloud_samp, wd, 0.0).g;
+#endif
     let dist_fade = 1.0 - smoothstep(sky.cloud2.w * 0.3, sky.cloud2.w * 0.8, length(p.xz));
     d = clamp(d - (1.0 - d) * detail * 0.4 * dist_fade, 0.0, 1.0);
     return d;
@@ -864,7 +923,11 @@ fn cloud_density_light(p: vec3<f32>) -> f32 {
     w.y -= base_h;
     var ws = w * sky.cloud1.z;
     ws.y += sky.cloud4.x * sky.cloud1.z + (w.x * 0.31830989 + w.z * 0.53190563) * sky.cloud1.z * 0.31;
+#ifdef CLOUD_WORLEY
+    let shape = textureSampleLevel(cloud_noise, cloud_samp, ws, cloud_noise_lod(p, sky.cloud1.z)).b;
+#else
     let shape = textureSampleLevel(cloud_noise, cloud_samp, ws, 0.0).r;
+#endif
     let n = max(shape, smoothstep(0.55, 1.0, cov));
     let base = clamp((n - (1.0 - cov)) / max(cov, 1e-3), 0.0, 1.0);
     return base * grad;
@@ -963,6 +1026,15 @@ fn moon_map_albedo(q: vec3<f32>, footprint: f32) -> f32 {
 // The moon's topography (NASA LRO LOLA LDEM_16, sky/moonmap.rs MoonRelief): kilometres above the
 // 1737.4 km reference sphere, same chart as moon_map. Its range in metres rides in ecef_x.w / ecef_z.w.
 @group(0) @binding(15) var moon_relief_tex: texture_2d<f32>;
+// EARTH-WEATHER-MAP (weather.rs, SI-DEEP-AUDIT WP7): the globe's weather, equirectangular, row 0 at 90 N, column 0
+// at 180 W; r low cover, g low type (0 stratus .. 1 cumulonimbus), b mid cover, a high cover. Read with
+// moon_map_samp (repeat in longitude, clamp in latitude). A 1x1 clear stand-in unless WGR_EARTH_WEATHER_MAP=1.
+#ifdef EARTH_WEATHER_MAP
+@group(0) @binding(16) var earth_weather_map: texture_2d<f32>;
+fn earth_weather_sample(uv: vec2<f32>, lod: f32) -> vec4<f32> {
+    return textureSampleLevel(earth_weather_map, moon_map_samp, uv, lod);
+}
+#endif
 fn moon_height_range() -> vec2<f32> { return vec2<f32>(sky.ecef_x.w, sky.ecef_z.w); }
 // One level of the height map at uv, bilinear at full precision: texel centres, longitude wrapping,
 // latitude clamped -- exactly EarthMoonRelief.cpp's sample, so the ground drawn is the ground walked on
@@ -1005,6 +1077,10 @@ fn moon_height_range() -> vec2<f32> { return vec2<f32>(0.0); }
 fn moon_height_at(q: vec3<f32>, lod: f32) -> f32 { return 0.0; }
 fn moon_relief_lod(footprint: f32) -> f32 { return 0.0; }
 fn moon_relief_texel() -> f32 { return 1.0; }
+#ifdef EARTH_WEATHER_MAP
+// (no globe without the Whole World)
+fn earth_weather_sample(uv: vec2<f32>, lod: f32) -> vec4<f32> { return vec4<f32>(0.0, 0.5, 0.0, 0.0); }
+#endif
 #endif
 
 // Angular size of one pixel, radians. Written at the top of each fragment entry point -- i.e. in
@@ -1348,12 +1424,26 @@ fn earth_planet_cloud(dir: vec3<f32>, max_dist_in: f32) -> CloudResult {
     let field = planet_cloud_field(n, clock, footprint);
     // Climate: the tropical convergence band and the mid-latitude storm tracks are cloudy, the
     // subtropical highs (deserts, trade-wind seas) clear. n.z is the sine of latitude.
+    let coverage = clamp(sky.cloud0.x, 0.0, 1.0);
+#ifdef EARTH_WEATHER_MAP
+    // The weather map carries the systems (fronts, commas, decks, cyclones; ~20 km a texel); the
+    // procedural field only frays them below that. Low and mid cover make the deck, high cover adds a
+    // thinner veil of cirrus. The mip follows the pixel footprint (one texel ~ 0.0031 of the unit sphere).
+    let lat = asin(clamp(n.z, -1.0, 1.0));
+    let wx_uv = vec2<f32>(atan2(n.y, n.x) / (2.0 * PI) + 0.5, 0.5 - lat / PI);
+    let wx_lod = clamp(log2(max(footprint, 1e-6) / 0.0031), 0.0, 10.0);
+    let wx = earth_weather_sample(wx_uv, wx_lod);
+    let deck_cover = max(wx.r, wx.b);
+    let cover = max(deck_cover, 0.6 * wx.a);
+    let density = (cover - 0.5) * 1.2 + field * 0.55 + (coverage - 0.5) * 0.7;
+    let opacity = smoothstep(0.0, 0.32, density) * 0.95 * mix(0.55, 1.0, smoothstep(0.15, 0.45, deck_cover));
+#else
     let band = abs(asin(clamp(n.z, -1.0, 1.0))) * (180.0 / PI);
     let climate = 0.30 * exp(-band * band / 60.0) + 0.28 * exp(-(band - 55.0) * (band - 55.0) / 300.0)
                 - 0.22 * exp(-(band - 24.0) * (band - 24.0) / 90.0);
-    let coverage = clamp(sky.cloud0.x, 0.0, 1.0);
     let density = field + climate + (coverage - 0.5) * 0.7 - 0.05;
     let opacity = smoothstep(0.0, 0.32, density) * 0.95;
+#endif
     if (opacity <= 0.002) {
         return CloudResult(vec3<f32>(0.0), 1.0);
     }
@@ -1622,6 +1712,25 @@ fn lunar_cloud_light(pos: vec3<f32>, sun: vec3<f32>) -> LunarLight {
 // it off, max per-pixel 6/255 -- the same spread two identical-path runs show.
 const MOON_CLOUD_MS: f32 = 0.50;
 
+// (OP, LIGHTNING-002) whether this pass's cloud march takes the lightning light. Set by fs_cloud, the
+// visible over-scene deck, only: the env bake and the scalar disc cover are refreshed over several
+// frames and would smear a 25 ms stroke over a quarter of a second of ambient light.
+var<private> g_flash_on: f32 = 0.0;
+
+// The flash's light at a cloud sample `p` (planet-centred march space). A discharge inside the
+// cloud is a point source deep in a scattering medium: its light reaches a sample by diffusion, not
+// in a straight line, so instead of a light march (a second march per sample, per flash) the light
+// is the diffusion solution -- inverse-square near the channel, falling exponentially with the
+// diffusion length beyond it. That is what makes the whole cell glow from inside, brightest round
+// the discharge, rather than lighting a hard-edged sphere.
+fn flash_light_at(p: vec3<f32>, fp: vec3<f32>, spread: f32) -> f32 {
+    let q = p - fp;
+    let d2 = dot(q, q);
+    let d = sqrt(d2);
+    let r0 = 0.35 * spread;
+    return exp(-d / spread) * (r0 * r0) / (d2 + r0 * r0);
+}
+
 fn march_clouds(
     pos: vec3<f32>,
     dir: vec3<f32>,
@@ -1678,8 +1787,24 @@ fn march_clouds(
     // as a hard bright blob at the sun's screen position (there is no disc left to see through solid
     // cloud, so a peaked glow looks wrong). Real overcast is dominated by multiple scattering and glows
     // ~uniformly; mixing the phase toward 1/4pi with coverage is a cheap stand-in until MS (Phase 4).
+#ifdef CLOUD_DRAINE
+    // CLOUD-DRAINE: the droplet's own phase function in place of the two HG lobes (the overcast blend stays)
+    let phase_hg = cloud_droplet_phase(cos_t);
+#else
     let phase_hg = mix(hg(cos_t, sky.cloud2.x), hg(cos_t, -0.15), 0.5);
+#endif
     let phase = mix(phase_hg, 1.0 / (4.0 * PI), cov * 0.7);
+#ifdef CLOUD_MS
+    // (OP, CLOUD-MS) multiple-scattering octaves (Wrenninge 2013, as open-water's clouds.js, MIT):
+    // octave i carries energy 0.7^i, sees the optical depth scaled by 0.5^i and a phase whose
+    // eccentricity halves each time, so light that has bounced inside the cloud reaches the shaded
+    // interior and spreads out of the forward lobe. Built once per ray; the march only adds three exp.
+    let iso = 1.0 / (4.0 * PI);
+    let g0 = sky.cloud2.x;
+    let ms_ph1 = mix(mix(hg(cos_t, g0 * 0.5), hg(cos_t, -0.075), 0.5), iso, cov * 0.7);
+    let ms_ph2 = mix(mix(hg(cos_t, g0 * 0.25), hg(cos_t, -0.0375), 0.5), iso, cov * 0.7);
+    let ms_ph3 = mix(mix(hg(cos_t, g0 * 0.125), hg(cos_t, -0.01875), 0.5), iso, cov * 0.7);
+#endif
     let sun_col = sample_transmittance(pos, sun) * radiance;
     // Is the solar light march worth running at all? Below the horizon the transmittance LUT
     // returns ~0 toward the sun, so `direct` is a light march whose result is multiplied by zero --
@@ -1696,8 +1821,17 @@ fn march_clouds(
     // Same phase construction as the sun's -- a cloud does not know which body lit it, and the
     // forward silver lining round a moon behind a thin deck is a real and rather good-looking
     // thing. Built unconditionally (it is arithmetic, no taps) and multiplied by `on`.
+#ifdef CLOUD_DRAINE
+    let phase_m_hg = cloud_droplet_phase(cos_m);
+#else
     let phase_m_hg = mix(hg(cos_m, sky.cloud2.x), hg(cos_m, -0.15), 0.5);
+#endif
     let phase_m = mix(phase_m_hg, 1.0 / (4.0 * PI), cov * 0.7);
+#ifdef CLOUD_MS
+    let ms_pm1 = mix(mix(hg(cos_m, g0 * 0.5), hg(cos_m, -0.075), 0.5), iso, cov * 0.7);
+    let ms_pm2 = mix(mix(hg(cos_m, g0 * 0.25), hg(cos_m, -0.0375), 0.5), iso, cov * 0.7);
+    let ms_pm3 = mix(mix(hg(cos_m, g0 * 0.125), hg(cos_m, -0.01875), 0.5), iso, cov * 0.7);
+#endif
     // The multiple-scattering fill. Height-graded with the ambient below rather than added flat, so
     // even a fully overcast moonlit deck keeps a top-to-bottom gradient instead of reading as a
     // uniform grey card.
@@ -1714,8 +1848,31 @@ fn march_clouds(
     let ao_floor = mix(0.35, 0.7, cov);
 
     let ls_base = thick / f32(light_steps);
+#ifdef CLOUD_DECK
+    // (CLOUD-DECK) the per-ray part of the two-stream term, out of the sample loop: closed-deck vs
+    // broken-cumulus weighting, the sun's elevation over the deck (the shell is ~1-2 km up a 6371 km
+    // planet: the camera's vertical is the deck's), the side-lit cumulus factor, the neutral-cool colour
+    let deck_mu0 = max(dot(normalize(pos), sun), 0.0);
+    let deck_side = mix(0.12, 0.5, 1.0 - smoothstep(-0.6, 0.3, cos_t));
+    // (2026-10-26) a closed deck's term only: on broken cumulus (0.55 coverage) it added a flat,
+    // beige light to every cloud and washed out the shaded undersides the owner signed off on the
+    // day before ("looks actually better in your picture than in my open session"). Faded in as the
+    // deck closes; below 0.7 the term is skipped and broken cloud renders as before CLOUD_DECK.
+    let deck_w = smoothstep(0.7, 0.9, cov);
+    let deck_col = dot(sun_col, vec3<f32>(0.2126, 0.7152, 0.0722)) * vec3<f32>(0.93, 1.0, 1.09)
+        * mix(deck_side, deck_mu0 / PI, smoothstep(0.75, 0.95, cov)) * deck_w;
+    let deck_up_k = 0.11 * thick * 0.35 * deck_w;
+#endif
 
     var col = vec3<f32>(0.0);
+    // LIGHTNING-002: the flash's light, kept apart from `col` so the rain and overcast darkening of
+    // the sunlit deck below does not dim a light that is inside the cloud, not above it
+    var col_flash = vec3<f32>(0.0);
+    let flash_on = g_flash_on > 0.5 && sky.flash1.y > 0.5 && sky.flash0.w > 0.0;
+    let flash_p = vec3<f32>(sky.flash0.x - sky.cam_pos.x, sky.params.z + max(sky.night_zenith.w, 0.0)
+                            + (sky.flash0.y - sky.cam_pos.y), sky.flash0.z - sky.cam_pos.z);
+    // bluish white, on the scale of the sun's light on the deck (radiance x the phase's mean)
+    let flash_col = vec3<f32>(0.86, 0.9, 1.0) * (sky.flash0.w * radiance * 0.25);
     var trans = 1.0;
     var t = t0 + dt * jitter;
     for (var i = 0.0; i < n; i = i + 1.0) {
@@ -1740,14 +1897,48 @@ fn march_clouds(
                 var od = 0.0;
                 var lt = 0.0;
                 var ls = ls_base * 0.3;
+#ifdef CLOUD_ORIENT
+                var ld0 = 0.0;
+#endif
                 for (var j = 0; j < light_steps; j = j + 1) {
                     lt += ls;
                     let lp = p + sun * lt;
                     let ld = select(cloud_density(lp), cloud_density_light(lp), CLOUD_LIGHT_COARSE > 0.5);
+#ifdef CLOUD_ORIENT
+                    if (j == 0) {
+                        ld0 = ld;
+                    }
+#endif
                     od += ld * ext * ls;
                     ls *= 1.6;
                 }
+#ifdef CLOUD_MS
+                // the octaves start where the cloud is thick enough to scatter more than once
+                let ms_k = 1.0 - exp(-(od + sigma * 30.0));
+                let ms = phase * exp(-od) + ms_k * (0.7 * ms_ph1 * exp(-0.5 * od)
+                    + 0.49 * ms_ph2 * exp(-0.25 * od) + 0.343 * ms_ph3 * exp(-0.125 * od));
+                direct = sun_col * ms * beer;
+#else
                 direct = sun_col * exp(-od) * phase * beer;
+#endif
+#ifdef CLOUD_ORIENT
+                // (OP, CLOUD-ORIENT; ported from cloud-surfing, MIT, Copyright (c) 2026 Lumaris, index.html ~2318) surface
+                // orientation from the first sun tap against the density here, no extra fetch: empty toward the sun and dense
+                // here = a face turned to the sun (brighter), the reverse = a crease or a lee face (darker). Sun term only.
+                let g_orient = clamp(0.5 + 1.8 * (dens - ld0), 0.0, 1.0);
+                direct *= mix(0.75, 1.15, g_orient);
+#endif
+#ifdef CLOUD_DECK
+                // (OP, CLOUD-DECK) two-stream diffusion through thick cloud (open-water's clouds.js,
+                // MIT): sunlight diffused through the column above, transmitted as 1/(1 + 0.75(1-g) tau)
+                // with g ~ 0.85, fills the interior near-isotropically. A closed deck is a slab lit from
+                // above (E mu0 T_d / pi); broken cumulus are bright from the sunlit side and dark
+                // bodies with bright rims backlit. Neutral-cool: the mixed sun and sky at the cloud top.
+                if (deck_w > 0.0) {
+                    let deck_td = 1.0 / (1.0 + 0.11 * od);
+                    direct += deck_col * (deck_td * (1.0 - exp(-0.15 * od)));
+                }
+#endif
             }
             // SKY-004: the identical march toward the MOON. Same steps, same growth, same
             // Beer-Powder -- it is the same physics with a different body, and self-shadowing is
@@ -1764,13 +1955,47 @@ fn march_clouds(
                     od_m += ld * ext * ls_m;
                     ls_m *= 1.6;
                 }
+#ifdef CLOUD_MS
+                let ms_km = 1.0 - exp(-(od_m + sigma * 30.0));
+                let ms_m = phase_m * exp(-od_m) + ms_km * (0.7 * ms_pm1 * exp(-0.5 * od_m)
+                    + 0.49 * ms_pm2 * exp(-0.25 * od_m) + 0.343 * ms_pm3 * exp(-0.125 * od_m));
+                direct = direct + ml.col * ms_m * beer;
+#else
                 direct = direct + ml.col * exp(-od_m) * phase_m * beer;
+#endif
             }
             let hfp = clamp((length(p) - (sky.params.z + sky.cloud0.z)) / thick, 0.0, 1.0);
             // darker undersides (cheap AO). The lunar multiple-scattering fill rides the SAME
             // height gradient as the sky ambient, so it cannot flatten the deck.
-            let ambient = (amb_sky + amb_moon) * mix(ao_floor, 1.0, hfp);
+#ifdef CLOUD_DECK
+            // (CLOUD-DECK) the skylight filters down through the cloud above this sample (two-stream)
+            let deck_up = 1.0 / (1.0 + deck_up_k * sigma * (1.0 - hfp));
+            var ambient = (amb_sky + amb_moon) * mix(ao_floor, 1.0, hfp) * deck_up;
+#else
+            var ambient = (amb_sky + amb_moon) * mix(ao_floor, 1.0, hfp);
+#endif
+#ifdef CLOUD_VIS
+            // (OP, CLOUD-VIS; ported from cloud-surfing, MIT, Copyright (c) 2026 Lumaris, index.html ~2330) the sky seen from
+            // this sample: cloud above it blocks skylight, vis = exp(-1.5 Cu). One cloud_weather tap, at the sample's world
+            // xz. Cu is the local coverage of the column above the sample (coverage x the share of the layer over it, so a
+            // cumulus top still sees the open sky and the base of a thick deck does not).
+            let vis_cu = cloud_weather(cloud_world(p).xz).x * (1.0 - hfp);
+            ambient *= mix(0.4, 1.0, exp(-1.5 * vis_cu));
+#endif
+#ifdef CLOUD_SHADE
+            // (OP, CLOUD-SHADE; owner, 2026-10-26: "make it that clouds are below darker than on top,
+            // they need to be illuminated by the sun and maybe also self shadowing") A cumulus is lit
+            // from the top and from the sun's side; its base sees only the ground and the shadowed
+            // body above it. The fill terms -- the sky ambient, the light scattered round inside it
+            // (MS octaves, the deck term) -- reached the base almost as strongly as the top and washed
+            // the shading out. Broken cloud only: an overcast deck (cov > ~0.85) is untouched.
+            let shade_k = (1.0 - smoothstep(0.55, 0.9, cov)) * clamp(sky.weather.y, 0.0, 1.0);
+            let base_amb = mix(1.0, 0.25 + 0.75 * smoothstep(0.0, 0.85, hfp), shade_k);
+            let base_dir = mix(1.0, 0.45 + 0.55 * smoothstep(0.0, 0.7, hfp), shade_k);
+            let scatter = direct * base_dir + ambient * base_amb;
+#else
             let scatter = direct + ambient;
+#endif
             let seg = exp(-sigma * dt);
             // In-scattered radiance over the segment: T * albedo * J * (1 - exp(-sigma*dt)), with
             // J = scatter (phase*sun + ambient). Cloud albedo ~= 1 (scattering >> absorption), so
@@ -1778,13 +2003,39 @@ fn march_clouds(
             // the sky's source already bakes in the scattering coeff while `scatter` does not — that
             // made optically-thin clouds ~1/sigma, i.e. ~15-30x, too bright and bloom-blown.)
             col += trans * scatter * (1.0 - seg);
+            if (flash_on) {
+                col_flash += trans * flash_col * (flash_light_at(p, flash_p, sky.flash1.x) * (1.0 - seg));
+            }
             trans *= seg;
         }
         t += dt;
     }
     // The far dissolve is folded into the march itself (far_fade on density), so the raw accumulated
     // (inscatter, transmittance) already dissolves toward the distance cap — no post fade needed.
-    res.inscatter = col;
+    // (OP, RAIN-DECK) a raining deck is a dark one (owner, 2026-10-26: "when it rains make those rain
+    // clouds darker"): nimbostratus is deep and water-laden, and its base reads slate grey where a dry
+    // overcast of the same coverage stays light. Heavy rain takes the deck's light to 22% (40% was
+    // not dark enough, owner); a dry overcast is untouched.
+    // (OP, DECK-THICK) a closing deck is a thickening one, and a thick deck lets less light through.
+    // Without this the fill terms that ramp up with coverage (the deck term from 0.7, the phase going
+    // isotropic, the bases' AO floor rising) made the sky BRIGHTER from 70% to 100% overcast: the
+    // owner's Zeus slider "at one point the more overcast I do it becomes brighter again" (measured:
+    // horizon 142 at 70%, 188 at 90%). Falls to 45% of the light at full overcast, monotonically,
+    // scaled by OVERCAST-GLOOM (weather.z; off until the owner has seen it).
+    // (2026-10-27, owner: "clouds are brighter if it is less overcast, the more overcast it gets the
+    // darker they will be") keyed on the WEATHER's coverage (cloud0.x), not this ray's local cover:
+    // the local value at the horizon samples sat outside the old 0.55-0.9 ramp, which left a bump
+    // between 70% and 80% overcast. From 40% overcast down to 30% of the light at full.
+    let deck_thick = 1.0 - 0.7 * clamp(sky.weather.z, 0.0, 1.0) * smoothstep(0.4, 1.0, sky.cloud0.x);
+    res.inscatter = col * deck_thick * (1.0 - 0.78 * clamp(sky.weather.x, 0.0, 1.0)) + col_flash;
+    // (OP, CLOUD-HAZE; owner, 2026-10-27: "in your images, clouds in the distance look darker") the
+    // air between the eye and a far cloud scatters the sky's light into the view: a cumulus 10 km
+    // off reads paler and bluer, toward the horizon haze behind it, not as the dark underside it
+    // shows from below. The cloud's light is blended toward `bg` (this direction's sky radiance)
+    // over a 25 km air path from where the ray enters the cloud layer (t0: nothing added inside the
+    // march loop -- tracking the first cloudy sample there cost +0.07 ms of cloud march). Two ALU.
+    let air = 1.0 - exp(-t0 / 25000.0);
+    res.inscatter = mix(res.inscatter, bg * (1.0 - trans), air);
     // The early-out above LEFT transmittance at the cut instead of driving it to zero, so a deck
     // that is opaque to the eye still passed ~1% of whatever was behind it. That is harmless for a
     // background of ordinary radiance and catastrophic for the sun disc, whose radiance is the solar
@@ -2094,13 +2345,14 @@ fn cirrus_rot(p: vec2<f32>, c: f32, s: f32) -> vec2<f32> {
 // over ~64 km and the marched column spans at most thick/CIRRUS_PATH_SIN_MIN horizontally (3-9 km
 // depending on puffiness), so reusing it across the shell is a slow shear, not a seam, and it
 // saves five taps per pixel.
-fn cirrus_warp(world_xz: vec2<f32>, scale: f32) -> vec2<f32> {
+fn cirrus_warp(world_xz: vec2<f32>, scale: f32) -> vec3<f32> {
     let q = cirrus_rot(world_xz * scale * 0.11, 0.87630, 0.48178);
     let n = textureSampleLevel(cloud_noise, cloud_samp,
-        vec3<f32>(q.x, 0.17 + sky.cloud4.z * scale * 0.5, q.y), 0.0).rg;
+        vec3<f32>(q.x, 0.17 + sky.cloud4.z * scale * 0.5, q.y), 0.0).rgb;
     // Warp displacement scales with the feature size, so MATCH (which shrinks features toward the
-    // deck's) does not leave a 6 km warp bending a 2 km cloud into a smear.
-    return (n - vec2<f32>(0.5, 0.5)) * CIRRUS_WARP * (CIRRUS_SCALE / scale);
+    // deck's) does not leave a 6 km warp bending a 2 km cloud into a smear. z: the same tap's third
+    // channel, the PATCH field cirrus_field clusters a sparse layer by (free: no extra fetch).
+    return vec3<f32>((n.xy - vec2<f32>(0.5, 0.5)) * CIRRUS_WARP * (CIRRUS_SCALE / scale), n.z);
 }
 
 // Cirrus density fraction [0,1] at a world XZ, at normalised height `h` through the shell.
@@ -2122,10 +2374,20 @@ fn cirrus_warp(world_xz: vec2<f32>, scale: f32) -> vec2<f32> {
 //   4. slice drift on the volume's third axis, proportional to world position. Two points a whole
 //      tile apart in X/Z now read DIFFERENT slices, so the repeat would have to align in three
 //      axes at once. Free: it is an add on a coordinate the tap already carries.
-fn cirrus_field(world_xz: vec2<f32>, h: f32, cover: f32, warp: vec2<f32>, sh: CirrusShape) -> f32 {
+fn cirrus_field(world_xz: vec2<f32>, h: f32, cover: f32, warp: vec3<f32>, sh: CirrusShape) -> f32 {
     let s = sh.scale;
     let drift = sky.cloud4.z * s;
-    let p = world_xz + warp;
+    // (2026-10-27, CIRRUS-PATCHES, on by default at the owner's request; WGR_CIRRUS_PATCHES=0 = off) a sparse
+    // layer (the owner's coverage 0.20) broke into cells of one size spread evenly over the sky, a
+    // regular grid and rows toward the horizon. Gathering the coverage into patches (2026-10-26)
+    // mostly deleted the layer. Instead the existing slow warp bends the lattice 2.5x harder when
+    // the layer is sparse: some regions are squeezed and some stretched, so the cells come in
+    // different sizes at uneven spacing and the amount of cloud is unchanged. No extra fetch.
+    // Sparse only (layer coverage below ~0.3, which the deck cap gives whenever the deck is light):
+    // at a half-overcast layer the harder warp left less empty sky between the cells and cost
+    // +0.07 ms of cloud march, and there the cells already merge into banks.
+    let sparse = (1.0 - smoothstep(0.1, 0.3, cover)) * clamp(sky.weather.w, 0.0, 1.0);
+    let p = world_xz + warp.xy * (1.0 + 1.5 * sparse);
     // Slice drift (4). The two weights are irrational multiples of each other so the x and z
     // contributions do not come back into phase either. `h` walks the same axis, which is what
     // gives the marched shell genuine vertical structure.
@@ -2214,7 +2476,10 @@ fn cirrus_layer(pos: vec3<f32>, dir: vec3<f32>, sun: vec3<f32>, radiance: f32, b
     // Puffiness/amount/match resolved ONCE for this pixel — the march below reuses it for every
     // step. Hoisted above `cover` because the coverage threshold now comes out of it (AMOUNT).
     let sh = cirrus_shape();
-    let cover = sh.cover * smoothstep(0.02, 0.35, sky.cloud0.x);
+    // (2026-10-27, owner: "there is never more upper layer clouds than lower layer clouds") capped
+    // below the deck's own coverage, so the overcast slider raises this layer more slowly than the
+    // deck and the deck partly hides it
+    let cover = min(sh.cover * smoothstep(0.02, 0.35, sky.cloud0.x), 0.8 * sky.cloud0.x);
     let cos_t = dot(dir, sun);
     // Ice: a strong forward lobe (the halo/silver look) over an isotropic floor. Thin enough that
     // self-shadowing is not worth a light march, so no sun-transmittance term through the sheet.
@@ -2690,6 +2955,12 @@ fn fs_sky(in: VsOut) -> @location(0) vec4<f32> {
         color = color + moon_disc(dir, pos) * disc_cover;
     }
 
+    // The HDR target is Rgba16Float (max 65504). The disc's radiance is irradiance / solid angle: with
+    // the Whole World's physical 0.27-degree sun at a midday irradiance it reaches ~1.5e5-3e5, which
+    // stores as +Inf; Inf through the tonemap (Inf/Inf), bloom's blur and the DLSS/TAA history turns
+    // into NaN, i.e. a BLACK sun (and a black hole spreading round it). Clamp below the format's limit
+    // -- still ~1e4x the sky, so the disc stays the brightest thing in the frame.
+    color = min(color, vec3<f32>(60000.0));
     // Linear HDR path: hand linear radiance to the tonemap resolve. LDR-direct: no resolve runs,
     // so self-tonemap (exposure already baked into the radiance scale).
     if (sky.output.x < 0.5) {
@@ -2737,7 +3008,7 @@ fn fs_sky_env(in: VsOut) -> @location(0) vec4<f32> {
     // Near the horizon a reflected ray crosses tens of km of the deck and 12 steps leapt over it:
     // the env kept the clear sky there, and under an overcast sky every wave back reflected cyan
     // stripes (owner, 2026-10-10). Grazing directions get the steps the path needs.
-    let env_steps = mix(64.0, 12.0, smoothstep(0.02, 0.35, abs(dir.y)));
+    let env_steps = mix(64.0, 12.0, smoothstep(0.02, 0.35, abs(dir.y))) * ENV_STEP_SCALE;
     let deck = march_clouds(pos, dir, sun, radiance, bg, env_steps, 2, 0.0, 1e12);
     // The cirrus layer goes into the env bake too, so the water reflects — and the SH ambient sees —
     // the same two-layer sky the camera does. It runs in whatever mode the Sky tab selected, and
@@ -2785,6 +3056,7 @@ fn cloud_sky_neighbourhood(uv: vec2<f32>, dd: vec2<f32>) -> bool {
 
 @fragment
 fn fs_cloud(in: VsOut) -> @location(0) vec4<f32> {
+    g_flash_on = 1.0; // LIGHTNING-002: the visible deck takes the flash's light
     let dir = normalize(in.ray_dir);
     let sun = normalize(sky.sun_dir.xyz);
     let cam_alt = max(sky.night_zenith.w, 0.0);
@@ -2813,7 +3085,13 @@ fn fs_cloud(in: VsOut) -> @location(0) vec4<f32> {
 
     // PERF-CLOUD-TEMPORAL: three pixels in four of an all-sky, upward neighbourhood take last
     // frame's march at this direction; the fourth (the rotating phase) marches as always.
-    if (cloud_tc.params.x > 0.5 && d == 0.0 && dir.y > 0.02) {
+    // Not from inside the deck or within 500 m of it (owner, 2026-10-26: "in the clouds i can see a
+    // horizontal line in the middle of the screen when looking in the direction of the horizon"):
+    // the reuse looks a pixel up by direction alone, which holds for cloud kilometres away, but in
+    // the deck the cloud is metres off, so above dir.y 0.02 the view showed last frames' march --
+    // smeared by the flight and on a stale jitter -- and below it a fresh one, meeting at the horizon.
+    let deck_far = length(pos) < cloud_shell_bot() - 500.0 || length(pos) > cloud_shell_top() + 500.0;
+    if (cloud_tc.params.x > 0.5 && d == 0.0 && dir.y > 0.02 && deck_far) {
         let hp = vec2<u32>(in.clip.xy);
         let phase = (hp.x & 1u) | ((hp.y & 1u) << 1u);
         if (phase != u32(cloud_tc.params.y) && cloud_sky_neighbourhood(in.uv, dd)) {
@@ -3036,6 +3314,21 @@ fn csm_occlusion(pos: vec3<f32>) -> f32 {
 //     absence of data must never invent shadow.
 //   * The map is snapped to its own texel grid, NOT to the camera. An unsnapped origin makes the
 //     whole pattern crawl with every camera movement, which reads as the clouds sliding.
+#ifdef CLOUD_AUREOLE
+// (OP, CLOUD-AUREOLE, WGR_CLOUD_AUREOLE=1, default off; SI-DEEP-AUDIT WP4c) The clouds' optical depth from `ground`
+// towards `dir`, the same 12 mid-point samples as cs_cloud_shadow's march.
+fn cloud_shadow_tau(ground: vec3<f32>, dir: vec3<f32>) -> f32 {
+    let iv = cloud_interval(ground, dir);
+    if (iv.y <= iv.x) { return 0.0; }
+    let dt = (iv.y - iv.x) / 12.0;
+    var tau = 0.0;
+    for (var i = 0; i < 12; i = i + 1) {
+        tau = tau + cloud_density(ground + dir * (iv.x + (f32(i) + 0.5) * dt));
+    }
+    return tau * dt * sky.cloud0.y;
+}
+#endif
+
 @compute @workgroup_size(8, 8, 1)
 fn cs_cloud_shadow(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = textureDimensions(cloud_shadow_out);
@@ -3093,7 +3386,28 @@ fn cs_cloud_shadow(@builtin(global_invocation_id) gid: vec3<u32>) {
         let t = interval.x + (f32(i) + 0.5) * dt;
         tau = tau + cloud_density(ground + sun * t);
     }
+#ifdef CLOUD_AUREOLE
+    // CLOUD-AUREOLE: sunlight comes through a cloud of optical depth tau in two parts (SI clouds.glsl cloudShadow,
+    // after the delta-Eddington scaling): the beam from the sun's disc, exp(-tau), and the light the droplets turned
+    // by a few degrees only, which reaches the ground as an aureole round the sun, exp(-tau (1 - g^2)) - exp(-tau)
+    // with g^2 = 0.72, from a cone ~2.5 degrees wide. Under a cloud's thin edge that is most of the light: a shadow's
+    // edge is soft by 100-200 m, its core stays dark. The cone is read at three offsets, turned per texel so the map
+    // does not show their pattern. Capped at 1: the measured over-brightening beside an edge (up to ~20 %) is not
+    // taken, so no surface is lit above a clear sky.
+    let tau_beam = tau * dt * sky.cloud0.y;
+    let side_a = normalize(cross(sun, select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(sun.y) < 0.9)));
+    let side_b = cross(sun, side_a);
+    let turn = fract(sin(dot(vec2<f32>(gid.xy), vec2<f32>(12.9898, 78.233))) * 43758.5453) * 6.2831853;
+    var tau_cone = 0.0;
+    for (var k = 0; k < 3; k = k + 1) {
+        let a = turn + f32(k) * 2.0943951;
+        tau_cone = tau_cone + cloud_shadow_tau(ground, normalize(sun + (side_a * cos(a) + side_b * sin(a)) * 0.044));
+    }
+    tau_cone = tau_cone / 3.0;
+    let transmittance = min(exp(-tau_beam) + exp(-0.28 * tau_cone) - exp(-tau_cone), 1.0);
+#else
     let transmittance = exp(-tau * dt * sky.cloud0.y);
+#endif
     // Strength lerps toward fully lit rather than scaling the transmittance, so turning it down
     // lightens the shadows instead of shifting what counts as cloud.
     let shadow = mix(1.0, clamp(transmittance, 0.0, 1.0), clamp(sky.cloud_shadow.w, 0.0, 1.0));

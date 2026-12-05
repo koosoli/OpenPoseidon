@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <Evaluator/ScriptEventRegistry.hpp>
 #include <algorithm>
 #include <vector>
 
@@ -186,6 +187,20 @@ class GameDataNothing : public GameData
     USE_FAST_ALLOCATOR
 };
 
+// Arma 2: what getVariable answers for a variable that was never set (no default given) --
+// a nil like any other (it matches every operand type and is passed on silently, as Arma 2
+// passes nil), but format prints it as "<null>" (Arma 2's own ALICE tests format [..getvariable
+// ..] == "<null>"), while an undefined variable still formats as "any" (Warfare relies on it).
+class GameDataNull : public GameDataNil
+{
+  public:
+    GameDataNull() : GameDataNil(GameAny) {}
+    RString GetText() const override { return "<null>"; }
+    GameData* Clone() const override { return new GameDataNull(*this); }
+
+    USE_FAST_ALLOCATOR
+};
+
 class GameDataString : public GameData
 {
     typedef GameData base;
@@ -219,11 +234,25 @@ class GameDataCode : public GameDataString
 {
   public:
     GameDataCode() = default;
-    GameDataCode(GameStringType value) : GameDataString(value) {}
+    // Records the script dialect in force (ScriptDialect.hpp): `call`/`spawn` run the code under it
+    // again when OP_SCRIPT_DIALECT=1. Defined in express.cpp.
+    GameDataCode(GameStringType value);
     bool IsCode() const override { return true; }
+    // The game whose scripting rules this code was written under (ScriptDialect::Game), or -1
+    // when unknown (made by the default constructor, e.g. loaded from a save).
+    int Dialect() const { return _dialect; }
+    void SetDialect(int game) { _dialect = game; }
     RString GetText() const override;
     const char* GetTypeName() const override { return "code"; }
     GameData* Clone() const override { return new GameDataCode(*this); }
+
+    // Own pool: GameDataString's is sized for GameDataString, and the _dialect member made this
+    // class larger, so inheriting its operator new overran every code value's block (heap
+    // corruption in FastAlloc, e.g. the Arma 3 matrixMultiply test).
+    USE_FAST_ALLOCATOR
+
+  private:
+    int _dialect = -1;
 };
 
 class GameDataBool : public GameData
@@ -482,6 +511,10 @@ struct GameNular : public GameOpName
     RString _name;
     ProcNular _proc;
     GameType _retType;
+    // Games whose scripts see this entry (bit 1 << game: 0 CWA, 1 Arma 1, 2 Arma 2, 3 Arma 3;
+    // menu switch P1-3). Set at registration from GameState::s_registrationGames. Only
+    // OP_SCRIPT_DIALECT=1 hides an entry from other games' scripts.
+    uint8_t _games = 0x0F;
 
     GameNular() = default;
     GameNular(GameType retType, RString name, ProcNular proc)
@@ -500,6 +533,10 @@ struct GameFunction : public GameOpName
     ProcUnary _proc;
     GameType _retType;
     GameType _argType;
+    // Games whose scripts see this entry (bit 1 << game: 0 CWA, 1 Arma 1, 2 Arma 2, 3 Arma 3;
+    // menu switch P1-3). Set at registration from GameState::s_registrationGames. Only
+    // OP_SCRIPT_DIALECT=1 hides an entry from other games' scripts.
+    uint8_t _games = 0x0F;
 
     GameFunction() = default;
     GameFunction(GameType retType, RString name, ProcUnary proc, GameType argType)
@@ -513,6 +550,9 @@ struct GameFunction : public GameOpName
                            public GameOpName
 {
     RString _name;
+    // OR of the overloads' _games: a name no overload of which is for the script's game is not
+    // a command there (OP_SCRIPT_DIALECT=1).
+    uint8_t _games = 0;
     GameFunctions() = default;
     GameFunctions(RString name) : GameOpName(name), _name(name) { _name.Lower(); }
     const char* GetKey() const { return _name; }
@@ -542,6 +582,10 @@ struct GameOperator : public GameOpName
     GamePriority _priority;
     GameType _retType;
     GameType _argType1, _argType2;
+    // Games whose scripts see this entry (bit 1 << game: 0 CWA, 1 Arma 1, 2 Arma 2, 3 Arma 3;
+    // menu switch P1-3). Set at registration from GameState::s_registrationGames. Only
+    // OP_SCRIPT_DIALECT=1 hides an entry from other games' scripts.
+    uint8_t _games = 0x0F;
 
     GameOperator() = default;
     GameOperator(GameType retType, RString name, GamePriority priority, ProcBinary proc, GameType argType1,
@@ -558,6 +602,9 @@ struct GameOperator : public GameOpName
 {
     RString _name;
     GamePriority _priority;
+    // OR of the overloads' _games: a name no overload of which is for the script's game is not
+    // a command there (OP_SCRIPT_DIALECT=1).
+    uint8_t _games = 0;
     GameOperators() = default;
     GameOperators(RString name, GamePriority priority) : GameOpName(name), _name(name), _priority(priority)
     {
@@ -731,18 +778,27 @@ struct GameTypeType : public Poseidon::Foundation::EnumName
                       public GameVarSpace
 {
   private:
+    mutable Poseidon::ScriptEventRegistry _scriptEvents;
     AutoArray<GameTypeType> _typeNames; // symbolic name list
 
     GameFunctionsType _functions;
     GameOperatorsType _operators;
     GameNularsType _nulars;
+    // The entry of that name if it is a command in the script dialect now in force, else the
+    // table's null entry (menu switch P1-3; the same as a plain lookup without OP_SCRIPT_DIALECT=1).
+    const GameNular& VisibleNular(const char* name) const;
+    const GameFunctions& VisibleFunctions(const char* name) const;
+    const GameOperators& VisibleOperators(const char* name) const;
 
     enum
     {
-        MaxContexts = 64
+        // nested calls / forEach / spawn bodies; 64 was reached by legitimate Arma 3 recursion
+        MaxContexts = 1024
     };
     mutable Ref<GameEvaluator> _contextStack[MaxContexts];
     mutable int _actContext;
+    // contexts BeginContext refused because the stack was full: their EndContext pops nothing
+    mutable int _refusedContexts = 0;
 
     mutable GameEvaluator* _e;
 
@@ -765,6 +821,17 @@ struct GameTypeType : public Poseidon::Foundation::EnumName
     void TypeErrorFunction(const char* name, GameType right) const;
 
   public:
+    // While set, New* registers only the commands whose name it accepts (Arma 2 takes the
+    // Arma 2 commands of the Arma 3 tables this way, GameStateExtA3.cpp).
+    static bool (*s_registrationFilter)(const char* name);
+    // Menu switch P1-3: the games a command registered now is for (bit 1 << game), or, when
+    // s_registrationGamesFor is set, what it returns for the command's name. All games by default.
+    static inline uint8_t s_registrationGames = 0x0F;
+    static inline uint8_t (*s_registrationGamesFor)(const char* name) = nullptr;
+    // Whether a command for `games` is one in the script dialect now in force. Always true
+    // without OP_SCRIPT_DIALECT=1.
+    static bool CommandVisible(uint8_t games);
+
   public:
     void NewNularOp(const GameNular& f);
     void NewFunction(const GameFunction& f);
@@ -791,6 +858,8 @@ struct GameTypeType : public Poseidon::Foundation::EnumName
 
     void Init();
     void Reset();
+    Poseidon::ScriptEventRegistry& ScriptEvents() const { return _scriptEvents; }
+    bool DispatchScriptEvent(const char* name, GameValuePar payload) const;
 
     static void SetDefaultArchiveFunctions(ArchiveFunctions* f) { _defaultArchiveFunctions = f; }
 
@@ -903,10 +972,20 @@ struct GameTypeType : public Poseidon::Foundation::EnumName
     // functions of CfgFunctions are compiled when first used). Returns true and fills
     // `value` when the name stands for something; the value is then kept as the variable.
     static inline bool (*s_resolveGlobal)(const char* lowerName, GameValue& value) = nullptr;
+    // Arma 3: a command's name is reserved, so a global variable of that name (set through
+    // setVariable, which shares this one variable space with ui/profileNamespace here) never
+    // hides the command. Operation Flashpoint let the variable win. Asked per name when set.
+    static inline bool (*s_commandsBeforeVariables)() = nullptr;
     // Arma 1/2 semantics: an empty statement (a trailing ';' before the end of the code,
     // or ';;') does not replace the value of the statement before it. Arma 2's function
     // library returns values from code ending in "_this call f;\n".
     static inline bool s_emptyStatementKeepsValue = false;
+    // Arma 2: a local variable assigned nil stays declared in the scope it was assigned in
+    // (it reads as nil), so a later assignment in an inner scope changes it rather than making
+    // one of the inner scope's own. ALICE's town FSM depends on it:
+    //   _r = _logic getvariable "rarityurban";  if (isnil "_r") then {_r = ... call f};
+    // With the variable dropped at the nil, _r was the then-block's own, and nil after it.
+    static inline bool s_nilAssignmentKeepsLocal = false;
     // breakTo / breakOut (Arma 2): the scope being broken to, and whether that scope is
     // left as well (breakOut). Set while a break unwinds; empty otherwise.
     static inline std::string s_breakTarget;

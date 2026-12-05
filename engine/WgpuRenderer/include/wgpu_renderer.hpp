@@ -35,7 +35,7 @@
 // and the handshake refuses the pair — so this number only has to move for
 // changes the hash cannot see (an added/removed entry point, a semantic change
 // to an existing one).
-#define WGR_ABI_VERSION 26u // Append-only GlobalMCR production mode
+#define WGR_ABI_VERSION 27u // WgrDraw3D pad -> earth_material_texture_id (FABLEFLIGHT WP2)
 
 // Required capabilities are negotiated as a bit set inside WgrAbiCheck. A
 // newer engine can reject an older renderer DLL even if the shared layouts
@@ -324,7 +324,28 @@ enum WgrDraw3DFlags : uint32_t
      * still occludes what is behind it; the colour pass keeps blending every texel. */
     WGR_DRAW3D_BLEND_SECTION = 8192,
     WGR_DRAW3D_BOOT_RELIEF = 16384, // exact authored footstep Mark on deformable soil, opt-in
-    WGR_DRAW3D_EARTH_SURFACE = 32768 // globe/far Earth: exempt from finite-world cave lighting
+    WGR_DRAW3D_EARTH_SURFACE = 32768, // globe/far Earth: exempt from finite-world cave lighting
+    /* GROVE-LOOK2: a Grove Studio opaque leaf-piece draw (`*_leaves_co.paa`) on the per-draw path; mirrors
+     * WGR_MODEL_SECTION_GROVE_LEAF (shader3d.wgsl: lit as a leaf although it has no alpha test). */
+    WGR_DRAW3D_GROVE_LEAF = 65536,
+    /* TUNNEL-GLOW on the per-draw path: a legacy "shining" face without RVMAT (lamp glass, signal
+     * lamps). Under the ground only (the cave rule) its emissive becomes the HDR glow of the retained
+     * path's WGR_MODEL_SECTION_SHINING_GLOW; above ground the draw is exactly as before. */
+    WGR_DRAW3D_SHINING_GLOW = 131072,
+    /* TUNNEL-LAMPGLASS on the per-draw path: twin of WGR_MODEL_SECTION_LIGHT_GLOW_UNDERGROUND (an
+     * RVMAT light fixture, lifted to the shining peak under the ground only). Both are set by
+     * EngineWgpu unless WGR_TUNNEL_LAMPGLASS=0. (131072/262144: 65536 is GROVE_LEAF.) */
+    WGR_DRAW3D_LIGHT_GLOW_UNDERGROUND = 262144,
+    /* ROAD-ASPHALT2 (WGR_ROAD_ASPHALT2, default on): an OnSurface road section on the stock asphalt
+     * (silnice.paa and asfaltka.paa in Data.pbo), drawn with the rebuilt asphalt; the shader lays its
+     * procedural wear (asphalt.wgsl: wheel paths, cracks, repairs, verge soil, large-scale tone) in
+     * world metres and across the road's u. New meaning in an unused bit, no struct change. */
+    WGR_DRAW3D_ROAD_ASPHALT = 524288,
+    /* MAT-LEGACY-RVMAT-SKINNED: the section's RVMAT came from CfgTextureToMaterial (an addon's legacy SP3X
+     * model) and names an SMDI map; reflect_specular_texture_id carries it and the shader scales the
+     * Blinn-Phong highlight by its G (specular level), as the retained path does with
+     * WgrModelMaterial::specular_texture_id. Only the per-draw path (animated / skinned men, proxies). */
+    WGR_DRAW3D_SPECULAR_MAP = 1048576
 };
 
 /* Matrices per palette block (the engine's own bone-palette cap). Each skinned
@@ -401,7 +422,9 @@ struct WgrDraw3D
      * classified reflection, 0 = none / WGR_REFLECT off. Arma 1-3 paint a whole car on one
      * atlas; this map is what tells its tyres and trim from its paint. */
     uint64_t reflect_specular_texture_id;
-    uint64_t _reflect_pad;
+    /* FABLEFLIGHT WP2 (ABI 27; this was the reserved pad, so the layout is unchanged): the Whole World
+     * ground-material atlas (WGR_EARTH_GROUND_MATERIALS) for the Earth ground draws, 0 = none. */
+    uint64_t earth_material_texture_id;
 };
 
 /* One frame-global point or spot light, shared by every 3D draw + terrain (bound
@@ -479,7 +502,46 @@ enum WgrModelSectionFlags : uint32_t
     WGR_MODEL_SECTION_NATIVE_PBR_TANGENTS = 1024u,
     // Optional ordered native AO. layer_colour[].w carries AO multipliers only
     // under this flag; RGB tint and public struct layout remain unchanged.
-    WGR_MODEL_SECTION_NATIVE_PBR_LAYER_AO = 2048u
+    WGR_MODEL_SECTION_NATIVE_PBR_LAYER_AO = 2048u,
+    /* FOREST-INTERIOR: crown_ao_p0.xy = (height m, ambient at the ground); the vertex shader ramps the
+     * ambient of this section from .y at model y = 0 to 1 at y = .x (generated forest blocks). */
+    /* GROVE-TWIG-FIX: a Grove Studio baked twig-card section (`*_twigs_ca.paa`): no leaf glow, no
+     * near-field foliage ambient lift (gpu_driven.wgsl fs_gpu). */
+    WGR_MODEL_SECTION_GROVE_TWIG = 4096u,
+    WGR_MODEL_SECTION_FOREST_INTERIOR = 8192u,
+    /* BARK-POM (shader built with WGR_BARK_POM=1): parallax on this bark section near the camera. */
+    WGR_MODEL_SECTION_BARK_POM = 16384u,
+    /* OBJECT-POM (the development guidelines 1f2; shader built with WGR_OBJECT_POM=1 or OP_COAST_ROCKS=1): parallax on this section,
+     * the height in its normal map's R. Set for `objectpom` LODs (EngineWgpu.cpp). */
+    WGR_MODEL_SECTION_OBJECT_POM = 32768u,
+    // TUNNEL-GLOW: a legacy "shining" face (POINT_NOLIGHT -> MSShining, no RVMAT) -- lamp glass,
+    // signal lamps. At night or under the ground its emissive is HDR (bloom picks it up); by day
+    // it keeps the emissive_night fade like any other non-fixture. Always sent together with
+    // WGR_MODEL_SECTION_NIGHT_EMITTER.
+    WGR_MODEL_SECTION_SHINING_GLOW = 65536u,
+    /* GROVE-LOOK2: a Grove Studio OPAQUE leaf-piece section (`*_leaves_co.paa`, no alpha test). gpu_driven.wgsl
+     * gives it the leaf lighting of a vegetation cutout (back-light, leaf gloss, canopy AO), which is otherwise
+     * keyed on alpha_ref > 0. Bit 24: bits 16-19 carry the forest-snow atlas, 20-22 cull.rs's fade bits. */
+    WGR_MODEL_SECTION_GROVE_LEAF = 16777216u,
+    /* GROVE-LOOK2: a Grove Studio bark section (`*_bark_co.paa`): gpu_driven.wgsl adds the ground/leaf bounce
+     * light a trunk under a closed canopy gets (WGR_GROVE_BARK_BOUNCE), so it is not a black silhouette. */
+    WGR_MODEL_SECTION_GROVE_BARK = 33554432u,
+    /* GROVE-SEASONS (OP_GROVE_SEASONS, default on): bits 26-28 = the season kind of a Grove leaf / twig-card section
+     * (EngineWgpu GroveSeasonKind: 1 generic deciduous, 2 beech, 3 oak, 4 yellow (birch/lime/aspen...),
+     * 5 red (maple/rowan/cherry), 6 shrub, 7 evergreen). 0 = untouched by the season (every non-Grove section,
+     * and every section while the flag is off). veg_sway.wgsl grove_season_*. */
+    WGR_MODEL_SECTION_GROVE_SEASON_SHIFT = 26u,
+    WGR_MODEL_SECTION_GROVE_SEASON_MASK = 7u << 26u,
+    // TUNNEL-LAMPGLASS: an RVMAT light-fixture face (StaticEmitterRadianceTarget < 1 -- `\lights\`,
+    // `\lamps\`, runway/warning lights -- and not a window). Its emissive stays capped at the
+    // family target in the open; under the ground (the cave rule) it is lifted to the shining
+    // face's peak so lamp glass glows and blooms. EngineWgpu sets it unless WGR_TUNNEL_LAMPGLASS=0.
+    // Bit 29: bits 16-19 carry the forest-snow atlas (ForestSnowSurface::Encode), 20-22 the fade bits, 24/25 Grove leaf/bark, 26-28 GROVE-SEASONS.
+    WGR_MODEL_SECTION_LIGHT_GLOW_UNDERGROUND = 536870912u,
+    /* OFP-BUILDINGS-V2: a catalogue replacement authored with its downslope along +v ("align": "downslope", roofs):
+     * gpu_driven.wgsl lays it in each face's plane (v down the world slope, in metres) instead of the model's
+     * UVs. Bit 30. */
+    WGR_MODEL_SECTION_ALIGN_DOWNSLOPE = 1073741824u
 };
 
 /* Per-section shading, parallel to a model's sections (one per section). The RAW
@@ -560,6 +622,10 @@ struct WgrModelMaterial
      * bit 13 = crown, bit 15 = NormalsToCamera, bits 16-25 FarLODHeightOffset (dm, signed
      * 10-bit), bits 26-31 SSSBackScattering x 63. 0 = every other material. */
     uint32_t far_normals{};
+    /* OFP-MATERIALS (WGR_OFP_MATERIALS=1, engine/WgpuRenderer/OfpMaterial.hpp): an OFP surface's material.
+     * [0] = pack4x8unorm(roughness, metal, reflectance, derive), [1] = family | flags | aoStrength << 16 |
+     * valid bit 31. Zero = not an OFP material (every RVMAT section, and every section with the switch off). */
+    uint32_t ofp_pbr[2]{};
 };
 
 /* One drawable LOD level: its FindSqrtLevel resolution threshold (_resolutions[i]) +
@@ -572,6 +638,25 @@ struct WgrModelLod
     uint32_t section_count;
     uint32_t is_decal;
 };
+
+/* CLUSTER-LOD (WGR_CLUSTER_LOD=1): one cluster of a model's DAG for wgr_model_set_clusters.
+ * `section` indexes the sections[] the model was registered with; a model's clusters are one
+ * contiguous run of sections that no LOD references, passed in that order. Spheres are model
+ * space (xyz, radius); errors object-space metres; parent_error >= 1e30 = never replaced.
+ * Draw rule (cull.wgsl cluster_admit): projected self error <= budget < projected parent error. */
+struct WgrModelCluster
+{
+    uint32_t section;
+    uint32_t flags;
+    uint32_t _pad[2];
+    float sphere[4];
+    float self_bounds[4];
+    float parent_bounds[4];
+    float self_error;
+    float parent_error;
+    float _pad1[2];
+};
+static_assert(sizeof(WgrModelCluster) == 80, "WgrModelCluster must match Rust");
 
 /* One retained instance. Layout matches the GPU-side InstanceGpu exactly: `world` is
  * the ABSOLUTE model->world transform (the GPU-driven VS subtracts cam_pos),
@@ -602,7 +687,27 @@ enum WgrInstanceFlags : uint32_t
     /* Actual rigid owner rain/snow receiver. Child proxies and far-authoring DTOs do not
      * inherit the parent's authority. Independent of private page-view bits 32/64. */
     WGR_INSTANCE_SNOW_RECEIVER = 128,
-    WGR_INSTANCE_GROUND_RECEIVER = 256
+    WGR_INSTANCE_GROUND_RECEIVER = 256,
+    /* FOREST-PROXY: a generated forest tree drawn as its block's proxy child. The main view drops it past
+     * the FOREST-VOX band (cull.wgsl INST_FOREST_NEAR), where the block's voxel volume takes over. */
+    WGR_INSTANCE_FOREST_NEAR = 512,
+    /* GROVE-SINGLES: a BUSH whose model origin is its foot (model y 0 at the ground: the Grove bushes and hedges
+     * of @OP_GroveSingles) instead of OFP's box-centred bush. The bush sway (veg_sway_height) is tuned on the
+     * centred frame (VEG_BUSH_FOOT = 1 m below the centre); a grounded one is measured from 1 m lower, so its foot
+     * stays planted and its top moves as a stock bush's does. */
+    WGR_INSTANCE_BUSH_GROUNDED = 1024,
+    /* FOREST-DESTRUCT: a FOREST-PROXY block that has lost a tree. Its own coarse levels (the voxsource union the
+     * FOREST-VOX brick is baked from, the brick itself) still show every tree standing, so cull.wgsl draws
+     * nothing of the block past its proxy level, and its proxy children (no WGR_INSTANCE_FOREST_NEAR) carry the
+     * block to the view distance, fallen trees lying. Only blocks with a fallen tree pay for it. */
+    WGR_INSTANCE_FOREST_OWN_TREES = 2048,
+    /* TREE-FALL: a tree that broke is two instances of one model, cut at the break (conform0.x = the cut, model units
+     * above the trunk base; conform1.y / .z = amplitude / phase of the ragged edge). The stump keeps what is BELOW the
+     * cut, the falling top what is ABOVE it (gpu_driven.wgsl tree_cut_pos). */
+    WGR_INSTANCE_TREE_CUT_BELOW = 4096,
+    WGR_INSTANCE_TREE_CUT_ABOVE = 8192,
+    /* TREE-FALL: any felled tree (cut or not): never drawn as a far impostor, which would stand it up again. */
+    WGR_INSTANCE_TREE_FELLED = 16384
 };
 
 inline constexpr uint32_t WGR_INSTANCE_SURFACE_RECEIVERS =
@@ -632,7 +737,7 @@ struct WgrInstance
  * inherit it. These reserved lanes preserve the public struct layout. */
 
 static_assert(sizeof(WgrModelSection) == 24, "WgrModelSection must match Rust");
-static_assert(sizeof(WgrModelMaterial) == 464, "WgrModelMaterial must match Rust");
+static_assert(sizeof(WgrModelMaterial) == 472, "WgrModelMaterial must match Rust");
 static_assert(offsetof(WgrModelMaterial, global_overlay_mode) == 456, "Append-only GlobalMCR mode");
 static_assert(offsetof(WgrModelMaterial, layer_mask_texture_id) == 336, "Append-only mask handles");
 static_assert(offsetof(WgrModelMaterial, layer_mask_params) == 360, "Append-only mask parameters");
@@ -949,6 +1054,23 @@ struct WgrDepthOfField
     float bokeh_boost;        /* how strongly highlights outweigh their neighbours */
     float bokeh_threshold;    /* linear HDR luminance that counts as a highlight */
     float aperture_blades;    /* 0 = round, 5..9 = polygonal iris */
+    /* DOF-GAMEPLAY. mode 1 runs the gameplay chain (dof_v2.wgsl: GPU autofocus, half-res
+     * near/far layers, tile dilation); the fields above that it reads are focus_distance (when
+     * autofocus is 0), near_plane, debug_view and sample_count. mode 0 = the Picture Mode gather. */
+    uint32_t mode;            /* 0 = Picture Mode gather, 1 = gameplay chain */
+    uint32_t autofocus;       /* 1 = focus on the median depth around (focus_u, focus_v) */
+    float focus_u;            /* autofocus point, 0..1 across the screen */
+    float focus_v;
+    float min_focus;          /* metres; autofocus ignores depth taps nearer than this (the weapon) */
+    float near_k;             /* px*m at 1080p: near CoC = near_k * (1/d - 1/focus - band) */
+    float far_k;              /* px*m at 1080p: far CoC = far_k * (1/focus - 1/d - band) */
+    float near_max;           /* px at 1080p, near CoC ceiling */
+    float far_max;            /* px at 1080p, far CoC ceiling (0 = nothing behind focus blurs) */
+    float sharp_diopters;     /* 1/m; half-width of the fully sharp band around the focus */
+    float rate_in;            /* 1/s; focus pull toward a nearer target */
+    float rate_out;           /* 1/s; focus pull toward a farther target */
+    uint32_t snap;            /* 1 = jump to the target this frame (cut, mode change) */
+    uint32_t pad0;
 };
 
 /* Every imgui-tweakable render parameter that crosses the FFI as a setter, in one block.
@@ -997,7 +1119,7 @@ struct WgrCameraShadow
     WgrVec4 omni_radius;   // omni tiers: camera-distance radius (0 = frustum tier)
     WgrVec4 ctl;           // {count, omni_count, fade_range, bias_const}
     WgrVec4 ctlb;          // {texel_size (1/res), darkness, normal_offset_scale, pcf}
-    WgrVec4 cam_fwd;       // xyz = camera forward; w = contact filter (0 fixed, 1 full, 2 budget)
+    WgrVec4 cam_fwd;       // xyz = camera forward; w = contact filter (0 fixed, 1 full, 2 budget, 3 SUN-PCSS)
     WgrVec4 sun_dir;       // xyz = sun travel direction; w = tan(sun angular radius)
     /* LGT-010 local-light shadows. Kept SEPARATE from cascade_vp rather than extending it:
      * the cascades are the sun's, orthographic and selected by distance, while these are one
@@ -1156,6 +1278,13 @@ struct WgrTerrainParams
     float _pad2; // Effective LIQUID rain [0,1], offset 76 (WGSL rain_strength); same byte layout.
     float _pad3; // Opt-in wet-soil colour diagnostic enum0..4 at offset80; default0, size unchanged.
     float _pad4;
+    /* VBS1R-THAW (Poseidon/World/Weather/SnowMelt.hpp, WGR_SNOW_MELT): the melt on the deposited snow --
+     * metres taken off level open ground, how soaked the cover is (slush 0..1), the meltwater standing
+     * in the hollows (0..1). All 0 = no thaw, the old look exactly. */
+    float snow_melt;
+    float snow_slush;
+    float snow_meltwater;
+    float _pad5;
 };
 
 /* One terrain node instance: the shared grid mesh placed at world-xz `origin`,
@@ -1483,6 +1612,9 @@ struct WgrGrassParams
 /* WRL-003 — maximum number of bounded water bodies (lakes / river reaches) the water shader can
  * draw in one frame. Metadata scales with this, nothing else does. */
 #define WGR_WATER_MAX_BODIES 16u
+/* WASSER-ZONEN — maximum number of dry zones (WaterZones.hpp) the water shader keeps the sea out of
+ * in one frame: the ones nearest the camera. Two lanes each in WgrWaterParams::water_zones. */
+#define WGR_WATER_MAX_ZONES 8u
 
 /* Separate simulation-owned rainfall water; existing ocean ABI is unchanged.
  * domain = origin X/Z, spacing metres, simulation time.
@@ -1687,6 +1819,14 @@ struct WgrWaterParams
      *      waterline aft and at the bow
      * sizeof 1216 -> 1472 with the Rust side (W6h: 1312). */
     WgrVec4 tidewater_wake[16];
+    /* WASSER-ZONEN (MrDudeX, 2026-12-02) — the dry zones near the camera (WaterZones.hpp: boxes
+     * that keep the sea out, e.g. a dock below the waterline). No sea surface is drawn inside
+     * them. Two lanes per zone, WGR_WATER_MAX_ZONES zones:
+     *   [+0] centre xyz (world), w = half height
+     *   [+1] half extent along the box's x, along its z, cos and sin of its yaw (the box's x axis
+     *        in the world xz plane); x <= 0 = unused slot
+     * All zero (every stock world): nothing changes. sizeof 1472 -> 1728 with the Rust side. */
+    WgrVec4 water_zones[WGR_WATER_MAX_ZONES * 2];
 };
 
 struct WgrWaterCascadeConfig
@@ -1872,7 +2012,17 @@ enum WgrGpuTimerRegion : uint32_t
     WGR_GPU_TIMER_WEATHER_COVER_NEAR_DRAW = 86,
     WGR_GPU_TIMER_WEATHER_COVER_FAR_DRAW = 87,
     WGR_GPU_TIMER_LAYERED_FOG = 88,
-    WGR_GPU_TIMER_REGION_COUNT = 89,
+    WGR_GPU_TIMER_FIRE_SIM = 89,     /* FIRE-FROXEL: the fire boxes' solver step */
+    WGR_GPU_TIMER_FIRE_MARCH = 90,   /* the fire march + veil (+ froxel volume) */
+    WGR_GPU_TIMER_SMOKE_VOLUME = 91, /* SMK-038: inject, resolve, march, composite */
+    WGR_GPU_TIMER_GI_VOXEL_RASTER = 92, /* REN-GI-011: voxel scene raster (sun-proxy budget) */
+    WGR_GPU_TIMER_GI_VOXEL_LIGHT = 93,  /* REN-GI-011: voxel lighting + mips */
+    WGR_GPU_TIMER_SSGI = 94,            /* REN-GI-012: screen-space GI trace + resolve */
+    WGR_GPU_TIMER_DEPTH_OF_FIELD = 95,  /* DOF-GAMEPLAY: every depth-of-field pass (focus, gather, composite) */
+    WGR_GPU_TIMER_OBJ_COLOR_REFILL_SOLID = 96, /* COLOUR-UNTIMED: REFILL-SPLIT colour draw, variant 0 (in the colour sub-pass) */
+    WGR_GPU_TIMER_OBJ_COLOR_REFILL_ALPHA = 97, /* ... variants 1-2 (alpha-cutout) */
+    WGR_GPU_TIMER_FOREST_VOX_DRAW = 98,        /* COLOUR-UNTIMED: the FOREST-VOX volume draw (in the colour sub-pass) */
+    WGR_GPU_TIMER_REGION_COUNT = 99,
 };
 
 /* PERF-005 - region nesting, and the ONLY correct way to total this array.
@@ -1982,6 +2132,15 @@ constexpr uint32_t WgrGpuTimerContainedBy(uint32_t region)
          * and near-constant across frames from 9 to 20 ms. See PERF-010. */
         case WGR_GPU_TIMER_WATER_DRAW:
         case WGR_GPU_TIMER_GOD_RAYS:
+        /* FIRE-FROXEL: the fire solver, the fire march and SMK-038 are recorded beside the god
+         * rays, inside the same colour-segment bracket. */
+        case WGR_GPU_TIMER_FIRE_SIM:
+        case WGR_GPU_TIMER_FIRE_MARCH:
+        case WGR_GPU_TIMER_SMOKE_VOLUME:
+        /* COLOUR-UNTIMED: in-pass rows of the colour sub-pass. */
+        case WGR_GPU_TIMER_OBJ_COLOR_REFILL_SOLID:
+        case WGR_GPU_TIMER_OBJ_COLOR_REFILL_ALPHA:
+        case WGR_GPU_TIMER_FOREST_VOX_DRAW:
             return WGR_GPU_TIMER_OBJ_COLOR_SEGMENT;
         /* Grass casts into the cascade depth maps from INSIDE each cascade's render pass, so
          * its one region is already inside the per-cascade brackets. Attributed to cascade 0
@@ -2324,7 +2483,7 @@ struct WgrFarInstance
     float radius;
     uint32_t colour;
     uint32_t flags; /* bit0: 0 = card (vegetation), 1 = prism (structure) */
-    uint32_t pad;
+    uint32_t pad;   /* FAR-SHAPE footprint: Engine::FarProxyInstance::shape; 0 = legacy proxy */
 };
 
 /* WgrFarInstance::flags bit 0: draw this proxy as an extruded prism (a
@@ -2418,10 +2577,10 @@ static_assert(sizeof(WgrSkyVisibility) == 32, "WgrSkyVisibility layout must matc
 static_assert(sizeof(WgrFoliage) == 80, "WgrFoliage layout must match the Rust #[repr(C)] struct");
 static_assert(sizeof(WgrGtao) == 52, "WgrGtao layout must match the Rust #[repr(C)] struct");
 static_assert(sizeof(WgrSkyVis) == 48, "WgrSkyVis layout must match the Rust #[repr(C)] struct");
-static_assert(sizeof(WgrDepthOfField) == 52, "WgrDepthOfField layout must match the Rust #[repr(C)] struct");
+static_assert(sizeof(WgrDepthOfField) == 108, "WgrDepthOfField layout must match the Rust #[repr(C)] struct");
 static_assert(sizeof(WgrLayeredFog) == 80, "WgrLayeredFog must match Rust");
-static_assert(offsetof(WgrRenderParams, layered_fog) == 636);
-static_assert(sizeof(WgrRenderParams) == 716, "WgrRenderParams layout must match the Rust #[repr(C)] struct");
+static_assert(offsetof(WgrRenderParams, layered_fog) == 692);
+static_assert(sizeof(WgrRenderParams) == 772, "WgrRenderParams layout must match the Rust #[repr(C)] struct");
 static_assert(sizeof(WgrFrameParams) == 16, "WgrFrameParams layout must match the Rust #[repr(C)] struct");
 static_assert(sizeof(WgrCameraShadow) == 352 + 24 * 64 + 16,
               "WgrCameraShadow layout must match the Rust #[repr(C)] struct");
@@ -2434,7 +2593,7 @@ static_assert(sizeof(WgrShadowPass) == 288 + 16 + 24 * 64,
 static_assert(sizeof(WgrCmd) == 8, "WgrCmd layout must match the Rust #[repr(C)] struct");
 static_assert(sizeof(WgrOverlayVertex) == 20, "WgrOverlayVertex layout must match the Rust #[repr(C)] struct");
 static_assert(sizeof(WgrOverlayDraw) == 40, "WgrOverlayDraw layout must match the Rust #[repr(C)] struct");
-static_assert(sizeof(WgrTerrainParams) == 88, "WgrTerrainParams layout must match the Rust #[repr(C)] struct");
+static_assert(sizeof(WgrTerrainParams) == 104, "WgrTerrainParams layout must match the Rust #[repr(C)] struct");
 static_assert(offsetof(WgrTerrainParams, _pad3) == 80, "Wet-soil diagnostic reuses exact terrain padding offset");
 static_assert(sizeof(WgrTerrainNode) == 24, "WgrTerrainNode layout must match the Rust #[repr(C)] struct");
 static_assert(sizeof(WgrTerrainBatch) == 16, "WgrTerrainBatch layout must match the Rust #[repr(C)] struct");
@@ -2444,7 +2603,7 @@ static_assert(sizeof(WgrGrassDownwash) == 16, "WgrGrassDownwash layout must matc
 static_assert(sizeof(WgrSmokeShadowBlob) == 32, "WgrSmokeShadowBlob layout must match the Rust #[repr(C)] struct");
 static_assert(sizeof(WgrSmokeVolumeParams) == 96, "WgrSmokeVolumeParams layout must match the Rust #[repr(C)] struct");
   static_assert(sizeof(WgrGrassParams) == 4864, "WgrGrassParams layout must match the Rust #[repr(C)] struct");
-static_assert(sizeof(WgrWaterParams) == 1472, "WgrWaterParams layout must match the Rust #[repr(C)] struct");
+static_assert(sizeof(WgrWaterParams) == 1728, "WgrWaterParams layout must match the Rust #[repr(C)] struct");
 static_assert(sizeof(WgrRainWaterParams) == 48, "WgrRainWaterParams must match Rust");
 static_assert(sizeof(WgrRainWaterSourceKey)==32 && offsetof(WgrRainWaterSourceKey,terrain_range)==24);
 static_assert(sizeof(WgrRainWaterFineCell)==64 && offsetof(WgrRainWaterFineCell,parent)==48);
@@ -2516,6 +2675,9 @@ extern "C"
     WGR_API const char* wgr_version(void);
     WGR_API uint32_t wgr_abi_version(void);
     WGR_API const char* wgr_build_id(void);
+    /* PIPE-WARM-WAIT: object pipelines still queued or compiling; the boost workers on/off. */
+    WGR_API uint32_t wgr_pipelines_pending(void);
+    WGR_API void wgr_pipelines_boost(uint32_t on);
     WGR_API int32_t wgr_abi_validate(const WgrAbiCheck* check);
     WGR_API void wgr_screenshot_request(WgrRenderer* renderer);
     WGR_API uint32_t wgr_screenshot_take(WgrRenderer* renderer, uint8_t* out, uint32_t out_len, uint32_t* width,
@@ -2594,6 +2756,22 @@ extern "C"
     /* Whole world elevation pyramid (docs/earth-elevation-pyramid.md): its RGBA8 Terrarium-encoded height atlas and
      * lookup, read by the 3D vertex shader's conform mode 3. 0, 0 unbinds. */
     WGR_API void wgr_earth_heights(WgrRenderer* renderer, WgrTexture atlas, WgrTexture lookup);
+    /* EARTH-COVER: the elevation pyramid's WorldCover atlas (EarthHeightCache::Cover, same slots as the heights), read by
+     * the Earth ground's fragment stage for the material-first ground. 0 unbinds. */
+    WGR_API void wgr_earth_cover(WgrRenderer* renderer, WgrTexture atlas);
+    /* EARTH-COAST (on unless WGR_EARTH_COAST=0): the ETOPO ocean grid (EarthOcean.hpp, RGBA8), read by the Earth ground's
+     * fragment stage with the shoreline field in the height atlas's alpha. Its width is the switch: 0 unbinds (off),
+     * a 2 x 1 texture is "on without the grid". */
+    WGR_API void wgr_earth_ocean(WgrRenderer* renderer, WgrTexture texture);
+    /* EARTH-CITIES (WGR_EARTH_CITIES=1, EarthCities.hpp): the WorldCover town mask round the camera, w x h RGBA8 (R
+     * built-up, G its ~600 m share, B its ~3 km share, A 255 land / 128 water / 0 unknown), row 0 north, from the
+     * zoom-19 corner origin19, texel19 zoom-19 tiles a texel. Copied; the renderer plans the town's lots from it on a
+     * thread of its own. Returns 1 when the towns are compiled in (and the mask was taken). */
+    WGR_API uint32_t wgr_earth_city_mask(WgrRenderer* renderer, double origin19X, double origin19Y, double texel19,
+                                         uint32_t w, uint32_t h, const uint8_t* rgba, uint32_t byteLength);
+    /* EARTH-CITIES: the plan's counters (plans, blocks, lots, last blocks, last lots, last zones 16 bits each, plan ms,
+     * blocks ms, lots ms, upload ms; times summed since start) into out[0..n). Returns how many were written. */
+    WGR_API uint32_t wgr_earth_city_stats(double* out, uint32_t n);
     /* Whole world: the sea floor beyond the terrain heightmap's window, for Tidewater's depth colour -- n x n world
      * heights (height less the curvature drop) from (originX, originZ) every `cell` metres. Copied. */
     /* Whole world terrain sun shadow (gfx3d/earth_shadow.rs): the camera's world x, z and the origin (degrees) each
@@ -2772,6 +2950,19 @@ extern "C"
     WGR_API void wgr_far_set_params(WgrRenderer* renderer, float near_cutoff_m, float far_distance_m,
                                     float pixel_limit, uint32_t enabled);
 
+    /* FOREST-VOX (WGR_FOREST_VOX=1): a forest model's 64x32x64 RGBA8 voxel brick (x fastest, then
+     * y, then z; sRGB albedo, linear per-voxel opacity in alpha) over model-space `bounds`
+     * (min xyz, max xyz). Its levels from `far_level` up then draw as a ray-marched volume in the
+     * main view. Returns 1 when accepted, 0 when refused (the model keeps its mesh). */
+    WGR_API uint32_t wgr_forest_vox_set(WgrRenderer* renderer, uint32_t model, uint32_t far_level,
+                                        WgrSlice<float> bounds, WgrSlice<uint32_t> texels, const char* name);
+
+    /* CLUSTER-LOD (WGR_CLUSTER_LOD=1): attach a registered model's cluster DAG. In the main
+     * prepass and colour views an instance at level 0 then draws the DAG cut whose projected
+     * error is within WGR_CLUSTER_LOD_PX pixels, with per-cluster frustum and Hi-Z culling.
+     * Returns the clusters accepted; 0 = refused, the model keeps its ordinary LOD 0. */
+    WGR_API uint32_t wgr_model_set_clusters(WgrRenderer* renderer, uint32_t model, WgrSlice<WgrModelCluster> clusters);
+
     /* Debug/feature toggles for the GPU-driven cull (ImGui Culling tab): `draw_spheres` renders
      * the per-instance frustum-cull sphere wireframes on top of the scene; `no_frustum` skips the
      * GPU frustum test entirely (a "is the cull dropping it?" discriminator); `occlusion` enables
@@ -2803,6 +2994,12 @@ extern "C"
     WGR_API void wgr_terrain_set_craters(WgrRenderer* renderer, const float* data, uint32_t count, uint32_t farView);
     /// BOOM-004: sharp snow bullet holes, [count, originX, originZ, 0] + count * 8 floats (count <= 64).
     WGR_API void wgr_terrain_set_snow_marks(WgrRenderer* renderer, const float* data, uint32_t count);
+    /// FOOTPRINT-POM: boot prints and vehicle tracks pressed into the parallax relief. Exactly
+    /// 4 + 40*40*8 + 512*8 floats (GroundDents::PackedFloats): [count, originX, originZ, binCell], 40 x 40 bins of
+    /// [n, i0..i6], 512 records [ax, az, bx, bz, r_a, r_b, depth, phase]. count 0 clears.
+    WGR_API void wgr_terrain_set_ground_dents(WgrRenderer* renderer, const float* data, uint32_t count);
+    /// FOOTPRINT-POM: 1 when the terrain shader was composed with the print march (WGR_FOOTPRINT_POM=1).
+    WGR_API uint32_t wgr_footprint_pom_compiled(void);
     // BOOM-001: the craters nearest the camera for grass placement (CraterField::NearestDiscs):
     // [count, 0, 0, 0] then count (<= 64) x (x, z, soil radius, seed).
     WGR_API void wgr_grass_set_craters(WgrRenderer* renderer, const float* data, uint32_t count);
@@ -2880,6 +3077,9 @@ extern "C"
  * Stage14 on `tile_normal`. Slots are addressed by stage position, so an unused
  * slot is a hole that keeps its index -- the LCA mask selects by slot. */
 #define WGR_TERRAIN_SURFACE_SLOTS 6
+/* ARMA-GROUND-POM: set in WgrTerrainMaterial.uv_source_mask on an Arma 1 / Arma 2 / DayZ surface stack, whose
+ * relief takes terrain.wgsl's arma_pom_depth (WGR_ARMA_GROUND_POM) instead of Arma 3's a3_pom_depth. */
+#define WGR_TERRAIN_UV_ARMA_POM 0x80000000u
 
     struct WgrTerrainMaterial
     {
@@ -2901,6 +3101,7 @@ extern "C"
         uint32_t surface_count;
         // Bit N selects worldPos for UV N; clear selects the terrain mesh's
         // local `tex` coordinates. Slots: satellite, mask, then surfaces 0..5.
+        // Bit 31: WGR_TERRAIN_UV_ARMA_POM.
         uint32_t uv_source_mask;
         uint32_t _pad0; // 1 = generated legacy far satellite; 0 = authored/ordinary.
         uint32_t legacy_detail_normal; // Optional legacy terrain NOHQ layer, 0 = absent.
@@ -2998,6 +3199,9 @@ extern "C"
     /* RFG-116: bit i = atlas layer i belongs to a surface whose .emat names no PlantMat, so the
        near ring grows no blades on cells whose run starts there. 0 = blades everywhere. */
     WGR_API void wgr_grass_set_blade_skip(WgrRenderer* renderer, uint32_t mask);
+    /* GROUND-GLOSS live test (dev panel): gain on the derived ground gloss (5 = 500 %) and a roughness
+       override (0..1) for that ground; 0 = the build default for either. */
+    WGR_API void wgr_set_ground_gloss(float gain, float roughness, float debugView, float wetRoughness);
     /* RFG-153: radius (m) inside which native clutter plants draw as their own meshes and the mid
        ring's cards yield (card_skip.z); 0 = off. */
     WGR_API void wgr_grass_set_clutter_mesh_radius(WgrRenderer* renderer, float radius);
@@ -3277,6 +3481,24 @@ typedef struct WgrTemporalInfo
    a size that is part of the ABI handshake. */
 WGR_API void wgr_set_soft_particles(WgrRenderer* renderer, uint32_t enabled, float fade_metres);
 
+/* REFLECT-001 R.5: object reflection quality level from the Graphics options row
+   "Reflections": 0 Off, 1 Low (prefiltered sky + lights in the paint), 2 Medium (+ screen-space
+   march, coarse), 3 High (finer), 4 Very high (finest). Applies from the next frame. Its own
+   entry point, like wgr_set_soft_particles. */
+WGR_API void wgr_set_reflection_quality(WgrRenderer* renderer, uint32_t level);
+
+/* TUNNEL-OPTIK A1: set a named runtime tunable (WGR_CAVE_*, WGR_TUNNEL_HAZE_*, ... see
+   docs/handover/TUNNEL-OPTIK-BUILD-A.md). NaN resets it to its env var / default. Global (no
+   renderer), applies from the next frame. Returns 1 when the stored value changed. */
+WGR_API uint32_t wgr_set_tunable(const char* name, float value);
+
+/* TUNNEL-GRADE: the colour LUT of the underground grade (SQF setTunnelGrade), as Unreal's strip:
+   RGBA8, width x height, rows top to bottom, 256 x 16 = 16 slices along blue (x inside a slice =
+   red, y = green). Only 256 x 16 is accepted. rgba = NULL clears it. Global like wgr_set_tunable
+   (no renderer, any thread); applies from the next frame. Returns 1 when accepted. The grade's
+   other values are the tunables WGR_TUNNEL_GRADE, _LUT, _BIAS, _SAT_R/_G/_B, _VIGNETTE. */
+WGR_API uint32_t wgr_set_tunnel_grade_lut(const uint8_t* rgba, uint32_t width, uint32_t height);
+
 /* SMK-038: push the volumetric-smoke tuning (dev panel / env seed). With mode 0 nothing in
    the subsystem runs and nothing is allocated. */
 WGR_API void wgr_set_smoke_volume(WgrRenderer* renderer, const WgrSmokeVolumeParams* params);
@@ -3291,6 +3513,11 @@ WGR_API void wgr_set_smoke_volume_blobs(WgrRenderer* renderer, const WgrSmokeSha
    ran, in the high 32. A counter that can say "switched on and nothing arrived" apart from
    "switched on and marching" -- the distinction a screenshot cannot make. */
 WGR_API uint64_t wgr_get_smoke_volume_stats(const WgrRenderer* renderer);
+
+/* HW-RT phase 1 (rt/mod.rs): the hardware ray-tracing status text for the dev panel (multi-line,
+   NUL-terminated, truncated to `cap`); returns the full length, 0 when nothing was written. Optional:
+   the engine fetches it through GetProcAddress. */
+WGR_API uint32_t wgr_get_raytracing_status(WgrRenderer* renderer, char* buf, size_t cap);
 
 /* FIRE-001: volumetric fire (fire/mod.rs). One record per burning fire, every frame: the base of
    the flames on the ground and the radius of the bed; intensity 0..1, smokiness 0..1, a stable key
@@ -3310,9 +3537,56 @@ typedef struct WgrFireSource
 static_assert(sizeof(WgrFireSource) == 864, "WgrFireSource ABI mismatch (fire/mod.rs FireSource)");
 #endif
 WGR_API void wgr_set_fire_sources(WgrRenderer* renderer, const WgrFireSource* sources, uint32_t count);
+/* SMOKE-WIND: the weather's wind this frame (m/s, world x y z) for smoke whose source is no longer
+ * reported (lingering fire boxes, ghost puffs): they used to drift with the wind of their last report. */
+WGR_API void wgr_set_fire_wind(WgrRenderer* renderer, const float* wind_xyz);
 /* BOOM-005: this frame's muzzle flashes for the volumetric march, 8 floats each: (world x, y, z,
  * age s), (barrel x, y, z, size); at most 8. Drawn once, then forgotten. */
 WGR_API void wgr_fire_set_muzzle_flashes(WgrRenderer* renderer, const float* data, uint32_t count);
+/* LIGHTNING-002: this frame's lightning, `count` floats. A 12-float header -- the light inside the
+ * cloud deck (world x, y, z, power), the flash light on the ground (world x, y, z, power), the cloud
+ * light's spread (m), exposure hold (1 = do not adapt), the rain density, the ground light's core (m) --
+ * then 8 floats per visible channel segment: (a.x, a.y, a.z, width), (b.x, b.y, b.z, brightness).
+ * Drawn once, then forgotten (sent every frame while a flash is alive). At most
+ * WGR_LIGHTNING_MAX_SEGMENTS segments. Power 0 = that light is off. */
+#define WGR_LIGHTNING_MAX_SEGMENTS 4096
+WGR_API void wgr_set_lightning(WgrRenderer* renderer, const float* data, uint32_t count);
+/* SHOCKWAVE (WGR_SHOCKWAVE): this frame's blast shells, `count` floats. A 4-float header (number of
+ * shells, the observer's thump 0..1, 0, 0), then 8 floats per shell: centre relative to the camera
+ * (x, y, z, m), radius (m), shell thickness (m), strength 0..1, 0, 0. At most WGR_SHOCK_MAX_WAVES.
+ * Kept until replaced: the engine sends a header with 0 shells when the last one has gone. */
+#define WGR_SHOCK_MAX_WAVES 8
+WGR_API void wgr_set_shock_waves(WgrRenderer* renderer, const float* data, uint32_t count);
+/* JET-FX (WGR_JET_FX): this frame's fast airplanes, `count` floats. A 4-float header (number of jets, 0, 0, 0), then
+ * per jet WGR_JET_FX_RECORD floats: 32 of state (eight vec4: centre camera-relative + scale; right + afterburner;
+ * up + vapour cone; forward + wing vapour; unit velocity + speed; nozzle aft m, nozzle height m, throttle, clock s;
+ * trail point count, wing half span; contrail gain) then WGR_JET_FX_TRAIL points of 8 floats (camera-relative xyz,
+ * age s, coverage 0..1, 3 spare). At most WGR_JET_FX_MAX_JETS. Kept until replaced: the engine sends a header with
+ * 0 jets when the last one has gone. */
+#define WGR_JET_FX_MAX_JETS 4
+#define WGR_JET_FX_TRAIL 32
+#define WGR_JET_FX_RECORD (32 + WGR_JET_FX_TRAIL * 8)
+WGR_API void wgr_set_jet_fx(WgrRenderer* renderer, const float* data, uint32_t count);
+/* WGR_WINDOW_GLASS: this frame's broken building panes, (world x, y, z, radius) per break, at most
+ * WGR_WINDOW_GLASS_BREAKS_MAX (the nearest the camera). The glass shader cuts the pane texels inside
+ * them out. `count` is the number of breaks; 0 (or null) = none. */
+#define WGR_WINDOW_GLASS_BREAKS_MAX 64
+WGR_API void wgr_set_window_glass_breaks(WgrRenderer* renderer, const float* xyzr, uint32_t count);
+/* WGR_MOSS: this frame's moving things near the camera -- vehicles, soldiers, animals -- as
+ * (world x, y, z, radius) spheres, at most WGR_MOSS_EXCLUSIONS_MAX (nearest first). The moss
+ * habitat (moss.wgsl) grows nothing inside them. `count` is the number of spheres. */
+#define WGR_MOSS_EXCLUSIONS_MAX 32
+/* VBS1R-THERMAL: the thermal imager's scene (Poseidon/World/Scene/ThermalModel.hpp Collect): a header
+ * {mode 0 off / 1 white hot / 2 black hot, ambient heat, day 0..1, bodies, spots, overcast, 0, 0}, then
+ * `bodies` records of 16 floats (centre xyz world, heat, half axes X/Y/Z as xyz + w) and `spots` records
+ * of 8 floats (centre xyz world, radius, heat, 0, 0, 0). `count` is the float count; 0 = view off. */
+WGR_API void wgr_set_thermal(WgrRenderer* renderer, const float* data, uint32_t count);
+WGR_API void wgr_moss_set_exclusions(WgrRenderer* renderer, const float* xyzr, uint32_t count);
+/* WGR_MOSS: where moss may grow, as a byte grid around the camera (1 = a moss-bearing surface's
+ * footprint: tree trunks, forest blocks, rocks, stone walls, ruins; 0 = anything else, and every
+ * building, metal or glass object). `origin_cell` = (world x, world z of texel (0,0), cell size m, 0),
+ * `size` x `size` bytes, row-major in +z. Rebuilt by the engine as the camera moves. */
+WGR_API void wgr_moss_set_grid(WgrRenderer* renderer, const float* origin_cell, const uint8_t* cells, uint32_t size);
 /* Boxes in use (low 32) and solver steps taken (high 32). */
 WGR_API uint64_t wgr_get_fire_stats(const WgrRenderer* renderer);
 
@@ -3331,6 +3605,28 @@ static_assert(sizeof(WgrMudEmitter) == 48, "WgrMudEmitter ABI mismatch (mud/mod.
 WGR_API void wgr_set_mud_emitters(WgrRenderer* renderer, const WgrMudEmitter* emitters, uint32_t count);
 /* Blobs emitted since start. */
 WGR_API uint64_t wgr_get_mud_emitted(WgrRenderer* renderer);
+
+/* IMPACT-001: a round or a blast striking a surface -- the chips, splinters and sparks it knocks
+   out (debris/mod.rs). Visual only. The renderer expands each burst into pieces deterministically
+   from its position, simulates them on the GPU (bounce, rest, fade) and draws them. */
+typedef struct WgrDebrisBurst
+{
+    float pos_count[4];    /* world position (m), w: pieces */
+    float normal_speed[4]; /* surface normal toward the shooter (unit), w: median launch speed (m/s) */
+    float dir_spread[4];   /* the round's flight direction (unit), w: spread 0 (jet) .. 1 (hemisphere);
+                              P6: w < 0 is a break burst -- xyz the loose piece's flight, normal_speed.w its
+                              speed, -w the scatter cone's half-angle (rad) */
+    float color_size[4];   /* surface colour (sRGB 0..1), w: largest piece half-extent (m) */
+    float material[4];     /* x elongation, y flatness, z share of hot sparks, w restitution */
+    float extra[4];        /* x positional jitter radius (m), y life scale, z dust (0 none, 2 rifle, 7 grenade), w distance detail 0..1 */
+} WgrDebrisBurst;
+#ifdef __cplusplus
+static_assert(sizeof(WgrDebrisBurst) == 96, "WgrDebrisBurst ABI mismatch (debris/mod.rs DebrisBurst)");
+#endif
+WGR_API void wgr_add_debris_bursts(WgrRenderer* renderer, const WgrDebrisBurst* bursts, uint32_t count);
+WGR_API uint64_t wgr_get_debris_emitted(WgrRenderer* renderer);
+// VFX-VIDEO: pin the renderer's effect clocks to dt s/frame (<= 0 = real time, the default).
+WGR_API void wgr_set_effect_clock_override(float dt);
 
 WGR_API void wgr_set_temporal_tuning(WgrRenderer* renderer, const WgrTemporalTuning* tuning);
 WGR_API void wgr_get_temporal_info(WgrRenderer* renderer, WgrTemporalInfo* info);
@@ -3366,6 +3662,11 @@ WGR_API void wgr_set_render_params(WgrRenderer* renderer, const WgrRenderParams*
        shader, so it never affects a daytime sky. */
     WGR_API void wgr_set_lens_flare(WgrRenderer* renderer, float intensity);
     WGR_API void wgr_set_star_intensity(WgrRenderer* renderer, float intensity);
+    /* SEASON-LEAVES: `loss` = the share of the generated trees' leaves the season has taken, `turn` =
+     * how far the rest have coloured, both 0..1 and 0 in summer. Sent every frame from the mission
+     * date (Poseidon/World/Weather/SeasonFoliage.hpp, OP_TREE_SEASON overrides). Two floats, so its
+     * own entry point instead of WgrFoliage fields (whose size the ABI handshake checks). */
+    WGR_API void wgr_set_leaf_season(WgrRenderer* renderer, float loss, float turn);
 
     WGR_API void wgr_set_cloud_shadow_strength(WgrRenderer* renderer, float strength);
     /* Photo-card placement grid (m). 1.11 = the map's own clutter grid; lower packs cards
@@ -3434,6 +3735,14 @@ WGR_API void wgr_set_render_params(WgrRenderer* renderer, const WgrRenderParams*
 
        Overridable at startup with WGR_CIRRUS_SOFT=<0..1>. */
     WGR_API void wgr_set_cirrus_softness(WgrRenderer* renderer, float softness);
+
+    /* CLOUD-SHADE: how dark broken cloud's bases go below their sunlit tops, 0..1 (1 = default,
+       0 = off). A closed overcast deck is not affected. */
+    WGR_API void wgr_set_cloud_base_shade(WgrRenderer* renderer, float strength);
+
+    /* OVERCAST-GLOOM: 0..1, how much a closing deck darkens (the deck's own transmission; the engine
+       lowers the auto-exposure compensation with the same value). 0 = off. */
+    WGR_API void wgr_set_overcast_gloom(WgrRenderer* renderer, float gloom);
 
     /* Fraction of the draw distance at which distance fog reaches FULL (0.3 .. 1.0).
 

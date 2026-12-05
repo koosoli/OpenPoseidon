@@ -1,0 +1,10 @@
+class CfgRemoteExec
+{
+    mode=1;
+    class Functions
+    {
+        class op_event_TEST_request {};
+        class op_event_TEST_reply {};
+        class op_event_TEST_ack {};
+    };
+};

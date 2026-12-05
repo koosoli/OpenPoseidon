@@ -489,6 +489,11 @@ RegisterResult PhysicsWorld::RegisterStaticDetailed(LODShape* shape, const Matri
     return result;
 }
 
+BodyId PhysicsWorld::AddStaticPieces(const ConvexPiece* pieces, int count, const Matrix4& transform)
+{
+    return _backend && pieces && count > 0 ? _backend->AddStaticBody(pieces, count, transform) : BodyId{};
+}
+
 void PhysicsWorld::SetTransform(BodyId id, const Matrix4& transform)
 {
     if (_backend && id.IsValid())

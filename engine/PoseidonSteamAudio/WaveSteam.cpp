@@ -404,6 +404,21 @@ void WaveSteam::KickAsyncLoad()
     }
 
     AddRef(); // keep the wave alive across the worker decode
+    if (Audio::AudioRacefixEnabled())
+    {
+        // Never drop the last reference on the worker: ~WaveSteam would run there.
+        // The main thread frees it at the next Commit (VBS1 Remastered 6300f26).
+        SoundSystemSteam* sys = _sys;
+        sys->_tasks.TaskBegin();
+        pool->Submit(
+            [this, sys]()
+            {
+                DecodePcm();
+                sys->_tasks.DeferRelease(this);
+                sys->_tasks.TaskEnd();
+            });
+        return;
+    }
     pool->Submit(
         [this]()
         {
@@ -507,7 +522,8 @@ void WaveSteam::Apply3D()
     {
         const float accom = _accomEnabled ? _accommodation : 1.f;
         const float refDist = DX8::referenceDistance(_volume, accom);
-        const float maxDist = DX8::maxDistance(refDist);
+        // WGR_AUDIO_AIR_LOSS: no -40 dB floor; the mixer adds the air loss (VBS1 Remastered f228b87)
+        const float maxDist = AudioMath::AirLossEnabled() ? DX8::maxDistanceHW() : DX8::maxDistance(refDist);
         const Vector3 pos = _position;
         const Vector3 vel = _velocity;
         _voice->ModifyParams(
@@ -1026,6 +1042,20 @@ WaveState WaveSteam::State()
     if (_wantPlaying)
         return WaveState::WaitingDeferred;
     return _everPlayed ? WaveState::StoppedReplayable : WaveState::Created;
+}
+
+float WaveSteam::DiagLevel(Vector3Par listener) const
+{
+    if (!_voice)
+        return 0.0f;
+    const SteamAudio::MixVoice::Params p = _voice->GetParams();
+    if (!p.is3D)
+        return p.gain;
+    // the mixer's DX8-model attenuation (InverseDistanceClamped)
+    float d = (_position - listener).Size();
+    d = std::max(p.refDist, std::min(d, p.maxDist));
+    const float att = p.refDist > 0 ? p.refDist / (p.refDist + p.rolloff * (d - p.refDist)) : 1.0f;
+    return p.gain * att;
 }
 
 float WaveSteam::AppliedGainForTest() const

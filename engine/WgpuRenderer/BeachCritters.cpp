@@ -18,6 +18,7 @@
 // the sea (OFP has no sand mask), within 36 m of the camera.
 
 #include "BeachCritters.hpp"
+#include "RendererOwnerCheck.hpp" // thread-role check on direct wgr_* calls
 #include "EngineWgpu.hpp"
 #include "WildlifeWorld.hpp"
 #include <Poseidon/Core/Global.hpp>
@@ -411,7 +412,7 @@ void BeachCritters::EnsureMeshes()
     _indexCounts.assign(_meshes.size(), 0);
     auto make = [&](size_t i, const MeshOut& m)
     {
-        _meshes[i] = wgr_mesh_create(_renderer, WgrSlice<WgrMeshVertex>(m.v), WgrSlice<uint32_t>(m.idx));
+        _meshes[i] = wgr_mesh_create(WGR_OWNED(_renderer), WgrSlice<WgrMeshVertex>(m.v), WgrSlice<uint32_t>(m.idx));
         _indexCounts[i] = uint32_t(m.idx.size());
     };
     for (int si = 0; si < 2; ++si)
@@ -435,7 +436,7 @@ void BeachCritters::EnsureMeshes()
                 q[0] = uint8_t(Clamp(c.r, 0, 1) * 255), q[1] = uint8_t(Clamp(c.g, 0, 1) * 255), q[2] = uint8_t(Clamp(c.b, 0, 1) * 255);
                 q[3] = 255;
             }
-        _textures.push_back(wgr_texture_create(_renderer, TW, TH, WGR_TEXTURE_RGBA8, 1, 0, px.data(), uint32_t(px.size())));
+        _textures.push_back(wgr_texture_create(WGR_OWNED(_renderer), TW, TH, WGR_TEXTURE_RGBA8, 1, 0, px.data(), uint32_t(px.size())));
     }
     LOG_INFO(Graphics, "Crabs: ghost and hermit crab gaits ({} phases) and the burrow baked", Phases);
 }

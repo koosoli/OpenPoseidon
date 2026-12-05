@@ -14,7 +14,7 @@
 // the simulation, and no existing collision or ray-cast path is replaced. See
 // PHY-001 §1.3 for why the line sits here and what crossing it would cost.
 
-class LODShape;
+namespace Poseidon { class LODShape; } // forward, in its own namespace: a global one clashes with `using ::Poseidon::LODShape`
 
 namespace Poseidon::Physics
 {
@@ -90,6 +90,11 @@ public:
     /// Same, but says WHY. Used by the corpus census; ordinary callers want the
     /// short form.
     RegisterResult RegisterStaticDetailed(LODShape* shape, const Matrix4& transform);
+
+    /// One static body of convex pieces that come from no model (FRACTURE-003: the blocks of a
+    /// breakable pillar that are still in place, for its loose blocks to land on). Invalid when the
+    /// world is not created or every piece was refused.
+    BodyId AddStaticPieces(const struct ConvexPiece* pieces, int count, const Matrix4& transform);
 
     void SetTransform(BodyId id, const Matrix4& transform);
     void Remove(BodyId id);

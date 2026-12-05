@@ -168,7 +168,9 @@ void ScanPbo(const fs::path& path, const std::string& game, const std::vector<st
         mission.virtualPath = bareSingle ? path.stem().string() : folder.empty() ? prefix : prefix + "\\" + folder;
         // A single-mission archive (Missions\m02minerconvoy.sara.pbo) may declare a prefix without
         // the terrain extension ("M02MinerConvoy"); its file name always carries it.
-        mission.name = folder.empty() ? path.stem().string() : fs::path(folder).filename().string();
+        // `folder` is an archive path ("missions\\m09convoyattack.sara"): its last part by either separator.
+        // fs::path splits only on '/' off Windows, so on Linux the name kept "missions\\" in front.
+        mission.name = folder.empty() ? path.stem().string() : folder.substr(folder.find_last_of("\\/") + 1);
         mission.world = Lower(fs::path(mission.name).extension().string());
         if (!mission.world.empty())
             mission.world.erase(0, 1);

@@ -21,6 +21,110 @@ class TextureBankWgpu;
 
 using WgpuTextureReuseOnlyBinding = render::TextureReuseOnlyBinding<Ref<Texture>>;
 
+// GROVE-TWIG-FIX: Grove Studio's baked twig-card atlas, `<prefix>\<tree>_twigs_ca.paa` with a prefix
+// naming "grove" (op_grove_trees, grove_<stem>). Its alpha is an alpha-test coverage mask (cutout 0.5).
+inline bool IsGroveTwigAtlasName(const char* name)
+{
+    if (name == nullptr)
+        return false;
+    std::string lower(name);
+    for (char& c : lower)
+        c = static_cast<char>((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
+    return lower.find("grove") != std::string::npos && lower.find("_twigs_ca.paa") != std::string::npos;
+}
+
+// GROVE-LOOK2: Grove Studio's opaque near-level leaf atlas, `<prefix>\<tree>_leaves_co.paa` (`--near-leaves`,
+// `--opaque-leaves`): single leaves as opaque pieces, no alpha test.
+inline bool IsGroveLeafAtlasName(const char* name)
+{
+    if (name == nullptr)
+        return false;
+    std::string lower(name);
+    for (char& c : lower)
+        c = static_cast<char>((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
+    return lower.find("grove") != std::string::npos && lower.find("_leaves_co.paa") != std::string::npos;
+}
+
+// GROVE-SEASONS: the season kind of a Grove leaf atlas / twig-card atlas, from the tree's name in the file
+// (`op_grove_trees/beech_a_twigs_ca.paa`, `op_grove_singles/str_buk_g0_leaves_co.paa`: the forest's English
+// names and the singles' stock Czech stems). Kinds as WGR_MODEL_SECTION_GROVE_SEASON_*: 1 generic deciduous,
+// 2 beech/hornbeam (copper-orange, holds dry leaves), 3 oak/chestnut (golden-brown, late, holds dry leaves),
+// 4 yellow (birch, lime, aspen, poplar, willow, hazel, robinia, fig), 5 red (maple, rowan, cherry, pear),
+// 6 shrub/hedge (mixed, early), 7 evergreen (spruce, pine, fir, juniper, box, olive). 0 = not a Grove leaf
+// section, or a name not recognised (left as it is: an unknown conifer must never go bare).
+inline unsigned GroveSeasonKind(const char* name)
+{
+    if (name == nullptr)
+        return 0;
+    std::string lower(name);
+    for (char& c : lower)
+        c = static_cast<char>((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
+    if (lower.find("grove") == std::string::npos ||
+        (lower.find("_twigs_ca.paa") == std::string::npos && lower.find("_leaves_co.paa") == std::string::npos))
+        return 0;
+    const std::string::size_type slash = lower.find_last_of("\\/");
+    const std::string stem = slash == std::string::npos ? lower : lower.substr(slash + 1);
+    const auto has = [&](const char* k) { return stem.find(k) != std::string::npos; };
+    for (const char* k : {"smrk", "smrc", "borovic", "jedle", "jalovec", "pinie", "singlestrom", "buxus", "oliva",
+                          "spruce", "pine", "fir_", "juniper", "conifer"})
+        if (has(k))
+            return 7;
+    for (const char* k : {"buk", "beech", "habr", "hornbeam"})
+        if (has(k))
+            return 2;
+    for (const char* k : {"dub", "oak", "kastan", "chestnut"})
+        if (has(k))
+            return 3;
+    for (const char* k : {"javor", "maple", "jerabin", "rowan", "sakura", "cherry", "hrusen", "pear"})
+        if (has(k))
+            return 5;
+    for (const char* k : {"briza", "birch", "lipa", "lime", "osika", "aspen", "topol", "poplar", "vrba", "willow",
+                          "liskac", "hazel", "akat", "fikovnik"})
+        if (has(k))
+            return 4;
+    for (const char* k : {"ker_", "krovi", "bush", "trnka", "shrub", "hedge"})
+        if (has(k))
+            return 6;
+    if (has("jablon") || has("apple"))
+        return 1;
+    return 0;
+}
+
+// GROVE-LOOK2: Grove Studio's bark, `<prefix>\<tree>_bark_co.paa`.
+inline bool IsGroveBarkName(const char* name)
+{
+    if (name == nullptr)
+        return false;
+    std::string lower(name);
+    for (char& c : lower)
+        c = static_cast<char>((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
+    return lower.find("grove") != std::string::npos && lower.find("_bark_co.paa") != std::string::npos;
+}
+
+// WGR_GROVE_LEAF_LOOK=0: the A/B lever for GROVE-LOOK2 (Grove's opaque leaf pieces take the leaf lighting of
+// a vegetation cutout: back-light, leaf gloss, canopy AO). Default on.
+inline bool GroveLeafLookEnabled()
+{
+    static const bool enabled = []
+    {
+        const char* v = std::getenv("WGR_GROVE_LEAF_LOOK");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return enabled;
+}
+
+// WGR_GROVE_TWIG_LOOK=0: the A/B lever for every GROVE-TWIG-FIX rule (cutout class, one crown per tree,
+// section flag). Default on.
+inline bool GroveTwigLookEnabled()
+{
+    static const bool enabled = []
+    {
+        const char* v = std::getenv("WGR_GROVE_TWIG_LOOK");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return enabled;
+}
+
 // A texture for the wgpu backend. Two kinds:
 //   * file-backed - pixels are uploaded lazily on first use (EnsureUploaded)
 //   * dynamic     - uploaded on instantiation from RGBA bytes
@@ -58,6 +162,7 @@ class TextureWgpu : public Texture
     bool ReplaceMipTail(int firstLevel, uint64_t frame);
     uint64_t _lastUsedFrame = 0;
     uint32_t _residentPins = 0;
+    bool _terrainBound = false;
     // REN-RES-001: the bindless slot this texture's uploads occupy, reserved for the
     // lifetime of THIS OBJECT rather than of one upload. Acquired lazily at the first
     // upload, released in the destructor -- never in EvictGpu, which is the whole point:
@@ -171,6 +276,13 @@ class TextureWgpu : public Texture
     uint64_t GpuHandle() const { return _gpuHandle; }
     uint64_t LastUsedFrame() const { return _lastUsedFrame; }
     uint32_t ResidentPins() const { return _residentPins; }
+    // GROUND-WHITE: the terrain's current ground-layer bind samples this image. The terrain
+    // marks no per-frame use (it binds once per page window), so without this the LRU and the
+    // adaptive-mip pass treat a bound ground surface as idle, evict it, and the next window
+    // rebind finds it non-resident -- which flashed the whole near ground white. Eviction also
+    // frees nothing while bound: the terrain's view keeps the image alive.
+    void SetTerrainBound(bool bound) { _terrainBound = bound; }
+    bool TerrainBound() const { return _terrainBound; }
     // REN-RES-001: the leased bindless slot, or 0 if none was available at the first upload.
     // Non-zero is the promise the retained path leans on -- a re-upload after EvictGpu lands
     // in THIS index, so every material that baked it keeps sampling the right texture and no
@@ -202,6 +314,9 @@ class TextureWgpu : public Texture
     int ANMipmaps() const override { return _nMipmaps > 0 ? _nMipmaps : 1; }
     void ASetNMipmaps(int) override {}
     Color GetPixel(int level, float u, float v) const override;
+    // FOREST-VOX: decode the largest mip no bigger than `maxEdge` texels on a side into packed
+    // ARGB (PackedColor) texels, row-major. False when the source is gone or will not decode.
+    bool DecodeSmallMipArgb(int maxEdge, std::vector<uint32_t>& out, int& w, int& h) const;
 
     bool IsTransparent() const override { return _src && _src->IsTransparent(); }
     bool IsAlpha() const override { return _dynamic || (_src && _src->IsAlpha()); }
@@ -245,7 +360,8 @@ class TextureWgpu : public Texture
         SlotClothWestAtlas,
         SlotClothEastAtlas,
         SlotEnfusionConstantAlpha,
-        SlotLldrMonitor
+        SlotLldrMonitor,
+        SlotRoadAsphalt // ROAD-ASPHALT2: the stock asphalt road textures (EngineWgpu)
     };
     bool NameMemo(NameSlot slot, bool (*compute)(const char* name)) const;
     bool HasNativeLinearMask(bool singleChannel) const;

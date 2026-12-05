@@ -1,0 +1,23 @@
+; VEH-EXPLODE harness (owner 2026-11-18: "in old OFP missions some vehicles just explode"): 30 AI vehicles in
+; ten convoys start parked 11 m from village houses, as mission makers placed them, and drive between the villages; every 2 s each
+; vehicle's death and damage is logged, with its position, so runs with and without a suspect can be compared.
+_v = [v0_0,v0_1,v0_2,v1_0,v1_1,v1_2,v2_0,v2_1,v2_2,v3_0,v3_1,v3_2,v4_0,v4_1,v4_2,v5_0,v5_1,v5_2,v6_0,v6_1,v6_2,v7_0,v7_1,v7_2,v8_0,v8_1,v8_2,v9_0,v9_1,v9_2]
+_n = ["v0_0","v0_1","v0_2","v1_0","v1_1","v1_2","v2_0","v2_1","v2_2","v3_0","v3_1","v3_2","v4_0","v4_1","v4_2","v5_0","v5_1","v5_2","v6_0","v6_1","v6_2","v7_0","v7_1","v7_2","v8_0","v8_1","v8_2","v9_0","v9_1","v9_2"]
+_dead = []
+_hit = []
+{_dead = _dead + [false]; _hit = _hit + [0]} forEach _v
+_t = 0
+logInfo "VEHDIAG start 30 vehicles"
+#loop
+~2
+_t = _t + 2
+_i = 0
+#each
+_o = _v select _i
+_d = getDammage _o
+? (!(alive _o)) && !(_dead select _i) : _dead set [_i, true]; logInfo format ["VEHDIAG DEAD t=%1 %2 %3 pos=%4 speed=%5", _t, _n select _i, typeOf _o, getPos _o, speed _o]
+? (alive _o) && (_d > (_hit select _i) + 0.05) : _hit set [_i, _d]; logInfo format ["VEHDIAG HIT t=%1 %2 %3 dmg=%4 pos=%5 speed=%6", _t, _n select _i, typeOf _o, _d, getPos _o, speed _o]
+_i = _i + 1
+? _i < count _v : goto "each"
+? (_t mod 30) == 0 : _c = 0; {if (alive _x) then {_c = _c + 1}} forEach _v; logInfo format ["VEHDIAG ALIVE t=%1 %2/30", _t, _c]
+goto "loop"

@@ -1,0 +1,14 @@
+; A crewed boat running up and down a line of the coast, at a fixed distance off it, its gunner left to fire at what he
+; sees (the feature reel's gunboats).
+; [boat, x, y from, y to] exec "patrol.sqs"
+_b = _this select 0
+_px = _this select 1
+_y0 = _this select 2
+_y1 = _this select 3
+_to = _y1
+#run
+? !(alive _b) : exit
+(driver _b) doMove [_px, _to, 0]
+@ (abs (((getPos _b) select 1) - _to) < 25) || !(alive _b)
+_to = _y0 + _y1 - _to
+goto "run"

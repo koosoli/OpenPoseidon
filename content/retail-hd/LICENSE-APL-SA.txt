@@ -1,0 +1,14 @@
+@OP_RetailHD is licensed under the Arma Public License Share Alike (APL-SA).
+
+Full licence text (legally binding): https://www.bohemia.net/community/licenses/arma-public-license-share-alike
+
+Plain summary (no legal effect): you may copy, share and adapt this pack if you
+  - attribute Bohemia Interactive and indicate that the material was modified,
+  - use it non-commercially (no sale, no paywall),
+  - use it only for Arma games,
+  - share anything you derive from it only under APL-SA (or a licence Bohemia lists as compatible).
+
+The textures are adapted from Arma: Cold War Assault data (c) Bohemia Interactive a.s.
+This pack is not made, endorsed or sponsored by Bohemia Interactive.
+The OpenPoseidon source code is GPL-3.0-or-later and is NOT covered by this licence; this licence covers only
+the contents of this pack's AddOns folder.

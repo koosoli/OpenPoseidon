@@ -32,6 +32,7 @@ class SensorCol: public SensorInfo<EntityAI>
 struct SensorUpdate
 {
 	unsigned char vis8; // check result
+	unsigned char size8; // AI-SIGHT: target's VisibleSize*64 at the last check (stance change = dirty); not saved
 	Foundation::TimeSec lastVisible; // last time when visibility was > 0
 	Foundation::Time time; // last check time
 	Vector3 rowPos,colPos; // sensor and target position

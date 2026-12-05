@@ -84,6 +84,18 @@ public:
 	// undocumented WGR_GRASS* environment variables.  It is the largest single
 	// lever in the renderer and it was the one the player could not reach.
 	Tier      grassQuality     = TierUltra;
+	// REFLECT-001 R.5: reflections in vehicle paint, glass and chrome. Off, then Low (the
+	// prefiltered sky and the lights only), Medium (+ the world on screen, a coarse march),
+	// High (finer), Ultra = "Very high" (the finest march).
+	// Joins the preset bundles; a file without the key takes its preset's value (Load).
+	Tier      reflectionQuality = TierUltra;
+	// PERF-EFFECTS (2026-11-07): the screen-space effects that cost the most on a weak GPU and
+	// change the picture least. Low = screen-space AO off (and with it the screen-space GI, which
+	// reads the AO pass) and no god rays; High = all on (the look before this row existed). Only
+	// Low and High are legal. Measured on an Intel Iris Xe at 1920x1080: -24 ms of 113 in a forest
+	// (+25 % fps), -16 ms of 146 at a forest edge. Joins the preset bundles (Low -> Low); a file
+	// without the key takes its preset's value (Load). WGR_GTAO / WGR_GODRAYS still override it.
+	Tier      effectsQuality   = TierHigh;
 	VsyncMode vsync            = VsyncOn;
 	int       fpsCap           = 0;             // 0 = Unlimited; valid: 0/30/60/90/120/144/240
 	bool      alphaToCoverage  = true;          // MSAA alpha-to-coverage on cutout draws (fence wire,
@@ -104,6 +116,10 @@ public:
 	// RCAS sharpness in stops (0 = sharpest, 2 = mildest); drives FSR 1 and the
 	// post-DLSS sharpen pass alike.
 	float     fsrSharpness     = 0.25f;
+	// DOF-GAMEPLAY (2026-11-17): depth of field while playing. 0 = Off, 1 = Subtle,
+	// 2 = Cinematic (default since v4, owner 2026-11-18). Never blurs what the player scans: distant terrain and units stay sharp,
+	// scopes and binoculars get none (World/Scene/Camera/GameplayDof.hpp). Not in the presets.
+	int       depthOfField     = 2;
 	// RCAS pass over the DLSS output (owner default: on).
 	int       dlssSharpen      = 1;
 	// Temporal jitter phase count: 0 = auto (frozen offset at native scale so
@@ -120,6 +136,18 @@ public:
 	int       enfusionLayerTint = 1;            // RFG-070 shared-tile colour rescale
 	int       enfusionTintMultiply = 1;         // RFG-071 Color_N multiplies in linear space
 	int       enfusionMultiLayers = 1;          // RFG-072 native MatPBRMulti: mask on UV set 2, Color_N per layer
+	// Dev panel Foliage tab, applied on the NEXT start (seeded into the environment before any model
+	// loads; ModelCache resolves its models.json opt-ins once per process). -1 = no override: the
+	// packs' own defaults and whatever the environment says. treeSet is a TreeSets::Set
+	// (World/Model/TreeSets.hpp); the others are 0/1 pins of OP_FOREST_GROUND, OP_UNDERGROWTH,
+	// OP_FAB_FOREST and WGR_BARK_POM. An explicitly set environment variable still wins.
+	int       treeSet          = -1;
+	int       forestGround     = -1;
+	int       undergrowth      = -1;
+	int       fabForest        = -1;
+	int       barkPom          = -1;
+	int       groveSingles     = -1;            // 0/1 pins OP_GROVE_SINGLES (@OP_GroveSingles, on by default)
+	int       farForestHaze    = -1;            // 0 pins WGR_OFP_AERIAL=0 + WGR_FAR_FOREST_TINT=0 (both on by default)
 	float     renderScale      = 1.0f;          // 1.0 = AUTO (renderer default, incl. DLSS Quality).
 	                                            // <1 upscaling pin, >1 SSAA pin; live on wgpu.
 	                                             // 1.0 = off; up to 2.0.  The only general cure for
@@ -134,7 +162,7 @@ public:
 
 	// Schema version of the persisted file.  Load resets this to 0 first, so a
 	// file written before versioning reads back as 0 and Migrate can act on it.
-	static constexpr int kVersion = 3;
+	static constexpr int kVersion = 4;
 	int       version          = kVersion;
 
 	// Bring a loaded config up to kVersion.  Returns true when the caller needs

@@ -1,3 +1,4 @@
+#include <cstring>
 #include <Poseidon/World/Effects/FireVolumes.hpp>
 #include <Poseidon/World/Effects/SmokeVolume.hpp>
 
@@ -1135,9 +1136,22 @@ void BuildSmokeDrawOrder(const std::vector<SmokeParticle>& particles, const Matr
 {
     depths.resize(particles.size());
     order.resize(particles.size());
+    // Back to front by DISTANCE to the camera, not depth along the view axis: two puffs at one
+    // range but different bearings swapped places as the camera turned (their view-axis depths
+    // cross when it yaws), so dark smoke jumped in front of light and back. The billboards face
+    // the camera, and for camera-facing sprites distance is the order that does not depend on
+    // where the camera points. Ported from VBS1 Remastered (GPLv3) commit 80cb199.
+    // WGR_PTCL_SORT=depth restores the view-axis key. (The legacy cloudlets keep the planar key:
+    // they share one list with objects' blend sections, see World/Scene/AlphaSortOrder.hpp.)
+    static const bool byDepth = []
+    {
+        const char* v = std::getenv("WGR_PTCL_SORT");
+        return v && std::strcmp(v, "depth") == 0;
+    }();
     for (int i = 0; i < static_cast<int>(particles.size()); ++i)
     {
-        depths[i] = (toView * particles[i].position).Z();
+        const Vector3 v = toView * particles[i].position;
+        depths[i] = byDepth ? v.Z() : v.SquareSize();
         order[i] = i;
     }
     std::sort(order.begin(), order.end(), [&](int a, int b) { return depths[a] > depths[b]; });

@@ -66,18 +66,24 @@ private:
 			// because it is the most expensive of them by a wide margin (28.6% of the
 			// GPU frame at Ultra) and a player hunting for frames should meet it early.
 			kRowGrass          = 5,
-			kRowVsync          = 6,
-			kRowFpsCap         = 7,
-			kRowBrightness     = 8,
-			kRowGamma          = 9,
-			kRowAdvanced       = 10,
-			kRowAntiAliasing   = 11,
-			kRowSupersampling  = 12,
-			kRowMultitexturing = 13,
-			kRowUpscaler       = 14,
-			kRowUpscalerQuality = 15,
-			kRowSharpness      = 16,
-			kRowCount          = 17,
+			// REFLECT-001 R.5: the last of the quality tiers, and in the preset bundles.
+			kRowReflections    = 6,
+			// PERF-EFFECTS: screen-space AO/GI and god rays, Low or High; in the preset bundles.
+			kRowEffects        = 7,
+			kRowVsync          = 8,
+			kRowFpsCap         = 9,
+			kRowBrightness     = 10,
+			kRowGamma          = 11,
+			kRowAdvanced       = 12,
+			kRowAntiAliasing   = 13,
+			kRowSupersampling  = 14,
+			kRowMultitexturing = 15,
+			kRowUpscaler       = 16,
+			kRowUpscalerQuality = 17,
+			kRowSharpness      = 18,
+			// DOF-GAMEPLAY: Off / Subtle / Cinematic. Appended so no existing row moves.
+			kRowDepthOfField   = 19,
+			kRowCount          = 20,
 		};
 
 		void SetPage(class GraphicsPage* page) { m_page = page; }
@@ -114,12 +120,21 @@ private:
 	// and the full five steps.
 	std::array<std::string, 5>      m_grassLabels;
 	std::array<const char*, 5>      m_grassCStrs{};
+	// Off / Low / Medium / High / Very high.
+	std::array<std::string, 5>      m_reflectionLabels;
+	std::array<const char*, 5>      m_reflectionCStrs{};
+	// Low / High (PERF-EFFECTS).
+	std::array<std::string, 2>      m_effectsLabels;
+	std::array<const char*, 2>      m_effectsCStrs{};
+	// Off / Subtle / Cinematic (DOF-GAMEPLAY).
+	std::array<std::string, 3>      m_dofLabels;
+	std::array<const char*, 3>      m_dofCStrs{};
 	std::array<std::string, 4>      m_msaaLabels;
 	std::array<const char*, 4>      m_msaaCStrs{};
 	std::array<std::string, 5>      m_renderScaleLabels;
 	std::array<const char*, 5>      m_renderScaleCStrs{};
-	std::array<std::string, 4>      m_upscalerLabels;
-	std::array<const char*, 4>      m_upscalerCStrs{};
+	std::array<std::string, 5>      m_upscalerLabels;
+	std::array<const char*, 5>      m_upscalerCStrs{};
 	std::array<std::string, 4>      m_upscalerQualityLabels;
 	std::array<const char*, 4>      m_upscalerQualityCStrs{};
 	std::array<std::string, 2>      m_offOnLabels;

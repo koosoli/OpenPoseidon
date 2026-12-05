@@ -1,0 +1,6 @@
+{
+  "name": "OpenPoseidon Forest Trees",
+  "version": "0.1.0",
+  "defaultContentApi": "1",
+  "description": "OFP's forest blocks rebuilt from generated trees (FOREST-TREES). On by default (OP_FOREST_TREES=0 keeps the visual pack's forest blocks)."
+}

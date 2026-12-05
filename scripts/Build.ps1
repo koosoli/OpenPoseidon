@@ -6,6 +6,7 @@
 .PARAMETER Target         Build only the given target(s) (cmake --target).
 .PARAMETER Clean          Delete build/<preset> first for a fresh configure.
 .PARAMETER ConfigureOnly  Stop after configure.
+.PARAMETER LocalRetailBuildingTextures  Build the separate APL-SA @OP_RetailHD pack from installed CWA textures (see scripts/Build-RetailHDPack.ps1, docs/licensing/RETAIL-DERIVED-ASSETS.md).
 .PARAMETER BuildArgs      Extra args passed to `cmake --build` (e.g. --parallel 8).
 .EXAMPLE
     .\scripts\Build.ps1
@@ -18,6 +19,7 @@ param(
     [string[]]$Target,
     [switch]$Clean,
     [switch]$ConfigureOnly,
+    [switch]$LocalRetailBuildingTextures,
     # Position=0 makes the other params named-only, so cmake passthrough flags
     # (e.g. --parallel) flow here instead of binding to -Preset.
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)] $BuildArgs
@@ -127,7 +129,7 @@ try
         if ($BuildArgs) { $toolBuild += $BuildArgs }
         cmake @toolBuild
         if ($LASTEXITCODE -ne 0) { throw 'Asset tool build failed.' }
-        & "$PSScriptRoot/Build-DefaultContent.ps1" -Preset $Preset
+        & "$PSScriptRoot/Build-DefaultContent.ps1" -Preset $Preset -LocalRetailBuildingTextures:$LocalRetailBuildingTextures
     }
 
     Write-Host ""

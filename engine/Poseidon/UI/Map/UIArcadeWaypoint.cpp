@@ -1,4 +1,5 @@
 #include <Poseidon/UI/Map/UIMap.hpp>
+#include <Poseidon/Game/Scripting/MissionDialect.hpp>
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
 #include <Poseidon/Foundation/Common/Win.h>
 
@@ -42,7 +43,7 @@ DisplayArcadeWaypoint::DisplayArcadeWaypoint(ControlsContainer* parent, ArcadeTe
 
     _advanced = advanced;
 
-    if (advanced)
+    if (advanced || EditorWindows::Enabled(EditorWindows::KWaypoint)) // the editor's window: every field
     {
         Load("RscDisplayArcadeWaypoint");
     }
@@ -54,6 +55,10 @@ DisplayArcadeWaypoint::DisplayArcadeWaypoint(ControlsContainer* parent, ArcadeTe
     {
         GetCtrl(IDC_ARCWP_HOUSEPOSTEXT)->ShowCtrl(false);
     }
+    // the editor's window over the stock dialog (EditorWindows.cpp)
+    if (EditorWindows::Enabled(EditorWindows::KWaypoint))
+        if (Control* w = EditorWindows::Create(this, EditorWindows::KWaypoint))
+            _controlsForeground.Add(w);
 }
 
 Control* DisplayArcadeWaypoint::OnCreateCtrl(int type, int idc, const ParamEntry& cls)
@@ -613,6 +618,78 @@ void DisplayIntel::UpdateDays(CCombo* combo, int day)
     combo->SetCurSel(curSel);
 }
 
+// Owner, 2026-11-02: a switch in the mission editor for December snow, on by default. Left of OK on the
+// button row of both Intel dialogs, from RscButtonSmall like OK and Cancel.
+void DisplayIntel::AddWinterSnowButton()
+{
+    const ParamEntry* inherited = Res.FindEntry("RscButtonSmall");
+    Control* ok = dynamic_cast<Control*>(GetCtrl(IDC_OK));
+    if (!inherited || !inherited->IsClass() || !ok)
+    {
+        return;
+    }
+    // Menu switch P1-5: with OP_SCRIPT_DIALECT=1 the row is shared with the script language button.
+    const float rowW = ok->X() - 0.22f - 0.025f;
+    const bool scriptButton = _scriptGame >= 0;
+    const float snowW = scriptButton ? (rowW - 0.01f) * 0.5f : rowW;
+    ParamClass* cls = _extraControls.AddClass("WinterSnow");
+    cls->Add("idc", IDC_INTEL_WINTER_SNOW);
+    cls->Add("text", RString(""));
+    cls->Add("x", 0.22f);
+    cls->Add("y", ok->Y());
+    cls->Add("w", snowW);
+    cls->Add("h", ok->H());
+    cls->SetBase(inherited->GetClassInterface());
+    LoadControl(*cls);
+    UpdateWinterSnowButton();
+    if (scriptButton)
+    {
+        ParamClass* dialect = _extraControls.AddClass("ScriptDialect");
+        dialect->Add("idc", IDC_INTEL_SCRIPT_DIALECT);
+        dialect->Add("text", RString(""));
+        dialect->Add("x", 0.22f + snowW + 0.01f);
+        dialect->Add("y", ok->Y());
+        dialect->Add("w", snowW);
+        dialect->Add("h", ok->H());
+        dialect->SetBase(inherited->GetClassInterface());
+        LoadControl(*dialect);
+        UpdateScriptDialectButton();
+    }
+}
+
+void DisplayIntel::UpdateScriptDialectButton()
+{
+    if (CButton* button = dynamic_cast<CButton*>(GetCtrl(IDC_INTEL_SCRIPT_DIALECT)))
+    {
+        button->SetText(RString("Script language: ") + RString(::Poseidon::MissionDialect::DisplayName(_scriptGame)));
+    }
+}
+
+void DisplayIntel::UpdateWinterSnowButton()
+{
+    if (CButton* button = dynamic_cast<CButton*>(GetCtrl(IDC_INTEL_WINTER_SNOW)))
+    {
+        button->SetText(_intel.winterSnow ? "Snow in winter (Dec-Feb): On" : "Snow in winter (Dec-Feb): Off");
+    }
+}
+
+void DisplayIntel::OnButtonClicked(int idc)
+{
+    if (idc == IDC_INTEL_WINTER_SNOW)
+    {
+        _intel.winterSnow = !_intel.winterSnow;
+        UpdateWinterSnowButton();
+        return;
+    }
+    if (idc == IDC_INTEL_SCRIPT_DIALECT && _scriptGame >= 0)
+    {
+        _scriptGame = (_scriptGame + 1) % 4; // CWA -> Arma 1 -> Arma 2 -> Arma 3 -> CWA
+        UpdateScriptDialectButton();
+        return;
+    }
+    Display::OnButtonClicked(idc);
+}
+
 void DisplayIntel::OnComboSelChanged(int idc, int curSel)
 {
     switch (idc)
@@ -947,6 +1024,10 @@ bool ParseCutscene(RString cutscene, bool multiplayer)
         RString message = MissingAddonMessage(CurrentTemplate.missingAddOns);
         LOG_WARN(Mission, "Cannot load {} from {}: {}", (const char*)cutscene, (const char*)name, (const char*)message);
         Poseidon::Foundation::WarningMessage(message);
+        if (multiplayer)
+        {
+            MsgBox(message, MB_BUTTON_OK, -1);
+        }
     }
     else if (result != LSOK)
     {

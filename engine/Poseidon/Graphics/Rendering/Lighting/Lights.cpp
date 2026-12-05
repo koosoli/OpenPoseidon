@@ -1091,6 +1091,8 @@ void LightPoint::GetDescription(LightDescription& desc) const
     desc.phi = 0;
     desc.theta = 0;
     desc.endAttenScale = _endAttenScale; // LGT-014
+    desc.ueFalloff = _ueFalloff;         // TUNNEL-LIGHT
+    desc.sourceRadius = _sourceRadius;   // LAMP-CORE
 }
 
 MuzzleFlashLight::MuzzleFlashLight() : LightPoint(Color(3.2f, 2.3f, 1.1f), Color(0.15f, 0.10f, 0.04f))
@@ -1316,6 +1318,9 @@ void LightReflector::GetDescription(LightDescription& desc) const
     desc.diffuse = GetDiffuse();
     desc.phi = _explicitAngle ? _angle : H_PI * 0.20f;
     desc.theta = _explicitAngle ? _angle * 0.6f : H_PI * 0.12f;
+    desc.endAttenScale = _endAttenScale; // TUNNEL-LIGHT (10 unless set)
+    desc.ueFalloff = _ueFalloff;
+    desc.sourceRadius = _sourceRadius; // LAMP-CORE
 }
 
 float LightPoint::Brightness() const

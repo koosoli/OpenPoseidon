@@ -1,0 +1,29 @@
+; OFP-MATERIALS / GGX-ALL A/B poses on Everon (scripts/Capture-OfpMaterials.ps1), low sun (17:30, mission.sqm):
+; the town against the light and with it, the roofs, a vehicle against the light, a road both ways.
+; Each entry is [name, x, z, height, absolute (1) or above the terrain (0), azimuth, elevation].
+player setPos [4700, 3700, 0]
+_poses = [["town_into_sun", 5092, 4075, 26, 1, 262, -4], ["town_sun_behind", 5085, 4160, 9, 1, 34, -4], ["roofs_into_sun", 5060, 4120, 25, 0, 250, -22], ["vehicle_into_sun", 5025, 3938, 1.8, 0, 256, -8], ["road_into_sun", 5040, 3936, 1.7, 0, 268, -6], ["road_sun_behind", 4998, 3936, 1.7, 0, 90, -6]]
+~8
+_i = 0
+#pose
+_p = _poses select _i
+_h = _p select 3
+? (_p select 4) == 0 : _h = (triTerrainHeight [_p select 1, _p select 2]) + _h
+_c = triFreeFlyPose format ["[%1,%2,%3] az %4 el %5", _p select 1, _p select 2, _h, _p select 5, _p select 6]
+~3
+triScreenshot format ["sun_%1", _p select 0]
+~0.6
+_i = _i + 1
+? _i < count _poses : goto "pose"
+; noon: the same ground and town must keep the off arm's mean brightness
+skipTime -5.5
+~4
+_c = triFreeFlyPose format ["[%1,%2,%3] az %4 el %5", 4760, 3760, (triTerrainHeight [4760, 3760]) + 2.5, 20, -28]
+~3
+triScreenshot "noon_ground"
+~0.6
+_c = triFreeFlyPose "[5092,4075,26] az 180 el -4"
+~3
+triScreenshot "noon_town"
+~1
+triEndTest

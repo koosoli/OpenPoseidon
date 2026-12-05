@@ -1,4 +1,5 @@
 
+#include <Poseidon/Game/Compat/Arma1Compat.hpp>
 #include <Poseidon/World/Detection/Detector.hpp>
 #include <Random/randomGen.hpp>
 #include <Poseidon/AI/AI.hpp>
@@ -954,6 +955,43 @@ void Detector::Scan()
                 active = vehicles.Size() > 0;
             }
             break;
+        case ASAEastSeized:
+        case ASAWestSeized:
+        case ASAGuerrilaSeized:
+        {
+            // "Seized by <side>" (Arma 2/3 missions): the side holds the area, i.e. it has units in it and more
+            // than all the other fighting sides together. Read before as plain presence, so one captive West
+            // point man made Showcase_Infantry's village "seized" at t = 5 s while 33 East soldiers stood in it;
+            // the original never fires that trigger. The exact rule of the original is not documented: the
+            // majority by unit count here is inferred.
+            const TargetSide want = _activationBy == ASAEastSeized   ? TEast
+                                    : _activationBy == ASAWestSeized ? TWest
+                                                                     : TGuerrila;
+            int own = 0, others = 0;
+            for (int i = 0; i < GLOB_WORLD->NVehicles(); i++)
+            {
+                Vehicle* vehicle = GLOB_WORLD->GetVehicle(i);
+                if (vehicle->IsDammageDestroyed())
+                    continue;
+                EntityAI* veh = dyn_cast<EntityAI>(vehicle);
+                if (!veh || veh->GetType()->IsKindOf(GLOB_WORLD->Preloaded(VTypeStatic)))
+                    continue;
+                if (!IsInside(veh->WorldTransform().Position(), f1, f2))
+                    continue;
+                const TargetSide side = veh->GetTargetSide();
+                if (side == want)
+                {
+                    own++;
+                    vehicles.Add(GameValueExt(veh));
+                }
+                else if (side == TEast || side == TWest || side == TGuerrila)
+                    others++;
+            }
+            active = own > 0 && own > others;
+            if (_activationType == 1)
+                active = !active;
+            break;
+        }
         case ASAStatic:
             if (_assignedStatic < 0)
             {
@@ -1330,6 +1368,21 @@ extern SoundPars EnvSoundPars[];
 extern SoundPars EnvSoundParsNight[];
 const ParamEntry* FindMusic(RString name, SoundPars& pars);
 
+// A trigger's on-activation/deactivation statement. Arma 3 gives it a scope of its own, so its
+// private local variables are allowed; Operation Flashpoint runs it in the global space.
+static void ExecuteStatement(GameState* gstate, const RString& statement)
+{
+    if (Poseidon::Arma1Compat::Generation() < 3)
+    {
+        gstate->Execute(statement);
+        return;
+    }
+    GameVarSpace local;
+    gstate->BeginContext(&local);
+    gstate->Execute(statement);
+    gstate->EndContext();
+}
+
 void Detector::OnActivate(Object* obj)
 {
     _active = true;
@@ -1337,7 +1390,7 @@ void Detector::OnActivate(Object* obj)
     GameState* gstate = GWorld->GetGameState();
     gstate->VarSet("thisList", GetGameValue(), true);
     gstate->VarSet("thisTrigger", GameValueExt(this), true);
-    gstate->Execute(_expActiv);
+    ExecuteStatement(gstate, _expActiv);
 
     if (_action == ASTSwitch)
     {
@@ -1516,7 +1569,7 @@ void Detector::OnDesactivate()
 {
     GameState* gstate = GWorld->GetGameState();
     gstate->VarSet("thisTrigger", GameValueExt(this), true);
-    gstate->Execute(_expDesactiv);
+    ExecuteStatement(gstate, _expDesactiv);
 
     _active = false;
     if (_action != ASTSwitch)
@@ -1535,6 +1588,15 @@ void Detector::OnDesactivate()
 DEFINE_CASTING(Flag)
 
 #include <Poseidon/World/Simulation/Cloth/ClothObject.h>
+#include <Poseidon/World/Scene/Scene.hpp>
+#include <Poseidon/World/Scene/Camera/Camera.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <vector>
+
+bool EnableVisualEffects(Vector3Par effPos, SimulationImportance prec);
 
 namespace Poseidon
 {
@@ -1542,6 +1604,113 @@ RString FindPicture(RString name);
 }
 namespace Poseidon
 {
+} // namespace Poseidon
+
+namespace
+{
+// OP_FLAG_CLOTH=0 turns the cloth off: every flag draws its authored, rigid fabric (the look
+// before the cloth reached the wgpu renderer) and nothing is simulated.
+bool FlagClothEnabled()
+{
+    static const bool on = []
+    {
+        const char* v = std::getenv("OP_FLAG_CLOTH");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+
+// Camera distance inside which a drawn flag is simulated and posed (OP_FLAG_CLOTH_RANGE, metres).
+// At 150 m a 2 m flag is under ten pixels tall at 720p; beyond it the authored mesh is drawn.
+float FlagClothRange()
+{
+    static const float range = []
+    {
+        const char* v = std::getenv("OP_FLAG_CLOTH_RANGE");
+        const float r = v ? static_cast<float>(std::atof(v)) : 0.0f;
+        return r > 0 ? r : 150.0f;
+    }();
+    return range;
+}
+
+// OP_FLAG_CLOTH_STATS=1: every 5 s, what the flag proxy draws cost on the main thread, posed or
+// rigid, and the two parts of a posed draw that matter: the cloth step and the per-flag vertex
+// copy upload (both run inside the draw, so the main-thread total is the draws alone). The same
+// line with OP_FLAG_CLOTH=0 is the rigid baseline, measured in-process.
+struct FlagClothStats
+{
+    bool on = []
+    {
+        const char* v = std::getenv("OP_FLAG_CLOTH_STATS");
+        return v && v[0] == '1';
+    }();
+    int sims = 0;
+    int knots = 0;
+    double simMicros = 0;
+    int draws[2] = {0, 0}; // rigid, posed
+    double drawMicros[2] = {0, 0};
+    int uploads = 0; // per-flag vertex copy uploads (inside the posed draws)
+    double uploadMicros = 0;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+
+    void Report()
+    {
+        const auto now = std::chrono::steady_clock::now();
+        const double secs = std::chrono::duration<double>(now - start).count();
+        if (secs < 5.0)
+            return;
+        LOG_INFO(
+            Graphics,
+            "FLAG_CLOTH {:.1f}s: {} steps ({} knots) {:.2f} us/step; draws {} posed {:.2f} us, {} rigid {:.2f} us; "
+            "{} uploads {:.2f} us; main thread {:.3f} ms/s",
+            secs, sims, sims ? knots / sims : 0, sims ? simMicros / sims : 0.0, draws[1],
+            draws[1] ? drawMicros[1] / draws[1] : 0.0, draws[0], draws[0] ? drawMicros[0] / draws[0] : 0.0, uploads,
+            uploads ? uploadMicros / uploads : 0.0, (drawMicros[0] + drawMicros[1]) / 1000.0 / secs);
+        *this = FlagClothStats();
+    }
+};
+FlagClothStats GFlagClothStats;
+
+bool FlagClothInRange(Vector3Par pos)
+{
+    const Camera* camera = GScene ? GScene->GetCamera() : nullptr;
+    return camera && camera->Position().Distance2(pos) < Square(FlagClothRange());
+}
+
+// Distinct coordinates (1 mm apart) of a vertex set: the flag fabric is an authored grid, and a
+// knot per grid line is all the cloth can show.
+int CountGridLines(std::vector<float>& values)
+{
+    if (values.empty())
+        return 0;
+    std::sort(values.begin(), values.end());
+    int lines = 1;
+    for (size_t i = 1; i < values.size(); i++)
+        if (values[i] - values[i - 1] > 1e-3f)
+            lines++;
+    return lines;
+}
+} // namespace
+
+namespace Poseidon
+{
+bool FlagClothStatsOn()
+{
+    return GFlagClothStats.on;
+}
+
+void FlagClothNoteUpload(double micros)
+{
+    GFlagClothStats.uploads++;
+    GFlagClothStats.uploadMicros += micros;
+}
+
+void FlagClothNoteDraw(double micros, bool posed)
+{
+    GFlagClothStats.draws[posed ? 1 : 0]++;
+    GFlagClothStats.drawMicros[posed ? 1 : 0] += micros;
+    GFlagClothStats.Report();
+}
 } // namespace Poseidon
 
 Flag::Flag(EntityType* name, int id) : base(name->GetShape(), name, id)
@@ -1567,6 +1736,10 @@ void Flag::Init(Matrix4Par pos)
         shape->SaveOriginalPos();
         float minX = +1e10, minY = +1e10;
         float maxX = -1e10, maxY = -1e10;
+        float sumZ = 0;
+        std::vector<float> xs, ys;
+        xs.reserve(sel.Size());
+        ys.reserve(sel.Size());
         for (int i = 0; i < sel.Size(); i++)
         {
             int index = sel[i];
@@ -1575,15 +1748,30 @@ void Flag::Init(Matrix4Par pos)
             saturateMin(minY, val.Y());
             saturateMax(maxX, val.X());
             saturateMax(maxY, val.Y());
+            sumZ += val.Z();
+            xs.push_back(val.X());
+            ys.push_back(val.Y());
         }
 
         float xSize = maxX - minX;
         float ySize = maxY - minY;
-
-        _cloth = new ClothObject();
-        const ParamEntry& entry = Pars >> "CfgCloth" >> "flag";
-        _cloth->Init(entry, pos, minX, minY, xSize, ySize);
+        if (sel.Size() > 0 && xSize > 0.01f && ySize > 0.01f)
+        {
+            // One knot per authored grid line (flag_stozar's fabric is 9 x 5), so the pose maps
+            // onto the vertices exactly and no knot is simulated that no vertex shows.
+            int cols = CountGridLines(xs);
+            int rows = CountGridLines(ys);
+            if (cols < 3 || rows < 2)
+                cols = 9, rows = 5;
+            if (getenv("POSEIDON_FLAG_FRAME_LOG"))
+                LOG_INFO(Graphics, "Flag cloth of {}: x {:.3f}..{:.3f} y {:.3f}..{:.3f} z {:.3f}, {} x {} knots, pinned at x {:.3f}",
+                         (const char*)_shape->GetName(), minX, maxX, minY, maxY, sumZ / sel.Size(), cols, rows, minX);
+            _cloth = new ClothObject();
+            _cloth->Init(cols, rows, pos, minX, minY, sumZ / sel.Size(), xSize, ySize,
+                         GRandGen.RandomValue() * 2.0f * H_PI);
+        }
     }
+    _lastDrawn = Glob.time;
 }
 
 Flag::~Flag()
@@ -1610,23 +1798,58 @@ void Flag::Draw(int level, ClipFlags clipFlags, const FrameBase& pos)
 
 void Flag::FlagSimulate(Matrix4Par pos, float deltaT, SimulationImportance prec)
 {
+    // The cloth is stepped from the draw (FlagAnimate), not here: the carrier is simulated at
+    // ~15 Hz, which made the fabric visibly step, and only a drawn flag needs stepping at all.
     base::Simulate(deltaT, prec);
-    if (_cloth)
-    {
-        Vector3 wind = GLandscape->GetWind();
-        Vector3 inertia = VZero;
-        _cloth->Simulate(pos, Speed(), deltaT, wind, inertia, prec);
-    }
 }
 
-void Flag::FlagAnimate(FrameBase& frame, int level)
+uint32_t Flag::FlagAnimate(FrameBase& frame, int level)
 {
-    if (_cloth)
+    // Time since this flag was last drawn: 0 for a second draw in the same frame (a shadow
+    // view), large after the flag was off screen or out of range -- then the cloth resumes
+    // from its kept pose, carried rigidly to wherever the pole is now.
+    const float sinceDrawn = Glob.time - _lastDrawn;
+    _lastDrawn = Glob.time;
+    _posedLevel = -1;
+
+    const bool clothOn = _cloth && FlagClothEnabled() && FlagClothInRange(frame.Position()) &&
+                         ::EnableVisualEffects(frame.Position(), SimulateVisibleNear);
+    if (_cloth && !clothOn)
+    {
+        _cloth->Pause();
+    }
+    else if (clothOn && sinceDrawn > 0)
+    {
+        if (sinceDrawn > 0.25f)
+        {
+            _cloth->Pause();
+            _cloth->ForgetDrawn();
+        }
+        const auto t0 = GFlagClothStats.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const int steps = _cloth->Simulate(frame.Transform(), floatMin(sinceDrawn, 0.1f), GLandscape->GetWind());
+        if (GFlagClothStats.on)
+        {
+            GFlagClothStats.sims += steps;
+            GFlagClothStats.knots += steps * _cloth->Knots();
+            GFlagClothStats.simMicros +=
+                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            GFlagClothStats.Report();
+        }
+    }
+
+    uint32_t revision = 0;
+    if (clothOn && _cloth->Simulated() && _cloth->DrawnRevision(level) == _cloth->Revision())
+    {
+        // The renderer already holds this pose for this flag and LOD (the cloth steps at 30 Hz,
+        // the frame runs faster): draw from that copy, no need to pose the shape.
+        revision = _cloth->Revision();
+    }
+    else if (clothOn && _cloth->Simulated())
     {
         Shape* shape = _shape->Level(level);
 
-        int selIndex = _fabric.GetSelection(0);
-        if (selIndex >= 0)
+        int selIndex = _fabric.GetSelection(level);
+        if (shape && selIndex >= 0)
         {
             const NamedSelection& sel = shape->NamedSel(selIndex);
             shape->SaveOriginalPos();
@@ -1638,7 +1861,9 @@ void Flag::FlagAnimate(FrameBase& frame, int level)
             float invXSize = 1 / xSize;
             float invYSize = 1 / ySize;
 
-            Matrix4 worldToModel = frame.GetInvTransform();
+            // The cloth's normal at rest, in model space. The fabric is two-sided: a vertex whose
+            // authored normal faces the other way belongs to the back face and gets the flip.
+            const Vector3 restNorm = Vector3(1, 0, 0).CrossProduct(Vector3(0, 1, 0));
 
             for (int i = 0; i < sel.Size(); i++)
             {
@@ -1648,16 +1873,21 @@ void Flag::FlagAnimate(FrameBase& frame, int level)
                 float xIndexF = (val.X() - xMin) * invXSize;
                 float yIndexF = (val.Y() - yMin) * invYSize;
 
-                Vector3 pos = _cloth->GetPosition(xIndexF, yIndexF);
-                Vector3 norm = _cloth->GetNormal(xIndexF, yIndexF);
-
-                Vector3 mpos = worldToModel.FastTransform(pos);
-                Vector3 mnorm = worldToModel.Rotate(norm);
+                // Pole space, as of the last cloth step: the pole edge stays on a moving pole.
+                Vector3 mpos = _cloth->GetModelPosition(xIndexF, yIndexF);
+                Vector3 mnorm = _cloth->GetModelNormal(xIndexF, yIndexF);
+                if (shape->OrigNorm(index).DotProduct(restNorm) < 0)
+                {
+                    mnorm = mnorm * -1.0f;
+                }
 
                 shape->SetPos(index) = mpos;
                 shape->SetNorm(index) = mnorm;
             }
             shape->InvalidateNormals();
+            _posedLevel = level;
+            revision = _cloth->Revision();
+            _cloth->SetDrawnRevision(level, revision);
         }
     }
 
@@ -1667,11 +1897,31 @@ void Flag::FlagAnimate(FrameBase& frame, int level)
     }
 
     base::Animate(level);
+    return revision;
 }
 
 void Flag::FlagDeanimate(FrameBase& frame, int level)
 {
     base::Deanimate(level);
+    // The flag shape is shared by every flag of its model: put the authored fabric back, so the
+    // next flag (and anything else reading the shape) starts from it, not from this one's pose.
+    if (_posedLevel >= 0)
+    {
+        Shape* shape = _shape->Level(_posedLevel);
+        int selIndex = _fabric.GetSelection(_posedLevel);
+        if (shape && selIndex >= 0 && shape->OriginalPosValid())
+        {
+            const NamedSelection& sel = shape->NamedSel(selIndex);
+            for (int i = 0; i < sel.Size(); i++)
+            {
+                int index = sel[i];
+                shape->SetPos(index) = shape->OrigPos(index);
+                shape->SetNorm(index) = shape->OrigNorm(index);
+            }
+            shape->InvalidateNormals();
+        }
+        _posedLevel = -1;
+    }
 }
 
 DEFINE_CASTING(FlagCarrier)

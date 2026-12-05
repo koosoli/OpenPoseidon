@@ -268,6 +268,13 @@ class Object: public NetworkObject, public FrameBase, public IAnimator
 	bool _static:1; // object is static (never changing position)
 	bool _visualResident:1 = true; // streamed logical state may outlive its drawing resources
 	bool _destroyedVisualPending:1 = false; // CPU destruction can precede visual residency
+	// Arma 2/3 `hideObject`: neither drawn nor collided with, still simulated and still
+	// found by the object queries (GameStateExtA3World.cpp). Shares the byte above.
+	bool _scriptHidden:1 = false;
+	// FOREST-DESTRUCT: some convex components of this object's shared shape are gone for THIS
+	// object (a forest block's fallen trees). Collision loops only ask ComponentRemoved when it
+	// is set, so an intact object pays one bit test. Shares the byte above.
+	bool _partsRemoved:1 = false;
 
 	// Cached animated bounding box for static terrain-conform objects (ClipLand veg,
 	// ForestPlain): the conform is time-invariant (immutable terrain + no movement), so
@@ -341,6 +348,10 @@ class Object: public NetworkObject, public FrameBase, public IAnimator
 	RemmemberShadow *GetShadow(int level) const;
 
 	bool Static() const {return _static;}
+
+	// hidden by a mission script (Arma 2/3 hideObject); see _scriptHidden
+	bool ScriptHidden() const {return _scriptHidden;}
+	void SetScriptHidden(bool hidden) {_scriptHidden = hidden;}
 
 	// if object is drawn as cloudlet, it may require more distance clipping
 	virtual float CloudletClippingCoef() const;
@@ -515,6 +526,25 @@ class Object: public NetworkObject, public FrameBase, public IAnimator
 
 	// This is the main function used for object rendering.
 	virtual void Draw( int forceLOD, ClipFlags clipFlags, const FrameBase &pos );
+
+	// A body drawn in place of this object's own LOD `level` (an Arma 3 man in another uniform
+	// than his model, Man): true when it drew one, and Draw then leaves its own shape out.
+	// Called by Draw after the proxies, with the object's draw state already set up.
+	virtual bool DrawReplacedBody
+	(
+		int level, ClipFlags clipFlags, int special, const Matrix4 &transform,
+		float dist2, float z2, const LightList &lights
+	)
+	{
+		return false;
+	}
+
+	// The shadow pass's side of DrawReplacedBody: cast the replacing body's shadow for this
+	// object's LOD `level` (GEngine->AddShadowCaster) and answer true; false casts its own shape.
+	virtual bool CastReplacedBodyShadow(int level, const Matrix4 &transform, float dist2)
+	{
+		return false;
+	}
 
 	// Calculate (or estimate) complexity of given proxy
 	virtual int GetProxyComplexity
@@ -745,6 +775,33 @@ class Object: public NetworkObject, public FrameBase, public IAnimator
 	virtual void HitBy( EntityAI *owner, float howMuch, RString ammo );
 	// React to being destroyed by some EntityAI
 	virtual void Destroy( EntityAI *owner, float overkill, float minExp, float maxExp );
+	// FOREST-DESTRUCT: an object whose shape says `dammage no` as a whole but whose parts take
+	// damage one by one (a forest block's trees, ForestPlain). Direct/IndirectDammage let it through.
+	virtual bool TakesPartDamage() const {return false;}
+	// FOREST-DESTRUCT: component `component` of shape level `level` no longer collides for this
+	// object. Called only when PartsRemoved().
+	virtual bool ComponentRemoved(int level, int component) const {return false;}
+	bool PartsRemoved() const {return _partsRemoved;}
+	// FOREST-DESTRUCT: the tree (index into this object's part trees) standing at `baseModel` (model
+	// space: a proxy tree's trunk base), -1 = none. Lets the renderer map its proxy children to trees.
+	virtual int PartTreeAt(Vector3Par baseModel) const {return -1;}
+	// FOREST-DESTRUCT: the fall of part tree `tree`: the world rotation axis (horizontal, through its
+	// trunk base) and the angle. False = it stands.
+	virtual bool PartTreeFall(int tree, Vector3 &axis, float &angle) const {return false;}
+	// TREE-FALL: the pose of a felled part tree from its simulated body (TreeFallMath). False = not simulated
+	// (the stock accelerating turn of PartTreeFall applies). A tree that broke leaves a stump: `cutHeight` > 0 is
+	// the break, m above the trunk base; the standing part keeps the model below it, the top above it.
+	struct PartTreePoseData
+	{
+		float dirX = 0, dirZ = 1;   // world, horizontal, unit: the way the top falls
+		float tilt = 0, roll = 0;   // rad: about the horizontal axis at right angles to dir; about the top's own axis
+		float hingeHeight = 0;      // m above the base: where the top's butt is
+		float slideBack = 0;        // m against dir: the butt kicked off the stump
+		float cutHeight = 0;        // 0 = the whole tree falls
+		float jagPhase = 0;         // the splintered edge of the break
+		bool settled = false;
+	};
+	virtual bool PartTreePose(int tree, PartTreePoseData &pose) const {(void)tree; (void)pose; return false;}
 	// Check if object is destroyed (checks also fatal local dammage)
 	virtual bool IsDammageDestroyed() const;
 

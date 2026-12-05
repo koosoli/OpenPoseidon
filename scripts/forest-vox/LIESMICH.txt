@@ -1,0 +1,71 @@
+FOREST-VOX Testwaechter (_OpenPoseidon-ForestVox)
+=================================================
+
+Geraete:
+ - Haupt-PC (DESKTOP-QLF5JPR): H:\SteamLibrary\steamapps\common\ARMA Cold War Assault\_OpenPoseidon-ForestVox,
+   job.txt wie geliefert (GRAPHICS=spieler, drei Aufloesungen, ZIP aus H:\Downloads II).
+ - Laptop (DESKTOP-9A4K0J3): C:\Program Files (x86)\Steam\steamapps\common\ARMA Cold War Assault\_OpenPoseidon-ForestVox,
+   job.txt mit GRAPHICS=niedrig, RES=1920x1080, ZIPDIRS=incoming;%USERPROFILE%\Downloads.
+   Zahlen vom Laptop sind nicht mit dem Haupt-PC vergleichbar, nur die Arme untereinander.
+
+Einrichten (einmal):
+ 1. Diesen Ordner nach  H:\SteamLibrary\steamapps\common\ARMA Cold War Assault\_OpenPoseidon-ForestVox
+    legen (neben Remastered, wie _OpenPoseidon-Umbau).
+ 2. "0 ForestVox-Testwaechter starten.cmd" doppelklicken. Das Fenster laeuft minimiert weiter.
+    Nach einem Neustart des PCs wieder doppelklicken.
+
+Build bereitlegen:
+ - Das CI-ZIP "OpenPoseidon-Windows-MrDudeX-wgpu-forest-vox-<commit>.zip" nach H:\Downloads II
+   (oder nach incoming\ hier). Ein Auftrag mit DEPLOY=1 entpackt das neueste davon nach bin\.
+
+Auftrag starten:
+ - "Messung anfordern.cmd" doppelklicken, oder eine Datei request.txt mit KEY=wert-Zeilen anlegen
+   (eine Claude-Sitzung mit Zugriff auf diesen Ordner tut genau das). Beispiele:
+       DEPLOY=1
+       TAG=kurz
+       RES=1920x1080
+       REPS=1
+       ARMS=aus,an
+       SEAM=0
+ - Weitere Auftraege als queue\<name>.txt, sie laufen der Reihe nach.
+
+Darstellungsmodi (Wald-Gesamtplan 2a), nur auf Anforderung und nur in 1920x1080:
+       ARMS=aus,an_baeume,orig,orig_an,orig_an_baeume
+   orig = OP_HEDGES=0 (Original-Modelle ohne Umleitungen des Visual-Packs), orig_an = dazu FOREST-VOX,
+   orig_an_baeume = dazu auch Einzelbaeume als Volumen ("Originaloptik + Effekte").
+   summary.csv zeigt je Lauf, wie viele Modelle umgeleitet waren (umleitungen) und wie viele
+   Volumen gebacken bzw. abgelehnt wurden (bricks, abgelehnt); herkunft.json listet die @OP_*-Pakete.
+
+Vergleichbarkeit: LODFIX=0.05 (Standard) haelt den LOD-Regler fest, damit alle Arme dieselben
+   Baum-LODs und dieselbe Volumen-Grenze zeigen. LODFIX= (leer) misst mit dem Regler wie im Spiel.
+
+W6-E1 (nahe Baeume, claude/wald-w6-einzelblatt-entwurf.md): das Paket @OP_ForestUpgrade nach
+   packs\@OP_ForestUpgrade hier legen, dann z. B.
+       TAG=w6e1  RES=1920x1080  POSES=baum_nah,rand  ARMS=an,an_hart,karten,karten_1s,karten_hart
+       MODS=packs\@OP_ForestUpgrade  SEAM=0
+   (je eine Zeile). Der Spielordner bleibt unberuehrt.
+
+Prozedurale Baeume (PTREE-001/LEAFFALL-001): das Wald-Paket kommt aus der CI (Workflow
+   forest-pack-windows.yml, Artefakt OpenPoseidon-ForestUpgrade-MrDudeX-wgpu-forest-vox-<commit>.zip,
+   ~650 MB) nach H:\Downloads II. PACK=1 installiert es nach packs\@OP_ForestUpgrade. Beispiel:
+       DEPLOY=1  PACK=1  TAG=ptree  RES=1920x1080  POSES=baum_nah,rand,luft
+       ARMS=stock,stock_ohneLaub,ptree,ptree_ohneLaub,ptree_vox  REFONLY=
+       MODS=packs\@OP_ForestUpgrade  SMOKE=stock,ptree,ptree_laubsturm  SEAM=0
+   Arme ohne eigene Baeume setzen OP_TREES=0 (seit 05.11. sind die eigenen Baeume sonst an).
+
+Was der Waechter beachtet:
+ - Fremde GPU-Nutzer (ein anderes Spiel, ein Video-Encoder): vor jedem Lauf wird gewartet, bis kein
+   anderer Prozess mehr als GPUBUSY Prozent 3D-Last hat; laeuft einer waehrend des Laufs mit, ist der
+   Lauf kontaminiert (GPU-FREMD.txt). nvidia-smi.txt liegt in jedem Laufordner.
+ - Ein Spiel zur Zeit: er wartet, bis kein OpenPoseidon laeuft und kein anderer
+   _OpenPoseidon-*-Waechter mitten in einem Auftrag ist (request.running), und dann noch QUIET s.
+ - Startet waehrend eines Laufs ein zweites OpenPoseidon, wird der Lauf als kontaminiert markiert
+   und nicht gewertet.
+ - Remastered\OpenPoseidon.exe und wgpu_renderer.dll werden nie angefasst. Getestet wird bin\.
+ - Eigenes Benutzerverzeichnis user\: vor jedem Auftrag wird die aktuelle
+   %APPDATA%\CWR\graphics.cfg dorthin kopiert (deine Einstellungen), dein Profil bleibt unberuehrt.
+
+Ergebnisse:  ergebnis\<TAG>\median.csv, summary.csv, je Lauf metrics.json, regions.csv, shot.png,
+             naht_1920x1080_an\naht_00..15.png (Flug ueber die 250-m-Naht), konsole.txt.
+Status:      watch.status (Waechter), go.status (laufender Auftrag), request.done (letzter Auftrag).
+Beenden:     "ForestVox-Testwaechter beenden.cmd".

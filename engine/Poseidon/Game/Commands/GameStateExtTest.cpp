@@ -3,6 +3,7 @@ using namespace Poseidon;
 #include <Poseidon/World/World.hpp>
 #include <Poseidon/Foundation/Logging/Logging.hpp>
 #include <Poseidon/Core/Application.hpp>
+#include <Poseidon/Core/RuntimeSwitch.hpp>
 #include <Poseidon/Core/Game/GameLoop.hpp>
 #include <Poseidon/UI/UITestEngine.hpp>
 #include <Poseidon/UI/UIActiveDisplay.hpp>
@@ -33,6 +34,7 @@ using namespace Poseidon;
 #include <Poseidon/Foundation/Common/GamePaths.hpp>
 #include <Poseidon/IO/ParamFileExt.hpp> // global Pars for triAssertConfigClass
 #include <sstream>
+#include <limits>
 #include <chrono>
 #include <thread>
 #include <Poseidon/Network/MasterServerServiceClient.hpp> // catalog entry for triSeedWorkshopMods
@@ -2371,6 +2373,46 @@ GameValue TriWaterGpuMs(const GameState* /*state*/)
     if (!stats.published)
         return GameValue(-1.0f);
     return GameValue(stats.gpuMsTotal);
+}
+
+/// triRenderTune [name, value] -> "OK" — set a renderer tunable at runtime (TUNNEL-OPTIK A1;
+/// the knobs are listed in docs/handover/TUNNEL-OPTIK-BUILD-A.md). triRenderTune [name] resets
+/// it to its environment variable / default. "FAIL:<reason>" on bad arguments or a backend
+/// without tunables. The renderer logs "TUNE name=value" for every set.
+GameValue TriRenderTune(const GameState* /*state*/, GameValuePar arg)
+{
+    if (arg.GetType() != GameArray)
+        return GameValue("FAIL:expected_array");
+    const GameArrayType& a = arg;
+    if (a.Size() < 1 || a.Size() > 2 || a[0].GetType() != GameString)
+        return GameValue("FAIL:expected_[name,value]");
+    const std::string name = (const char*)static_cast<GameStringType>(a[0]);
+    float value = std::numeric_limits<float>::quiet_NaN();
+    if (a.Size() == 2)
+    {
+        if (a[1].GetType() != GameScalar)
+            return GameValue("FAIL:value_not_a_number");
+        value = (float)(GameScalarType)a[1];
+    }
+    // Engine-side live switches (Core/RuntimeSwitch.hpp): POSEIDON_* goes to the process environment,
+    // so an A/B of a C++ switch fits in one run. [name] alone clears it (its default again).
+    if (name.rfind("POSEIDON_", 0) == 0)
+    {
+        if (std::isnan(value))
+        {
+            SetRuntimeSwitch(name.c_str(), nullptr);
+        }
+        else
+        {
+            const std::string v = std::to_string(static_cast<int>(value));
+            SetRuntimeSwitch(name.c_str(), v.c_str());
+        }
+        LOG_INFO(Core, "TUNE {}={}", name.c_str(), std::isnan(value) ? -1.0f : value);
+        return GameValue("OK");
+    }
+    if (!GEngine || !GEngine->SetRenderTunable(name.c_str(), value))
+        return GameValue("FAIL:backend_has_no_tunables");
+    return GameValue("OK");
 }
 
 /// triGetFrameShape -> "Sky:3,WorldOpaque:55,ScreenSpace:8" — pass kinds

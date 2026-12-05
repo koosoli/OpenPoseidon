@@ -19,6 +19,7 @@
 namespace Poseidon
 {
 class EngineWgpu;
+class EarthCities;
 
 class EarthGroundNodes
 {
@@ -40,8 +41,10 @@ class EarthGroundNodes
     };
     // `gameplayWindow`: the installed terrain heightmap is this origin's patch -- inside it the nodes take its heights
     // (shader3d conform mode 3.5), so the drawn ground is the ground feet stand on.
+    // `leadX`, `leadZ`: where the camera will be shortly, relative to it (EarthMotionLead; 0, 0 when still). The data
+    // tiles are fetched nearest that point first; the nodes drawn and the tiles asked for do not depend on it.
     void Draw(double cameraX, double cameraY, double cameraZ, double groundY, double originLatitude, double originLongitude,
-              double horizon, bool gameplayWindow, const View& view);
+              double horizon, bool gameplayWindow, const View& view, double leadX = 0, double leadZ = 0);
     size_t LastNodes() const { return _lastNodes; }
     // Could node `n` be in `view`? Its middle at (cx, cz) and its heights from the data under it.
     bool Visible(const View& view, int z, int x, int y, double cx, double cz, double width);
@@ -71,6 +74,12 @@ class EarthGroundNodes
     EngineWgpu& _engine;
     WgrRenderer* _renderer;
     std::unique_ptr<EarthHeightCache> _heights;
+    // EARTH-COAST (WGR_EARTH_COAST=1): the ocean grid's texture (EarthOcean), the 2 x 1 "on without it" stand-in, and
+    // what is bound now
+    WgrTexture _ocean = 0, _oceanStandIn = 0, _oceanBound = 0;
+    void BindOcean();
+    // EARTH-CITIES (WGR_EARTH_CITIES=1): the WorldCover town mask round the camera, for the plan's streets
+    std::unique_ptr<EarthCities> _cities;
     WgrMesh _grid = 0;
     uint32_t _gridIndices = 0;
     // this frame's selection inputs

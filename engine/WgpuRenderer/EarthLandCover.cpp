@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "EarthLandCover.hpp"
+#include <Poseidon/World/Terrain/EarthTileStages.hpp>
 #include "EarthImageryTiles.hpp" // EarthDownloadShare
 
 #include <Poseidon/Foundation/Framework/Log.hpp>
@@ -13,6 +14,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <set>
 
 namespace Poseidon
 {
@@ -71,8 +73,39 @@ struct Tiff
     int width = 0, height = 0, tileW = 0, tileH = 0, compression = 0, bits = 0, predictor = 1;
     double scale = 0, west = 0, north = 0;
     std::vector<uint64_t> offsets, sizes;
+    // EARTH-COVER: the overviews that follow the full map in the cloud-optimised file (its next IFDs: 18000, 9000 ...
+    // 562 pixels for a WorldCover cell), each the same tiled 8-bit deflate layout; their scale is the map's times
+    // its width over theirs
+    struct Overview
+    {
+        int width = 0, height = 0, tileW = 0, tileH = 0;
+        std::vector<uint64_t> offsets, sizes;
+    };
+    std::vector<Overview> overviews;
 };
+bool ParseIfd(const std::vector<uint8_t>& b, uint64_t ifd, Tiff& t, uint64_t& next);
 bool ParseTiff(const std::vector<uint8_t>& b, Tiff& t)
+{
+    if (b.size() < 8 || b[0] != 'I' || b[1] != 'I' || b[2] != 42 || b[3] != 0)
+        return false;
+    uint64_t next = 0;
+    if (!ParseIfd(b, uint64_t(b[4] | b[5] << 8 | b[6] << 16 | uint32_t(b[7]) << 24), t, next))
+        return false;
+    // the overviews, as far as the header bytes hold them (a missing one only means the coarse reads use a finer one)
+    for (int k = 0; k < 12 && next != 0 && next < b.size(); ++k)
+    {
+        Tiff o;
+        uint64_t after = 0;
+        if (!ParseIfd(b, next, o, after) || o.width <= 0 || o.width >= (t.overviews.empty() ? t.width : t.overviews.back().width) ||
+            o.bits != 8 || o.compression != 8 || o.predictor != 1)
+            break;
+        t.overviews.push_back({o.width, o.height, o.tileW, o.tileH, std::move(o.offsets), std::move(o.sizes)});
+        next = after;
+    }
+    return t.width > 0 && t.tileW > 0 && t.tileH > 0 && t.bits == 8 && t.compression == 8 && t.predictor == 1 && t.scale > 0 &&
+           !t.offsets.empty() && t.offsets.size() == t.sizes.size();
+}
+bool ParseIfd(const std::vector<uint8_t>& b, uint64_t ifd, Tiff& t, uint64_t& next)
 {
     const auto u16 = [&](uint64_t o) { return o + 2 <= b.size() ? uint32_t(b[o] | b[o + 1] << 8) : 0u; };
     const auto u32 = [&](uint64_t o) { return o + 4 <= b.size() ? uint32_t(b[o] | b[o + 1] << 8 | b[o + 2] << 16 | uint32_t(b[o + 3]) << 24) : 0u; };
@@ -83,12 +116,14 @@ bool ParseTiff(const std::vector<uint8_t>& b, Tiff& t)
             std::memcpy(&d, &b[o], 8);
         return d;
     };
-    if (b.size() < 8 || b[0] != 'I' || b[1] != 'I' || u16(2) != 42)
+    next = 0;
+    if (ifd + 2 > b.size())
         return false;
-    const uint64_t ifd = u32(4);
     const uint32_t count = u16(ifd);
     if (ifd + 2 + uint64_t(count) * 12 > b.size())
         return false;
+    if (ifd + 2 + uint64_t(count) * 12 + 4 <= b.size())
+        next = u32(ifd + 2 + uint64_t(count) * 12);
     for (uint32_t i = 0; i < count; ++i)
     {
         const uint64_t e = ifd + 2 + uint64_t(i) * 12;
@@ -114,8 +149,11 @@ bool ParseTiff(const std::vector<uint8_t>& b, Tiff& t)
         default: break;
         }
     }
-    return t.width > 0 && t.tileW > 0 && t.tileH > 0 && t.bits == 8 && t.compression == 8 && t.predictor == 1 && t.scale > 0 &&
-           !t.offsets.empty() && t.offsets.size() == t.sizes.size();
+    return t.width > 0 && t.tileW > 0 && t.tileH > 0 && !t.offsets.empty() && t.offsets.size() == t.sizes.size();
+}
+std::string BlockFile(int level, int tile)
+{
+    return level == 0 ? std::to_string(tile) + ".z" : "o" + std::to_string(level) + "_" + std::to_string(tile) + ".z";
 }
 } // namespace
 
@@ -137,6 +175,7 @@ EarthLandCover::EarthLandCover(std::filesystem::path cache) : _dir(std::move(cac
 bool EarthLandCover::Fetch(const std::string& url, uint64_t first, uint64_t last, std::vector<uint8_t>& bytes, long& status,
                            const std::function<bool()>& cancelled)
 {
+    EarthTileStages::Scope scope(EarthTileStages::CoverNet); // WP-TILE-STAGES (the background thread's, mostly)
     for (int attempt = 0; attempt < 3; ++attempt)
     {
         bytes.clear();
@@ -187,27 +226,43 @@ EarthLandCover::File& EarthLandCover::Open(int lat0, int lon0)
     if (!ReadFile(_dir / (name + ".header"), header) || !ParseTiff(header, tiff))
         return file; // not cached yet
     file.present = true;
-    file.width = tiff.width;
-    file.height = tiff.height;
-    file.tileW = tiff.tileW;
-    file.tileH = tiff.tileH;
-    file.across = (tiff.width + tiff.tileW - 1) / tiff.tileW;
     file.west = tiff.west;
     file.north = tiff.north;
-    file.step = tiff.scale;
-    file.offsets = std::move(tiff.offsets);
-    file.sizes = std::move(tiff.sizes);
+    Level full;
+    full.width = tiff.width;
+    full.height = tiff.height;
+    full.tileW = tiff.tileW;
+    full.tileH = tiff.tileH;
+    full.across = (tiff.width + tiff.tileW - 1) / tiff.tileW;
+    full.step = tiff.scale;
+    full.offsets = std::move(tiff.offsets);
+    full.sizes = std::move(tiff.sizes);
+    file.levels.push_back(std::move(full));
+    for (auto& o : tiff.overviews)
+    {
+        Level l;
+        l.width = o.width;
+        l.height = o.height;
+        l.tileW = o.tileW;
+        l.tileH = o.tileH;
+        l.across = (o.width + o.tileW - 1) / o.tileW;
+        l.step = tiff.scale * double(tiff.width) / double(o.width);
+        l.offsets = std::move(o.offsets);
+        l.sizes = std::move(o.sizes);
+        file.levels.push_back(std::move(l));
+    }
     return file;
 }
 
-bool EarthLandCover::Load(File& file, int lat0, int lon0, int tile)
+bool EarthLandCover::Load(File& file, int lat0, int lon0, int level, int tile)
 {
-    if (tile < 0 || size_t(tile) >= file.offsets.size() || file.sizes[size_t(tile)] == 0)
+    const Level& l = file.levels[size_t(level)];
+    if (tile < 0 || size_t(tile) >= l.offsets.size() || l.sizes[size_t(tile)] == 0)
         return false;
     std::vector<uint8_t> packed;
-    if (!ReadFile(_dir / CellName(lat0, lon0) / (std::to_string(tile) + ".z"), packed) || packed.size() != file.sizes[size_t(tile)])
+    if (!ReadFile(_dir / CellName(lat0, lon0) / BlockFile(level, tile), packed) || packed.size() != l.sizes[size_t(tile)])
         return false;
-    Block block(size_t(file.tileW) * file.tileH);
+    Block block(size_t(l.tileW) * l.tileH);
     const int n = stbi_zlib_decode_buffer(reinterpret_cast<char*>(block.data()), int(block.size()),
                                           reinterpret_cast<const char*>(packed.data()), int(packed.size()));
     if (n != int(block.size()))
@@ -215,13 +270,13 @@ bool EarthLandCover::Load(File& file, int lat0, int lon0, int tile)
     if (_blocks.size() >= MaxBlocks)
         _blocks.erase(std::min_element(_blocks.begin(), _blocks.end(),
                                        [](const auto& a, const auto& b) { return a.second.second < b.second.second; }));
-    _blocks[{lat0, lon0, tile}] = {std::move(block), ++_use};
+    _blocks[{lat0, lon0, level << 24 | tile}] = {std::move(block), ++_use};
     return true;
 }
 
 // The header and the block holding (latitude, longitude) onto disk, from the network, with no lock held. False when
 // the network failed; the cell is then left alone for 30 s.
-bool EarthLandCover::Prefetch(int lat0, int lon0, double latitude, double longitude, const std::function<bool()>& cancelled)
+bool EarthLandCover::Prefetch(int lat0, int lon0, double latitude, double longitude, const std::function<bool()>& cancelled, int level)
 {
     const auto key = std::make_pair(lat0, lon0);
     {
@@ -261,26 +316,35 @@ bool EarthLandCover::Prefetch(int lat0, int lon0, double latitude, double longit
         }
         WriteFile(_dir / (name + ".header"), header);
     }
-    const int across = (tiff.width + tiff.tileW - 1) / tiff.tileW;
-    const int px = std::clamp(int((longitude - tiff.west) / tiff.scale), 0, tiff.width - 1);
-    const int py = std::clamp(int((tiff.north - latitude) / tiff.scale), 0, tiff.height - 1);
-    const size_t tile = size_t(py / tiff.tileH) * size_t(across) + size_t(px / tiff.tileW);
-    if (tile >= tiff.offsets.size() || tiff.sizes[tile] == 0)
+    // the image this level reads (the full map, or an overview; the coarsest there is when asked for more)
+    level = std::clamp(level, 0, int(tiff.overviews.size()));
+    const Tiff::Overview* o = level ? &tiff.overviews[size_t(level - 1)] : nullptr;
+    const int width = o ? o->width : tiff.width;
+    const int height = o ? o->height : tiff.height;
+    const int tileW = o ? o->tileW : tiff.tileW;
+    const int tileH = o ? o->tileH : tiff.tileH;
+    const auto& offsets = o ? o->offsets : tiff.offsets;
+    const auto& sizes = o ? o->sizes : tiff.sizes;
+    const double step = tiff.scale * double(tiff.width) / double(width);
+    const int across = (width + tileW - 1) / tileW;
+    const int px = std::clamp(int((longitude - tiff.west) / step), 0, width - 1);
+    const int py = std::clamp(int((tiff.north - latitude) / step), 0, height - 1);
+    const size_t tile = size_t(py / tileH) * size_t(across) + size_t(px / tileW);
+    if (tile >= offsets.size() || sizes[tile] == 0)
         return true;
-    const auto path = _dir / name / (std::to_string(tile) + ".z");
-    if (const auto size = std::filesystem::file_size(path, ec); !ec && size == tiff.sizes[tile])
+    const auto path = _dir / name / BlockFile(level, int(tile));
+    if (const auto size = std::filesystem::file_size(path, ec); !ec && size == sizes[tile])
         return true;
     std::vector<uint8_t> packed;
     long status = 0;
-    if (!Fetch(url, tiff.offsets[tile], tiff.offsets[tile] + tiff.sizes[tile] - 1, packed, status, cancelled) ||
-        packed.size() != tiff.sizes[tile])
+    if (!Fetch(url, offsets[tile], offsets[tile] + sizes[tile] - 1, packed, status, cancelled) || packed.size() != sizes[tile])
         return failed();
     WriteFile(path, packed);
     return true;
 }
 
 // Under _mutex: the class from what is cached, or Unknown with `missing` set when it is not on disk yet.
-EarthLandCover::Class EarthLandCover::Cached(int lat0, int lon0, double latitude, double longitude, bool& missing)
+EarthLandCover::Class EarthLandCover::Cached(int lat0, int lon0, double latitude, double longitude, bool& missing, int level)
 {
     missing = false;
     File& file = Open(lat0, lon0);
@@ -291,14 +355,16 @@ EarthLandCover::Class EarthLandCover::Cached(int lat0, int lon0, double latitude
         missing = true;
         return Unknown;
     }
-    const int px = std::clamp(int((longitude - file.west) / file.step), 0, file.width - 1);
-    const int py = std::clamp(int((file.north - latitude) / file.step), 0, file.height - 1);
-    const int tile = (py / file.tileH) * file.across + px / file.tileW;
-    const auto key = std::make_tuple(lat0, lon0, tile);
+    level = std::clamp(level, 0, int(file.levels.size()) - 1);
+    const Level& l = file.levels[size_t(level)];
+    const int px = std::clamp(int((longitude - file.west) / l.step), 0, l.width - 1);
+    const int py = std::clamp(int((file.north - latitude) / l.step), 0, l.height - 1);
+    const int tile = (py / l.tileH) * l.across + px / l.tileW;
+    const auto key = std::make_tuple(lat0, lon0, level << 24 | tile);
     auto it = _blocks.find(key);
     if (it == _blocks.end())
     {
-        if (!Load(file, lat0, lon0, tile))
+        if (!Load(file, lat0, lon0, level, tile))
         {
             missing = true;
             return Unknown;
@@ -306,7 +372,7 @@ EarthLandCover::Class EarthLandCover::Cached(int lat0, int lon0, double latitude
         it = _blocks.find(key);
     }
     it->second.second = ++_use;
-    const uint8_t c = it->second.first[size_t(py % file.tileH) * file.tileW + px % file.tileW];
+    const uint8_t c = it->second.first[size_t(py % l.tileH) * l.tileW + px % l.tileW];
     return c == 0 ? Water : Class(c); // 0 is no-data: outside the land mask, i.e. the sea
 }
 
@@ -351,13 +417,119 @@ EarthLandCover::Class EarthLandCover::Peek(double latitude, double longitude)
     const Class c = Cached(lat0, lon0, latitude, longitude, missing);
     if (missing && _wanted.size() < 256)
     {
-        // fetched in the background; keyed to ~1 km, so a patch queues a handful and not one per sample
-        _wanted[{int(std::floor(latitude * 100.0)), int(std::floor(longitude * 100.0))}] = {latitude, longitude};
+        Queue(latitude, longitude, 0);
         if (!_worker.joinable())
             _worker = std::thread([this] { Run(); });
         _wake.notify_one();
     }
     return c;
+}
+
+// fetched in the background; keyed to ~1 km at the full map (a patch queues a handful and not one per sample), twice
+// that a level coarser
+void EarthLandCover::Queue(double latitude, double longitude, int level)
+{
+    const double per = 100.0 / double(1 << std::clamp(level, 0, 10));
+    _wanted[{int(std::floor(latitude * per)), int(std::floor(longitude * per)), level}] = {latitude, longitude, level};
+}
+
+bool EarthLandCover::PeekGrid(const std::vector<double>& lats, const std::vector<double>& lons, int level, std::vector<Class>& out)
+{
+    out.assign(lats.size() * lons.size(), Unknown);
+    std::vector<double> wrapped(lons.size());
+    std::vector<int> lon0s(lons.size());
+    for (size_t i = 0; i < lons.size(); ++i)
+    {
+        wrapped[i] = std::fmod(lons[i] + 540.0, 360.0) - 180.0;
+        lon0s[i] = int(std::floor(wrapped[i] / 3.0)) * 3;
+    }
+    bool complete = true, queued = false;
+    std::set<std::tuple<int, int, int>> missingBlocks;
+    for (size_t j = 0; j < lats.size(); ++j)
+    {
+        const double latitude = lats[j];
+        if (!std::isfinite(latitude) || latitude >= 84.0 || latitude < -60.0)
+            continue; // outside WorldCover: Unknown, nothing to wait for
+        // the lock a row at a time: the main thread's PeekMany never waits for a whole grid
+        std::lock_guard lock(_mutex);
+        // the last cell and block read: most neighbouring samples share them (no map lookups)
+        int cellLat = 1 << 30, cellLon = 1 << 30, blockKey = -1;
+        File* file = nullptr;
+        const Level* l = nullptr;
+        const Block* block = nullptr;
+        const int lat0 = int(std::floor(latitude / 3.0)) * 3;
+        for (size_t i = 0; i < lons.size(); ++i)
+        {
+            const double longitude = wrapped[i];
+            const int lon0 = lon0s[i];
+            if (lat0 != cellLat || lon0 != cellLon)
+            {
+                cellLat = lat0;
+                cellLon = lon0;
+                file = &Open(lat0, lon0);
+                l = file->present ? &file->levels[size_t(std::clamp(level, 0, int(file->levels.size()) - 1))] : nullptr;
+                block = nullptr;
+                blockKey = -1;
+            }
+            Class& c = out[j * lons.size() + i];
+            if (file->none)
+            {
+                c = Water;
+                continue;
+            }
+            if (!l)
+            {
+                complete = false;
+                if (missingBlocks.insert({lat0, lon0, -1}).second && _wanted.size() < 256)
+                    Queue(latitude, longitude, level), queued = true;
+                continue;
+            }
+            const int px = std::clamp(int((longitude - file->west) / l->step), 0, l->width - 1);
+            const int py = std::clamp(int((file->north - latitude) / l->step), 0, l->height - 1);
+            const int tile = (py / l->tileH) * l->across + px / l->tileW;
+            if (tile != blockKey)
+            {
+                blockKey = tile;
+                block = nullptr;
+                const int lv = int(l - file->levels.data());
+                const auto key = std::make_tuple(lat0, lon0, lv << 24 | tile);
+                auto it = _blocks.find(key);
+                if (it == _blocks.end() && !missingBlocks.count(key))
+                {
+                    EarthTileStages::Scope scope(EarthTileStages::CoverBlocks); // WP-TILE-STAGES: the block off disk, inflated
+                    if (Load(*file, lat0, lon0, lv, tile))
+                        it = _blocks.find(key);
+                }
+                if (it != _blocks.end())
+                {
+                    it->second.second = ++_use;
+                    block = &it->second.first;
+                }
+                else if (missingBlocks.insert(key).second && _wanted.size() < 256 &&
+                         !(size_t(tile) < l->sizes.size() && l->sizes[size_t(tile)] == 0))
+                    Queue(latitude, longitude, lv), queued = true;
+            }
+            if (!block)
+            {
+                // an empty block (size 0) is the sea; a block not on disk is missing
+                if (size_t(tile) < l->sizes.size() && l->sizes[size_t(tile)] == 0)
+                    c = Water;
+                else
+                    complete = false;
+                continue;
+            }
+            const uint8_t v = (*block)[size_t(py % l->tileH) * l->tileW + px % l->tileW];
+            c = v == 0 ? Water : Class(v);
+        }
+    }
+    if (queued)
+    {
+        std::lock_guard lock(_mutex);
+        if (!_worker.joinable())
+            _worker = std::thread([this] { Run(); });
+        _wake.notify_one();
+    }
+    return complete;
 }
 
 void EarthLandCover::PeekMany(const std::vector<std::pair<double, double>>& points, std::vector<Class>& out)
@@ -375,7 +547,7 @@ void EarthLandCover::PeekMany(const std::vector<std::pair<double, double>>& poin
         out[i] = Cached(lat0, lon0, latitude, longitude, missing);
         if (missing && _wanted.size() < 256)
         {
-            _wanted[{int(std::floor(latitude * 100.0)), int(std::floor(longitude * 100.0))}] = {latitude, longitude};
+            Queue(latitude, longitude, 0);
             queued = true;
         }
     }
@@ -391,7 +563,7 @@ void EarthLandCover::Run()
 {
     for (;;)
     {
-        std::pair<double, double> point;
+        std::tuple<double, double, int> point;
         {
             std::unique_lock lock(_mutex);
             _wake.wait(lock, [&] { return _stop.load() || !_wanted.empty(); });
@@ -401,9 +573,9 @@ void EarthLandCover::Run()
             _wanted.erase(_wanted.begin());
         }
         int lat0, lon0;
-        double longitude = point.second;
-        if (Normalise(point.first, longitude, lat0, lon0))
-            Prefetch(lat0, lon0, point.first, longitude, [this] { return _stop.load(); });
+        double longitude = std::get<1>(point);
+        if (Normalise(std::get<0>(point), longitude, lat0, lon0))
+            Prefetch(lat0, lon0, std::get<0>(point), longitude, [this] { return _stop.load(); }, std::get<2>(point));
     }
 }
 

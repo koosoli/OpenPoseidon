@@ -55,6 +55,25 @@ pub struct DofSettings {
     pub bokeh_threshold: f32,
     /// Aperture blades: 0 = a perfect circle, 5..9 = a polygon, as a real iris prints.
     pub aperture_blades: f32,
+    /// DOF-GAMEPLAY: 0 = this file's Picture Mode gather, 1 = the gameplay chain (dof_v2.rs).
+    pub mode: u32,
+    /// Gameplay chain: focus on the median depth around `focus_uv` (else `focus_distance`).
+    pub autofocus: bool,
+    pub focus_uv: [f32; 2],
+    /// Metres. Autofocus ignores taps nearer than this, so it never locks onto the weapon.
+    pub min_focus: f32,
+    /// Thin-lens CoC shape at 1080p: px*m per dioptre of defocus, and the ceilings in px.
+    pub near_k: f32,
+    pub far_k: f32,
+    pub near_max: f32,
+    pub far_max: f32,
+    /// Half-width of the sharp band around the focus, dioptres.
+    pub sharp_diopters: f32,
+    /// Focus pull rates, 1/s: toward nearer, toward farther.
+    pub rate_in: f32,
+    pub rate_out: f32,
+    /// Jump to the target this frame (camera cut, situation change).
+    pub snap: bool,
 }
 
 impl Default for DofSettings {
@@ -75,6 +94,18 @@ impl Default for DofSettings {
             bokeh_boost: 3.0,
             bokeh_threshold: 0.7,
             aperture_blades: 0.0,
+            mode: 0,
+            autofocus: false,
+            focus_uv: [0.5, 0.5],
+            min_focus: 1.5,
+            near_k: 10.0,
+            far_k: 6.0,
+            near_max: 6.0,
+            far_max: 2.0,
+            sharp_diopters: 0.05,
+            rate_in: 8.0,
+            rate_out: 4.0,
+            snap: false,
         }
     }
 }

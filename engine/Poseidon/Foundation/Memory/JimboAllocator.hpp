@@ -16,7 +16,13 @@ namespace Poseidon::Foundation
 {
 // Single-allocation sanity reject. A request this large is virtually always a
 // corrupted/overflowed size computation rather than a legitimate buffer.
-constexpr size_t kMaxSingleAllocation = 256 * 1024 * 1024;
+//
+// 2 GiB, was 256 MiB. 256 MiB is exactly one 8192 x 8192 float grid, the largest the terrain may
+// be refined to (TerrainSubdivision.hpp), so a legitimate grid of that size failed as soon as
+// std::vector added its alignment padding: the caller got nullptr and crashed. Overflowed sizes
+// are still caught (a wrapped negative or a count multiplied past range is far above 2 GiB), and
+// the limit is the same on every machine, so whether an island loads never depends on the PC.
+constexpr size_t kMaxSingleAllocation = size_t(2) * 1024 * 1024 * 1024;
 
 class JimboAllocator : public MemFunctions
 {

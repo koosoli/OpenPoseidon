@@ -32,6 +32,9 @@
 #include <Poseidon/Foundation/Math/MathOpt.hpp>
 #include <Poseidon/Foundation/Strings/RString.hpp>
 #include <Poseidon/Foundation/platform.hpp>
+#include <Poseidon/Asset/Formats/P3D/ModelBoneParents.hpp>
+#include <map>
+#include <functional>
 
 #if _ENABLE_CHEATS
 #define ARROWS 1
@@ -80,6 +83,49 @@ Airplane::Airplane(VehicleType* name, Person* pilot)
 
 Airplane::~Airplane() = default;
 
+void Airplane::CrashFireball()
+{
+    if (_crashFireball || !IsLocal())
+        return;
+    _crashFireball = true;
+    // the fuel and the ordnance going up: two bombs' blast where the plane strikes (dropped onto it from just above, as
+    // the warship's rounds are: ShipBattery.cpp), and the wreck destroyed at once rather than seconds later
+    const AmmoType* ammo = dynamic_cast<const AmmoType*>(VehicleTypes.New("LaserGuidedBomb"));
+    if (ammo)
+    {
+        for (int k = 0; k < 2; k++)
+        {
+            const Vector3 speed(0.5f, -60.0f, 0.3f);
+            Shot* shot = NewShot(this, ammo, nullptr);
+            if (!shot)
+                continue;
+            shot->SetOrient(speed.Normalized(), VForward);
+            shot->SetSpeed(speed);
+            shot->SetPosition(Position() + Vector3(k == 0 ? -3.0f : 3.0f, 5.0f, k == 0 ? 2.0f : -2.0f));
+            GWorld->AddFastVehicle(shot);
+            if (GWorld->GetMode() == GModeNetware)
+                GetNetworkManager().CreateVehicle(shot, VLTFast, "", -1);
+        }
+    }
+    _explosionTime = Glob.time;
+    // and the wreck ends where it struck: without this it bounced off the runway and tumbled on in one piece
+    _speed = _speed * 0.1f;
+    _angMomentum = VZero;
+    _angVelocity = VZero;
+    LOG_INFO(Physics, "{}: crashed, fireball", (const char*)GetDebugName());
+}
+
+bool Airplane::ScriptRoll(float turns)
+{
+    if (_landContact || IsDammageDestroyed() || turns == 0.0f)
+        return false;
+    // (full aileron turns the A-10 about once in 1.8 s, the aileron's own travel included; Z-a10-roll, D held 4 s: two
+    // rolls) -- the last part of a turn is flown on until upright (Simulate)
+    _scriptRollDir = turns > 0 ? 1.0f : -1.0f;
+    _scriptRollUntil = Glob.time.toFloat() + std::max(std::abs(turns) * 1.8f - 0.6f, 0.2f);
+    return true;
+}
+
 AirplaneType::AirplaneType(const ParamEntry* param) : base(param)
 {
     _scopeLevel = 1;
@@ -100,6 +146,24 @@ void AirplaneType::Load(const ParamEntry& par)
     _gearRetracting = par >> "gearRetracting";
 
     _aileronSensitivity = par >> "aileronSensitivity";
+    _aerobatic = false;
+    if (const ParamEntry* aerobatic = par.FindEntry("opAerobatic"))
+        _aerobatic = static_cast<float>(*aerobatic) > 0;
+    _gearFrontAngle = 0.58f;
+    if (const ParamEntry* angle = par.FindEntry("opGearFrontAngle"))
+        _gearFrontAngle = static_cast<float>(*angle);
+    _gearMainAngle = 0.45f;
+    if (const ParamEntry* angle = par.FindEntry("opGearMainAngle"))
+        _gearMainAngle = static_cast<float>(*angle);
+    _gearMainShift = VZero;
+    if (const ParamEntry* shift = par.FindEntry("opGearMainShift"); shift && shift->IsArray() && shift->GetSize() >= 3)
+        _gearMainShift = Vector3((*shift)[0], (*shift)[1], (*shift)[2]);
+    _gearHideUp = false;
+    if (const ParamEntry* hide = par.FindEntry("opGearHideUp"))
+        _gearHideUp = static_cast<float>(*hide) > 0;
+    _taxiReverse = false;
+    if (const ParamEntry* reverse = par.FindEntry("opTaxiReverse"))
+        _taxiReverse = static_cast<float>(*reverse) > 0;
     _elevatorSensitivity = par >> "elevatorSensitivity";
     _wheelSteeringSensitivity = par >> "wheelSteeringSensitivity";
     _landingSpeed = par >> "landingSpeed";
@@ -127,6 +191,146 @@ void AirplaneType::Load(const ParamEntry& par)
     _landingAoa = par >> "landingAoa";
 
     _ejectSpeed = Vector3((par >> "ejectSpeed")[0], (par >> "ejectSpeed")[1], (par >> "ejectSpeed")[2]);
+}
+
+namespace
+{
+// a rotation by `angle` about the line through `centre` along unit `axis` (as AnimationRotation)
+Matrix4 RotationAboutAxis(Vector3Par centre, Vector3Par axis, float angle)
+{
+    Matrix4 align(MIdentity);
+    if (fabs(axis * VForward) > 0.9f)
+        align.SetDirectionAndUp(axis, VUp);
+    else
+        align.SetDirectionAndUp(axis, VForward);
+    const Matrix4 invAlign(MInverseRotation, align);
+    return Matrix4(MTranslation, centre) * align * Matrix4(MRotationZ, angle) * invAlign * Matrix4(MTranslation, -centre);
+}
+} // namespace
+
+void AirplaneType::BuildA1CfgGear()
+{
+    _a1CfgGear.clear();
+    const auto* anims = Poseidon::Asset::Formats::FindModelAnimations((const char*)_shape->GetName());
+    const auto* parents = Poseidon::Asset::Formats::FindModelBoneParents((const char*)_shape->GetName());
+    Shape* memory = _shape->MemoryLevel();
+    Shape* lod0 = _shape->LevelOpaque(0);
+    if (!anims || !parents || !memory || !lod0)
+        return;
+    // the gear rotations, by bone; an axis the memory LOD carries ("<bone>_axis" / "<name>_axis")
+    struct Turn
+    {
+        const Poseidon::Asset::Formats::ModelAnimation* a;
+        Vector3 centre, axis;
+        float sign;
+    };
+    std::map<std::string, Turn> turns;
+    int dotsAgree = 0, dotsDisagree = 0;
+    for (const auto& a : *anims)
+    {
+        if (a.type > 3 || a.source != "gear" || a.bone.empty() || fabs(a.angle1 - a.angle0) < 1e-4f)
+            continue;
+        int axisSel = -1;
+        for (const std::string& n : {a.bone + "_axis", a.name + "_axis"})
+            if ((axisSel = memory->FindNamedSel(n.c_str())) >= 0)
+                break;
+        if (axisSel < 0 || memory->NamedSel(axisSel).Size() < 2)
+        {
+            LOG_INFO(Graphics, "{}: model.cfg gear part '{}' has no axis in the memory LOD; left out", (const char*)GetName(),
+                     a.bone);
+            continue;
+        }
+        const NamedSelection& ax = memory->NamedSel(axisSel);
+        const Vector3 p0 = memory->Pos(ax[0]), p1 = memory->Pos(ax[1]);
+        Vector3 dir = p1 - p0;
+        if (dir.SquareSize() < 1e-8f)
+            continue;
+        dir.Normalize();
+        float sign = 1;
+        if (a.hasAxis)
+        {
+            const float dot = dir.X() * a.axisDir[0] + dir.Y() * a.axisDir[1] + dir.Z() * a.axisDir[2];
+            if (dot < 0)
+                sign = -1, dotsDisagree++;
+            else
+                dotsAgree++;
+        }
+        auto& t = turns[a.bone];
+        if (t.a) // two animations on one bone (a "_modifier"): the first wins
+            continue;
+        t = {&a, p0, dir, sign};
+    }
+    if (turns.empty())
+        return;
+    // every bone that moves: a turned bone and all below it
+    std::map<std::string, int> index;
+    std::vector<std::string> order;
+    const std::function<int(const std::string&)> depth = [&](const std::string& b) {
+        int d = 0;
+        for (std::string at = b; ; d++)
+        {
+            const auto it = parents->find(at);
+            if (it == parents->end() || it->second.empty() || d > 64)
+                break;
+            at = it->second;
+        }
+        return d;
+    };
+    const auto moves = [&](const std::string& b) {
+        for (std::string at = b; !at.empty();)
+        {
+            if (turns.count(at))
+                return true;
+            const auto it = parents->find(at);
+            if (it == parents->end())
+                break;
+            at = it->second;
+        }
+        return false;
+    };
+    for (const auto& [bone, parent] : *parents)
+        if (moves(bone))
+            order.push_back(bone);
+    std::stable_sort(order.begin(), order.end(),
+                     [&](const std::string& x, const std::string& y) { return depth(x) < depth(y); });
+    int withSel = 0;
+    for (const std::string& bone : order)
+    {
+        A1CfgGearPart part;
+        part.sel.Init(_shape, bone.c_str(), nullptr);
+        for (int level = 0; level < _shape->NLevels(); level++)
+            if (part.sel.GetSelection(level) >= 0)
+            {
+                withSel++;
+                break;
+            }
+        const auto pit = parents->find(bone);
+        if (pit != parents->end())
+            if (const auto ii = index.find(pit->second); ii != index.end())
+                part.parent = ii->second;
+        if (const auto t = turns.find(bone); t != turns.end())
+        {
+            const auto& a = *t->second.a;
+            part.animated = true;
+            part.centre = t->second.centre;
+            part.axis = t->second.axis;
+            part.angle0 = a.angle0 * t->second.sign;
+            part.angle1 = a.angle1 * t->second.sign;
+            part.value0 = a.minValue;
+            part.value1 = a.maxValue;
+        }
+        if (bone.rfind("wheel_", 0) == 0)
+        {
+            part.wheel = true;
+            const int s = lod0->FindNamedSel(bone.c_str());
+            part.wheelCentre = s >= 0 && lod0->NamedSel(s).Size() > 0 ? lod0->CalculateCenter(lod0->NamedSel(s)) : VZero;
+        }
+        index[bone] = static_cast<int>(_a1CfgGear.size());
+        _a1CfgGear.push_back(std::move(part));
+    }
+    LOG_INFO(Graphics, "{}: Arma 1 gear from model.cfg: {} turning parts, {} bones moved ({} with a selection); axis "
+                       "direction agrees with the model's {}x, opposite {}x",
+             (const char*)GetName(), turns.size(), _a1CfgGear.size(), withSel, dotsAgree, dotsDisagree);
 }
 
 void AirplaneType::InitShape()
@@ -232,6 +436,16 @@ void AirplaneType::InitShape()
         for (const Leg& leg : legs)
             frontZ = floatMax(frontZ, leg.centre.Z());
         Shape* memory = _shape->MemoryLevel();
+        std::vector<int> partLeg;
+        std::vector<Vector3> legWheel(legs.size(), VZero), legHinge(legs.size(), VZero);
+        std::vector<bool> legHasWheel(legs.size(), false);
+        std::vector<float> legWheelLow(legs.size(), 1e10f); // lowest point of the leg's wheel
+        for (size_t k = 0; k < legs.size(); k++)
+        {
+            const std::string axis = "gear_" + legs[k].id + "_axis";
+            legHinge[k] = memory && memory->FindNamedSel(axis.c_str()) >= 0 ? _shape->MemoryPoint(axis.c_str())
+                                                                           : legs[k].centre;
+        }
         for (int i = 0; !legs.empty() && i < lod0->NNamedSel() && _nA1Gear < MaxA1GearParts; i++)
         {
             const auto& sel = lod0->NamedSel(i);
@@ -259,6 +473,16 @@ void AirplaneType::InitShape()
             }
             if (leg < 0)
                 continue;
+            if (name.rfind("wheel_", 0) == 0 && !legHasWheel[leg])
+            {
+                legWheel[leg] = lod0->CalculateCenter(sel);
+                legHasWheel[leg] = true;
+                for (int v = 0; v < sel.Size(); v++)
+                    legWheelLow[leg] = floatMin(legWheelLow[leg], lod0->Pos(sel[v]).Y());
+            }
+            partLeg.push_back(leg);
+            _a1GearWheel[_nA1Gear] = name.rfind("wheel_", 0) == 0;
+            _a1GearWheelCentre[_nA1Gear] = sel.Size() > 0 ? lod0->CalculateCenter(sel) : VZero;
             const std::string axis = "gear_" + legs[leg].id + "_axis";
             const bool inMemory = memory && memory->FindNamedSel(axis.c_str()) >= 0 && lod0->FindNamedSel(axis.c_str()) < 0;
             if (inMemory)
@@ -274,8 +498,141 @@ void AirplaneType::InitShape()
             _a1GearFront[_nA1Gear] = legs[leg].centre.Z() >= frontZ - 0.01f;
             _nA1Gear++;
         }
+        // Stored retracted? Its wheels sit well above the land contact points (the AV-8B: the
+        // gear came out as it "retracted" and was in at rest -- owner, 2026-10-27). Then each
+        // leg swings down to where its wheel hangs lowest under its hinge. Measured by the wheel's
+        // lowest point, not its centre: a big wheel standing on the ground (the DC-3's, ~0.6 m
+        // radius) put its centre past the threshold and the gear came out "stored retracted".
+        float wheelMin = 1e10f, contactMin = 1e10f;
+        for (size_t k = 0; k < legs.size(); k++)
+            if (legHasWheel[k])
+                wheelMin = floatMin(wheelMin, legWheelLow[k]);
+        if (const Shape* contact = _shape->LandContactLevel())
+            for (int p = 0; p < contact->NPos(); p++)
+                contactMin = floatMin(contactMin, contact->Pos(p).Y());
+        _a1GearRestUp = wheelMin < 1e9f && contactMin < 1e9f && wheelMin - contactMin > 0.4f;
+        if (_a1GearRestUp)
+        {
+            std::vector<float> legAngle(legs.size(), 0.0f);
+            for (size_t k = 0; k < legs.size(); k++)
+            {
+                if (!legHasWheel[k])
+                    continue;
+                const Vector3 arm = legWheel[k] - legHinge[k];
+                float best = 1e10f;
+                for (int deg = -170; deg <= 170; deg += 2)
+                {
+                    const float a = deg * (H_PI / 180);
+                    const float y = Matrix4(MRotationX, a).Rotate(arm).Y();
+                    if (y < best - 1e-4f)
+                    {
+                        best = y;
+                        legAngle[k] = a;
+                    }
+                }
+            }
+            for (int i = 0; i < _nA1Gear && i < (int)partLeg.size(); i++)
+                _a1GearDownAngle[i] = legAngle[partLeg[i]];
+        }
+        // gear doors: shut as the gear goes up (A-10 -- owner, 2026-10-27: "Klappen bleiben offen")
+        for (int i = 0; !legs.empty() && !_a1GearRestUp && memory && i < lod0->NNamedSel() && _nA1Hatch < MaxA1Hatches;
+             i++)
+        {
+            const auto& sel = lod0->NamedSel(i);
+            const std::string name = lower(sel.Name());
+            const std::string id = legOf(name);
+            if (id.empty() || name.find("hatch") == std::string::npos || name.find("_axis") != std::string::npos ||
+                sel.Size() <= 0)
+                continue;
+            const std::string axis = name + "_axis";
+            if (memory->FindNamedSel(axis.c_str()) < 0)
+                continue;
+            float legX = 0;
+            bool haveLeg = false;
+            for (const Leg& leg : legs)
+                if (leg.id == id)
+                {
+                    legX = leg.centre.X();
+                    haveLeg = true;
+                }
+            if (!haveLeg)
+                continue;
+            AnimationRotation& door = _a1Hatch[_nA1Hatch];
+            door.Init(_shape, sel.Name(), nullptr, axis.c_str(), nullptr, true);
+            if (door.GetSelection(0) < 0)
+                continue;
+            // lowest point and centre of the door at each candidate angle
+            float bestY = -1e10f, bestSide = 1e10f, bestA = 0;
+            std::vector<std::pair<float, float>> score; // (min y, |centre x - leg x|) per angle
+            for (int deg = -150; deg <= 150; deg += 2)
+            {
+                Matrix4 rot;
+                door.GetRotation(rot, deg * (H_PI / 180), 0);
+                float minY = 1e10f;
+                Vector3 c = VZero;
+                for (int v = 0; v < sel.Size(); v++)
+                {
+                    const Vector3 p = rot.FastTransform(lod0->Pos(sel[v]));
+                    minY = floatMin(minY, p.Y());
+                    c += p;
+                }
+                c *= 1.0f / sel.Size();
+                score.push_back({minY, fabs(c.X() - legX)});
+                bestY = floatMax(bestY, minY);
+            }
+            for (size_t k = 0; k < score.size(); k++)
+                if (score[k].first >= bestY - 0.03f && score[k].second < bestSide)
+                {
+                    bestSide = score[k].second;
+                    bestA = (-150 + 2 * (int)k) * (H_PI / 180);
+                }
+            // The model's own angle (its binarised model.cfg: the door's rotation driven by the gear)
+            // where it has one. Its sign is in the model's axis convention, not necessarily ours: the
+            // way that shuts the door by the measure above is taken.
+            float cfgAngle = 0;
+            if (const auto* anims = Poseidon::Asset::Formats::FindModelAnimations((const char*)_shape->GetName()))
+                for (const auto& a : *anims)
+                    if (a.bone == name && a.type <= 3 && a.source.find("gear") != std::string::npos &&
+                        fabs(a.angle1 - a.angle0) > 1e-3f)
+                        cfgAngle = a.angle1 - a.angle0;
+            const float heuristic = bestA;
+            if (cfgAngle != 0)
+            {
+                const auto measure = [&](float angle) {
+                    Matrix4 rot;
+                    door.GetRotation(rot, angle, 0);
+                    float minY = 1e10f;
+                    Vector3 c = VZero;
+                    for (int v = 0; v < sel.Size(); v++)
+                    {
+                        const Vector3 p = rot.FastTransform(lod0->Pos(sel[v]));
+                        minY = floatMin(minY, p.Y());
+                        c += p;
+                    }
+                    c *= 1.0f / sel.Size();
+                    return std::pair<float, float>(minY, fabs(c.X() - legX));
+                };
+                const auto plus = measure(fabs(cfgAngle)), minus = measure(-fabs(cfgAngle));
+                const bool takePlus = plus.first > minus.first + 0.03f ||
+                                      (fabs(plus.first - minus.first) <= 0.03f && plus.second <= minus.second);
+                bestA = takePlus ? fabs(cfgAngle) : -fabs(cfgAngle);
+            }
+            _a1HatchAngle[_nA1Hatch++] = bestA;
+            LOG_INFO(Graphics, "{}: Arma 1 gear door '{}' shuts by {:.0f} deg ({}; estimate {:.0f})", (const char*)GetName(),
+                     name, bestA * (180 / H_PI), cfgAngle != 0 ? "model.cfg angle" : "estimated", heuristic * (180 / H_PI));
+        }
+        if (const auto* anims = Poseidon::Asset::Formats::FindModelAnimations((const char*)_shape->GetName()); anims && !legs.empty())
+            for (const auto& a : *anims)
+                if (a.source.find("gear") != std::string::npos)
+                    LOG_INFO(Graphics, "{}: model.cfg '{}' bone '{}' source '{}' type {} value {:.2f}..{:.2f} angle {:.1f}..{:.1f} deg "
+                                       "offset {:.2f}..{:.2f}{}",
+                             (const char*)GetName(), a.name, a.bone, a.source, a.type, a.minValue, a.maxValue,
+                             a.angle0 * (180 / H_PI), a.angle1 * (180 / H_PI), a.offset0, a.offset1,
+                             a.hasAxis ? "" : " (no axis)");
+        BuildA1CfgGear();
         if (!legs.empty())
-            LOG_INFO(Graphics, "{}: Arma 1 gear, {} legs, {} parts animated", (const char*)GetName(), legs.size(), _nA1Gear);
+            LOG_INFO(Graphics, "{}: Arma 1 gear, {} legs, {} parts animated{}, {} doors", (const char*)GetName(),
+                     legs.size(), _nA1Gear, _a1GearRestUp ? ", stored retracted (swings down)" : "", _nA1Hatch);
     }
 
     _altRadarIndicator.Init(_shape, par >> "IndicatorAltRadar");
@@ -638,6 +995,13 @@ void Airplane::Simulate(float deltaT, SimulationImportance prec)
     delta = !_engineOff - _rpm;
     Limit(delta, -0.1f * deltaT, +0.1f * deltaT);
     _rpm += delta;
+
+    // Arma 1 wheels roll with the ground speed (a ~0.35 m wheel; the A-10's stood still)
+    if (_landContact && (Type()->_nA1Gear > 0 || !Type()->_a1CfgGear.empty()))
+    {
+        _a1WheelPhase += ModelSpeed()[2] * deltaT / 0.35f;
+        _a1WheelPhase = fmodf(_a1WheelPhase, 2 * H_PI);
+    }
     Limit(_rpm, 0, 1);
 
     delta = _thrustWanted - _thrust;
@@ -683,6 +1047,23 @@ void Airplane::Simulate(float deltaT, SimulationImportance prec)
     _rudder += delta;
     Limit(_rudder, -1, +1);
 
+    // (OP) planeRoll: full aileron while the roll lasts, then on until upright; the elevator neutral, the pilot's
+    // helper steering again after (the show's barrel rolls: set by a script frame by frame, the orientation fought
+    // the flight model and the cockpit shook, owner 2026-11-01)
+    if (_scriptRollDir != 0.0f)
+    {
+        if (_landContact || IsDammageDestroyed() ||
+            (Glob.time.toFloat() > _scriptRollUntil && DirectionUp().Y() > 0.9f))
+        {
+            _scriptRollDir = 0.0f;
+        }
+        else
+        {
+            _aileronWanted = -_scriptRollDir;
+            _elevatorWanted = 0.0f;
+        }
+    }
+
     delta = _aileronWanted - _aileron;
     Limit(delta, -4 * deltaT, 4 * deltaT);
     _aileron += delta;
@@ -694,6 +1075,35 @@ void Airplane::Simulate(float deltaT, SimulationImportance prec)
     Limit(_elevator, -1, +1);
 
     bool doServo = false;
+
+    // (OP) an AI pilot high and fast, and not landing, flies with the gear up: its path following (PathAutopilot) asks
+    // for the gear down, and the A-10s of the feature reel flew their whole attack with the wheels hanging (owner,
+    // 2026-11-01: "the a10 wheel looks wrong"). The joystick's auto-gear-up (JoystickDirPilot) is the same rule.
+    if (_pilotGear && !_landContact && PilotUnit() && !PilotUnit()->IsAnyPlayer() &&
+        CruisingFlight() &&
+        ModelSpeed().Z() > GetType()->GetMaxSpeedMs() * 0.5f &&
+        Position().Y() - GLandscape->SurfaceYAboveWater(Position().X(), Position().Z()) > 80.0f)
+    {
+        _pilotGear = false;
+    }
+
+    // (OP) POSEIDON_PLANE_GEAR_LOG=1: each change of a plane's gear wish or damage, with its state, height and speed
+    {
+        static const bool gearLog = [] {
+            const char* e = std::getenv("POSEIDON_PLANE_GEAR_LOG");
+            return e && *e == '1';
+        }();
+        const int code = (_pilotGear ? 1 : 0) | (_gearDammage ? 2 : 0) | (_landContact ? 4 : 0) | (CruisingFlight() ? 8 : 0);
+        if (gearLog && code != _gearLogCode)
+        {
+            _gearLogCode = code;
+            LOG_INFO(Physics, "Plane gear: {} gearWanted {} damaged {} landContact {} cruising {} height {:.0f} speed {:.0f}",
+                     (const char*)GetDebugName(), int(_pilotGear), int(_gearDammage), int(_landContact),
+                     int(CruisingFlight()),
+                     Position().Y() - GLandscape->SurfaceYAboveWater(Position().X(), Position().Z()),
+                     ModelSpeed().Z());
+        }
+    }
 
     float gearWanted = 1 - _pilotGear;
     if (_gearDammage)
@@ -763,6 +1173,12 @@ void Airplane::Simulate(float deltaT, SimulationImportance prec)
 
         float maxSpeed = GetType()->GetMaxSpeedMs();
         float spdCoef = Interpolativ(speed.Z(), maxSpeed * 0.66f, maxSpeed * 1.15f, 1, 0);
+        // (OP) backing on the ground (AirplaneType::_taxiReverse; owner, 2026-11-01: "reverse during taxi is not
+        // working" -- the wanted speed is held at 0 or more): a gentle push back, to a walking pace
+        if (_reverse > 0 && _landContact && speed.Z() > -3.0f)
+        {
+            force[2] -= _reverse * GetMass() * 1.5f;
+        }
         force[2] += _thrust * GetMass() * sqrt(maxSpeed) * (0.4 * G_CONST / 13) * altCoef * spdCoef;
         // real aoa - angle between plane axis and plane speed direction
         // assume x==sin(x) for small x
@@ -1197,6 +1613,12 @@ void Airplane::Simulate(float deltaT, SimulationImportance prec)
                     saturateMax(_crashVolume, crash);
 
                     CrashDammage(crash);
+                    // (OP) a plane flown into the ground goes up in a fireball (owner, 2026-11-01: "make sure if a
+                    // plane crashes to the ground it will end in a fireball explosion")
+                    // -- flown into it: a plane parked on a carrier deck or a pad settles onto it at mission start with a
+                    // hard contact but no speed, and went up with the planes beside it (Showcase_Jets, 2026-11-05)
+                    if (crash > 5 && !_waterContact && _speed.SquareSize() > Square(15.0f))
+                        CrashFireball();
                     if (IsLocal() && crash > 5)
                     {
                         float maxTime = 5 - crash * 0.2;
@@ -1248,6 +1670,9 @@ void Airplane::Simulate(float deltaT, SimulationImportance prec)
 
         if (_isDead && (_landContact || _objectContact))
         {
+            // (OP) a plane shot down goes up in a fireball where it strikes, not only a puff of its smoke
+            if (!_waterContact && _speed.SquareSize() > Square(15.0f))
+                CrashFireball();
             NeverDestroy();
             SmokeSourceVehicle* smoke = dyn_cast<SmokeSourceVehicle>(GetSmoke());
             if (smoke)
@@ -1448,17 +1873,61 @@ void Airplane::Animate(int level)
         Type()->_rotorStill.Hide(_shape, level);
     }
 
-    Matrix4 fGear(MRotationX, -_gearsUp * (H_PI * 0.58));
+    Matrix4 fGear(MRotationX, -_gearsUp * (H_PI * Type()->_gearFrontAngle));
     Type()->_fWheel.Apply(_shape, fGear, level);
-    Matrix4 bGear(MRotationX, -_gearsUp * (H_PI * 0.45));
+    // (folded, then shifted in the plane's axes: the right factor applies first)
+    Matrix4 bGear = Matrix4(MTranslation, Type()->_gearMainShift * _gearsUp) *
+                    Matrix4(MRotationX, -_gearsUp * (H_PI * Type()->_gearMainAngle));
+    if (Type()->_gearHideUp && _gearsUp > 0.98f)
+    {
+        // fully up: each leg collapsed onto its hinge (Apply scales about it), which is inside the airframe
+        const Matrix4 gone(MScale, 0.001f, 0.001f, 0.001f);
+        fGear = fGear * gone;
+        bGear = bGear * gone;
+    }
     Type()->_rWheel.Apply(_shape, bGear, level);
     Type()->_lWheel.Apply(_shape, bGear, level);
     // Arma 1 legs retract forward about their own axes (A-10); the nose leg like OFP's
     // front wheel, the main legs like its rear ones
-    for (int i = 0; i < Type()->_nA1Gear; i++)
+    const auto& cfgGear = Type()->_a1CfgGear;
+    if (!cfgGear.empty())
     {
-        Type()->_a1Gear[i].Apply(_shape, Type()->_a1GearFront[i] ? fGear : bGear, level);
+        // the model's own gear (BuildA1CfgGear): each part by its own angle, carried by its parent
+        std::vector<Matrix4> world(cfgGear.size(), Matrix4(MIdentity));
+        for (size_t i = 0; i < cfgGear.size(); i++)
+        {
+            const auto& part = cfgGear[i];
+            Matrix4 local(MIdentity);
+            if (part.animated)
+            {
+                const float span = part.value1 - part.value0;
+                float p = fabs(span) > 1e-6f ? (_gearsUp - part.value0) / span : (_gearsUp >= part.value1 ? 1.0f : 0.0f);
+                saturate(p, 0, 1);
+                local = RotationAboutAxis(part.centre, part.axis, part.angle0 + p * (part.angle1 - part.angle0));
+            }
+            if (part.wheel && fabs(_a1WheelPhase) > 1e-4f)
+                local = local * Matrix4(MTranslation, part.wheelCentre) * Matrix4(MRotationX, _a1WheelPhase) *
+                        Matrix4(MTranslation, -part.wheelCentre);
+            world[i] = part.parent >= 0 ? world[part.parent] * local : local;
+            if (part.sel.GetSelection(level) >= 0)
+                part.sel.Transform(_shape, world[i], level);
+        }
     }
+    for (int i = 0; cfgGear.empty() && i < Type()->_nA1Gear; i++)
+    {
+        Matrix4 leg = Type()->_a1GearRestUp ? Matrix4(MRotationX, Type()->_a1GearDownAngle[i] * (1 - _gearsUp))
+                                            : (Type()->_a1GearFront[i] ? fGear : bGear);
+        if (Type()->_a1GearWheel[i] && fabs(_a1WheelPhase) > 1e-4f)
+        {
+            // spin about the wheel's own centre, then swing with the leg about its hinge:
+            // Apply wraps the matrix about the hinge, so the spin goes in hinge-relative
+            const Vector3 rel = Type()->_a1GearWheelCentre[i] - Type()->_a1Gear[i].Center(level);
+            leg = leg * Matrix4(MTranslation, rel) * Matrix4(MRotationX, _a1WheelPhase) * Matrix4(MTranslation, -rel);
+        }
+        Type()->_a1Gear[i].Apply(_shape, leg, level);
+    }
+    for (int i = 0; cfgGear.empty() && i < Type()->_nA1Hatch; i++)
+        Type()->_a1Hatch[i].Rotate(_shape, Type()->_a1HatchAngle[i] * _gearsUp, level);
 
     if (_mGunFireFrames > 0 || Glob.uiTime < _mGunFireTime + 0.05)
     {
@@ -1539,6 +2008,11 @@ void Airplane::Deanimate(int level)
     {
         Type()->_a1Gear[i].Restore(_shape, level);
     }
+    for (int i = 0; i < Type()->_nA1Hatch; i++)
+        Type()->_a1Hatch[i].Restore(_shape, level);
+    for (const auto& part : Type()->_a1CfgGear)
+        if (part.sel.GetSelection(level) >= 0)
+            part.sel.Restore(_shape, level);
     base::Deanimate(level);
 }
 
@@ -1593,7 +2067,14 @@ void AirplaneAuto::Simulate(float deltaT, SimulationImportance prec)
                     Vector3 accel = DirectionWorldToModel(_acceleration);
                     float changeAccel = (speedWanted - relSpeed) * (1 / EST_DELTA) - accel[2];
 
-                    if (fabs(speedWanted) < 2)
+                    if (_reverse > 0)
+                    {
+                        // (OP) backing (AirplaneType::_taxiReverse): the wheel brake off, or it holds the plane
+                        // still against the push back (and zeroes its speed below 0.7 m/s)
+                        _thrustWanted = 0;
+                        _pilotBrake = 0;
+                    }
+                    else if (fabs(speedWanted) < 2)
                     {
                         _thrustWanted = 0;
                         _pilotBrake = 1;
@@ -1636,6 +2117,21 @@ void AirplaneAuto::Simulate(float deltaT, SimulationImportance prec)
                     const float surfY = GLOB_LAND->SurfaceYAboveWater(tPos.X(), tPos.Z());
                     saturateMax(maxSurfaceY, surfY);
                     tPos += step;
+                }
+                // (OP) a fast jet sees the ground further ahead (2026-11-05, Arma 1 Su-34 at 950 km/h and AV-8B at
+                // 640 km/h flew into Sara's central ridge -- the ground climbs 280 m in 300 m -- seconds after a FLY
+                // start, while CWA's Su-25 and A-10 on the very same tracks cleared it): the two seconds above are
+                // 300 m at CWA's cruise but the pull-up a jet needs grows with the square of its speed. Above
+                // 150 m/s (540 km/h, faster than any CWA plane cruises) the ground is looked at further along the
+                // flight path, up to 8 s; the estimated position itself stays two seconds ahead, so the height loop
+                // is CWA's -- it just climbs early for a ridge it would not clear. At CWA speeds nothing changes.
+                {
+                    const float terrainT = floatMin(estT + (ModelSpeed().Z() - 150.0f) * 0.04f, 8.0f);
+                    for (float t = estT + 0.5f; t <= terrainT; t += 0.5f)
+                    {
+                        const Vector3 aPos = Position() + _speed * t;
+                        saturateMax(maxSurfaceY, GLOB_LAND->SurfaceYAboveWater(aPos.X(), aPos.Z()));
+                    }
                 }
 
                 float estHeight = estPos.Y() - maxSurfaceY;
@@ -2173,6 +2669,48 @@ void AirplaneAuto::Simulate(float deltaT, SimulationImportance prec)
                     }
                 }
                 Limit(_aileronWanted, -maxAilerons, +maxAilerons);
+
+                // Diagnostic (2026-11-05, Arma 1 Su-34 and AV-8B fall out of the sky seconds after a FLY start
+                // while CWA's Su-25 and the A-10 fly on; OP_PLANE_DIAG=1): the AI pilot's height loop, 5x a second
+                {
+                    static const bool planeDiag = [] {
+                        const char* e = getenv("OP_PLANE_DIAG");
+                        return e && *e == '1';
+                    }();
+                    if (planeDiag && !QIsManual())
+                    {
+                        if (!_planeDiagHead)
+                        {
+                            _planeDiagHead = true;
+                            const Matrix3 invI = InvInertia();
+                            LOG_INFO(Physics,
+                                     "PLANEDIAG {} type: mass {:.0f} invInertia {:.6f} {:.6f} {:.6f} radius {:.1f} maxSpeed "
+                                     "{:.0f} landing {:.0f} stall {:.0f} km/h elevSens {:.2f} ailSens {:.2f} noseDown {:.2f} "
+                                     "defHeight {:.0f} com {:.2f} {:.2f} {:.2f}",
+                                     (const char*)GetDebugName(), GetMass(), invI(0, 0), invI(1, 1), invI(2, 2),
+                                     GetRadius(), GetType()->GetMaxSpeedMs() * 3.6f, landingSpeed * 3.6f,
+                                     stallSpeed * 3.6f, Type()->_elevatorSensitivity, Type()->_aileronSensitivity,
+                                     Type()->_noseDownCoef, _defPilotHeight, GetCenterOfMass().X(),
+                                     GetCenterOfMass().Y(), GetCenterOfMass().Z());
+                        }
+                        _planeDiagT -= deltaT;
+                        if (_planeDiagT <= 0)
+                        {
+                            _planeDiagT = 0.2f;
+                            const Vector3 angModel = DirectionWorldToModel(_angVelocity);
+                            LOG_INFO(Physics,
+                                     "PLANEDIAG {} state {} h {:.1f} est {:.1f} want {:.1f} spd {:.0f} {:.1f} {:.1f} acc "
+                                     "{:.1f} {:.1f} {:.1f} dive {:.3f} want {:.3f} bank {:.3f} want {:.3f} elev {:.3f} "
+                                     "want {:.3f} ail {:.3f} ang {:.2f} {:.2f} {:.2f} aoa {:.3f} thrust {:.2f} flaps {:.1f} "
+                                     "gear {:.2f}",
+                                     (const char*)GetDebugName(), int(_planeState), height, estHeight, _pilotHeight,
+                                     ModelSpeed().Z() * 3.6f, ModelSpeed().Y(), ModelSpeed().X(), _acceleration.X(),
+                                     _acceleration.Y(), _acceleration.Z(), dive, diveWanted, bank, bankWanted,
+                                     _elevator, _elevatorWanted, _aileron, angModel.X(), angModel.Y(), angModel.Z(), aoa,
+                                     _thrust, _flaps, _gearsUp);
+                        }
+                    }
+                }
 
 #if _ENABLE_CHEATS
                 if (CHECK_DIAG(DECombat) && GLOB_WORLD->CameraOn() == this)

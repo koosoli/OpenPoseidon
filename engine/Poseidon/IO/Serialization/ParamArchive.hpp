@@ -92,6 +92,8 @@ protected:
 	Pass _pass;
 	void *_params;
 	bool _saving;
+	// saving into a freshly created array class: subclasses are appended without the name search
+	bool _appendItems = false;
 
 	static RString _errorContext;
 
@@ -384,6 +386,9 @@ public:
 			if (!OpenSubclass(name, arCls)) ON_ERROR(LSNoEntry, name);
 
 			PARAM_CHECK(arCls.Serialize("items", n, minVersion))
+			// the class was just created and its items are named Item0..ItemN-1: append them without the
+			// duplicate search, which made saving a long array quadratic (Arma 3 savegame, 2026-11-23)
+			arCls._appendItems = true;
 		}
 		else if (_pass == PassSecond)
 		{
@@ -428,6 +433,9 @@ public:
 			if (!OpenSubclass(name, arCls)) ON_ERROR(LSNoEntry, name);
 
 			PARAM_CHECK(arCls.Serialize("items", n, minVersion))
+			// the class was just created and its items are named Item0..ItemN-1: append them without the
+			// duplicate search, which made saving a long array quadratic (Arma 3 savegame, 2026-11-23)
+			arCls._appendItems = true;
 		}
 		else if (_pass == PassSecond)
 		{
@@ -547,6 +555,9 @@ public:
 			if (!OpenSubclass(name, arCls)) ON_ERROR(LSNoEntry, name);
 
 			PARAM_CHECK(arCls.Serialize("items", n, minVersion))
+			// the class was just created and its items are named Item0..ItemN-1: append them without the
+			// duplicate search, which made saving a long array quadratic (Arma 3 savegame, 2026-11-23)
+			arCls._appendItems = true;
 		}
 		else if (_pass == PassSecond)
 		{
@@ -591,6 +602,9 @@ public:
 			if (!OpenSubclass(name, arCls)) ON_ERROR(LSNoEntry, name);
 
 			PARAM_CHECK(arCls.Serialize("items", n, minVersion))
+			// the class was just created and its items are named Item0..ItemN-1: append them without the
+			// duplicate search, which made saving a long array quadratic (Arma 3 savegame, 2026-11-23)
+			arCls._appendItems = true;
 		}
 		else if (_pass == PassSecond)
 		{

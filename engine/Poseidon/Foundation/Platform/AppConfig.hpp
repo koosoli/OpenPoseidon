@@ -181,6 +181,23 @@ class AppConfig
     {
         return !_arma3Root.empty() ? 3 : !_arma2Root.empty() ? 2 : !_arma1Root.empty() ? 1 : 0;
     }
+    /// MENU-SWITCH-PATHS: each game's own folder as given, independent of the others (several of
+    /// --arma1/--arma2/--arma3 may be given together). GetArma1Root()/GetArmaGeneration() above keep
+    /// their "newest generation wins" meaning; nothing reads these yet.
+    const std::string& GetArma1OnlyRoot() const { return _arma1Root; }
+    const std::string& GetArma2OnlyRoot() const { return _arma2Root; }
+    const std::string& GetArma3OnlyRoot() const { return _arma3Root; }
+    /// Root for generation 1, 2 or 3 (ArmaGame value); empty for anything else.
+    const std::string& GetArmaRootForGeneration(int generation) const
+    {
+        static const std::string kNone;
+        return generation == 1 ? _arma1Root : generation == 2 ? _arma2Root : generation == 3 ? _arma3Root : kNone;
+    }
+    /// How many of --arma1/--arma2/--arma3 were given (0..3).
+    int GetArmaRootCount() const
+    {
+        return int(!_arma1Root.empty()) + int(!_arma2Root.empty()) + int(!_arma3Root.empty());
+    }
     /// --arma2oa: the Arma 2: Operation Arrowhead folder (Expansion, BAF, PMC, ACR), optional.
     const std::string& GetArma2OaRoot() const { return _arma2OaRoot; }
     /// --arma1-mission / --arma2-mission / --arma3-mission: mission folder inside the mounted

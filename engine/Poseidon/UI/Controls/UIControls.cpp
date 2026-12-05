@@ -2313,6 +2313,15 @@ bool CButton::OnKeyUp(unsigned nChar, unsigned nRepCnt, unsigned nFlags)
 {
     if (IsUiConfirmKey(nChar))
     {
+        // An orphan KEY_UP: the KEY_DOWN went to another control (a display that has closed on
+        // it) and only the release reaches us. Without this the Enter that closes one dialog
+        // carried on to the next display's default button (VBS1R: it started the mission from
+        // the editor). Same guard CActiveText already has; _state is set by our own OnKeyDown.
+        // Ported from VBS1 Remastered (GPLv3) commit 3d6a659.
+        if (!_state)
+        {
+            return false;
+        }
         _state = false;
         PlaySound(_clickSound);
         if (_action.GetLength() > 0)

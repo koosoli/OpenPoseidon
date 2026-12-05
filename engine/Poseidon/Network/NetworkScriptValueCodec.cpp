@@ -5,6 +5,8 @@
 #include <Poseidon/IO/Streams/QBStream.hpp>
 
 #include <string.h>
+#include <cstdlib>
+#include <Poseidon/Foundation/Logging/Logging.hpp>
 
 namespace Poseidon
 {
@@ -151,6 +153,8 @@ bool SerializeScriptValue(QOStream& out, GameValuePar value)
     {
         Object* object = GetValObject(value);
         NetworkId id = object ? object->GetNetworkId() : NetworkId::Null();
+        if (std::getenv("POSEIDON_TRACE_SCRIPT_OBJECTS"))
+            LOG_INFO(Network, "Script object encode: present={} id={}:{}", object != nullptr, id.creator, id.id);
         out.write(&id, sizeof(id));
         return true;
     }
@@ -248,6 +252,9 @@ GameValue DeserializeScriptValue(QIStream& in, ResolveNetworkObjectFn resolveObj
             return GameValue();
         }
         NetworkObject* object = resolveObject ? resolveObject(resolveContext, id) : nullptr;
+        if (std::getenv("POSEIDON_TRACE_SCRIPT_OBJECTS"))
+            LOG_INFO(Network, "Script object decode: id={}:{} resolved={} isObject={}", id.creator, id.id,
+                     object != nullptr, dynamic_cast<Object*>(object) != nullptr);
         return GameValueExt(dynamic_cast<Object*>(object));
     }
     if (type == GameGroup)

@@ -488,4 +488,93 @@ TEST_CASE("Evaluator - Complex function registration", "[evaluator][functions][i
     }
 }
 
+
+// Arma 3 reserves command names: with s_commandsBeforeVariables set, a global variable of a
+// function's name (WarlordsEnoch ended up with one called "default") no longer turns the
+// function into a variable read.
+TEST_CASE("Evaluator - Commands before variables (Arma 3)", "[evaluator][functions][arma3]")
+{
+    EvaluatorFixture fixture;
+
+    GameFunction quadruple(
+        GameScalar, "quadruple", [](const GameState*, GameValuePar arg) -> GameValue
+        { return GameValue((float)arg * 4.0f); }, GameScalar);
+    GGameState.NewFunction(quadruple);
+    GGameState.VarSet("quadruple", GameValue(7.0f), false, false);
+
+    SECTION("Operation Flashpoint: the variable hides the function")
+    {
+        GameState::s_commandsBeforeVariables = nullptr;
+        GGameState.Evaluate("quadruple 2");
+        REQUIRE(GGameState.GetLastError() != EvalOK);
+    }
+
+    SECTION("Arma 3: the function is used")
+    {
+        GameState::s_commandsBeforeVariables = [] { return true; };
+        GameValue result = GGameState.Evaluate("quadruple 2");
+        REQUIRE(GGameState.GetLastError() == EvalOK);
+        REQUIRE((float)result == Catch::Approx(8.0f));
+        // the variable itself is still there for getVariable
+        REQUIRE((float)GGameState.VarGet("quadruple") == Catch::Approx(7.0f));
+        GameState::s_commandsBeforeVariables = nullptr;
+    }
+
+    GGameState.VarDelete("quadruple");
+}
+
+
+// Arma 3's forEach gives the value of the code's last run (Escape from Tanoa writes
+// `{if (c)} forEach _players then {...}`); Operation Flashpoint's gives nothing.
+TEST_CASE("Evaluator - forEach value (Arma 3)", "[evaluator][functions][arma3]")
+{
+    EvaluatorFixture fixture;
+
+    SECTION("Operation Flashpoint: nothing")
+    {
+        GameState::s_codeValues = false;
+        GameValue result = GGameState.Evaluate("{_x * 2} forEach [1, 2, 3]");
+        REQUIRE(GGameState.GetLastError() == EvalOK);
+        REQUIRE((result.GetType() & GameNothing) != 0);
+    }
+
+    SECTION("Arma 3: the value of the last run")
+    {
+        GameState::s_codeValues = true;
+        GameValue result = GGameState.Evaluate("{_x * 2} forEach [1, 2, 3]");
+        const EvalError error = GGameState.GetLastError();
+        GameState::s_codeValues = false;
+        REQUIRE(error == EvalOK);
+        REQUIRE(result.GetType() == GameScalar);
+        REQUIRE((float)result == Catch::Approx(6.0f));
+    }
+}
+
+
+// A recursion without an end is refused once the calls nest too deep, instead of running the
+// native stack out (MP_GroundSupport02: BIS_fnc_getTurrets on a turret config that leads back to
+// itself).
+TEST_CASE("Evaluator - endless recursion is an error, not a crash", "[evaluator][functions]")
+{
+    EvaluatorFixture fixture;
+    GGameState.VarSet("recurseforever", GameValue(RString("call recurseforever")), false, false);
+    GGameState.Evaluate("call recurseforever");
+    REQUIRE(GGameState.GetLastError() != EvalOK);
+    GGameState.VarDelete("recurseforever");
+}
+
+
+// A recursion deeper than 64 calls is legitimate: the evaluator's context stack held 64 and wrote
+// one past its end on the 64th.
+TEST_CASE("Evaluator - recursion deeper than 64 calls", "[evaluator][functions]")
+{
+    EvaluatorFixture fixture;
+    GGameState.VarSet("countdown", GameValue(RString("if (_this > 0) then {(_this - 1) call countdown} else {42}")),
+                      false, false);
+    GameValue result = GGameState.Evaluate("100 call countdown");
+    REQUIRE(GGameState.GetLastError() == EvalOK);
+    REQUIRE((float)result == Catch::Approx(42.0f));
+    GGameState.VarDelete("countdown");
+}
+
 #pragma clang diagnostic pop

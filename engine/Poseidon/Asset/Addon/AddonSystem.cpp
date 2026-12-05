@@ -1,5 +1,56 @@
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/Asset/Addon/AddonSystem.hpp>
+#include <Poseidon/Dev/Diag/OpDiag.hpp> // OpDiag hooks (from Open Malprave), empty unless POSEIDON_DIAG
+#include <algorithm>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#if POSEIDON_DIAG
+namespace
+{
+// (debug idea 2) path (lower case) -> "addon=value" per addon that writes it, merge order; heap-held, never freed
+std::unordered_map<std::string, std::vector<std::string>>& Provenance()
+{
+    static auto* m = new std::unordered_map<std::string, std::vector<std::string>>();
+    return *m;
+}
+
+std::string ProvValue(const Poseidon::ParamEntry& e)
+{
+    if (e.IsClass())
+        return "class";
+    if (e.IsArray())
+    {
+        std::string out = "{";
+        for (int i = 0; i < e.GetSize() && i < 24; i++)
+        {
+            const Poseidon::IParamArrayValue& v = e[i];
+            out += (i ? ", " : "");
+            out += v.IsArrayValue() ? std::string("{...}") : std::string((const char*)Poseidon::RString(v.GetValue()));
+        }
+        return out + (e.GetSize() > 24 ? ", ...}" : "}");
+    }
+    return std::string((const char*)Poseidon::RString(e));
+}
+
+void RecordProvenance(const Poseidon::ParamEntry& cls, const std::string& prefix, const std::string& addon, int depth)
+{
+    if (depth > 12)
+        return;
+    for (int i = 0; i < cls.GetEntryCount(); i++)
+    {
+        const Poseidon::ParamEntry& e = cls.GetEntry(i);
+        std::string path = prefix.empty() ? std::string((const char*)e.GetName())
+                                          : prefix + "/" + (const char*)e.GetName();
+        std::transform(path.begin(), path.end(), path.begin(), [](unsigned char c) { return (char)tolower(c); });
+        Provenance()[path].push_back(addon + "=" + ProvValue(e));
+        if (e.IsClass())
+            RecordProvenance(e, path, addon, depth + 1);
+    }
+}
+} // namespace
+#endif
 #include <Poseidon/Asset/Addon/AddonInfo.hpp>
 #include <Poseidon/Core/ModSystem.hpp>
 #include <Poseidon/IO/FileServer.hpp>
@@ -8,6 +59,7 @@
 #include <Poseidon/UI/Locale/Stringtable/Stringtable.hpp>
 #include <Poseidon/Foundation/Types/Pointers.hpp>
 #include <filesystem>
+#include <cctype>
 #include <string>
 #include <system_error>
 #include <Poseidon/Foundation/Containers/Array.hpp>
@@ -29,6 +81,7 @@ namespace Poseidon
 
 AddonSystem::AddonInfoMap AddonSystem::s_addonRegistry;
 AutoArray<SRef<ParamFile>> AddonSystem::s_addonConfigs;
+AutoArray<const ParamFile*> AddonSystem::s_ownFeaturePackConfigs;
 
 namespace
 {
@@ -61,6 +114,21 @@ bool ResolveAddonFile(RStringB dir, const char* name, RString& resolvedPath)
     return false;
 }
 } // namespace
+
+void AddonSystem::ConfigProvenance(const char* path, AutoArray<RString>& out)
+{
+    out.Clear();
+#if POSEIDON_DIAG
+    std::string p(path ? path : "");
+    std::transform(p.begin(), p.end(), p.begin(), [](unsigned char c) { return (char)tolower(c); });
+    while (!p.empty() && p.back() == '/')
+        p.pop_back();
+    auto it = Provenance().find(p);
+    if (it != Provenance().end())
+        for (const std::string& s : it->second)
+            out.Add(RString(s.c_str()));
+#endif
+}
 
 void AddonSystem::RegisterAddon(RString name, RString prefix)
 {
@@ -170,7 +238,17 @@ bool AddonSystem::CheckVersion(const RString& prefix, const ParamEntry& addon)
     return true;
 }
 
-bool AddonSystem::ParseAddonConfig(const RString& prefixPath)
+bool AddonSystem::IsOwnFeaturePack(const char* archivePath)
+{
+    if (!archivePath)
+        return false;
+    std::string path(archivePath);
+    for (char& c : path)
+        c = c == '\\' ? '/' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return path.find("/assets/mods/@op_") != std::string::npos;
+}
+
+bool AddonSystem::ParseAddonConfig(const RString& prefixPath, bool ownFeaturePack)
 {
     RString filename;
 
@@ -201,6 +279,8 @@ bool AddonSystem::ParseAddonConfig(const RString& prefixPath)
         if (CheckVersion(prefixPath, *addon))
         {
             addon->SetOwner(CheckAddonName(*addon));
+            if (ownFeaturePack)
+                s_ownFeaturePackConfigs.Add(static_cast<const ParamFile*>(addon));
             s_addonConfigs.Add(addon);
         }
         else
@@ -237,6 +317,8 @@ bool AddonSystem::ParseAddonConfig(const RString& prefixPath)
             if (CheckVersion(prefixPath, *addon))
             {
                 addon->SetOwner(CheckAddonName(*addon));
+                if (ownFeaturePack)
+                    s_ownFeaturePackConfigs.Add(static_cast<const ParamFile*>(addon));
                 s_addonConfigs.Add(addon);
             }
             else
@@ -387,11 +469,27 @@ void AddonSystem::ParseAllAddonConfigs()
         }
     }
 
+#if POSEIDON_DIAG
+    Provenance().clear(); // (a re-mount merges everything again)
+#endif
     for (int i = 0; i < resolved.Size(); i++)
     {
+#if POSEIDON_DIAG
+        // (debug idea 2) what this addon writes, before the merge, as text (triConfigSource); only with --diag
+        if (Poseidon::Dev::OpDiag::Enabled())
+            RecordProvenance(*resolved[i].addon, "", (const char*)GetAddonName(*resolved[i].addon), 0);
+#endif
         Log("Parsing addon config '%s' %s", (const char*)GetAddonName(*resolved[i].addon),
             resolved[i].preloaded ? "(preloaded)" : "");
+        // (OP) the project's own feature packs (IsOwnFeaturePack), which every player has, may change classes the
+        // retail config locks: the rifles pack's model on the retail M16 was dropped without a word (CfgWeapons is
+        // access 1). Any other addon stays bound by the locks.
+        bool trusted = false;
+        for (int t = 0; t < s_ownFeaturePackConfigs.Size() && !trusted; t++)
+            trusted = s_ownFeaturePackConfigs[t] == resolved[i].addon;
+        ParamClass::SetTrustedUpdate(trusted);
         Pars.Update(*resolved[i].addon);
+        ParamClass::SetTrustedUpdate(false);
     }
 
     Pars.SetFile(&Pars);
@@ -400,6 +498,7 @@ void AddonSystem::ParseAllAddonConfigs()
 void AddonSystem::ClearAddonConfigs()
 {
     s_addonConfigs.Clear();
+    s_ownFeaturePackConfigs.Clear();
 }
 
 } // namespace Poseidon

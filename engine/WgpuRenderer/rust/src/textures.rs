@@ -113,6 +113,19 @@ pub struct Texture2D {
     // metadata are deliberately excluded: WebGPU does not expose them, so this
     // is the portable lower bound used by residency diagnostics.
     resident_bytes: u64,
+    // FAR-FOREST-SI disk cache: a hash of what the upload held (dims and sampled bytes), 0 = unknown.
+    pub content: u64,
+}
+
+/// A cheap content hash of an upload: dims, mips and every 16th 8-byte word of the payload.
+fn upload_content_hash(tex: &TextureData) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (u64::from(tex.width) << 32 | u64::from(tex.height));
+    h = (h ^ u64::from(tex.mip_count)).wrapping_mul(0x100_0000_01b3);
+    h = (h ^ tex.bytes.len() as u64).wrapping_mul(0x100_0000_01b3);
+    for c in tex.bytes.chunks_exact(8).step_by(16) {
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x51_7cc1_b727_220a_95);
+    }
+    h | 1
 }
 
 // Handle 0 is reserved for the white fallback; slotmap versions start at 1, so a
@@ -315,6 +328,7 @@ fn build_texture(
             resident_bytes: (0..mip_level_count)
                 .map(|i| format.expected_len((width >> i).max(1), (height >> i).max(1)) as u64)
                 .sum(),
+            content: upload_content_hash(tex),
         })
 }
 
@@ -468,6 +482,8 @@ pub struct SharedTextures {
     // of evict/re-upload CYCLES. Measured worst case in the corpus is DayZ Chernarus at
     // 3,552 distinct object textures against an `object_cap` of 8,192 (lib.rs).
     bindless_leased: std::collections::HashSet<u32>,
+    // FAR-FOREST-SI disk cache: bindless slot -> content hash of the texture last put there.
+    slot_content: std::collections::HashMap<u32, u64>,
     // Original logical slot -> optional color-role slot. One descriptor, no
     // additional pixels; leased entries survive eviction and refresh on upload.
     srgb_aliases: std::collections::HashMap<u32, u32>,
@@ -485,6 +501,11 @@ pub struct SharedTextures {
     white_tex: wgpu::Texture,
     white_view: wgpu::TextureView,
     white_bind: wgpu::BindGroup,
+    // HW-RT (gfx3d/rt_shadow.rs): a COMPUTE-visible twin of the bindless texture array + the 8
+    // samplers, for the ray-query alpha test. Created on first request only (never without RT),
+    // rebuilt when the bindless array was; the fragment layout above is untouched.
+    rt_compute: Option<(wgpu::BindGroupLayout, wgpu::BindGroup, u64)>,
+    bindless_generation: u64,
 }
 
 // The 1x1 texel behind bindless slot 0 -- the fallback every unresolved texture samples.
@@ -781,6 +802,7 @@ impl SharedTextures {
             retiring_this_submission: 0,
             bindless_dirty: false,
             bindless_leased: std::collections::HashSet::new(),
+            slot_content: std::collections::HashMap::new(),
             srgb_aliases: std::collections::HashMap::new(),
             object_cap,
             partially_bound,
@@ -791,7 +813,56 @@ impl SharedTextures {
             white_tex,
             white_view,
             white_bind,
+            rt_compute: None,
+            bindless_generation: 1,
         }
+    }
+
+    /// HW-RT: the compute-visible bindless textures (binding 0, `object_cap` entries) and samplers
+    /// (binding 1, 8 entries) in one group, plus a generation that bumps whenever the array changed.
+    pub(crate) fn rt_compute_bind(&mut self, device: &wgpu::Device) -> (&wgpu::BindGroupLayout, &wgpu::BindGroup, u64) {
+        let fresh = self.rt_compute.as_ref().map(|c| c.2) == Some(self.bindless_generation);
+        if !fresh {
+            let layout = match self.rt_compute.take() {
+                Some((l, _, _)) => l,
+                None => device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("wgr_rt_bindless_layout"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: Some(std::num::NonZeroU32::new(self.object_cap.max(1)).unwrap()),
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::COMPUTE,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: Some(std::num::NonZeroU32::new(8).unwrap()),
+                        },
+                    ],
+                }),
+            };
+            let len = if self.partially_bound { self.bindless_slots.len().max(1) } else { self.object_cap.max(1) as usize };
+            let refs: Vec<&wgpu::TextureView> =
+                (0..len).map(|i| self.bindless_slots.get(i).and_then(|o| o.as_ref()).unwrap_or(&self.white_view)).collect();
+            let samplers: Vec<&wgpu::Sampler> = self.samplers.iter().collect();
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("wgr_rt_bindless_bind"),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureViewArray(&refs) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::SamplerArray(&samplers) },
+                ],
+            });
+            self.rt_compute = Some((layout, bind, self.bindless_generation));
+        }
+        let c = self.rt_compute.as_ref().unwrap();
+        (&c.0, &c.1, c.2)
     }
 
     // Texture bind group for `handle`, falling back to the 1x1 white texture.
@@ -813,6 +884,12 @@ impl SharedTextures {
         self.registry
             .get(handle)
             .map_or(&self.white_view, |t| &t.view)
+    }
+
+    /// Whether `handle` names a live image (0 and destroyed handles do not): `texture_view`
+    /// answers both with the white texel, and a caller binding a set must be able to tell.
+    pub fn is_live(&self, handle: u64) -> bool {
+        self.registry.get(handle).is_some()
     }
 
     pub fn white_view(&self) -> &wgpu::TextureView {
@@ -859,6 +936,7 @@ impl SharedTextures {
             }
             if texture.slot != 0 {
                 bound.push(texture.slot);
+                self.slot_content.insert(texture.slot, texture.content);
             }
             self.registry.ingress.insert(handle, texture);
         }
@@ -903,6 +981,7 @@ impl SharedTextures {
             if let Some(t) = self.registry.get(handle) {
                 self.bindless_slots[slot_idx as usize] = Some(t.view.clone());
                 self.bindless_dirty = true;
+                self.slot_content.insert(slot_idx, t.content);
             }
         }
         handle
@@ -969,6 +1048,7 @@ impl SharedTextures {
         {
             self.bindless_slots[lease as usize] = Some(t.view.clone());
             self.bindless_dirty = true;
+            self.slot_content.insert(lease, t.content);
             if let Some(&alias) = self.srgb_aliases.get(&lease) {
                 self.bindless_slots[alias as usize] = Self::srgb_view(t);
             }
@@ -1100,6 +1180,7 @@ impl SharedTextures {
             self.partially_bound,
         );
         self.bindless_dirty = false;
+        self.bindless_generation += 1;
     }
 
     /// Declared size of the bindless object-texture array — the number of distinct slots any
@@ -1119,6 +1200,31 @@ impl SharedTextures {
             .map(|texture| texture.resident_bytes)
             .sum();
         (bytes, (self.registry.map.len() + self.registry.ingress.len()) as u32)
+    }
+
+    /// FAR-FOREST-SI: put a view the RENDERER owns (an impostor atlas) into the bindless array and
+    /// return its slot, 0 when the array is full. Leased, so it is never recycled; impostors live
+    /// for the session.
+    pub fn adopt_view(&mut self, view: wgpu::TextureView) -> u32 {
+        let Some(slot) = self.alloc_slot() else {
+            return 0;
+        };
+        self.bindless_leased.insert(slot);
+        self.bindless_slots[slot as usize] = Some(view);
+        self.bindless_dirty = true;
+        slot
+    }
+
+    /// FAR-FOREST-SI: whether bindless `slot` holds a real texture rather than the white fallback
+    /// (an evicted or still-streaming upload leaves its leased slot empty). A bake reading an empty
+    /// slot would freeze white into its atlas for the session.
+    /// FAR-FOREST-SI disk cache: the content hash of the texture in bindless `slot`, 0 if unknown.
+    pub fn slot_content(&self, slot: u32) -> u64 {
+        self.slot_content.get(&slot).copied().unwrap_or(0)
+    }
+
+    pub fn slot_bound(&self, slot: u32) -> bool {
+        self.bindless_slots.get(slot as usize).is_some_and(|v| v.is_some())
     }
 
     fn alloc_slot(&mut self) -> Option<u32> {

@@ -1,0 +1,56 @@
+; JET-FX A/B (scripts/Capture-JetFx.ps1). Everon at noon on 21 June. One F-16 (OP_F16) flies north at 250 m/s,
+; held level (close arms: pinned in place, the camera fixed, no trail; far arms fly, the camera fixed at the start); WGR_JET_FX_FORCE=1 puts every effect (afterburner, vapour cone, wing vapour and vortices, contrail)
+; at full strength whatever the flight, so the A/B shows the pictures, not the gates. The freefly camera follows
+; the jet at a fixed offset (close: 38 m abeam, 52 m behind; far: 1.9 km). Each arm: WGR_JET_FX 0 or 1, a TUNE_MARK,
+; 7 s of flight (the trail needs the time), then a screenshot. A fresh jet per arm (no trail carried over).
+; ~0.5 after each triScreenshot: the frame is grabbed on a later frame.
+player setPos [4700, 3700, 0]
+~8
+_h = (triTerrainHeight [5000, 3600]) + 450
+_arm = 0
+#arm
+_on = _arm % 2
+_far = floor (_arm / 2)
+_ox = -38
+_oz = -52
+_oy = 4
+_az = 36
+_el = -3
+? _far > 0 : _ox = -1100
+? _far > 0 : _oz = -1500
+? _far > 0 : _oy = 250
+? _far > 0 : _az = 36
+? _far > 0 : _el = -9
+_r = triRenderTune ["WGR_JET_FX", _on]
+_r = triRenderTune ["WGR_JET_FX_TRAIL", _far]
+~1
+_j = "OP_F16" createVehicle [5000, 3600, _h]
+_j setDir 0
+_j setVelocity [0, 250, 0]
+_r = triRenderTune [format ["mark_%1_%2", _far, _on], 1]
+_i = 0
+#fly
+? _far == 0 : goto "pinned"
+_p = getPos _j
+_j setPos [_p select 0, _p select 1, _h]
+_j setDir 0
+_j setVelocity [0, 250, 0]
+_c = triFreeFlyPose format ["[%1,%2,%3] az %4 el %5", (_p select 0) + _ox, (_p select 1) + _oz, _h + _oy, _az, _el]
+goto "tick"
+#pinned
+_j setPos [5000, 3600, _h]
+_j setDir 0
+_j setVelocity [0, 0.5, 0]
+_c = triFreeFlyPose format ["[4962,3548,%1] az 36 el -3", _h + 4]
+#tick
+~0.05
+_i = _i + 1
+? _i < 140 : goto "fly"
+triScreenshot format ["jet_%1_%2", ["close", "far"] select _far, ["off", "on"] select _on]
+~0.5
+deleteVehicle _j
+~1
+_arm = _arm + 1
+? _arm < 4 : goto "arm"
+_r = triRenderTune ["WGR_JET_FX"]
+~1

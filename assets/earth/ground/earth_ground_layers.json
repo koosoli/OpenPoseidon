@@ -1,0 +1,76 @@
+{
+ "tile": 512,
+ "columns": 4,
+ "layers": [
+  {
+   "layer": "grass",
+   "source": "polyhaven/leafy_grass (CC0)",
+   "detail_mean": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "cavity_mean": 0.9998
+  },
+  {
+   "layer": "soil",
+   "source": "polyhaven/farm_soil (CC0)",
+   "detail_mean": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "cavity_mean": 0.9999
+  },
+  {
+   "layer": "rock",
+   "source": "polyhaven/rocks_ground_02 (CC0)",
+   "detail_mean": [
+    0.9999,
+    0.9995,
+    0.9961
+   ],
+   "cavity_mean": 0.9984
+  },
+  {
+   "layer": "asphalt",
+   "source": "polyhaven/asphalt_02 (CC0)",
+   "detail_mean": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "cavity_mean": 0.9999
+  },
+  {
+   "layer": "sand",
+   "source": "polyhaven/sand_01 (CC0)",
+   "detail_mean": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "cavity_mean": 0.9998
+  },
+  {
+   "layer": "forest_floor",
+   "source": "polyhaven/forest_leaves_02 (CC0)",
+   "detail_mean": [
+    1.0,
+    1.0,
+    0.995
+   ],
+   "cavity_mean": 0.9988
+  },
+  {
+   "layer": "paving",
+   "source": "polyhaven/cobblestone_floor_08 (CC0)",
+   "detail_mean": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "cavity_mean": 1.0
+  }
+ ]
+}

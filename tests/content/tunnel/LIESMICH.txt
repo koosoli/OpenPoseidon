@@ -1,0 +1,50 @@
+TUNNEL-Testwaechter (_OpenPoseidon-Tunnel) - OP Tunnel-Kit und Gelaendeloecher
+==============================================================================
+
+
+Download (GitHub Actions, Workflow "Tunnel / Windows game build", ZIP OpenPoseidon-Tunnel-<commit>):
+ Die ZIP ist dieser ganze Ordner: bin\ (Build), alle Start-Dateien (*.cmd), missions\, fab\, src\, Skripte.
+ Nach ...\ARMA Cold War Assault\_OpenPoseidon-Tunnel entpacken (vorhandene Dateien ersetzen).
+ NICHT enthalten: das Fab-Paket @OP_TunnelFab (Fab-Lizenz, nur auf dem eigenen PC) -- es bleibt im Ordner liegen
+ bzw. wird mit "fab\4 Fab-Paket bauen.cmd" gebaut; das Tunnel-Kit @OP_TunnelKit erzeugt src\generate_tunnel_kit.py.
+Was hier liegt:
+ - @OP_TunnelKit\AddOns\op_tunnelkit.pbo  unser eigener, aus Code erzeugter Tunnelbaukasten
+   (OP_TunnelStraight, OP_TunnelCross, OP_TunnelT, OP_TunnelCorner, OP_TunnelEntrance, OP_TunnelCap). Keine
+   fremden Assets. Ab v2 (07.11.2026): einseitige Flaechen (kein Flackern), Abschlusswand fuer offene Enden,
+   Deckenleuchten: [teil1, teil2, ...] exec "\op_tunnelkit\lights.sqs".
+ - bin\                                   der Build MrDudeX-Tunnel (BUILT-FROM.txt): KI-Wege + Tunnel-Kamera +
+                                          Leuchten unter der Erde auch bei Tag. Standard fuer Test und manuellen Test.
+ - src\generate_tunnel_kit.py             der Generator (Python 3 + numpy + Pillow), erzeugt den Mod neu:
+       python src\generate_tunnel_kit.py --out . --plan   (Vorschau nach vorschau\)
+ - missions\tunnel-test.Eden              Testmission (Everon, Spieler + drei KI-Soldaten a1, a2, a3)
+ - missions\tunnel-manuell.Eden           zum Selberspielen (erzeugt von make_manual_mission.py), Start mit
+                                          "Tunnel manuell testen.cmd"; Funkmenue 0-0-1..0 schickt die KI herum
+ - go.ps1 / watch.ps1                     der automatische Test bzw. der Waechter
+ - fab\                                   Schritte fuer das gekaufte Fab-Tunnel-Asset (siehe fab\LIESMICH-Fab.txt)
+
+Einrichten (einmal):
+ - "0 Tunnel-Testwaechter starten.cmd" doppelklicken. Das Fenster laeuft minimiert weiter.
+   Nach einem Neustart des PCs wieder doppelklicken.
+
+Test starten:
+ - "Test jetzt starten.cmd" doppelklicken, oder eine Claude-Sitzung legt request.txt an.
+ - Getestet wird mit dem Build in bin\ (sonst dem Gesamt-Build ..\_OpenPoseidon-Gesamt\bin) gegen die Daten in
+   ..\Remastered. TEST=stadt im Auftrag startet den Stadt-Regressionstest der KI-Wege (stadt.ps1).
+   TEST=manuell prueft die Mission zum Selberspielen (manuell.ps1: Aufbau, Leuchten, alle Funkbefehle, Bilder).
+   Nichts in Remastered oder im Gesamt-Ordner wird veraendert.
+ - Ein Spiel zur Zeit: der Test wartet, bis kein OpenPoseidon laeuft und kein anderer Waechter einen Auftrag hat.
+ - Das Spiel laeuft im Fenster (1280x720). Die Bilder macht eine Skriptkamera, die Maus verstellt nichts.
+
+Was geprueft wird (Everon, oestlich des Flugplatzes bei 4870, 11305):
+ Aufbau: Einfahrt (Rampe) -> gerades Stueck -> Kreuzung -> Seitenstueck, alle 5 m unter dem Gelaende.
+ T1 ein Mann steht im Tunnel auf dem Boden          T2 die Oberflaeche ueber dem Tunnel traegt
+ T3 Laufen im Stueck                                 T4 ueber die Stueckgrenze in die Kreuzung
+ T5 in das Seitenstueck abbiegen                     T6 von der Oberflaeche ueber die Rampe hinein
+ T7 aus dem Tunnel hinaus auf die Oberflaeche        T8 auf der Oberflaeche ueber dem Tunnel laufen
+ dazu Bilder: Einfahrt, Oberflaeche, im Tunnel, Rampe von unten, Kreuzung, 3rd-Person-Kamera im Tunnel und auf
+ der Rampe (Leuchten an, Mittag).
+
+Ergebnisse:  ergebnis\<TAG>\ergebnis.txt (PASS/FAIL/INFO), verlauf.csv (Positionen alle 2 s),
+             bild*.png, engine.log.
+Status:      watch.status (Waechter), go.status (laufender Test), request.done (letzter Auftrag).
+Beenden:     "Tunnel-Testwaechter beenden.cmd".

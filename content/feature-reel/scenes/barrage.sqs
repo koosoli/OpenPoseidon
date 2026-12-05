@@ -1,0 +1,61 @@
+; Showcase: a barrage at night (generate_showcase.py barrage; owner, 2026-11-01: "barrage could just be a scene at
+; night"). Three M60s with their lights on along the runway, two T-72 wrecks burning beyond them, shells walking across
+; the field: wide by the tanks' lights, close enough to shake, round a burning wreck, low along the tanks, from above.
+showCinemaBorder false
+[] exec "noborder.sqs"
+enableRadio false
+camUseNVG false
+setViewDistance 2000
+~1
+x1 setDammage 1
+x2 setDammage 1
+_cam = "camera" camCreate [4700, 10950, 3]
+_cam cameraEffect ["internal", "back"]
+_cam camSetFov 0.7
+_cam camCommit 0
+titleCut ["", "BLACK IN", 3]
+#shots
+{(driver _x) action ["LIGHT ON", _x]} forEach [n1, n2, n3]
+
+; wide by the tanks' lights, the barrage walking across the field beyond
+_cam camSetPos [4728, 10860, 2.5]
+_cam camSetTarget [4860, 11000, 6]
+_cam camCommit 0
+~1
+[[4900, 10860], [4900, 11120], 16, 0.4, 15, "Shell125"] exec "barrage.sqs"
+_cam camSetPos [4735, 10880, 4]
+_cam camCommit 11
+~11
+
+; close: the shells land 60-80 m off, the camera shakes
+_cam camSetPos [4770, 10950, 1.8]
+_cam camSetTarget [4850, 10990, 4]
+_cam camCommit 0
+~0.5
+[[4845, 10900], [4845, 11060], 12, 0.35, 8, "Shell125"] exec "barrage.sqs"
+~10
+
+; round a burning wreck
+[_cam, x1, [16, 11], [3, 5], 120, 130, 8, 1.5] exec "orbit.sqs"
+~8
+
+; low along the tanks, their lights, shells landing ahead
+_cam camSetPos [4752, 10860, 1.0]
+_cam camSetTarget [4752, 11000, 1.5]
+_cam camCommit 0
+~0.1
+[[4790, 11000], [4730, 11060], 10, 0.4, 10, "Shell125"] exec "barrage.sqs"
+_cam camSetPos [4752, 10930, 1.4]
+_cam camCommit 10
+~10
+
+; from above, the lights, the fires, the last of the barrage
+_cam camSetPos [4680, 10860, 45]
+_cam camSetTarget [4800, 11000, 0]
+_cam camCommit 0
+~0.1
+[[4880, 10900], [4760, 11100], 14, 0.45, 20, "Shell125"] exec "barrage.sqs"
+_cam camSetPos [4700, 10900, 35]
+_cam camCommit 11
+~11
+goto "shots"

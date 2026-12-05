@@ -4,6 +4,13 @@
 
 #include <Poseidon/Graphics/Rendering/Shape/Shape.hpp>
 #include <Poseidon/World/Simulation/Animation/Animation.hpp>
+#include <Poseidon/World/Simulation/Animation/RtAnimation.hpp>
+#include <Poseidon/Graphics/Core/Engine.hpp>
+#include <Poseidon/Graphics/Rendering/Lighting/Material.hpp>
+#include <atomic>
+#include <mutex>
+#include <unordered_set>
+#include <algorithm>
 #include <Random/randomGen.hpp>
 #include <Poseidon/IO/Streams/SerializeBin.hpp>
 
@@ -14,6 +21,7 @@
 #include <stdio.h>
 #include <algorithm>
 #include <vector>
+#include <cstdlib>
 #include <string.h>
 #include <cfloat>
 #include <cmath>
@@ -629,6 +637,142 @@ void Animation::Init(LODShape* shape, const char* nameSel, const char* altName)
     }
 }
 
+namespace
+{
+// PERF-GPU-PARTS (owner, 2026-10-31: "wheel animation on the graphics card"). A vehicle's shape
+// is shared by every instance of the model, so each one's Animate rewrote the animated vertices
+// of every LOD it drew (wheels, dampers, steering wheel, turret, doors, rotors), drew, and
+// restored them -- and the renderer re-hashed (and on any difference re-uploaded) the whole
+// mesh per draw: ~0.27 ms per 280k-vertex Peugeot even parked, ~5.7 ms a frame for 21 of them.
+// Instead, on a graphical LOD drawn by a GPU-skinning renderer, each animated named selection
+// becomes one bone: the mesh is uploaded once in its rest pose with a bone per vertex, and
+// Transform / Restore only set that bone's matrix, which the draw multiplies into its palette.
+//
+// Which selections a LOD animates is learnt, not declared: the first draws run the CPU path as
+// before and record every selection transformed; once a few full cycles add nothing new, the
+// bone table is built in that order (a vertex in two selections follows the later one, as the
+// CPU path's last write does) and the LOD switches over. A selection that turns up later, a
+// mesh an RTM skeleton or face rig already owns, or more than kMaxGpuParts selections send the
+// LOD back to the CPU path for good. POSEIDON_GPU_PARTS=0 keeps the CPU path everywhere.
+enum : uint8_t
+{
+    kPartsLearning = 0,
+    kPartsActive = 1,
+    kPartsRefused = 2,
+};
+constexpr int kMaxGpuParts = 120;
+
+void RestoreSelectionToOrig(Shape* lShape, int selIndex)
+{
+    if (selIndex < 0 || selIndex >= lShape->NNamedSel() || !lShape->OriginalPosValid())
+        return;
+    const NamedSelection& sel = lShape->NamedSel(selIndex);
+    for (int i = 0; i < sel.Size(); i++)
+    {
+        const int posI = sel[i];
+        if (posI < 0 || posI >= lShape->NPos())
+            continue;
+        lShape->SetPos(posI) = lShape->OrigPos(posI);
+        lShape->SetNorm(posI) = lShape->OrigNorm(posI);
+    }
+}
+
+void RefuseGpuParts(Shape* lShape, VertexBuffer* vb)
+{
+    vb->gpuPartState = kPartsRefused;
+    if (vb->partSkinned)
+    {
+        // Already skinned from here: draw it unskinned from the CPU vertices from now on.
+        vb->cpuPosed = true;
+        lShape->InvalidateBuffer();
+    }
+}
+
+// Returns true when the GPU took the transform (trans) or the restore (trans == nullptr), so
+// the CPU must not touch the vertices.
+bool GpuPartTransform(LODShape* shape, Shape* lShape, int level, int selIndex, const Matrix4* trans)
+{
+    if (!GEngine || !GEngine->UsesGpuSkinning() || !GEngine->UsesGpuPartAnimation())
+        return false;
+    if (!shape->IsNormalLevel(level))
+        return false;
+    VertexBuffer* vb = lShape->GetVertexBuffer();
+    if (!vb || vb->gpuPartState == kPartsRefused)
+        return false;
+    if (vb->gpuPartState == kPartsLearning)
+    {
+        if (!trans)
+            return false;
+        if (vb->IsGpuSkinned() || vb->cpuPosed)
+        {
+            vb->gpuPartState = kPartsRefused; // an RTM skeleton or a face rig owns this mesh
+            return false;
+        }
+        auto& sels = vb->gpuPartSels;
+        if (std::find(sels.begin(), sels.end(), selIndex) == sels.end())
+        {
+            if (static_cast<int>(sels.size()) >= kMaxGpuParts)
+            {
+                vb->gpuPartState = kPartsRefused;
+                return false;
+            }
+            sels.push_back(selIndex);
+            vb->gpuPartRepeats = 0;
+            return false;
+        }
+        // Known selection: switch over after three more full cycles brought nothing new.
+        if (++vb->gpuPartRepeats < 3 * sels.size() + 3)
+            return false;
+        lShape->SaveOriginalPos();
+        if (!lShape->OriginalPosValid())
+        {
+            vb->gpuPartState = kPartsRefused;
+            return false;
+        }
+        AnimationRTWeights weights;
+        weights.Init(lShape);
+        for (size_t i = 0; i < sels.size(); i++)
+            weights.SetSoleSelection(lShape, sels[i], static_cast<int>(i));
+        vb->SetSkinData(weights, *lShape);
+        if (!vb->IsGpuSkinned())
+        {
+            vb->gpuPartState = kPartsRefused;
+            return false;
+        }
+        vb->partSkinned = true;
+        vb->gpuPartMats.assign(sels.size(), MIdentity);
+        vb->gpuPartState = kPartsActive;
+        // The CPU path moved this cycle's earlier selections; from now on nothing restores
+        // them, so put every learnt selection back at rest (bounds, picking and the shadow
+        // LODs read these positions).
+        for (int sel : sels)
+            RestoreSelectionToOrig(lShape, sel);
+        lShape->InvalidateNormals();
+        // fall through: this transform is the first one the GPU takes
+    }
+    if (vb->cpuPosed || !vb->IsGpuSkinned())
+    {
+        RefuseGpuParts(lShape, vb);
+        return false;
+    }
+    const auto& sels = vb->gpuPartSels;
+    const auto it = std::find(sels.begin(), sels.end(), selIndex);
+    if (it == sels.end())
+    {
+        // A selection the learning cycles never saw: the bone table cannot grow (the skin data
+        // is uploaded once), so this LOD goes back to the CPU path.
+        if (!trans)
+            return true; // nothing was moved for it
+        RefuseGpuParts(lShape, vb);
+        return false;
+    }
+    const size_t bone = static_cast<size_t>(it - sels.begin());
+    vb->gpuPartMats[bone] = trans ? *trans : MIdentity;
+    vb->SetPalette(vb->gpuPartMats.data(), static_cast<int>(vb->gpuPartMats.size()));
+    return true;
+}
+} // namespace
+
 void Animation::Transform(LODShape* shape, const Matrix4& trans, int level) const
 {
     if (_selection[level] < 0)
@@ -636,8 +780,21 @@ void Animation::Transform(LODShape* shape, const Matrix4& trans, int level) cons
         return;
     }
     Shape* lShape = shape->Level(level);
+    // A model without its type's selection at this level (a BigShip made by a script crashed here, 2026-10-27):
+    // nothing of it to move.
+    if (!lShape || _selection[level] >= lShape->NNamedSel())
+    {
+        return;
+    }
+    if (GpuPartTransform(shape, lShape, level, _selection[level], &trans))
+    {
+        return;
+    }
     lShape->SaveOriginalPos();
-    PoseidonAssert(lShape);
+    if (!lShape->OriginalPosValid())
+    {
+        return;
+    }
     const NamedSelection& sel = lShape->NamedSel(_selection[level]);
     // PERF: a parked vehicle animates every LOD it draws with transforms that leave the
     // selection where it already is (no wheel turn, no damper travel). Dirtying the vertex
@@ -648,6 +805,10 @@ void Animation::Transform(LODShape* shape, const Matrix4& trans, int level) cons
     for (i = 0; i < sel.Size(); i++)
     {
         int posI = sel[i];
+        if (posI < 0 || posI >= lShape->NPos())
+        {
+            continue;
+        }
         Vector3 pos;
         Vector3 norm;
         pos.SetFastTransform(trans, lShape->OrigPos(posI));
@@ -695,7 +856,10 @@ void Animation::TransformOver(LODShape* shape, const Matrix4& trans, int level) 
         return;
     }
     Shape* lShape = shape->Level(level);
-    PoseidonAssert(lShape);
+    if (!lShape || _selection[level] >= lShape->NNamedSel())
+    {
+        return; // a model without this selection (Animation::Transform)
+    }
     const NamedSelection& sel = lShape->NamedSel(_selection[level]);
     int i;
     for (i = 0; i < sel.Size(); i++)
@@ -718,6 +882,10 @@ Vector3 Animation::Transform(LODShape* shape, const Matrix4& trans, int level, i
         return lShape->Pos(index);
     }
     PoseidonAssert(lShape);
+    if (_selection[level] >= lShape->NNamedSel())
+    {
+        return lShape->Pos(index); // a model without this selection (Animation::Transform)
+    }
     lShape->SaveOriginalPos();
     const NamedSelection& sel = lShape->NamedSel(_selection[level]);
     if (sel.IsSelected(index))
@@ -744,7 +912,10 @@ void Animation::TransformWithWeight(LODShape* shape, const Matrix4& trans, int l
         return;
     }
     Shape* lShape = shape->Level(level);
-    PoseidonAssert(lShape);
+    if (!lShape || _selection[level] >= lShape->NNamedSel())
+    {
+        return; // a model without this selection (Animation::Transform)
+    }
     const NamedSelection& sel = lShape->NamedSel(_selection[level]);
     int i;
     for (i = 0; i < sel.Size(); i++)
@@ -785,8 +956,11 @@ void Animation::Restore(LODShape* shape, int level) const
         return;
     }
     Shape* lShape = shape->Level(level);
-    PoseidonAssert(lShape);
-    if (!lShape->OriginalPosValid())
+    if (!lShape || !lShape->OriginalPosValid() || _selection[level] >= lShape->NNamedSel())
+    {
+        return; // a model without this selection (Transform)
+    }
+    if (GpuPartTransform(shape, lShape, level, _selection[level], nullptr))
     {
         return;
     }
@@ -795,6 +969,10 @@ void Animation::Restore(LODShape* shape, int level) const
     for (int i = 0; i < sel.Size(); i++)
     {
         int posI = sel[i];
+        if (posI < 0 || posI >= lShape->NPos())
+        {
+            continue;
+        }
         if (!changed && lShape->Pos(posI) != lShape->OrigPos(posI))
         {
             changed = true;
@@ -925,7 +1103,10 @@ void AnimationSection::SetTexture(LODShape* shape, int level, Texture* texture) 
         return;
     }
     Shape* lShape = shape->Level(level);
-    PoseidonAssert(lShape);
+    if (!lShape || _selection[level] >= lShape->NNamedSel())
+    {
+        return; // a model without this selection (Animation::Transform)
+    }
     const NamedSelection& sel = lShape->NamedSel(_selection[level]);
     const FaceSelection& faces = sel.FaceOffsets(lShape);
     for (int i = 0; i < faces.Size(); i++)
@@ -978,6 +1159,90 @@ void AnimationSection::SetMaterial(LODShape* shape, int level, TexMaterial* mate
     }
 }
 
+void AnimationSection::SyncTextureRvMaterial(LODShape* shape, int level, Texture* texture,
+                                             AutoArray<SavedSectionMaterial>& saved) const
+{
+    if (_selection[level] < 0 || !shape)
+    {
+        return;
+    }
+    Shape* lShape = shape->Level(level);
+    if (!lShape || _selection[level] >= lShape->NNamedSel())
+    {
+        return;
+    }
+    TexMaterial* derived = GTexMaterialBank.TextureToRvMaterial(texture);
+    const NamedSelection& sel = lShape->NamedSel(_selection[level]);
+    for (int i = 0; i < sel.NSections(); i++)
+    {
+        const int sec = sel.GetSection(i);
+        ShapeSection& ss = lShape->GetSection(sec);
+        if (ss.surfMat.GetRef() == derived)
+        {
+            continue;
+        }
+        // Without a material of its own the new texture only replaces one that the lookup put there:
+        // an authored RVMAT stays, exactly as before this hook.
+        if (!derived && !GTexMaterialBank.IsTextureRvMaterial(ss.surfMat.GetRef()))
+        {
+            continue;
+        }
+        // 2026-12-02: NOT saved for Deanimate. SetTexture is not undone either, and a soldier worn as
+        // a cargo proxy (the MGS4 RAY body) is drawn outside the Animate/Deanimate pair that ran this:
+        // restoring here put the old material back before the draw, so the lit eye drew with the
+        // texture of ray_auge_an but without its emissive .rvmat. Texture and material now persist
+        // together on the section, last writer wins, exactly like the texture alone did before.
+        (void)saved;
+        ss.surfMat = derived;
+    }
+}
+
+namespace
+{
+// VEH-LAMP-GLOW: sections of a reflector / back-light selection that is currently shown lit.
+std::mutex GLampLitMutex;
+std::unordered_set<const ShapeSection*> GLampLitSections;
+std::atomic<int> GLampLitCount{0};
+} // namespace
+
+void AnimationSection::SetLampLit(LODShape* shape, int level, bool lit) const
+{
+    if (_selection[level] < 0 || !shape)
+    {
+        return;
+    }
+    Shape* lShape = shape->Level(level);
+    if (!lShape || _selection[level] >= lShape->NNamedSel())
+    {
+        return;
+    }
+    const NamedSelection& sel = lShape->NamedSel(_selection[level]);
+    const std::lock_guard<std::mutex> lock(GLampLitMutex);
+    for (int i = 0; i < sel.NSections(); i++)
+    {
+        const ShapeSection* ss = &lShape->GetSection(sel.GetSection(i));
+        if (lit)
+        {
+            GLampLitSections.insert(ss);
+        }
+        else
+        {
+            GLampLitSections.erase(ss);
+        }
+    }
+    GLampLitCount.store(static_cast<int>(GLampLitSections.size()), std::memory_order_relaxed);
+}
+
+bool AnimationSection::IsLampLitSection(const ShapeSection* section)
+{
+    if (!section || GLampLitCount.load(std::memory_order_relaxed) == 0)
+    {
+        return false;
+    }
+    const std::lock_guard<std::mutex> lock(GLampLitMutex);
+    return GLampLitSections.count(section) != 0;
+}
+
 void AnimationSection::RestoreMaterials(LODShape* shape, int level, AutoArray<SavedSectionMaterial>& saved)
 {
     Shape* lShape = shape ? shape->Level(level) : nullptr;
@@ -1002,7 +1267,10 @@ void AnimationSection::Hide(LODShape* shape, int level) const
         return;
     }
     Shape* lShape = shape->Level(level);
-    PoseidonAssert(lShape);
+    if (!lShape || _selection[level] >= lShape->NNamedSel())
+    {
+        return; // a model without this selection (Animation::Transform)
+    }
     const NamedSelection& sel = lShape->NamedSel(_selection[level]);
     const FaceSelection& faces = sel.FaceOffsets(lShape);
     // AST-016 diagnostic (temporary): a bridged tank's turret vanishes only
@@ -1049,7 +1317,10 @@ void AnimationSection::Unhide(LODShape* shape, int level) const
         return;
     }
     Shape* lShape = shape->Level(level);
-    PoseidonAssert(lShape);
+    if (!lShape || _selection[level] >= lShape->NNamedSel())
+    {
+        return; // a model without this selection (Animation::Transform)
+    }
     const NamedSelection& sel = lShape->NamedSel(_selection[level]);
     const FaceSelection& faces = sel.FaceOffsets(lShape);
     for (int i = 0; i < faces.Size(); i++)
@@ -1134,6 +1405,84 @@ void AnimationWithCenter::Init(LODShape* shape, const char* name, const char* al
                 }
             }
         }
+    }
+}
+
+// WHEEL-AXLE: a wheel rolls about its axle, the middle of its selection's box. Init (no centre given)
+// takes the mean of the selection's vertices; on a dense tyre that mean is pulled off the axle by
+// whatever one side has more of (hub, nuts, valve, vertices split at UV / normal seams) and the
+// wheel runs eccentric: it hops up and down and fore and aft as it rolls (VBS1R measured an HMMWV
+// front wheel 9 cm off; stock OFP wheels 1-2 cm). A level whose selection is not round seen from
+// the side takes the centre of the most detailed round level when it is the same wheel, else keeps
+// the mean. Ported from VBS1 Remastered (GPLv3) commit 39e1a78. Off by default (it moves every
+// wheel pivot slightly): POSEIDON_WHEEL_BOX_CENTER=1 turns it on, POSEIDON_WHEEL_LOG=1 logs shifts.
+void AnimationWithCenter::UseBoxCenter(LODShape* shape, const char* who)
+{
+    static const bool on = []
+    {
+        const char* e = std::getenv("POSEIDON_WHEEL_BOX_CENTER");
+        return e && *e && *e != '0';
+    }();
+    static const bool log = []
+    {
+        const char* e = std::getenv("POSEIDON_WHEEL_LOG");
+        return e && *e && *e != '0';
+    }();
+    if (!on || !shape)
+    {
+        return;
+    }
+    const int n = std::min(shape->NLevels(), int(MAX_LOD_LEVELS));
+    std::vector<Vector3> box(n, VZero), ext(n, VZero);
+    std::vector<char> has(n, 0), round(n, 0);
+    int ref = -1;
+    for (int i = 0; i < n; i++)
+    {
+        if (_selection[i] < 0 || _centerSelection[i] >= 0)
+        {
+            continue; // no wheel in this LOD / an explicit centre
+        }
+        const Shape* lShape = shape->Level(i);
+        if (!lShape)
+        {
+            continue;
+        }
+        const Selection& sel = lShape->NamedSel(_selection[i]);
+        if (sel.Size() < 3)
+        {
+            continue;
+        }
+        Vector3 mn = lShape->Pos(sel[0]), mx = mn;
+        for (int k = 1; k < sel.Size(); k++)
+        {
+            CheckMinMax(mn, mx, lShape->Pos(sel[k]));
+        }
+        box[i] = (mn + mx) * 0.5f;
+        ext[i] = mx - mn;
+        has[i] = 1;
+        const float ey = mx.Y() - mn.Y(), ez = mx.Z() - mn.Z();
+        round[i] = ey > 0.05f && std::fabs(ey - ez) <= 0.1f * std::max(ey, ez);
+        if (round[i] && ref < 0)
+        {
+            ref = i;
+        }
+    }
+    for (int i = 0; i < n; i++)
+    {
+        if (!has[i])
+        {
+            continue;
+        }
+        const float lim = ref >= 0 ? 0.5f * std::max(ext[ref].Y(), ext[ref].Z()) : 0.0f;
+        const bool near = ref >= 0 && box[i].Distance2(box[ref]) < lim * lim;
+        const Vector3 c = round[i] ? box[i] : (near ? box[ref] : _center[i]);
+        if (log)
+        {
+            const Vector3 d = c - _center[i];
+            LOG_INFO(World, "wheel axle: {} LOD {}: centre moved {:+.3f} up, {:+.3f} fore-aft ({})", who ? who : "?", i,
+                     d.Y(), d.Z(), round[i] ? "box" : (near ? "round LOD's box" : "mean kept"));
+        }
+        _center[i] = c;
     }
 }
 
@@ -1501,7 +1850,10 @@ void AnimationAnimatedTexture::SetPhase(LODShape* shape, int level, int phase) c
         return;
     }
     Shape* lShape = shape->Level(level);
-    PoseidonAssert(lShape);
+    if (!lShape || _selection[level] >= lShape->NNamedSel())
+    {
+        return; // a model without this selection (Animation::Transform)
+    }
     const NamedSelection& sel = lShape->NamedSel(_selection[level]);
     const FaceSelection& faces = sel.FaceOffsets(lShape);
     for (int i = 0; i < faces.Size(); i++)
@@ -1536,7 +1888,10 @@ void AnimationAnimatedTexture::AnimateTexture(LODShape* shape, int level, float 
         return;
     }
     Shape* lShape = shape->Level(level);
-    PoseidonAssert(lShape);
+    if (!lShape || _selection[level] >= lShape->NNamedSel())
+    {
+        return; // a model without this selection (Animation::Transform)
+    }
     const NamedSelection& sel = lShape->NamedSel(_selection[level]);
     const FaceSelection& faces = sel.FaceOffsets(lShape);
     for (int i = 0; i < faces.Size(); i++)

@@ -16,6 +16,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <cstdlib>
+#include <Poseidon/Foundation/Framework/Log.hpp>
 #include <Poseidon/Foundation/Common/FltOpts.hpp>
 #include <Poseidon/Foundation/Containers/BoolArray.hpp>
 #include <Poseidon/Foundation/Containers/StreamArray.hpp>
@@ -64,32 +65,46 @@ void BuildingType::InitShape()
     if (paths)
     {
         char buffer[256];
-        for (int i = 1; true; i++)
-        {
-            snprintf(buffer, sizeof(buffer), "In%d", i);
-            int index = paths->PointIndex(buffer);
-            if (index < 0)
+        // MrDudeX-Ai-Path V8: In%d / Pos%d are read up to the first missing number, as in CWR-CE -- but a gap
+        // (In1, In3 without In2) now says so in the log instead of silently losing every point after it, and a named
+        // point that maps to no path vertex is skipped instead of being stored as -1 (which crashed the search later).
+        // Pos%d keep their numbering (scripts address them by number: buildingPos), so a bad one is still stored.
+        auto readNamed = [&](const char* fmt, AutoArray<int>& out, bool skipBad) {
+            int i = 1;
+            for (; true; i++)
             {
-                break;
+                snprintf(buffer, sizeof(buffer), fmt, i);
+                int index = paths->PointIndex(buffer);
+                if (index < 0)
+                {
+                    break;
+                }
+                int pt = paths->VertexToPoint(index);
+                if (pt < 0 || paths->PointToVertex(pt) < 0)
+                {
+                    LOG_WARN(AI, "Paths LOD of {}: {} is no path point{}", (const char*)_shape->Name(), buffer,
+                             skipBad ? ", skipped" : "");
+                    if (skipBad)
+                    {
+                        continue;
+                    }
+                }
+                out.Add(pt);
             }
-            int pt = paths->VertexToPoint(index);
-            DoAssert(pt >= 0);
-            DoAssert(paths->PointToVertex(pt) >= 0);
-            _exits.Add(pt);
-        }
-        for (int i = 1; true; i++)
-        {
-            snprintf(buffer, sizeof(buffer), "Pos%d", i);
-            int index = paths->PointIndex(buffer);
-            if (index < 0)
+            for (int j = i + 1; j <= i + 8; j++)
             {
-                break;
+                snprintf(buffer, sizeof(buffer), fmt, j);
+                if (paths->PointIndex(buffer) >= 0)
+                {
+                    snprintf(buffer, sizeof(buffer), fmt, i);
+                    LOG_WARN(AI, "Paths LOD of {}: {} is missing, the points numbered after it are ignored",
+                             (const char*)_shape->Name(), buffer);
+                    break;
+                }
             }
-            int pt = paths->VertexToPoint(index);
-            DoAssert(pt >= 0);
-            DoAssert(paths->PointToVertex(pt) >= 0);
-            _positions.Add(pt);
-        }
+        };
+        readNamed("In%d", _exits, true);
+        readNamed("Pos%d", _positions, false);
         _connections.Resize(0);
         for (Offset f = paths->BeginFaces(), e = paths->EndFaces(); f < e; paths->NextFace(f))
         {
@@ -303,6 +318,10 @@ bool BuildingType::SearchPath(int from, int to, HousePathArrayIndexed& path) con
 
         best->open = false;
 
+        if (best->index < 0 || best->index >= _connections.Size())
+        {
+            continue; // MrDudeX-Ai-Path V8: a point no path face touches has no neighbours (was read past the array)
+        }
         const FindArray<int>& array = _connections[best->index];
         int i, n = array.Size();
         for (i = 0; i < n; i++) // generate successors
@@ -659,22 +678,28 @@ void Building::Simulate(float deltaT, SimulationImportance prec)
 
 bool Building::IsAnimated(int level) const
 {
-    // appearence changed with Animate
-    return Entity::IsAnimated(level);
+    // appearence changed with Animate; hiddenSelections (setObjectTexture, e.g. a lamp's glass switched off) too
+    return Entity::IsAnimated(level) || HasHiddenSelections();
 }
 bool Building::IsAnimatedShadow(int level) const
 {
     // shadow changed with Animate
-    return Entity::IsAnimated(level);
+    return Entity::IsAnimated(level) || HasHiddenSelections();
 }
 
+// A Building skips EntityAI::Animate (squad signs, reflectors and weapons are not a house's), but a house class
+// with hiddenSelections[] gets them, as in Arma: `house setObjectTexture [i, ""]` hides selection i.
 void Building::Animate(int level)
 {
     Entity::Animate(level);
+    if (HasHiddenSelections() && _shape->Level(level))
+        AnimateHiddenSelections(level);
 }
 
 void Building::Deanimate(int level)
 {
+    if (HasHiddenSelections() && _shape->Level(level))
+        DeanimateHiddenSelections(level);
     Entity::Deanimate(level);
 }
 

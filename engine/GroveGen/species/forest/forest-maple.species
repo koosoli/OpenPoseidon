@@ -1,0 +1,12 @@
+# FOREST-MIX (2026-11-17): forest-grown sycamore maple (Acer pseudoplatanus) for mixed broadleaf stands: 23 m,
+# a clean bole and a broad domed crown from ~40 % of the height, larger leaves than beech or lime. Round-8 forest
+# proportions (level-1 length x0.87 of the stand-drawn length, leaf clumps as forest-lime). Base: solstice-cwa-javor.
+height 23
+trunk radius=0.32 flare=0.4 gnarl=0.05
+crown round
+bark oak_bark
+level per_metre=2.4 span=0.42..0.97 angle=60..36 length=0.245 taper=0.3 radius=0.5 upturn=0.15 droop=0 gnarl=0.2 whorl=0
+level per_metre=2.6 span=0.2..0.97 angle=48..48 length=0.42 taper=0.3 radius=0.6 upturn=0 droop=0 gnarl=0.3 whorl=0
+level per_metre=7 span=0.2..1 angle=40..40 length=0.35 taper=0.3 radius=0.6 upturn=0 droop=0.2 gnarl=0.4 whorl=0
+terminal on
+leaves broadleaf_leaves per_metre=34 length=0.10..0.15 width=0.65 variants=0.5,0.3,0.15,0.05 normals=0.5 clump=0.60 clump_size=2 clump_vertical=8 clump_keep=0.4

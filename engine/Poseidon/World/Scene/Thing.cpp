@@ -1,3 +1,4 @@
+#include <Poseidon/World/Weather/AirflowField.hpp>
 #include <Poseidon/Core/Application.hpp>
 
 #include <Poseidon/World/Scene/Thing.hpp>
@@ -145,6 +146,23 @@ void Thing::Simulate(float deltaT, SimulationImportance prec)
             IsMoved();
         }
         {
+            // BLAST-PUSH (WGR_BLAST_PUSH): a light loose object (under 150 kg) is shoved by a blast
+            // wave's air - kept under the impulse that would damage it (3 x mass, below), so no
+            // damage changes
+            if (GetMass() > 0.0f && GetMass() < 150.0f)
+            {
+                const Vector3 gust = GAirflow.SamplePush(Position());
+                if (gust.SquareSize() > 1.0f)
+                {
+                    Vector3 push = gust * (GetMass() * 0.05f);
+                    const float cap = GetMass() * 2.5f;
+                    if (push.SquareSize() > cap * cap)
+                    {
+                        push = push * (cap / push.Size());
+                    }
+                    _impulseForce += push;
+                }
+            }
             // handle impulse
             float impulse2 = _impulseForce.SquareSize();
             if (impulse2 > Square(GetMass() * 0.001))

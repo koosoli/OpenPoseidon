@@ -1,0 +1,62 @@
+; CONTRAILS on every aircraft (scripts/Capture-Contrails.ps1), natural conditions (WGR_JET_FX_FORCE unset).
+; Everon, noon, 21 June. Four AI-flown airplanes on "FLY" placements (a jet = the retail Su-25, a prop = OP_TestProp,
+; the Su-25 with maxSpeed 330, from the capture-only mod @OP_TestProp), each held level at its height and at
+; 0.66 of its top speed (what the AI pilot cruises at, so it keeps the throttle up). Arm 0..3: jet 10 km, prop 10 km,
+; jet 2 km, prop 2 km. The camera sits 1.9 km off the airplane and follows it; the trail is photographed after ~18 s.
+; First the config census: every CfgVehicles class whose simulation is airplane is written as a TUNE_MARK line.
+player setPos [4700, 3700, 0]
+~8
+_all = triConfigClasses "CfgVehicles"
+_n = count _all
+_i = 0
+#census
+? _i >= _n : goto "censusdone"
+_c = _all select _i
+_sim = triConfigText format ["CfgVehicles/%1/simulation", _c]
+_spd = triConfigText format ["CfgVehicles/%1/maxSpeed", _c]
+_sc = triConfigText format ["CfgVehicles/%1/scope", _c]
+? _sim == "airplane" : _r = triRenderTune [format ["cfg_airplane_%1_scope_%2_maxSpeed_%3", _c, _sc, _spd], 1]
+? _sim == "helicopter" : _r = triRenderTune [format ["cfg_helicopter_%1_scope_%2_maxSpeed_%3", _c, _sc, _spd], 1]
+_i = _i + 1
+goto "census"
+#censusdone
+_def = [[jA, 2000, 2000, 10000, 130, "jet_10km"], [pA, 11000, 2000, 10000, 60, "prop_10km"], [jB, 2000, 11000, 2000, 130, "jet_2km"], [pB, 11000, 11000, 2000, 60, "prop_2km"]]
+_arm = 0
+#arm
+_k = 0
+#reset
+_a = _def select _k
+_o = _a select 0
+_o setPos [_a select 1, _a select 2, _a select 3]
+_o setDir 0
+_o setVelocity [0, _a select 4, 0]
+_k = _k + 1
+? _k < 4 : goto "reset"
+~1
+_a = _def select _arm
+_j = _a select 0
+_h = _a select 3
+_r = triRenderTune [format ["mark_arm_%1", _a select 5], 1]
+_i = 0
+#fly
+_k = 0
+#pin
+_b = _def select _k
+_o = _b select 0
+_p = getPos _o
+_o setPos [_p select 0, _p select 1, _b select 3]
+_o setDir 0
+_o setVelocity [0, _b select 4, 0]
+_k = _k + 1
+? _k < 4 : goto "pin"
+_p = getPos _j
+_c = triFreeFlyPose format ["[%1,%2,%3] az 36 el -9", (_p select 0) - 1100, (_p select 1) - 1500, _h + 250]
+~0.05
+_i = _i + 1
+? _i < 360 : goto "fly"
+triScreenshot format ["contrail_%1", _a select 5]
+~0.5
+_arm = _arm + 1
+? _arm < 4 : goto "arm"
+_r = triRenderTune ["WGR_JET_FX"]
+~1

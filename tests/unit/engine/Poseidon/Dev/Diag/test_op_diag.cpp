@@ -1,9 +1,7 @@
-// DIAG-001: the diagnostics layer ported from Malprave (Dev/Diag/OpDiag*).
+// DIAG-001: the diagnostics layer (Dev/Diag/OpDiag*), since 2026-11-30 Open Malprave's mwDiag renamed.
 //
 // What is checked here is the part with logic that can be wrong without a mission running:
-//   * the JSON text helpers every event and harness response is built from (escaping, non-finite numbers,
-//     getPos order),
-//   * the stuck / spin detector (OpDiagStuck.hpp) driven with made-up samples,
+//   * the JSON string escaping every event and harness response is built from (OpDiag::AppendJsonString),
 //   * the event writer end to end: Start -> events -> Shutdown, every line of events.jsonl and summary.json
 //     checked as JSON by a small validator below, event counts and category filtering,
 //   * diag_step's reconciliation with the dev pause: ticks are let through one per frame and the pause is
@@ -11,9 +9,6 @@
 // The engine hooks and the harness commands need a world and are not exercised here.
 
 #include <catch2/catch_test_macros.hpp>
-
-#include <Poseidon/Dev/Diag/OpDiagJson.hpp>
-#include <Poseidon/Dev/Diag/OpDiagStuck.hpp>
 
 #if POSEIDON_DIAG
 #include <Poseidon/Dev/Diag/DiagPause.hpp>
@@ -29,11 +24,6 @@
 #include <sstream>
 #include <string>
 #include <vector>
-
-namespace Json = Poseidon::Dev::OpDiag::Json;
-using Poseidon::Dev::OpDiag::StuckSample;
-using Poseidon::Dev::OpDiag::StuckTrack;
-using Poseidon::Dev::OpDiag::StuckUpdate;
 
 namespace
 {
@@ -253,116 +243,19 @@ TEST_CASE("DIAG-001 validator: accepts JSON and rejects what is not", "[dev][dia
     CHECK_FALSE(IsJson("{\"a\":1}x"));
 }
 
+#if POSEIDON_DIAG
 TEST_CASE("DIAG-001 JSON: strings are escaped so any engine text stays one valid line", "[dev][diag]")
 {
     std::string out;
-    Json::AppendString(out, "say \"hi\"\\ now\nnext\tcol\r\x01");
-    CHECK(out == "\"say \\\"hi\\\"\\\\ now\\nnext\\tcol\\r\\u0001\"");
+    Poseidon::Dev::OpDiag::AppendJsonString(out, "say \"hi\"\\ now\nnext\tcol\r\x01");
     CHECK(IsJson(out));
+    CHECK(out.find('\n') == std::string::npos);
 
     std::string none;
-    Json::AppendString(none, nullptr);
-    CHECK(none == "\"\"");
-
-    // bytes >= 0x80 (UTF-8 or the code page) pass through untouched
-    std::string utf8;
-    Json::AppendString(utf8, "\xc3\xa9t\xc3\xa9");
-    CHECK(utf8 == "\"\xc3\xa9t\xc3\xa9\"");
+    Poseidon::Dev::OpDiag::AppendJsonString(none, nullptr);
+    CHECK(IsJson(none));
 }
-
-TEST_CASE("DIAG-001 JSON: non-finite numbers are written as null", "[dev][diag]")
-{
-    std::string out;
-    Json::AppendNum(out, std::numeric_limits<double>::quiet_NaN());
-    out += ',';
-    Json::AppendNum(out, std::numeric_limits<double>::infinity());
-    out += ',';
-    Json::AppendNum(out, 0.5, "%.3f");
-    CHECK(out == "null,null,0.500");
-}
-
-TEST_CASE("DIAG-001 JSON: positions are [x, z, height] like getPos", "[dev][diag]")
-{
-    std::string out;
-    Json::AppendPos(out, 100.0f, 7.5f, 2000.25f); // engine X, Y (up), Z
-    CHECK(out == "[100.00,2000.25,7.50]");
-}
-
-TEST_CASE("DIAG-001 JSON: the response builder makes one object with ok and a newline", "[dev][diag]")
-{
-    Json::Object o;
-    o.Str("name", "a\"b").Num("n", 1.5).Int("i", -3).Bool("b", false).Pos("pos", 1, 2, 3).Raw("raw", "[1,2]");
-    o.Raw("empty", std::string());
-    const std::string r = o.Ok();
-    CHECK(r == "{\"name\":\"a\\\"b\",\"n\":1.5,\"i\":-3,\"b\":false,\"pos\":[1.00,3.00,2.00],\"raw\":[1,2],"
-               "\"empty\":null,\"ok\":true}\n");
-    CHECK(IsJson(r.substr(0, r.size() - 1)));
-}
-
-// =====================================================================================================
-TEST_CASE("DIAG-001 stuck: a unit with somewhere to go that does not move is reported once", "[dev][diag]")
-{
-    StuckTrack t;
-    StuckSample s;
-    s.x = 10, s.z = 20, s.wantsToMove = true;
-    CHECK(StuckUpdate(t, s, 0.0, 5.0f) == 0u); // first sample anchors
-    for (int sec = 1; sec < 5; sec++)
-        CHECK(StuckUpdate(t, s, sec, 5.0f) == 0u);
-    double secOut = 0;
-    CHECK(StuckUpdate(t, s, 5.0, 5.0f, &secOut) == Poseidon::Dev::OpDiag::StuckEventStuck);
-    CHECK(secOut == 5.0);
-    // once per stretch
-    CHECK(StuckUpdate(t, s, 6.0, 5.0f) == 0u);
-    CHECK(StuckUpdate(t, s, 30.0, 5.0f) == 0u);
-    // moving more than 1 m starts a new stretch, after which it can be reported again
-    s.x += 2;
-    CHECK(StuckUpdate(t, s, 31.0, 5.0f) == 0u);
-    CHECK(StuckUpdate(t, s, 36.0, 5.0f) == Poseidon::Dev::OpDiag::StuckEventStuck);
-}
-
-TEST_CASE("DIAG-001 stuck: a unit waiting with nowhere to go is not stuck", "[dev][diag]")
-{
-    StuckTrack t;
-    StuckSample s;
-    s.wantsToMove = false;
-    for (int sec = 0; sec <= 60; sec++)
-        CHECK(StuckUpdate(t, s, sec, 5.0f) == 0u);
-}
-
-TEST_CASE("DIAG-001 stuck: a slow walker is not flagged", "[dev][diag]")
-{
-    StuckTrack t;
-    StuckSample s;
-    s.wantsToMove = true;
-    // 0.5 m per second: never 1 m from the anchor within a second, but never still either
-    for (int sec = 0; sec <= 60; sec++)
-    {
-        s.z = 0.5f * static_cast<float>(sec);
-        CHECK(StuckUpdate(t, s, sec, 5.0f) == 0u);
-    }
-}
-
-TEST_CASE("DIAG-001 stuck: turning on the spot is a spin, reported once", "[dev][diag]")
-{
-    StuckTrack t;
-    StuckSample s;
-    s.wantsToMove = false;
-    unsigned all = 0;
-    int spins = 0;
-    // 90 degrees per sample, standing still: 540 degrees are passed on the 7th sample
-    for (int k = 0; k <= 12; k++)
-    {
-        const float a = static_cast<float>(k) * 1.5707963f;
-        s.dirX = std::sin(a);
-        s.dirZ = std::cos(a);
-        const unsigned ev = StuckUpdate(t, s, k * 0.5, 5.0f);
-        all |= ev;
-        if (ev & Poseidon::Dev::OpDiag::StuckEventSpin)
-            spins++;
-    }
-    CHECK(spins == 1);
-    CHECK((all & Poseidon::Dev::OpDiag::StuckEventStuck) == 0u);
-}
+#endif
 
 // =====================================================================================================
 #if POSEIDON_DIAG

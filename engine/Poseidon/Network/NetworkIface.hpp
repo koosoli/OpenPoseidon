@@ -415,6 +415,9 @@ public:
 	virtual void OnVehicleDamaged(EntityAI *damaged, EntityAI *killer, float damage, RString ammo) = 0;
 	// Transfer message about fired missile to other clients
 	virtual void OnIncomingMissile(EntityAI *target, RString ammo, EntityAI *owner) = 0;
+	// Armour: a round's verdict against a vehicle's armour (or a module event), to every machine (VehicleArmor.hpp)
+	virtual void ArmorHit(Object *target, Object *shot, Object *shooter, RString ammo, int info, Vector3Par pos,
+	                      Vector3Par vel, Vector3Par out, float eff, float pen) = 0;
 	// Transfer info about (user made) marker creation to other clients
 	virtual void MarkerCreate(int channel, AIUnit *sender, RefArray<NetworkObject> &units, ArcadeMarkerInfo &info) = 0;
 	// Transfer info about (user made) marker was deleted to other clients

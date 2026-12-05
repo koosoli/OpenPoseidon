@@ -66,6 +66,13 @@ class TidewaterGround
     // reads stay on this thread), so Bake and the satellite bake take the result instead of each
     // decoding and recolouring the same 200-odd images one after the other.
     void Precompute(const Landscape& land);
+    // GROUND-POM-ALL: whether a layer has a part that is OFP's own image (a corner no kind takes) to carry a relief
+    static bool HasOwnPart(const std::string& base);
+    // GROUND-POM-ALL: a relief derived from the layer's own luminance, high-passed (terrain.wgsl
+    // sample_authored_cell marches it): A (and B) = height, R / G = 0.5 + its change per texel along u / v; flat
+    // where a photographed set covers the layer. Empty when the layer has no part of its own (HasOwnPart).
+    // Needs Precompute first (a transition's share is the recoloured layer's alpha).
+    DecodedImage Relief(const std::string& base, const Texture* layer) const;
     // The precomputed recoloured image of a layer, copied into `image`; false when there is none.
     bool Cached(const std::string& base, DecodedImage& image) const;
 

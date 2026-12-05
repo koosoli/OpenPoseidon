@@ -1,4 +1,5 @@
 #include <vector>
+#include <Poseidon/World/Scene/DecalStreak.hpp>
 #include <Poseidon/Core/Application.hpp>
 
 #include <Poseidon/World/Scene/Object.hpp>
@@ -1368,7 +1369,8 @@ void Object::Draw(int forceLOD, ClipFlags clipFlags, const FrameBase& pos)
         else
         {
             P1S::Scope drawScope(P1S::gShapeDrawNs, p1sTop);
-            sShape->Draw(this, lights, clipFlags, special, pos.Transform(), invTransform);
+            if (!DrawReplacedBody(forceLOD, clipFlags, special, pos.Transform(), dist2, z2, lights))
+                sShape->Draw(this, lights, clipFlags, special, pos.Transform(), invTransform);
         }
 
         GCurrentIsVegetation = savedVegetation;
@@ -1454,6 +1456,23 @@ int Object::GetComplexity(int level, const FrameBase& pos) const
         nFaces += GetProxyComplexity(level, pos, dist2);
     }
     return nFaces;
+}
+
+DecalStreak& CurrentDecalStreak()
+{
+    static DecalStreak streak;
+    return streak;
+}
+
+float ParticleBlurShutter()
+{
+    static const float shutter = []
+    {
+        const char* v = std::getenv("WGR_PARTICLE_BLUR");
+        // on by default since 2026-11-01 (the owner's pick); 0 turns it off
+        return v ? std::clamp(static_cast<float>(std::atof(v)), 0.0f, 4.0f) : 1.0f;
+    }();
+    return shutter;
 }
 
 void Object::DrawDecal(int forceLOD, ClipFlags clipFlags, const FrameBase& pos)
@@ -1581,6 +1600,32 @@ void Object::DrawDecal(int forceLOD, ClipFlags clipFlags, const FrameBase& pos)
         if (!mip.IsOK())
         {
             return;
+        }
+        // BOOM-BLUR: a fast particle as a streak from where it was one shutter ago
+        const DecalStreak& streak = CurrentDecalStreak();
+        if (streak.active && render::Has(specT.backend, render::Backend::IsAlphaFog))
+        {
+            const Vector3 tail = GScene->ScaledInvTransform() * (pos.Position() - streak.velocity * streak.exposure);
+            if (tail.Z() > nearest)
+            {
+                const float tx = project(0, 2) + project(0, 0) * tail.X() / tail.Z();
+                const float ty = project(1, 2) + project(1, 1) * tail.Y() / tail.Z();
+                const float dx = posp[0] - tx;
+                const float dy = posp[1] - ty;
+                const float len = std::sqrt(dx * dx + dy * dy);
+                const float half = std::fabs(sizeX);
+                if (len > 1.5f)
+                {
+                    const float halfLength = half + len * 0.5f;
+                    // the same coverage spread over the streak
+                    Color c = colorI;
+                    c.SetA(colorI.A() * std::max(half / halfLength, 0.25f));
+                    const Vector3 mid(posp[0] - dx * 0.5f, posp[1] - dy * 0.5f, posp[2]);
+                    GEngine->DrawDecalRotated(mid, rhw, half, halfLength, PackedColor(c), mip, special, dx, dy, 1.0f);
+                    Deanimate(forceLOD);
+                    return;
+                }
+            }
         }
         GEngine->DrawDecal(posp, rhw, sizeX, sizeY, color, mip, special);
     }
@@ -1735,6 +1780,25 @@ void Object::Draw2D(LODShape* lShape, int lod, PackedColor cColor, bool preserve
                 Vector3Val vv = shape->Pos(face.GetVertex(i));
                 saturateMin(ixMin, vv.X()), saturateMax(ixMax, vv.X());
                 saturateMin(iyMin, vv.Y()), saturateMax(iyMax, vv.Y());
+            }
+        }
+        // Arma 1's TOW/Javelin optic (\ca\weapons\optika_TOW) has the trapezoid frame but no
+        // image QUAD: its window is two triangles (opt_default_ca) and the cross two more. Fitting
+        // the outer rectangle drew the frame as black slabs over a shrunken view (owner,
+        // 2026-10-27, "falsche 2D-Textur"). Then the window is what the other faces span.
+        if (anyFrameQuad && !(ixMax > ixMin && iyMax > iyMin))
+        {
+            for (Offset o = shape->BeginFaces(); o < shape->EndFaces(); shape->NextFace(o))
+            {
+                const Poly& face = shape->Face(o);
+                if (face.N() == 4 && isFrameQuad(face))
+                    continue;
+                for (int i = 0; i < face.N(); i++)
+                {
+                    Vector3Val vv = shape->Pos(face.GetVertex(i));
+                    saturateMin(ixMin, vv.X()), saturateMax(ixMax, vv.X());
+                    saturateMin(iyMin, vv.Y()), saturateMax(iyMax, vv.Y());
+                }
             }
         }
         if (anyFrameQuad && ixMax > ixMin && iyMax > iyMin)

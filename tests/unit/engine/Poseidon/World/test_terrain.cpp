@@ -102,6 +102,182 @@ TEST_CASE("Large world refinement stays within the heightfield allocation budget
     CHECK(BoundedTerrainSubdivision(256, -1) == 0);
 }
 
+// TERRAIN-RELIEF: the relief is written into the ONE heightfield physics and render read, so these pin the
+// function itself: deterministic (multiplayer), bounded, flat where its amplitude is 0 (roads, buildings),
+// continuous (no seams), and never crossing sea level.
+TEST_CASE("Terrain relief is deterministic, bounded, flat at zero amplitude and keeps the waterline", "[terrain-relief]")
+{
+    const float amp = TerrainReliefOpenAmp * (1.0f + TerrainReliefSlopeGain); // the largest it gets
+    float maxStep = 0.0f, maxAbs = 0.0f;
+    float prev = TerrainReliefApply(1000.0f, 2000.0f, 50.0f, amp);
+    for (int i = 1; i < 20000; ++i)
+    {
+        const float x = 1000.0f + i * 0.05f, z = 2000.0f + i * 0.031f;
+        const float h = TerrainReliefApply(x, z, 50.0f, amp);
+        CHECK(h == TerrainReliefApply(x, z, 50.0f, amp)); // same input, same height: every machine agrees
+        maxStep = std::max(maxStep, std::abs(h - prev));
+        maxAbs = std::max(maxAbs, std::abs(h - 50.0f));
+        prev = h;
+        CHECK(TerrainReliefApply(x, z, 50.0f, 0.0f) == 50.0f); // road / building cells stay exactly flat
+        CHECK(TerrainReliefApply(x, z, 0.4f, amp) > 0.0f);     // a beach never dips under the sea
+        CHECK(TerrainReliefApply(x, z, -0.4f, amp) < 0.0f);    // the sea floor never rises into an island
+    }
+    CHECK(maxAbs <= amp * TerrainReliefShapeBound);
+    CHECK(maxAbs > 2.0f);   // it is real, visible relief, not a rounding error
+    CHECK(maxStep < 0.08f); // over 5.9 cm of travel: continuous, no seams, no cliffs
+}
+
+// TERRAIN-COAST: a straight 1:25 beach from the 50 m grid must come out winding, with exactly one land and one sea
+// region afterwards (no new islands, no lakes), and the same on every run.
+TEST_CASE("Terrain coast winds a straight beach without new islands or lakes", "[terrain-relief]")
+{
+    constexpr int n = 160;
+    constexpr float grid = 6.25f;
+    std::vector<float> before(size_t(n) * n), after(before.size());
+    for (int z = 0; z < n; ++z)
+        for (int x = 0; x < n; ++x)
+            before[size_t(z) * n + x] = (z - n / 2) * grid * 0.04f; // shoreline along z = n/2
+    auto build = [&]
+    {
+        for (int z = 0; z < n; ++z)
+            for (int x = 0; x < n; ++x)
+            {
+                const size_t i = size_t(z) * n + x;
+                after[i] = TerrainReliefApply(3000.0f + x * grid, 2000.0f + z * grid, before[i], TerrainReliefOpenAmp,
+                                              true);
+            }
+        return TerrainCoastKeepTopology(after.data(), before.data(), n);
+    };
+    build();
+    const std::vector<float> first = after;
+    build();
+    CHECK(after == first); // deterministic
+
+    // where the waterline crosses each column: it must wander, not stay on the grid line
+    float minZ = 1e9f, maxZ = -1e9f;
+    for (int x = 0; x < n; ++x)
+    {
+        int zc = 0;
+        while (zc < n - 1 && after[size_t(zc) * n + x] <= 0.0f)
+            ++zc;
+        minZ = std::min(minZ, zc * grid);
+        maxZ = std::max(maxZ, zc * grid);
+    }
+    CHECK(maxZ - minZ > 10.0f);
+    CHECK(maxZ - minZ < 80.0f);
+
+    // one land region, one sea region (4-connected)
+    auto regions = [&](bool land)
+    {
+        std::vector<int> seen(after.size(), 0);
+        int count = 0;
+        for (size_t s = 0; s < after.size(); ++s)
+        {
+            if (seen[s] || (after[s] > 0.0f) != land)
+                continue;
+            ++count;
+            std::vector<size_t> st{s};
+            seen[s] = 1;
+            while (!st.empty())
+            {
+                const size_t i = st.back();
+                st.pop_back();
+                const int x = int(i % n), z = int(i / n);
+                const size_t nb[4] = {x > 0 ? i - 1 : i, x + 1 < n ? i + 1 : i, z > 0 ? i - n : i,
+                                      z + 1 < n ? i + n : i};
+                for (size_t j : nb)
+                    if (!seen[j] && (after[j] > 0.0f) == land)
+                    {
+                        seen[j] = 1;
+                        st.push_back(j);
+                    }
+            }
+        }
+        return count;
+    };
+    CHECK(regions(true) == 1);
+    CHECK(regions(false) == 1);
+    for (size_t i = 0; i < after.size(); ++i)
+    {
+        CHECK(after[i] >= -TerrainReliefCoastCross - 50.0f); // bounded (the slope itself reaches -20 m)
+        if ((after[i] > 0.0f) != (before[i] > 0.0f))
+            CHECK(std::abs(after[i]) <= TerrainReliefCoastCross);
+    }
+}
+
+TEST_CASE("Terrain coast guard removes a new islet and restores a vanished one", "[terrain-relief]")
+{
+    constexpr int n = 16;
+    std::vector<float> before(size_t(n) * n, -0.4f), after(before.size(), -0.3f);
+    after[size_t(8) * n + 8] = 0.2f; // a new islet out at sea
+    before[size_t(3) * n + 3] = 0.3f; // an islet that the relief sank
+    after[size_t(3) * n + 3] = -0.1f;
+    CHECK(TerrainCoastKeepTopology(after.data(), before.data(), n) == 2);
+    CHECK(after[size_t(8) * n + 8] == -0.2f);
+    CHECK(after[size_t(3) * n + 3] == 0.15f);
+}
+
+// The look, pinned: on open ground the relief must be VISIBLE (it was not at 0.9 m: slopes median 1 deg) and
+// still plausible (no moon surface). Slopes measured on the 6.25 m heightfield it is baked into.
+TEST_CASE("Terrain relief slopes are visible but plausible on open ground", "[terrain-relief]")
+{
+    const float g = 6.25f;
+    std::vector<float> slopes;
+    for (int j = 0; j < 160; ++j)
+        for (int i = 0; i < 160; ++i)
+        {
+            const float x = 9000.0f + i * g, z = 500.0f + j * g;
+            const float h = TerrainReliefApply(x, z, 50.0f, TerrainReliefOpenAmp);
+            const float gx = (TerrainReliefApply(x + g, z, 50.0f, TerrainReliefOpenAmp) - h) / g;
+            const float gz = (TerrainReliefApply(x, z + g, 50.0f, TerrainReliefOpenAmp) - h) / g;
+            slopes.push_back(std::atan(std::sqrt(gx * gx + gz * gz)) * 57.29578f);
+        }
+    std::sort(slopes.begin(), slopes.end());
+    const float median = slopes[slopes.size() / 2], p95 = slopes[slopes.size() * 95 / 100];
+    CHECK(median > 3.0f);
+    CHECK(p95 > 7.0f);
+    CHECK(p95 < 16.0f);
+    CHECK(slopes.back() < 30.0f);
+}
+
+// Roads (and their fade) keep the retail height: a road 8 m wide, relief at full strength beside it. On the
+// carriageway, its shoulder and the first half metre of the fade the ground stays within 5 cm of the height
+// without relief; across the fade the relief eases in without a step.
+TEST_CASE("Terrain relief keeps roads and their fade at the retail height", "[terrain-relief]")
+{
+    const float amp = TerrainReliefOpenAmp * (1.0f + TerrainReliefSlopeGain);
+    const TerrainReliefKeepOut ko = TerrainReliefRoadKeepOut;
+    // the road runs along a diagonal through (9620, 1040), 8 m wide, 25 m long
+    const float ax = 0.6f, az = 0.8f, bx = -0.8f, bz = 0.6f, cx = 9620.0f, cz = 1040.0f, half = 4.0f;
+    float maxOnRoad = 0.0f, maxStep = 0.0f, maxBeside = 0.0f;
+    for (int s = -40; s <= 40; ++s)
+    {
+        float prev = 0.0f;
+        for (int t = -160; t <= 160; ++t) // across the road, 0.25 m steps, 40 m either side
+        {
+            const float along = s * 0.3f, across = t * 0.25f;
+            const float px = cx + bx * along + ax * across, pz = cz + bz * along + az * across;
+            const float d = TerrainReliefRectDistance(px, pz, cx, cz, ax, az, bx, bz, half, 12.5f);
+            const float h = TerrainReliefApply(px, pz, 50.0f, amp * TerrainReliefKeepFactor(d, ko)) - 50.0f;
+            if (d <= ko.margin + 0.5f)
+                maxOnRoad = std::max(maxOnRoad, std::abs(h));
+            if (d >= ko.margin + ko.fade)
+                maxBeside = std::max(maxBeside, std::abs(h));
+            if (t > -160)
+                maxStep = std::max(maxStep, std::abs(h - prev));
+            prev = h;
+        }
+    }
+    CHECK(maxOnRoad <= 0.05f);
+    CHECK(maxBeside > 1.0f);  // and beside the road the relief is really there
+    CHECK(maxStep < 0.25f);   // 0.25 m of travel: under 45 deg everywhere, so no cliff at the road edge
+    CHECK(ko.fade >= 6.0f);
+    CHECK(TerrainReliefBuildingKeepOut.fade >= 6.0f);
+    CHECK(TerrainReliefWallKeepOut.fade >= 6.0f);
+    CHECK(TerrainReliefKeepFactor(0.0f, ko) == 0.0f);
+    CHECK(TerrainReliefKeepFactor(ko.margin + ko.fade, ko) == 1.0f);
+}
+
 // LOD level computation
 
 TEST_CASE("ComputeSegmentLod returns correct levels by distance", "[World][Terrain][LOD]")
@@ -1217,4 +1393,87 @@ TEST_CASE("SegmentCache: multiple segments at different LODs simultaneously", "[
         }
     }
     REQUIRE(hits == 49); // 7x7 grid, all hits
+}
+
+TEST_CASE("Terrain round hills rounds creases, caps the change and leaves kept vertices exact", "[terrain-relief]")
+{
+    // A 50 m-faceted tent ridge plus +-0.6 m white noise at the 6.25 m spacing: the two creases of the subdivision.
+    constexpr int n = 96;
+    constexpr float grid = 6.25f;
+    std::vector<float> h(size_t(n) * n), w(h.size(), 1.0f), cap(h.size(), TerrainRoundHillsMaxChange);
+    for (int z = 0; z < n; ++z)
+        for (int x = 0; x < n; ++x)
+        {
+            const float tent = 60.0f - 0.35f * std::abs(x * grid - 300.0f);
+            h[size_t(z) * n + x] = tent + 1.2f * (TerrainReliefHash(x, z, 7u) - 0.5f) - 25.0f; // some below sea
+        }
+    for (int x = 0; x < n; ++x)
+        w[size_t(40) * n + x] = 0.0f; // a "road" row
+    const std::vector<float> before = h;
+    auto crease = [&](const std::vector<float>& f)
+    {
+        double s2 = 0.0;
+        for (int z = 1; z + 1 < n; ++z)
+            for (int x = 1; x + 1 < n; ++x)
+            {
+                const size_t i = size_t(z) * n + x;
+                const double l = 4.0 * f[i] - f[i - 1] - f[i + 1] - f[i - n] - f[i + n];
+                s2 += l * l;
+            }
+        return std::sqrt(s2 / double((n - 2) * (n - 2)));
+    };
+    const float maxChange = TerrainRoundHills(h.data(), w.data(), cap.data(), n, grid);
+    CHECK(maxChange <= TerrainRoundHillsMaxChange + 1e-5f);
+    CHECK(maxChange > 0.2f);
+    CHECK(crease(h) < 0.4 * crease(before));
+    for (int x = 0; x < n; ++x)
+        CHECK(h[size_t(40) * n + x] == before[size_t(40) * n + x]);
+    for (size_t i = 0; i < h.size(); ++i)
+        CHECK(((h[i] > 0.0f) == (before[i] > 0.0f)));
+    std::vector<float> again = before;
+    TerrainRoundHills(again.data(), w.data(), cap.data(), n, grid);
+    CHECK(again == h);
+    // the soft ridge stays inside the shape bound
+    for (int i = 0; i < 2000; ++i)
+        CHECK(std::abs(TerrainReliefShape(i * 3.7f, i * 1.3f, 1.0f)) <= TerrainReliefShapeBound);
+}
+
+TEST_CASE("Airfield ground textures are recognised on every OFP island", "[terrain-relief][authored-flat]")
+{
+    // Everon / Malden runway tiles, Nogova's runway, taxiway and rolling-way tiles, concrete
+    // (paths as the engine names them, backslash-separated; forward slashes are accepted too)
+    for (const char* t : {"abel\\rwn.paa", "eden/rw5.paa", "o\\runpi_o.paa", "o/runtr_d.paa", "o/rollpi2.paa",
+                          "o/beton.pac", "data/asfalt.paa"})
+        CHECK(TerrainAirfieldTexture(t));
+    // ordinary ground: grass, sand, forest, Kolgujev tundra (whose 't*' codes are not tarmac), mixed transitions
+    for (const char* t : {"eden\\tn.paa", "eden/ps.paa", "o/t1.paa", "o/trava2.paa", "cain\\ta.paa", "cain/te.paa",
+                          "eden/pspssztn.paa", "o/pole1.paa", "o/park.paa"})
+        CHECK_FALSE(TerrainAirfieldTexture(t));
+    CHECK_FALSE(TerrainAirfieldTexture(nullptr));
+}
+
+TEST_CASE("ILS taxi paths mark the runway and taxiway cells, nothing beside them", "[terrain-relief][authored-flat]")
+{
+    // Nogova (CfgWorlds Noe): runway along x = 1525 from z 4490 north, taxiway at x = 1575
+    const int lr = 256;
+    const float grid = 50.0f;
+    std::vector<unsigned char> cells(size_t(lr) * lr, 0);
+    const float off[] = {1525, 4490, 1525, 4490 + 1078, 1525 + 23, 4490 + 1090, 1525 + 50, 4490 + 1075,
+                         1525 + 50, 4490 + 510};
+    TerrainMarkAirfieldCells(cells.data(), lr, grid, off, 5);
+    auto at = [&](float x, float z) { return cells[size_t(int(z / grid)) * lr + int(x / grid)] != 0; };
+    for (float z = 4495.0f; z < 5560.0f; z += 25.0f)
+        CHECK(at(1525.0f, z)); // the whole runway
+    for (float z = 5010.0f; z < 5560.0f; z += 25.0f)
+        CHECK(at(1575.0f, z)); // the taxiway beside it
+    CHECK_FALSE(at(1440.0f, 5000.0f)); // two cells west of the runway: open ground keeps its relief
+    CHECK_FALSE(at(1675.0f, 5000.0f));
+    CHECK_FALSE(at(1525.0f, 4400.0f)); // before the threshold
+    CHECK_FALSE(at(1525.0f, 5650.0f)); // past the end
+    // a point list of one marks just its own neighbourhood; empty / degenerate input marks nothing
+    std::vector<unsigned char> none(size_t(lr) * lr, 0);
+    TerrainMarkAirfieldCells(none.data(), lr, grid, off, 0);
+    TerrainMarkAirfieldCells(none.data(), 0, grid, off, 5);
+    for (unsigned char c : none)
+        CHECK(c == 0);
 }

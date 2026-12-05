@@ -175,7 +175,9 @@ void Scene::ResetFog()
     _fogMinRange = dispMin, _fogMaxRange = dispMax;
     // sky fog is constant
     _skyFog.Set(MinSkyFog, MaxSkyFog, FOG_FUNCTION);
-    _tacticalFog.Set(minRange, _tacticalVisibility, FOG_FUNCTION);
+    // AI-DESIGN-RANGE: the AI's range may sit below the display one; its fog must still start before it ends.
+    _tacticalFog.Set(floatMin(minRange, _tacticalVisibility * 0.4f), _tacticalVisibility, FOG_FUNCTION);
+    _tacticalFogBuiltFor = _tacticalVisibility;
 }
 
 void Scene::SetAerialFogMaxRange(float range)
@@ -198,7 +200,9 @@ void Scene::SetAerialFogMaxRange(float range)
 void Scene::SetTacticalVisibility(float tv, float rainRange)
 {
     _tacticalVisibility = tv;
-    if (fabs(rainRange - _rainRange) < 3)
+    // The two used to be one number, so a rain-range change was also the tactical one. AI-DESIGN-RANGE
+    // passes them separately: rebuild the tables when either has moved.
+    if (fabs(rainRange - _rainRange) < 3 && fabs(tv - _tacticalFogBuiltFor) < 3)
     {
         return;
     }

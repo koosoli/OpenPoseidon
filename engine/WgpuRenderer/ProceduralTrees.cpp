@@ -20,6 +20,7 @@
 // skips them -- and released (re-admitted) when they leave it or the test is switched off.
 
 #include "ProceduralTrees.hpp"
+#include "RendererOwnerCheck.hpp" // thread-role check on direct wgr_* calls
 #include "EngineWgpu.hpp"
 #include "WildlifeWorld.hpp"
 #include <Poseidon/Core/Global.hpp>
@@ -560,15 +561,15 @@ ProceduralTrees::Variant& ProceduralTrees::Get(int variant)
     v.height = top;
     EngineWgpu::AcquireProducerWindow("ez-tree meshes");
     if (!bark.idx.empty())
-        v.bark = wgr_mesh_create(_renderer, WgrSlice<WgrMeshVertex>(bark.v), WgrSlice<uint32_t>(bark.idx));
+        v.bark = wgr_mesh_create(WGR_OWNED(_renderer), WgrSlice<WgrMeshVertex>(bark.v), WgrSlice<uint32_t>(bark.idx));
     if (!leaves.idx.empty())
-        v.leaves = wgr_mesh_create(_renderer, WgrSlice<WgrMeshVertex>(leaves.v), WgrSlice<uint32_t>(leaves.idx));
+        v.leaves = wgr_mesh_create(WGR_OWNED(_renderer), WgrSlice<WgrMeshVertex>(leaves.v), WgrSlice<uint32_t>(leaves.idx));
     v.barkIndices = uint32_t(bark.idx.size());
     v.leafIndices = uint32_t(leaves.idx.size());
     const auto barkPx = BarkTexture(p.bark, 64, 128);
-    v.barkTex = wgr_texture_create(_renderer, 64, 128, WGR_TEXTURE_RGBA8, 1, 0, barkPx.data(), uint32_t(barkPx.size()));
+    v.barkTex = wgr_texture_create(WGR_OWNED(_renderer), 64, 128, WGR_TEXTURE_RGBA8, 1, 0, barkPx.data(), uint32_t(barkPx.size()));
     const auto leafPx = LeafTexture(p.leaf, 128);
-    v.leafTex = wgr_texture_create(_renderer, 128, 128, WGR_TEXTURE_RGBA8, 1, 0, leafPx.data(), uint32_t(leafPx.size()));
+    v.leafTex = wgr_texture_create(WGR_OWNED(_renderer), 128, 128, WGR_TEXTURE_RGBA8, 1, 0, leafPx.data(), uint32_t(leafPx.size()));
     LOG_INFO(Graphics, "ez-tree: grew '{}' (seed {}): {} bark and {} leaf triangles, {:.1f} units tall", p.name,
              p.seed + seedOffset, bark.idx.size() / 3, leaves.idx.size() / 3, top);
     return v;

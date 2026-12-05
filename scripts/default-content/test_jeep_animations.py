@@ -43,6 +43,19 @@ class JeepAnimations(unittest.TestCase):
                 for bone in legs:
                     np.testing.assert_array_equal(matrices[bone], baseline[bone])
 
+    def test_feet_rest_on_the_jeep_floor(self):
+        # Owner 2026-11-19: the front passenger's feet hung out under the Jeep. The 2001
+        # JeepCoDriver.rtm on the same skeleton puts the ankles ~0.27 m below the hip and
+        # ~0.8 m ahead of it (legs stretched into the footwell); vertical shins put them
+        # 0.51 m below, through the floor. Keep the authored pose within the original's reach.
+        m = pose(self.spec, 0)
+        for side in ('p', 'l'):
+            leg = self.spec['legs'][side]
+            hip = point(m[side+'stehno'], rest_point(self.spec, leg['hip']))
+            ankle = point(m[side+'chodidlo'], rest_point(self.spec, leg['ankle']))
+            self.assertGreater(ankle[1] - hip[1], -0.35)
+            self.assertGreater(hip[2] - ankle[2], 0.6)
+
     def test_raise_lower_and_reload_endpoints_match(self):
         low, high = pose(self.spec, 0), pose(self.spec, 1)
         for kind, start, end in [('raise', low, high), ('lower', high, low), ('reload', high, high), ('recoil', high, high)]:

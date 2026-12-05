@@ -343,10 +343,18 @@ void EntityType::InitShape()
     {
         int n = array->GetEntryCount();
         _animations.Realloc(n);
-        _animations.Resize(n);
+        _animations.Resize(0);
         for (int i = 0; i < n; i++)
         {
-            _animations[i] = AnimationType::CreateObject(array->GetEntry(i), _shape);
+            // An animation type this engine does not know (an Arma "translation", "hide",
+            // "direct" ...) gives no object: skip it rather than keep a null that Animate and
+            // GetSelection would call through. Names are looked up, never indices, so the list
+            // may be shorter than the config's. Ported from VBS1 Remastered (GPLv3) 2483edc.
+            AnimationType* t = AnimationType::CreateObject(array->GetEntry(i), _shape);
+            if (t)
+            {
+                _animations.Add(t);
+            }
         }
     }
 }
@@ -388,6 +396,16 @@ void EntityType::VehicleAddRef() const
             if (!_shape)
             {
                 LOG_ERROR(World, "Cannot load vehicle shape '{}'", (const char*)_shapeName);
+                return;
+            }
+            // A file that is not there comes back as a shape with no levels, and InitShape then
+            // crashed (a mod's Su-25 in AirplaneType::InitShape; VBS1 Remastered 1531fd8). The
+            // type stays shapeless and NewVehicle refuses the vehicle.
+            if (_shape->NLevels() <= 0)
+            {
+                LOG_ERROR(World, "Vehicle shape '{}' has no levels (file missing?) - not created",
+                          (const char*)_shapeName);
+                _shape.Free();
                 return;
             }
             if (!_shapeAutoCentered)
@@ -1009,7 +1027,15 @@ void AttachedOnVehicle::UpdatePosition()
         float scale = Scale();
         Matrix4 toWorld = _vehicle->WorldTransform();
         SetPosition(toWorld.FastTransform(_pos));
-        SetOrient(toWorld.Rotate(_dir), toWorld.DirectionUp());
+        // TUNNEL-LIGHT: a beam pointing straight along the carrier's up (a ceiling lamp shining
+        // down) made SetOrient's aside = dir x up a zero vector, and the frame NaN. Take the
+        // carrier's forward as the up hint then.
+        const Vector3 dirWorld = toWorld.Rotate(_dir);
+        Vector3 up = toWorld.DirectionUp();
+        const float dl = dirWorld.Size();
+        if (dl > 1e-6f && std::fabs(dirWorld.DotProduct(up)) > 0.99f * dl * up.Size())
+            up = toWorld.Direction();
+        SetOrient(dirWorld, up);
         SetScale(scale);
     }
 }
@@ -1866,6 +1892,9 @@ Entity* Entity::CreateObject(NetworkMessageContext& ctx)
     }
     veh->SetNetworkId(objectId);
     veh->SetLocal(false);
+    // MP: the create message has no orientation - this copy faces north until its first position
+    // update places it (NetAwaitingPlacement, VBS1 Remastered 4e4ca8c)
+    veh->_netAwaitingPlacement = true;
 
     if (dyn_cast<Transport>(veh))
     {
@@ -1966,7 +1995,10 @@ TMError Entity::TransferMsg(NetworkMessageContext& ctx)
                             // snapping, which reads as a teleport under lag /
                             // throttling. A stationary unit, or any unit with
                             // smoothing disabled, snaps as the original engine did.
-                            if (GMPRemoteInterp && !IsLocal() && pos.speed.SquareSize() >= Square(0.1f))
+                            // the first update of a remote copy places it (it was created facing
+                            // north): snap, never ease it round from there
+                            if (GMPRemoteInterp && !IsLocal() && !_netAwaitingPlacement &&
+                                pos.speed.SquareSize() >= Square(0.1f))
                             {
                                 _remoteInterp.SetTarget(pos.position, pos.speed, trans.Orientation());
                                 _angMomentum = pos.angMomentum;
@@ -1978,6 +2010,7 @@ TMError Entity::TransferMsg(NetworkMessageContext& ctx)
                                 _angMomentum = pos.angMomentum;
                                 _remoteInterp.Clear();
                             }
+                            _netAwaitingPlacement = false;
                         }
                     }
                     else

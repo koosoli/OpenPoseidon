@@ -57,21 +57,34 @@ class EarthLandCover
     Class Peek(double latitude, double longitude);
     // Peek for many places under one lock (a grid for a main-thread pass): out[i] for points[i] (latitude, longitude).
     void PeekMany(const std::vector<std::pair<double, double>>& points, std::vector<Class>& out);
+    // EARTH-COVER (the elevation pyramid's cover tiles, EarthHeightCache): the classes on a grid, out[j * lons.size() + i]
+    // at (lats[j], lons[i]), read from overview `level` of the cloud-optimised files (0 = the 10 m map, each level
+    // halves it, 6 = ~600 m; clamped to the file's coarsest), from disk only. False when a block is not on disk yet:
+    // it is fetched in the background and its samples are Unknown. Places outside WorldCover's span are Unknown and do
+    // not count as missing.
+    bool PeekGrid(const std::vector<double>& lats, const std::vector<double>& lons, int level, std::vector<Class>& out);
 
   private:
+    // one image of the file: the full map (0) or one of its overviews (1.., each half the last)
+    struct Level
+    {
+        int width = 0, height = 0, tileW = 0, tileH = 0, across = 0;
+        double step = 0; // degrees a pixel
+        std::vector<uint64_t> offsets, sizes;
+    };
     struct File
     {
         bool present = false; // the header is cached
         bool none = false;    // there is no file for this cell: no land in it
-        int width = 0, height = 0, tileW = 0, tileH = 0, across = 0;
-        double west = 0, north = 0, step = 0; // degrees: the top-left corner and one pixel
-        std::vector<uint64_t> offsets, sizes;
+        double west = 0, north = 0; // degrees: the top-left corner
+        std::vector<Level> levels;
     };
     using Block = std::vector<uint8_t>;
     File& Open(int lat0, int lon0);
-    bool Load(File& file, int lat0, int lon0, int tile);
-    Class Cached(int lat0, int lon0, double latitude, double longitude, bool& missing);
-    bool Prefetch(int lat0, int lon0, double latitude, double longitude, const std::function<bool()>& cancelled);
+    bool Load(File& file, int lat0, int lon0, int level, int tile);
+    Class Cached(int lat0, int lon0, double latitude, double longitude, bool& missing, int level = 0);
+    bool Prefetch(int lat0, int lon0, double latitude, double longitude, const std::function<bool()>& cancelled, int level = 0);
+    void Queue(double latitude, double longitude, int level); // under _mutex: a background fetch
     bool Fetch(const std::string& url, uint64_t first, uint64_t last, std::vector<uint8_t>& bytes, long& status,
                const std::function<bool()>& cancelled);
     void Run();
@@ -79,9 +92,9 @@ class EarthLandCover
     std::filesystem::path _dir;
     std::mutex _mutex;
     std::map<std::pair<int, int>, File> _files;
-    std::map<std::tuple<int, int, int>, std::pair<Block, uint64_t>> _blocks;        // (lat0, lon0, tile) -> pixels, last use
+    std::map<std::tuple<int, int, int>, std::pair<Block, uint64_t>> _blocks;        // (lat0, lon0, level << 24 | tile) -> pixels, last use
     std::map<std::pair<int, int>, std::chrono::steady_clock::time_point> _retryAt; // a cell whose fetch failed
-    std::map<std::pair<int, int>, std::pair<double, double>> _wanted;              // Peek's misses, for the worker
+    std::map<std::tuple<int, int, int>, std::tuple<double, double, int>> _wanted;  // Peek's misses, for the worker
     uint64_t _use = 0;
     std::condition_variable _wake;
     std::atomic<bool> _stop{false};

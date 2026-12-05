@@ -75,6 +75,40 @@ fn snow_powder_normal(world: vec3<f32>, base: vec3<f32>, footprint: f32) -> vec3
 #endif
 }
 
+// PERF-EARTH-SNOW: snow_powder_albedo and snow_powder_normal at one point, sharing their four noise lookups (the
+// Earth ground took both, 16 hashes twice). The two functions above to a few ulps (snow_material_tests).
+struct SnowPowder { albedo: vec3<f32>, normal: vec3<f32>, };
+fn snow_powder_pair(world: vec3<f32>, base: vec3<f32>, footprint: f32, compacted: f32) -> SnowPowder {
+    var o: SnowPowder;
+    let tint = vec3<f32>(0.78, 0.80, 0.82) * (1.0 - clamp(compacted, 0.0, 1.0) * 0.28);
+    o.albedo = tint;
+    o.normal = base;
+#ifndef DISABLE_SNOW_POWDER_DETAIL
+    if (footprint >= 1.5) { return o; }
+    let p = world.xz + world.y * vec2<f32>(0.17, -0.11);
+    let broad = snow_noise(vec2<f32>(dot(p, vec2<f32>(0.83, -0.56)), dot(p, vec2<f32>(0.56, 0.83))) / 3.0);
+    let powder = snow_noise(vec2<f32>(dot(p, vec2<f32>(0.39, 0.92)), dot(p, vec2<f32>(-0.92, 0.39))) / 0.6 + vec2<f32>(17.3, -41.7));
+    let fine = snow_noise(vec2<f32>(dot(p, vec2<f32>(0.71, -0.71)), dot(p, vec2<f32>(0.71, 0.71))) / 0.12 + vec2<f32>(-11.8, 39.2));
+    let granular = snow_noise(vec2<f32>(dot(p, vec2<f32>(0.93, 0.37)), dot(p, vec2<f32>(-0.37, 0.93))) / 0.035 + vec2<f32>(53.1, 8.7));
+    let b3 = snow_band(footprint, 3.0);
+    let b06 = snow_band(footprint, 0.6);
+    let b012 = snow_band(footprint, 0.12);
+    let b0035 = snow_band(footprint, 0.035);
+    o.albedo = vec3<f32>(0.78, 0.80, 0.82)
+        * (1.0 + broad.x * b3 * 0.018 + powder.x * b06 * 0.025 + fine.x * b012 * 0.030 + granular.x * b0035 * 0.012)
+        * (1.0 - clamp(compacted, 0.0, 1.0) * 0.28);
+    let gradient = (broad.y * vec2<f32>(0.83, -0.56) + broad.z * vec2<f32>(0.56, 0.83)) * 0.018 * b3
+        + (powder.y * vec2<f32>(0.39, 0.92) + powder.z * vec2<f32>(-0.92, 0.39)) * 0.040 * b06
+        + (fine.y * vec2<f32>(0.71, -0.71) + fine.z * vec2<f32>(0.71, 0.71)) * 0.036 * b012
+        + (granular.y * vec2<f32>(0.93, 0.37) + granular.z * vec2<f32>(-0.37, 0.93)) * 0.024 * b0035;
+    let perturb = vec3<f32>(gradient.x, 0.0, gradient.y);
+    let tangent = perturb - base * dot(perturb, base);
+    let bounded = tangent / max(1.0, length(tangent) / 0.16);
+    o.normal = normalize(base + bounded);
+#endif
+    return o;
+}
+
 // Owner, 2026-10-19: "give the snow more definition (not just white)". Lying snow is shaped by
 // the wind: drifts several metres long stretched across the wind, and in patches ripples about
 // 0.85 m apart with a gentle windward face and a steeper lee. Returns (relief -1..1, slope x,

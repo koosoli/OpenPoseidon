@@ -1,0 +1,41 @@
+{
+  "api": 1,
+  "comment": "OFP-MATERIALS (WGR_OFP_MATERIALS=1): the curated family table for retail OFP/CWA textures with no RVMAT, over the built-in rules in engine/WgpuRenderer/OfpMaterial.hpp. Shipped in op_ground_materials.pbo as ofp_materials.json (scripts/Build-DefaultContent.ps1). textures = exact texture path -> family; rules = substrings of the texture's file name, checked in order before the built-in rules; families = overrides of a family's preset (roughness, metal, reflectance with f0 = 0.16 r^2, derive = how strongly per-texel roughness and cavity come from the albedo, aoStrength = how much that cavity or a mapped AO occludes the specular). Families: generic, glass, metal, painted_metal, wood, plaster (alias concrete), brick, roof_tile, fabric, rubber, foliage, bark, stone, asphalt. A replacement texture (material-overrides.json) may name its own map (arh / orm, plus photoArh, asphalt2Arh, fabArh) and family / roughness / metal / reflectance; without a field the `<normal stem>_arh.paa` beside its normal is used.",
+  "textures": {
+    "data\\hospoda_kov.pac": "metal",
+    "data\\hospoda_pipa.pac": "metal",
+    "data\\hospoda_ubrus.pac": "fabric",
+    "data\\dum_mesto_koberec.pac": "fabric",
+    "data\\dum_mesto_koberec2.pac": "fabric",
+    "data\\dum_mesto_drevpodlah.pac": "wood",
+    "data\\hruzdum_oldwood.pac": "wood",
+    "data\\stodola_tramy.paa": "wood",
+    "data\\kostel_t_tramy.paa": "wood",
+    "data\\komin_roura_side.pac": "metal",
+    "data\\komin_roura_top.pac": "metal",
+    "data\\schod_plech_top.pac": "metal",
+    "data\\benzinka_stojan.pac": "painted_metal",
+    "data\\hangar_front_opak.pac": "metal",
+    "data\\hangar_zed_out.pac": "metal",
+    "data\\garaz_strecha.pac": "metal"
+  },
+  "rules": [
+    { "token": "plot_beton", "family": "plaster" },
+    { "token": "zed_beton", "family": "plaster" },
+    { "token": "plot_rust", "family": "metal" },
+    { "token": "kachl", "family": "roof_tile" },
+    { "token": "dlazdic", "family": "stone" },
+    { "token": "tapet", "family": "plaster" },
+    { "token": "barabizna", "family": "wood" },
+    { "token": "bouda", "family": "wood" },
+    { "token": "stodola", "family": "wood" },
+    { "token": "vrata", "family": "wood" },
+    { "token": "sloup_bily", "family": "plaster" },
+    { "token": "sloupek_bily", "family": "plaster" },
+    { "token": "majak", "family": "plaster" },
+    { "token": "kostel", "family": "plaster" },
+    { "token": "kaple", "family": "plaster" },
+    { "token": "komin", "family": "brick" }
+  ],
+  "families": {}
+}

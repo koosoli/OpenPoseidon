@@ -1,3 +1,4 @@
+#include <Poseidon/World/Weather/AirflowField.hpp>
 #include <Poseidon/Core/Global.hpp>
 #include <Poseidon/Core/Application.hpp>
 
@@ -209,7 +210,8 @@ void Parachute::Simulate(float deltaT, SimulationImportance prec)
         float open = _openState - 1;
         saturate(open, 0, 1);
 
-        Vector3 wind = GLandscape->GetWind() + _turbulence;
+        // BLAST-PUSH: a blast wave's air is wind to the canopy, so the drag below swings and drifts it
+        Vector3 wind = GLandscape->GetWind() + _turbulence + GAirflow.SamplePush(Position());
         Vector3 airSpeed = speed - DirectionWorldToModel(wind);
 
         friction = BodyFriction(airSpeed, open);

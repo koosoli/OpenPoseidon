@@ -1,0 +1,47 @@
+# VFX-Variante E2 (Lauf r104, Build ab 20a7842): nur Albedo + Schatten
+# Wird von "G Live E2.cmd" als WGR_FX_FILE geladen; Aenderungen gelten ab der naechsten Explosion.
+# Seit VFX-E4-STANDARD (27.11.2026) ist E4 der eingebaute Standard. Diese Datei setzt darum JEDEN Staub-,
+# Licht- und Schwaden-Schalter ausdruecklich, damit E2 genau so aussieht wie im Lauf r104/r105.
+# Grundwerte (wie vfx-effekte.txt):
+WGR_FIRE_BLAST_LIFE = 0.35   # Lebensdauer der Flamme in s (vor dem Groessenfaktor), 0.1-3
+WGR_FIRE_PARCELS = 40        # Quellpakete (Staubstraehnen) je Explosion, 0 = aus, bis 256
+WGR_FIRE_SCATTER = 0.4       # Glut im Staub, 0 = aus, bis 4
+#WGR_FIRE_HOLDHUE = 0.22  # FIRE-ORIGINAL: Feuer wie vor VFX, Urteil 30.11.; zurueck: WGR_DUDEX_FIRE=1 oder vfx-varianten/FEUER-vfx.txt
+#WGR_FIRE_COLOR_CURVE = 1  # FIRE-ORIGINAL: Feuer wie vor VFX, Urteil 30.11.; zurueck: WGR_DUDEX_FIRE=1 oder vfx-varianten/FEUER-vfx.txt
+WGR_FIRE_EDGE = 0.35         # Rauch mit Kante (0 = aus)
+#WGR_FIRE_BODY = 4  # FIRE-ORIGINAL: Feuer wie vor VFX, Urteil 30.11.; zurueck: WGR_DUDEX_FIRE=1 oder vfx-varianten/FEUER-vfx.txt
+WGR_FIRE_RELIEF = 0.7        # Relief im Rauch (0-1)
+WGR_SPARK_COLOR = 1.5        # Helligkeit der orangen Funken (0 = alte weissgelbe)
+WGR_SPARK_AIR = 3            # Aufstieg der Explosionsluft, die die Glut mitnimmt (m/s, 0 = aus)
+# Staub (DUST-ROPES / DUST-ROPES-2):
+WGR_FIRE_DUST_ROPES = 1
+WGR_FIRE_DUST_SETTLE = 1
+WGR_FIRE_DUST_OPACITY = 1
+WGR_FIRE_DUST_UNIT = 5
+WGR_FIRE_DUST_ROPE_WIDTH = 3
+WGR_FIRE_DUST_KEEP_PARCELS = 0.2
+WGR_FIRE_DUST_BODY_GAIN = 1.5
+WGR_FIRE_DUST_ROPE_DUST = 0.4
+# Licht (PLUME-LOOK, nur Explosionskasten):
+WGR_FIRE_SMOKE_ALBEDO = 0.25
+WGR_FIRE_SHADOW_DENSITY = 1
+WGR_FIRE_SHADOW_STEPS = 6
+WGR_FIRE_SHADOW_LEN = 1
+WGR_FIRE_AMBIENT = 1
+WGR_FIRE_SKY_SHADOW = 1
+WGR_FIRE_POWDER = 0
+WGR_FIRE_DENSITY_CONTRAST = 0
+# Schwaden (PLUME-EPIC, nur Explosionskasten):
+WGR_FIRE_VORT = 0
+WGR_FIRE_SMOKE_DECAY = 1
+WGR_FIRE_SMOKE_SUB = 0
+WGR_FIRE_TURB_HOTMASK = 0
+WGR_FIRE_TURB_GAIN = 1
+WGR_FIRE_TURB_SMALL = 0
+WGR_FIRE_SMOKE_RISE = 1
+# Rauchfarbe grosser Explosionen (SMOKE-120-GREY, neu nach r104; 0 = wie im Lauf r104):
+WGR_FIRE_BIG_SMOKE_GREY = 0
+# SMOKE-GREY-2 (nach r106; aus = wie im Lauf r104):
+WGR_FIRE_SOOT_EDGE_SPLIT = 0
+WGR_FIRE_SOOT_ALBEDO_MIN = 0
+WGR_FIRE_BIG_SMOKE_MS = 1

@@ -29,6 +29,7 @@
 #include "RetailPageInstanceObservation.hpp"
 #include "RetailWorldInstanceTransaction.hpp"
 #include "RetailWorldStableFrameObservation.hpp"
+#include "LocalShadowSlots.hpp" // LOCAL-SHADOW-STABLE
 
 #include <array>
 #include <optional>
@@ -136,8 +137,17 @@ struct CpuMeshLink
 class EngineWgpu : public EngineDummy
 {
   public:
+    // FOREST-EDGE-SOFT: one forest block's tree hull and its neighbours' footprints (EngineWgpu.cpp)
+    struct ForestEdgeCtx;
+    bool BuildForestEdgeCtx(const Object* parent, Shape& s, ForestEdgeCtx& out, std::vector<Object*>* nbrs) const;
+    // re-compose a registered parent's GPU proxy children from its current transform (and forest edges)
+    void RecomposeGpuProxyChildren(Object* obj);
+    // FOREST-DESTRUCT: re-pose the proxy child of one fallen/falling tree of a forest block
+    void SceneObjectPartTreeChanged(Object* obj, int tree) override;
+
     explicit EngineWgpu(const GraphicsEngineParams& params);
     ~EngineWgpu() override;
+    void WaitPipelinesWarm() override; // PIPE-WARM-WAIT
 
     // False if the window / wgpu device failed to come up; the factory then drops
     // this engine and falls back.
@@ -176,6 +186,7 @@ class EngineWgpu : public EngineDummy
     void Clear(bool clearZ, bool clearColor, PackedColor color) override;
     void Screenshot(RString filename) override;
     void FlushPendingScreenshot() override;
+    void SetEffectClockOverride(float dt) override;
 
     void Draw2D(const Draw2DPars& pars, const Rect2DAbs& rect, const Rect2DAbs& clip) override;
     void DrawPoly(const MipInfo& mip, const Vertex2DAbs* vertices, int n, const Rect2DAbs& clip,
@@ -194,6 +205,10 @@ class EngineWgpu : public EngineDummy
     bool GetTL() const override { return true; }
     bool GetTLOnSurface() const override { return true; }
     bool UsesGpuSkinning() const override { return true; }
+    void SetReflectionQuality(int level) override;
+    bool SetRenderTunable(const char* name, float value) override;
+    bool SetTunnelGradeLut(const char* path) override; // EngineWgpuTunnelGrade.cpp
+    bool UsesGpuPartAnimation() const override;
     VertexBuffer* CreateVertexBuffer(const Shape& src, VBType type) override;
     void UpdateFrameCamera() override;
     // MAT-052: honour mid-frame clip-range changes (the cockpit's zSpace bracket);
@@ -343,6 +358,7 @@ class EngineWgpu : public EngineDummy
     bool SupportsDepthOfField() const override { return true; }
     DepthOfFieldSettings GetDepthOfFieldSettings() const override { return _dof; }
     void SetDepthOfFieldSettings(const DepthOfFieldSettings& s) override;
+    void SetGameplayDepthOfField(const GameplayDepthOfField& g) override;
 
     // REN-TEMP-001 §6.7 — the dev panel's Temporal tab. Set pushes to the renderer
     // immediately (applies next frame); Get returns the last pushed values, seeded from
@@ -360,6 +376,7 @@ class EngineWgpu : public EngineDummy
     void SetTemporalTuning(const TemporalSettings& t) override;
     TemporalInfo GetTemporalInfo() override;
     std::string DlssStatusReason() override;
+    std::string GetRayTracingStatus() override; // HW-RT phase 1
 
     TonemapSettings GetTonemapSettings() const override { return _tonemap; }
     void SetTonemapSettings(const TonemapSettings& s) override;
@@ -377,7 +394,12 @@ class EngineWgpu : public EngineDummy
     bool SupportsSky() const override { return _renderer != nullptr; }
     SkySettings GetSkySettings() const override { return _sky; }
     int ControlWetSoilDiagnostic(int mode = -1) override;
-    bool SceneClutterObjectCreated(uint32_t id, LODShapeWithShadow* shape, const Matrix4& transform) override;
+    bool SceneClutterObjectCreated(uint32_t id, LODShapeWithShadow* shape, const Matrix4& transform) override
+    {
+        return SceneClutterObjectCreated(id, shape, transform, 0u);
+    }
+    // `flags`: WgrInstanceFlags for the instance (UNDERGROWTH-RICH: WGR_INSTANCE_MAIN_CAMERA_ONLY for small pieces)
+    bool SceneClutterObjectCreated(uint32_t id, LODShapeWithShadow* shape, const Matrix4& transform, uint32_t flags);
     void SceneClutterObjectRemoved(uint32_t id) override;
     void ClearClutterObjects();
     void UpdateNativeClutter(const Vector3& camera) override;
@@ -498,6 +520,12 @@ class EngineWgpu : public EngineDummy
     // residency window is invisible without it; nothing here ever becomes an Object.
     void SetFarProxyInstances(const FarProxyInstance* data, size_t count) override;
     void SetFarProxyInstancesOwned(std::vector<FarProxyInstance>&& instances) override;
+    // WORLD-LEAK: every far-proxy set call takes a generation; a queued upload (Owned) whose
+    // generation is no longer the newest is dropped on the render thread instead of landing
+    // AFTER a later clear or a later world's set. _farProxyRows is the logical row count.
+    std::shared_ptr<std::atomic<uint64_t>> _farProxyGeneration = std::make_shared<std::atomic<uint64_t>>(0);
+    size_t _farProxyRows = 0;
+    WorldResidue GetWorldResidue() const override;
     bool SupportsRiverSurfaces() const override;
     bool _riverSurfaces = false; //!< RFG-162: the renderer draws rivers as water (HDR on)
     void SetRiverSurfaces(const float* vertices, size_t floatCount, const uint32_t* indices, size_t indexCount,
@@ -665,6 +693,21 @@ class EngineWgpu : public EngineDummy
     // terrain.wgsl's Tidewater detail tile for the Earth beaches' sand (shader3d earth_tw_sand), made once
     WgrTexture EarthSandDetail();
     WgrTexture _earthSandDetail = 0;
+    // FABLEFLIGHT WP2: the Whole World ground-material atlas (WGR_EARTH_GROUND_MATERIALS=1), loaded once
+    WgrTexture EarthGroundMaterials();
+    bool EarthGroundMaterialsOn() { return EarthGroundMaterials() != 0; }
+    // the WorldCover layer weights of the near patch (128 x 128 RGBA, TerrainWgpu::UploadEarthGroundClasses) into the
+    // atlas's free tile, and where they lie in the local frame
+    // rgba2: EARTH-GROUND2's classes (forest, cropland, built-up, grassland) for column 3, row 2, or null
+    // rgba3: EARTH-GROUND3's biome mask (canopy, water proximity, curvature, wet soil) beside it, or null
+    void SetEarthGroundClasses(const uint8_t* rgba, uint32_t size, float x, float z, float span,
+                               const uint8_t* rgba2 = nullptr, const uint8_t* rgba3 = nullptr);
+    float _earthClassOrigin[3] = {0, 0, 0};
+    bool _earthClasses2 = false;
+    bool _earthClasses3 = false;
+    bool _earthGround3Atlas = false; // the atlas carries layers 8..15 (earth_ground3_layers.png stacked under it)
+    WgrTexture _earthGroundMaterials = 0;
+    bool _earthGroundMaterialsTried = false;
     // EarthTileCache's tile atlas and lookup table (TerrainWgpu sets them when the pyramid is on): Earth draws
     // then sample tiles (shader3d earth_tile_albedo) instead of their bound window atlas.
     void SetEarthTiles(WgrTexture atlas, WgrTexture lookup) { _earthTileAtlas = atlas; _earthTileLookup = lookup; }
@@ -672,6 +715,18 @@ class EngineWgpu : public EngineDummy
     // A renderer-generated mesh drawn as an ordinary lit, opaque, double-sided world object (fish, wildlife):
     // `world` is the absolute column-major model matrix (rotation x scale, translation in world metres).
     void SubmitDynamicMesh(WgrMesh mesh, uint32_t indexCount, const float world[16], WgrTexture texture, uint32_t sampler = 0, float alphaRef = 0.0f);
+    // EARTH-TRAFFIC: the same, as a lamp (WGR_DRAW3D_NIGHT_EMITTER, emissive `glow` 0..1)
+    void SubmitDynamicEmitter(WgrMesh mesh, uint32_t indexCount, const float world[16], WgrTexture texture, float glow);
+    // EARTH-ROADS2 (EarthRoads2.hpp): the cross-sectioned road ribbons, shaded by shader3d earth_road2 over the tile
+    // pyramid's imagery (their uv are zoom-19 mercator offsets from the origin's tile). `fallback`: the texture when
+    // the pyramid is off.
+    void SubmitEarthRoads2(WgrMesh mesh, uint32_t indexCount, WgrTexture fallback);
+    // EARTH-SNOW: the surface kind of the Earth draw just submitted (0 ground, 1 road, 2 inland water)
+    void SetLastEarthSnowKind(int kind);
+    // EARTH-SI-BUILDINGS: marks the last Earth draw as a building (shader3d si_building; reflect1.y bit 5)
+    void SetLastEarthBuilding();
+    // WW-FACADES (EarthBuildingStream::ShaderFacades): the last Earth building draw gets its walls' facades (reflect1.y bit 6)
+    void SetLastEarthFacades();
 
     // GPU water renderer (active unless WGR_GPU_WATER=0; null keeps legacy water).
     IWaterRenderer* GetWaterRenderer() override;
@@ -755,6 +810,7 @@ class EngineWgpu : public EngineDummy
     bool _tonemapAuto = true;
     Engine::TonemapSettings _tonemap;
     Engine::DepthOfFieldSettings _dof;
+    Engine::GameplayDepthOfField _dofGame; // DOF-GAMEPLAY, last pushed
     Engine::ExposureSettings _exposure;
     // WGR_AUTO_EXPOSURE_TAU, an OVERRIDE of `_exposure.rateTau` and not the source of it.
     // NEGATIVE = the env var was not set, so the authored `rateTau` decides; >= 0 = the env
@@ -958,6 +1014,22 @@ class EngineWgpu : public EngineDummy
         std::vector<GpuProxyChild> children;
     };
     std::unordered_map<const Object*, GpuProxySet> _gpuProxies;
+    // FOREST-DESTRUCT: per forest block with a fallen tree, its edge context (built once, it reads the
+    // neighbour blocks) and which tree every proxy child stands on. Dropped with the block's proxies.
+    struct ForestFallCache
+    {
+        std::shared_ptr<ForestEdgeCtx> edge;
+        bool edgeOn = false;
+        std::vector<int> childTree;   // per GpuProxySet::children entry
+        std::vector<int> childOfTree; // per tree: its child (index into children), -1 = none (one proxy per tree)
+        bool ownTrees = false;      // WGR_INSTANCE_FOREST_OWN_TREES applied to the block and its children
+        std::vector<uint32_t> topSlot; // TREE-FALL: per tree, the instance of the top of a tree that snapped (UINT32_MAX = none)
+    };
+    // TREE-FALL: the top of a snapped tree is a second instance of its model (cut below the break); add / update /
+    // remove it from the tree's pose. SyncAllForestTops does every felled tree of a block (after a re-compose).
+    void SyncForestTop(Object* obj, int tree);
+    void SyncAllForestTops(Object* obj);
+    std::unordered_map<const Object*, ForestFallCache> _forestFallCache;
     // Register the parent's eligible interior proxies as GPU child instances (§12d); records them
     // in _gpuProxies so DrawProxies skips them and Moved/Removed maintain them. Returns true iff
     // EVERY proxy was moved onto the GPU (or there are none) — i.e. no proxy remains for the CPU,
@@ -986,6 +1058,7 @@ class EngineWgpu : public EngineDummy
         int lodIndex = -1;
         bool streamable = false;
         bool evicted = false;
+        bool vertexCacheOrder = false; // VCACHE-ORDER: a restore rebuilds the same reordered indices
         double unneededSince = 0;
         uint64_t bytes = 0;
     };
@@ -1311,8 +1384,12 @@ class EngineWgpu : public EngineDummy
     bool _grassPhotoTuftActive = false;
     // A circular history of terrain contacts.  Kept in engine space so foot
     // and vehicle trails persist even though grass placement is camera-relative.
-    std::array<WgrGrassTrack, WGR_GRASS_TRACK_COUNT> _grassTracks{};
+    // GRASS-TRACKS: four times what one frame uploads (WGR_GRASS_TRACK_COUNT), so vehicles' two
+    // lines do not eat the trail; each frame sends the live stamps near the camera, newest first.
+    std::array<WgrGrassTrack, 4 * WGR_GRASS_TRACK_COUNT> _grassTracks{};
     size_t _nextGrassTrack = 0;
+    // GRASS-TRACKS: where each ground vehicle last stamped its lines (PresentationSnapshot id).
+    std::unordered_map<uintptr_t, Vector3> _grassVehicleLastStamp;
     Vector3 _lastGrassTrackPos = VZero;
     float _grassTrackSampleTime = 0.0f;
     bool _haveGrassTrackPos = false;
@@ -1342,6 +1419,42 @@ class EngineWgpu : public EngineDummy
         uint32_t considered = 0, kept = 0, uncovered = 0;
     } _smCacheStats;
     void UpdateShadowCascadeCache();
+    // SHADOW-CACHE (WGR_SHADOW_CACHE=1, UpdateShadowStaticCache). Each sun cascade keeps a STATIC
+    // layer (the retained set minus its swaying canopies) that is re-drawn only when a fresh fit
+    // would no longer match it pixel for pixel; every frame the renderer copies it into the cascade
+    // and draws the dynamic casters (CPU casters, grass, swaying canopies) on top, with the same
+    // matrix. Encoded in WgrShadowPass::cascade_keep_mask bits 8..11 (split) and 16..19 (static
+    // re-draw), so the ABI is unchanged.
+    struct ShadowStaticCacheEntry
+    {
+        bool valid = false;
+        shadow::Mat4 vp; // camera-relative light VP the static layer was drawn with
+        float camPos[3] = {0.0f, 0.0f, 0.0f};
+        float split = 0.0f, omniRadius = 0.0f;
+        int count = 0, omniCount = 0, resolution = 0;
+    };
+    ShadowStaticCacheEntry _smStatic[4];
+    ShadowStaticCacheEntry _smStaticPending[4];
+    uint32_t _smSplitMask = 0;
+    uint32_t _smStaticRefreshMask = 0;
+    struct
+    {
+        uint32_t considered = 0, reused = 0, invalid = 0, uncovered = 0, drift = 0, travel = 0, soft = 0;
+        float maxDrift = 0.0f;
+    } _smStaticStats;
+    bool UpdateShadowStaticCache();
+    // SHADOW-CACHE AUTO: which cascades split, chosen by measured shadow GPU cost (EngineWgpu.cpp).
+    struct ShadowCacheAuto
+    {
+        int count = 0;
+        uint32_t mask = 0xFu; // start with every cascade split
+        int probe = -1;       // the cascade flipped for the current window, -1 = baseline window
+        int next = 0;
+        int frames = 0, samples = 0;
+        double sum = 0.0;
+        float base = -1.0f;
+    } _smAuto;
+    uint32_t ShadowCacheAutoMask(int count);
     bool _smCascadesValid = false;
     std::vector<WgrShadowCaster> _shadowCasters;
 
@@ -1466,6 +1579,7 @@ class EngineWgpu : public EngineDummy
         std::vector<float> craterNearData; // BOOM-001: CraterField::Snapshot(near), heights + materials
         std::vector<float> craterFarData;
         std::vector<float> snowMarkData; // BOOM-004: SnowField::NearestBulletMarks
+        std::vector<float> groundDentData; // FOOTPRINT-POM: GroundDents::Pack
         std::vector<float> grassCraterData;
         float mudWater = -1.0f; // standing water in mud ruts [0,1]; < 0 = no update queued
         std::vector<float> sandData;
@@ -1485,15 +1599,41 @@ class EngineWgpu : public EngineDummy
         bool smokeVolumeDirty = false;
         // FIRE-001: this frame's fires for the volumetric fire
         std::vector<WgrFireSource> fireSources;
+        float fireWind[3] = {0.0f, 0.0f, 0.0f}; // SMOKE-WIND: the weather's wind, sent with the fires
         std::vector<float> muzzleFlashData; // BOOM-005: render::CollectMuzzleFlashes
+        std::vector<float> lightningData;   // LIGHTNING-002: Lightning::Director::CollectRender
+        std::vector<float> shockData;       // SHOCKWAVE: BlastWaves::CollectRender (empty = nothing new)
+        bool shockWasAlive = false;         // SHOCKWAVE: the last frame sent shells (send one empty header)
+        std::vector<float> jetFxData;       // JET-FX: JetFx::Collect (empty = nothing new)
+        bool jetFxWasAlive = false;         // JET-FX: the last frame sent jets (send one empty header)
+        // WGR_WINDOW_GLASS: broken panes nearest the camera, (x, y, z, radius) world each
+        std::vector<float> windowGlassBreaks;
+        bool windowGlassDirty = false;
+        // WGR_MOSS: vehicles / soldiers / animals near the camera, (x, y, z, radius) world each
+        std::vector<float> mossExclusions;
+        // VBS1R-THERMAL: the imager's heat scene (Thermal::Collect); sent while the view is on and once more
+        // when it goes off
+        std::vector<float> thermalData;
+        bool thermalDirty = false;
+        // WGR_MOSS: the habitat grid (MossGrid in EngineWgpu.cpp), sent when rebuilt
+        std::vector<uint8_t> mossGrid;
+        float mossGridOrigin[4] = {};
+        bool mossGridDirty = false;
+        bool mossDirty = false;
         bool fireDirty = false;
         // MUD-001: this frame's mud sprays (accumulated if a frame is skipped)
         std::vector<WgrMudEmitter> mudEmitters;
         bool mudDirty = false;
+        // IMPACT-001: this frame's debris bursts (rounds and blasts striking surfaces)
+        std::vector<WgrDebrisBurst> debrisBursts;
         float smokeStrength = 0.0f;
         bool smokeDirty = false;
         float cloudShadowStrength = 0.0f, starIntensity = 0.0f, lensFlare = 0.0f;
         bool skyScalarsDirty = false;
+        // SEASON-LEAVES: leaf loss and autumn colour of the generated trees (wgr_set_leaf_season),
+        // sent every frame
+        float leafLoss = 0.0f, leafTurn = 0.0f;
+        bool leafLossDirty = false;
         // PERF-022: the water draw's four per-frame pushes (WaterWgpu::DrawWater), which were
         // still direct -- and unguarded -- under overlap. Interaction events accumulate.
         WgrWaterParams waterParams{};
@@ -1668,6 +1808,10 @@ class EngineWgpu : public EngineDummy
         std::vector<WgrModelLod> lods;             // ModelRegister
         std::vector<WgrModelSection> sections;     // ModelRegister; .mesh holds PRODUCER handles
         std::vector<WgrModelMaterial> materials;   // ModelRegister (texture handles baked, see cpp)
+        std::vector<uint32_t> voxTexels;           // ModelRegister, optional: FOREST-VOX brick
+        float voxBounds[8] = {};                   //   model-space min xyz, max xyz, mean diffuse, mean ambient
+        uint32_t voxFarLevel = 0;                  //   first registered level the brick replaces
+        std::vector<WgrModelCluster> clusters;     // ModelRegister, optional: CLUSTER-LOD DAG
         std::shared_ptr<render::ModelAdmissionReceipt> modelAdmissionReceipt; // selected ModelRegister only
         std::shared_ptr<render::RetailPageRecordObservation> retailPageRecordObservation; // selected record-only observation
         std::string name;
@@ -1947,6 +2091,7 @@ class EngineWgpu : public EngineDummy
     void QueueMudFar(std::vector<float> data) { _pendingSet.mudFarData = std::move(data); }
     void QueueGrassCraters(std::vector<float> data) { _pendingSet.grassCraterData = std::move(data); }
     void QueueSnowMarks(std::vector<float> data) { _pendingSet.snowMarkData = std::move(data); }
+    void QueueGroundDents(std::vector<float> data) { _pendingSet.groundDentData = std::move(data); }
     void QueueCraters(std::vector<float> data, bool farView) { (farView ? _pendingSet.craterFarData : _pendingSet.craterNearData) = std::move(data); }
     void QueueMudWater(float level) { _pendingSet.mudWater = level; }
     void QueueSand(std::vector<float> data) { _pendingSet.sandData = std::move(data); }
@@ -2063,6 +2208,14 @@ class EngineWgpu : public EngineDummy
         int cubeFace = -1;
     };
     LocalShadowLight _localShadowLights[kMaxLocalShadows] = {};
+    //! LOCAL-SHADOW-STABLE: last frame's view owners in slot order (LocalShadowSlots::Choose).
+    std::vector<Poseidon::LocalShadowSlots::Owner> _localShadowOwners;
+    //! LIGHT-HERO: this frame's local atlas uses the hero layout (view 0 owns a 3x3 block of a 6x6
+    //! grid). Only when WGR_LOCAL_SHADOW_HERO is not "0" AND view 0 is a SPOT -- a hero tile on
+    //! one cube face of a point light gave that face 4x the sharpness of its five neighbours.
+    //! The renderer reads the decision from WgrShadowPass::local_flags bit 2 and the shaders
+    //! from local_ctl.w's fraction; both come from this one function.
+    bool LocalShadowHeroThisFrame() const;
     //! LGT-010: the shadow-view bits a caster at this position belongs in.
     uint32_t LocalShadowCasterMask(float relX, float relY, float relZ) const;
     float LocalShadowReachFor(int k) const;

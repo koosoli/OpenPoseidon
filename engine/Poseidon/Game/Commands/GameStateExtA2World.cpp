@@ -25,13 +25,17 @@
 #include <Poseidon/Foundation/Modules/Modules.hpp>
 #include <Poseidon/Game/Commands/GameStateExt.hpp>
 #include <Poseidon/Game/Commands/GameStateExtCommon.hpp>
+#include <Poseidon/Game/Compat/Arma1Compat.hpp>
 #include <Poseidon/World/Detection/Detector.hpp>
 #include <Poseidon/World/Entities/Vehicles/House.hpp>
+#include <Poseidon/World/Entities/Vehicles/Transport.hpp>
+#include <Poseidon/World/Entities/Infantry/Person.hpp>
 #include <Poseidon/World/Scene/Object.hpp>
 #include <Poseidon/World/Terrain/Landscape.hpp>
 #include <Poseidon/World/World.hpp>
 
 #include <algorithm>
+#include <functional>
 #include <cctype>
 #include <cmath>
 #include <map>
@@ -39,6 +43,9 @@
 #include <vector>
 
 using namespace Poseidon;
+
+// a streamed world's map objects in range made resident first (GameStateExtA3World.cpp)
+void ArmaResolveMapObjects(Vector3Par pos, float radius, const std::function<bool(Object*)>& wanted);
 
 namespace
 {
@@ -138,8 +145,10 @@ GameValue A2IsFlatEmpty(const GameState* state, GameValuePar oper1, GameValuePar
     if (minDist >= 0.0f)
     {
         bool blocked = false;
+        // the map's objects there, also where the camera has not streamed them in yet
+        ArmaResolveMapObjects(pos, minDist + 15.0f, [](Object*) { return true; });
         ForObjectsNear(pos, minDist + 30.0f, [&](Object* obj) {
-            if (blocked || obj == skip)
+            if (blocked || obj == skip || obj->ScriptHidden()) // (hideObject: not there)
                 return;
             const float r = obj->GetRadius();
             if (r <= 0.05f)
@@ -280,6 +289,10 @@ GameValue A2NearTargets(const GameState* state, GameValuePar oper1, GameValuePar
         const Target* t = list[i];
         if (!t || !t->IsKnown() || t->destroyed || t->vanished)
             continue;
+        // Not the unit's own vehicle: radarnt (Utes) -- 1.64's pilot listed 9 targets, never his own
+        // Su-25; ours listed the plane itself.
+        if (t->idExact.GetLink() == veh)
+            continue;
         if (t->position.Distance(veh->Position()) > range)
             continue;
         GameValue entry = state->CreateGameValue(GameArray);
@@ -298,6 +311,101 @@ GameValue A2NearTargets(const GameState* state, GameValuePar oper1, GameValuePar
         out.Add(entry);
     }
     return result;
+}
+
+// unit findNearestEnemy position: "Find the nearest enemy from the specified position" (Arma 2's
+// command help) -- of the targets the unit's group knows, alive and seen as enemy by its side,
+// the one nearest to the position (or object); objNull when there is none.
+GameValue A2FindNearestEnemy(const GameState* state, GameValuePar oper1, GameValuePar oper2)
+{
+    AIUnit* unit = GetUnit(state, oper1);
+    AIGroup* grp = unit ? unit->GetGroup() : nullptr;
+    AICenter* center = grp ? grp->GetCenter() : nullptr;
+    Vector3 from;
+    if (!center || !GetPos(state, from, oper2))
+        return GameValueExt(static_cast<Object*>(nullptr));
+    const TargetList& list = grp->GetTargetList();
+    Object* best = nullptr;
+    float bestDist2 = 1e30f;
+    for (int i = 0; i < list.Size(); i++)
+    {
+        const Target* t = list[i];
+        if (!t || !t->IsKnown() || t->destroyed || t->vanished || !center->IsEnemy(t->side))
+            continue;
+        Object* obj = t->idExact.GetLink();
+        if (!obj)
+            continue;
+        const float d2 = t->position.Distance2(from);
+        if (d2 < bestDist2)
+        {
+            bestDist2 = d2;
+            best = obj;
+        }
+    }
+    return GameValueExt(best);
+}
+
+// position nearRoads radius (SILVIE asks it of a town logic): the road pieces of the map --
+// objects of the road class, or Arma 2's road models (ca\roads2, ca\roads_e ...) -- whose centre
+// is within the radius, nearest first.
+GameValue A2NearRoads(const GameState* state, GameValuePar oper1, GameValuePar oper2)
+{
+    GameValue result = state->CreateGameValue(GameArray);
+    Vector3 pos;
+    if (!GetPos(state, pos, oper1))
+        return result;
+    const float radius = std::max(0.0f, (float)oper2);
+    const auto isRoad = [](Object* obj) {
+        if (obj->GetType() == Network)
+            return true;
+        const LODShape* shape = obj->GetShape();
+        if (!shape)
+            return false;
+        std::string name = (const char*)shape->Name();
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+        return name.find("\\roads") != std::string::npos;
+    };
+    ArmaResolveMapObjects(pos, radius, isRoad);
+    std::vector<std::pair<float, Object*>> found;
+    ForObjectsNear(pos, radius, [&](Object* obj) {
+        Vector3 d = obj->Position() - pos;
+        d[1] = 0;
+        const float d2 = d.SquareSize();
+        if (d2 <= radius * radius && isRoad(obj))
+            found.emplace_back(d2, obj);
+    });
+    std::stable_sort(found.begin(), found.end(), [](const auto& l, const auto& r) { return l.first < r.first; });
+    GameArrayType& out = result;
+    for (const auto& f : found)
+        out.Add(GameValueExt(f.second));
+    return result;
+}
+
+// vehicle turretUnit path: the unit in the turret (Arma 2 command; C4_BitterChill's vehicle
+// crewing asks it after ten minutes). This engine's vehicles have the turret paths
+// assignedVehicleRole gives: [0] the gunner, [0,0] the commander; objNull for any other.
+GameValue A2TurretUnit(const GameState*, GameValuePar oper1, GameValuePar oper2)
+{
+    Transport* veh = dyn_cast<Transport>(GetObject(oper1));
+    if (!veh || oper2.GetType() != GameArray)
+        return GameValueExt(static_cast<Object*>(nullptr));
+    const GameArrayType& path = oper2;
+    Person* who = nullptr;
+    if (path.Size() == 1 && path[0].GetType() == GameScalar && toInt((float)path[0]) == 0)
+        who = veh->Gunner();
+    else if (path.Size() == 2 && path[0].GetType() == GameScalar && path[1].GetType() == GameScalar &&
+             toInt((float)path[0]) == 0 && toInt((float)path[1]) == 0)
+        who = veh->Commander();
+    return GameValueExt(static_cast<Object*>(who));
+}
+
+// assignedTarget vehicle: the target its commander gave it (doTarget / commandTarget), objNull
+// when none.
+GameValue A2AssignedTarget(const GameState* state, GameValuePar oper1)
+{
+    AIUnit* unit = GetUnit(state, oper1);
+    const Target* t = unit ? unit->GetTargetAssigned() : nullptr;
+    return GameValueExt(t ? static_cast<Object*>(t->idExact.GetLink()) : static_cast<Object*>(nullptr));
 }
 
 GameValue A2TriggerText(const GameState*, GameValuePar oper1)
@@ -332,9 +440,25 @@ GameValue A2SetUnconscious(const GameState*, GameValuePar oper1, GameValuePar op
     Object* obj = GetObject(oper1);
     if (obj)
     {
-        Unconscious()[obj] = static_cast<bool>(oper2);
+        const bool down = static_cast<bool>(oper2);
+        const bool was = Unconscious()[obj];
+        Unconscious()[obj] = down;
+        // Arma 3's man has the moves for it (the lying state "Unconscious"; waking goes back to lying with the
+        // weapon), so the unit falls and gets up as there (05.12.). Arma 2's moves are not checked yet: there it is only kept.
+        if (Poseidon::Arma1Compat::Generation() >= 3 && dyn_cast<Person>(obj) && down != was)
+        {
+            GameVarSpace local;
+            GameState* gs = GWorld->GetGameState();
+            gs->BeginContext(&local);
+            gs->VarSetLocal("_u", GameValueExt(obj), false, true);
+            // The state itself (Arma 3's lying "Unconscious"): its action name is no action of this engine, so
+            // playActionNow 'Unconscious' left the man standing (tests_a3chk3_423bdb4). His AI holds still meanwhile.
+            gs->Execute(down ? "_u disableAI 'MOVE'; _u disableAI 'ANIM'; _u switchMove 'Unconscious'"
+                             : "_u enableAI 'MOVE'; _u enableAI 'ANIM'; _u switchMove 'AmovPpneMstpSrasWrflDnon'");
+            gs->EndContext();
+        }
         static bool logged = false;
-        if (!logged)
+        if (!logged && Poseidon::Arma1Compat::Generation() < 3)
         {
             logged = true;
             LOG_INFO(Mission, "Arma 2: setUnconscious is kept per unit; the unit does not fall unconscious here yet");
@@ -560,6 +684,14 @@ GameValue A2RemoveAllItems(const GameState* state, GameValuePar oper1)
 }
 } // namespace
 
+// lifeState reads what setUnconscious kept (GameStateExtA2.cpp)
+bool A2ScriptUnconscious(const Object* obj)
+{
+    const auto& u = Unconscious();
+    const auto it = u.find(obj);
+    return it != u.end() && it->second;
+}
+
 // Called from GameStateExtA2's module start: an INIT_MODULE of its own here was dropped by
 // the linker with this otherwise unreferenced object file (run 41 still had none of these).
 void RegisterA2WorldCommands()
@@ -569,6 +701,10 @@ void RegisterA2WorldCommands()
         GameOperator(GameBool, "nearObjectsReady", function, A2NearObjectsReady, GameArray | GameObject, GameScalar));
     GGameState.NewFunction(GameFunction(GameArray, "selectBestPlaces", A2SelectBestPlaces, GameArray));
     GGameState.NewOperator(GameOperator(GameArray, "nearTargets", function, A2NearTargets, GameObject, GameScalar));
+    GGameState.NewOperator(GameOperator(GameObject, "findNearestEnemy", function, A2FindNearestEnemy, GameObject, GameArray | GameObject));
+    GGameState.NewFunction(GameFunction(GameObject, "assignedTarget", A2AssignedTarget, GameObject));
+    GGameState.NewOperator(GameOperator(GameObject, "turretUnit", function, A2TurretUnit, GameObject, GameArray));
+    GGameState.NewOperator(GameOperator(GameArray, "nearRoads", function, A2NearRoads, GameArray | GameObject, GameScalar));
     GGameState.NewFunction(GameFunction(GameString, "triggerText", A2TriggerText, GameObject));
     GGameState.NewFunction(GameFunction(GameArray, "triggerActivation", A2TriggerActivation, GameObject));
     GGameState.NewOperator(GameOperator(GameNothing, "setUnconscious", function, A2SetUnconscious, GameObject, GameBool));

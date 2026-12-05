@@ -1,0 +1,53 @@
+; EXPLOSION-R2 A/B in ONE launch (scripts/Capture-ExplosionR2.ps1): four 120 mm shells plus one 120 mm shell square into a T-72's
+; east flank (the carousel cooks off, armour-duel.eden's pen_*), seen from the fixed -Camera pose (5092 4075 26 180 -4) at two ranges:
+; the patch 40 m away ("near", z 4035) and 150 m away ("far", z 3925). Each sequence sets its switches by triSetEnv (the renderer polls
+; them): "old" = every cut of this branch off (WGR_FIRE_SIM_MASK=0), "new" = on. Order per range old, new, new, old (a drift in the
+; machine's load or in the scarred field cancels). Real time, no capture pinning: the GPU trace is the product; two stills a sequence.
+; (A pinned old-vs-new pixel comparison needs a fresh world per arm: craters and felled trees stay, so the second arm at the same
+; spot is not the same scene. The equivalence is proved on the data in fire/mod.rs: the solve and the step are bit-identical.)
+; freefly grounds the player under the camera: keep him well away from the blasts
+player setPos [5300, 4300, 0]
+_o = [[0,0],[12,6],[-10,8],[6,-12]]
+_arms = ["old", "new", "new", "old"]
+_sw = ["0", "1", "1", "0"]
+_poses = ["near", "far"]
+_zc = [4035, 3925]
+~8
+triScreenshot "pre"
+_p = 0
+#pose
+_a = 0
+#arm
+_pn = _poses select _p
+_an = _arms select _a
+_z = _zc select _p
+triSetEnv ("WGR_FIRE_SIM_MASK=" + (_sw select _a))
+triSetEnv ("WGR_FIRE_BIND_CACHE=" + (_sw select _a))
+triSetEnv ("WGR_FIRE_TURB_SKIP=" + (_sw select _a))
+~1
+_t = "T72" createVehicle [5125, _z, 0]
+_t setDir 180
+~0.5
+_s = "Shell120" camCreate [5155, _z, 1.75]
+_s setVelocity [-900, 0, 0]
+~0.3
+_i = 0
+#salvo
+_s = "Shell120" camCreate [5092 + ((_o select _i) select 0), _z + ((_o select _i) select 1), 60]
+_s setVelocity [0, 0, -300]
+~0.5
+_i = _i + 1
+? _i < 4 : goto "salvo"
+~1.5
+triScreenshot format ["%1_%2_%3_a", _an, _pn, _a]
+~4
+triScreenshot format ["%1_%2_%3_b", _an, _pn, _a]
+~4.5
+deleteVehicle _t
+; the field clears (WGR_FIRE_SMOKE_LINGER is short in this run)
+~24
+_a = _a + 1
+? _a < 4 : goto "arm"
+_p = _p + 1
+? _p < 2 : goto "pose"
+triEndTest

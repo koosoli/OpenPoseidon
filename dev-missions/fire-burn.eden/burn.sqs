@@ -1,0 +1,53 @@
+; FIRE-ORIGINAL test bench (MrDudeX, 2026-11-30: "Das Feuer, wenn etwas brennt, ist nun sehr hell und weiss" -- burning
+; fire back to before VFX, sparks kept): a camp fire (class Fire, inflame true) and a burning wreck (an empty Ural,
+; setDammage 1) side by side, 14 m in front of the camera, photographed over 30 s; then ONE Shell120 beside them for
+; the explosion's fireball (its colour back to before VFX, its motion/smoke/dust/sparks frozen).
+; Only triScreenshot (no triCaptureFrames): runs on builds back to 2026-11-11 for the 802ae8743 comparison.
+; Ground: the open ground west of the Morton cafe on Everon (rocket-single.eden's spot).
+; CAMERA (run with POSEIDON_FREEFLY_AGL=1, so the camera height is above the ground):
+;   5073.5 3975.5 2.5 53 -3      -- as rocket-single.eden (facing north-east, view 0.7986/0.6018)
+; Spots: f metres along the view from the camera, s metres to the right (0.6018/-0.7986).
+;   camp fire f 14, s -2.5 (5083.2 3985.9); wreck f 14, s +3 (5086.5 3981.5);
+;   Shell120 started at f 9, s +8, 2.5 m up, 300 m/s down 40 deg -> hits about f 12, s +8 (5087.9 3976.3).
+; A/B arms: the same mission with and without WGR_DUDEX_FIRE=1 (and on the 802ae8743 / 0e497a4 builds).
+; Pictures (seconds after ignition): burn_02s / _05s / _10s / _20s / _30s; (after the shell) blast_03 / blast_08 / blast_2s.
+player setPos [5240, 4260, 0]
+_cx = 5073.5
+_cy = 3975.5
+_dx = 0.7986
+_dy = 0.6018
+~8
+triScreenshot "burn_pre"
+_fx = _cx + _dx * 14 + _dy * -2.5
+_fy = _cy + _dy * 14 - _dx * -2.5
+_fire = "Fire" createVehicle [_fx, _fy, 0]
+_fire setPos [_fx, _fy, 0]
+_fire inflame true
+_wx = _cx + _dx * 14 + _dy * 3
+_wy = _cy + _dy * 14 - _dx * 3
+_wreck = "Ural" createVehicle [_wx, _wy, 0]
+_wreck setPos [_wx, _wy, 0]
+_wreck setDir 143
+_wreck setDammage 1
+~2
+triScreenshot "burn_02s"
+~3
+triScreenshot "burn_05s"
+~5
+triScreenshot "burn_10s"
+~10
+triScreenshot "burn_20s"
+~10
+triScreenshot "burn_30s"
+_s = "Shell120" camCreate [_cx + _dx * 9 + _dy * 8, _cy + _dy * 9 - _dx * 8, 2.5]
+_s setVelocity [_dx * 230.4, _dy * 230.4, -192.0]
+_t = _time
+@ (isNull _s) || (_time > _t + 3)
+~0.3
+triScreenshot "blast_03"
+~0.5
+triScreenshot "blast_08"
+~1.2
+triScreenshot "blast_2s"
+~1
+triEndTest

@@ -137,6 +137,8 @@ class NetworkManager : public INetworkManager
     void OnVehicleDestroyed(EntityAI* killed, EntityAI* killer) override;
     void OnVehicleDamaged(EntityAI* damaged, EntityAI* killer, float damage, RString ammo) override;
     void OnIncomingMissile(EntityAI* target, RString ammo, EntityAI* owner) override;
+    void ArmorHit(Object* target, Object* shot, Object* shooter, RString ammo, int info, Vector3Par pos, Vector3Par vel,
+                  Vector3Par out, float eff, float pen) override; // armour
     void MarkerCreate(int channel, AIUnit* sender, RefArray<NetworkObject>& units, ArcadeMarkerInfo& info) override;
     void MarkerDelete(RString name) override;
     void SetFlagOwner(Person* owner, EntityAI* carrier) override;

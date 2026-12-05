@@ -12,7 +12,10 @@
 #include <float.h>
 #include <stdio.h>
 #include <string.h>
+#include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <Poseidon/Foundation/Common/FltOpts.hpp>
 #include <Poseidon/Foundation/Framework/DebugLog.hpp>
 #include <Poseidon/Foundation/Framework/Log.hpp>
@@ -32,6 +35,7 @@ SoundScene::SoundScene()
     for (i = 0; i < MaxEnvSounds; i++)
     {
         _envSoundRenewed[i] = false;
+        _envTarget[i] = _envLevel[i] = 0;
     }
     // init speakers
     const ParamEntry& cfg = Pars >> "CfgVoice";
@@ -196,8 +200,31 @@ void HistoryTracker::Evaluate(float& max, float& min, float& avg, float minOld, 
     avg = (n > 0 ? sum / n : avg);
 }
 
+namespace
+{
+// POSEIDON_SOUND_COUNT_LOG: how long AdvanceAll took over the logging window (the "sound zone")
+struct AdvanceAllTiming
+{
+    double sumMs = 0, maxMs = 0;
+    int n = 0;
+};
+AdvanceAllTiming g_advanceTiming;
+struct AdvanceAllTimer
+{
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    ~AdvanceAllTimer()
+    {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        g_advanceTiming.sumMs += ms;
+        g_advanceTiming.maxMs = std::max(g_advanceTiming.maxMs, ms);
+        g_advanceTiming.n++;
+    }
+};
+} // namespace
+
 void SoundScene::AdvanceAll(float deltaT, bool paused)
 {
+    AdvanceAllTimer advanceTimer;
     int i;
     for (i = 0; i < _globalSounds.Size();)
     { // remove terminated global sounds
@@ -213,6 +240,24 @@ void SoundScene::AdvanceAll(float deltaT, bool paused)
     }
     _all3DSounds.Compact();
     _all2DSounds.Compact();
+    {
+        // POSEIDON_SOUND_COUNT_LOG=1: every 10 s, how many waves the scene holds. Flat over a long
+        // battle on a dedicated server / --nosound since WaveDummy keeps time (VBS1 Remastered 7f39710).
+        static const bool countLog = []
+        {
+            const char* e = std::getenv("POSEIDON_SOUND_COUNT_LOG");
+            return e && *e && *e != '0';
+        }();
+        static float nextCountLog = 0.0f;
+        if (countLog && Poseidon::Glob.uiTime.toFloat() >= nextCountLog)
+        {
+            nextCountLog = Poseidon::Glob.uiTime.toFloat() + 10.0f;
+            LOG_INFO(Audio, "SOUNDCOUNT global={} 3d={} 2d={} live={} advance avg={:.3f}ms max={:.3f}ms",
+                     _globalSounds.Size(), _all3DSounds.Size(), _all2DSounds.Size(), IWave::LiveCount(),
+                     g_advanceTiming.n ? g_advanceTiming.sumMs / g_advanceTiming.n : 0.0, g_advanceTiming.maxMs);
+            g_advanceTiming = AdvanceAllTiming{};
+        }
+    }
     Vector3Val pos = GSoundsys->GetListenerPosition();
 
     // 3D voice budget — audio-invariants A-07 / A-09 / A-11.
@@ -225,6 +270,14 @@ void SoundScene::AdvanceAll(float deltaT, bool paused)
     voiceIn.maxAudibleBudget = ENGINE_CONFIG.maxSounds;
     voiceIn.gamePaused = paused;
     voiceIn.deltaT = deltaT;
+    // The pooled policy (96 voices, per-gun cap, fades; VBS1 Remastered 7aa1038).
+    // POSEIDON_VOICES_PER_GUN=0 brings the stock policy back.
+    static const int perGun = []
+    {
+        const char* v = std::getenv("POSEIDON_VOICES_PER_GUN");
+        return v && *v ? std::atoi(v) : audio::kVoicesPerEmitter;
+    }();
+    voiceIn.perEmitterVoices = perGun;
     audio::VoiceBudget3DResult voice = audio::ApplyVoiceBudget3D(_all3DSounds, voiceIn);
     float totLoudness = voice.totalLoudness;
     int nLoud = voice.nLoud;
@@ -447,7 +500,7 @@ void SoundScene::PreloadMissionAudio()
 
     if (queued > 0)
     {
-        LOG_DEBUG(Core, "LOAD: Audio preload queued {} waves in {}ms", queued,
+        LOG_INFO(Core, "LOAD: Audio preload queued {} waves in {}ms", queued,
                   Poseidon::Foundation::GlobalTickCount() - t0);
     }
 }
@@ -538,6 +591,7 @@ void SoundScene::Reset()
     for (int i = 0; i < MaxEnvSounds; i++)
     {
         _envSounds[i].Free(), _envSoundRenewed[i] = false;
+        _envTarget[i] = _envLevel[i] = 0;
     }
     _globalSounds.Clear();
 
@@ -602,6 +656,23 @@ void SoundScene::StopMusicTrack()
     _musicTrack.Free();
 }
 
+namespace
+{
+bool EnvGlide()
+{
+    static const bool on = []
+    {
+        const char* v = std::getenv("POSEIDON_ENV_GLIDE");
+        return !(v && v[0] == '0' && v[1] == 0);
+    }();
+    return on;
+}
+} // namespace
+
+// With POSEIDON_ENV_GLIDE (default on) SetEnvSound only names a bed and its wanted level; the
+// level glides there in AdvanceEnvSounds. Stock beds jumped: a bed whose name changed (day /
+// night, the land under the camera) was freed and restarted in the same frame, and a new scene's
+// beds started at full level (VBS1 Remastered 7aa1038).
 void SoundScene::SetEnvSound(const char* name, float volume)
 {
     // see if sound can be reused
@@ -612,50 +683,102 @@ void SoundScene::SetEnvSound(const char* name, float volume)
     char lowName[256];
     snprintf(lowName, sizeof(lowName), "%s", (const char*)name);
     strlwr(lowName);
+    const bool glide = EnvGlide();
     int i;
     for (i = 0; i < MaxEnvSounds; i++)
     {
         IWave* snd = _envSounds[i];
         if (snd && !strcmp(snd->Name(), lowName))
         {
-            snd->SetVolume(volume * EnvMagicConstant);
-            snd->SetAccommodation(_earAccommodation * _soundVolume);
+            if (glide)
+            {
+                _envTarget[i] = volume;
+            }
+            else
+            {
+                snd->SetVolume(volume * EnvMagicConstant);
+                snd->SetAccommodation(_earAccommodation * _soundVolume);
+            }
             // call play, this ensures streaming sounds are streaming
             snd->Play();
             _envSoundRenewed[i] = true;
             return;
         }
     }
-    // no sound found, we have to set new
-    // there must be one free slot
+    // no sound found, we have to set new: a free slot, else (gliding) the quietest bed that is
+    // fading out
+    int slot = -1;
     for (i = 0; i < MaxEnvSounds; i++)
     {
         if (!_envSounds[i])
         {
-            IWave* snd = GSoundsys->CreateWave(lowName, false);
-            if (snd)
-            {
-                snd->SetAccommodation(_earAccommodation * _soundVolume);
-                snd->SetVolume(volume * EnvMagicConstant);
-                snd->Play();
-                _envSounds[i] = snd;
-                _envSoundRenewed[i] = true;
-            }
+            slot = i;
             break;
         }
+        if (glide && !_envSoundRenewed[i] && _envTarget[i] <= 0 && (slot < 0 || _envLevel[i] < _envLevel[slot]))
+        {
+            slot = i;
+        }
+    }
+    if (slot < 0)
+    {
+        return;
+    }
+    _envSounds[slot].Free();
+    IWave* snd = GSoundsys->CreateWave(lowName, false);
+    if (snd)
+    {
+        snd->SetAccommodation(_earAccommodation * _soundVolume);
+        _envTarget[slot] = volume;
+        _envLevel[slot] = glide ? 0.0f : volume; // gliding: fades in
+        snd->SetVolume(_envLevel[slot] * EnvMagicConstant);
+        snd->Play();
+        _envSounds[slot] = snd;
+        _envSoundRenewed[slot] = true;
     }
 }
 
-void SoundScene::AdvanceEnvSounds()
+void SoundScene::AdvanceEnvSounds(float deltaT)
 {
+    if (!EnvGlide())
+    {
+        for (int i = 0; i < MaxEnvSounds; i++)
+        {
+            // sounds that were not renewed die
+            if (!_envSoundRenewed[i] && _envSounds[i])
+            {
+                _envSounds[i].Free();
+            }
+            _envSoundRenewed[i] = false;
+        }
+        return;
+    }
+    // a bed reaches 63 % of a change in 0.7 s, all of it in ~3 s; a dropped one is freed once
+    // it is down by 60 dB (or at once when no time passes)
+    const float tau = 0.7f;
+    const float k = deltaT > 0 ? std::min(deltaT / tau, 1.0f) : 1.0f;
+    const float accom = _earAccommodation * _soundVolume;
     for (int i = 0; i < MaxEnvSounds; i++)
     {
-        // sounds that were not renewed die
-        if (!_envSoundRenewed[i] && _envSounds[i])
+        IWave* snd = _envSounds[i];
+        if (!_envSoundRenewed[i])
         {
-            _envSounds[i].Free();
+            _envTarget[i] = 0; // sounds that were not renewed fade out and die
         }
         _envSoundRenewed[i] = false;
+        if (!snd)
+        {
+            continue;
+        }
+        _envLevel[i] += (_envTarget[i] - _envLevel[i]) * k;
+        if (_envTarget[i] <= 0 && (_envLevel[i] * EnvMagicConstant * std::max(accom, 0.05f) < 1e-4f || deltaT <= 0))
+        {
+            _envSounds[i].Free();
+            _envLevel[i] = 0;
+            continue;
+        }
+        snd->SetVolume(_envLevel[i] * EnvMagicConstant);
+        snd->SetAccommodation(accom);
     }
 }
 

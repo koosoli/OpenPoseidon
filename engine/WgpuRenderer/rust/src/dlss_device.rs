@@ -217,6 +217,7 @@ pub fn create_device(
                 required_features: features,
                 required_limits: limits.clone(),
                 memory_hints: crate::device_memory_hints(),
+                experimental_features: crate::rt::experimental_token(features),
                 ..Default::default()
             },
         )

@@ -1,4 +1,11 @@
 #include "MeshRecordClosure.hpp"
+#include "RendererOwnerCheck.hpp" // thread-role check on direct wgr_* calls
+#include <Poseidon/Foundation/Threads/ThreadRole.hpp> // thread-role checks (VBS1R c600e3d)
+#include "ClusterLodBuild.hpp"
+#include "ForestVoxCache.hpp"
+#include <Poseidon/World/Effects/BlastWaves.hpp>
+#include <Poseidon/World/Effects/JetFx.hpp>
+#include <Poseidon/World/Weather/AirflowField.hpp>
 #include "ObjectSnowSurface.hpp"
 #include "ChurchSnowSurface.hpp"
 #include "GroundMeshSurface.hpp"
@@ -11,7 +18,9 @@
 #include <future>
 #include <Poseidon/Graphics/Textures/Image.hpp>
 #include <Poseidon/World/Weather/SnowField.hpp>
+#include <Poseidon/World/Scene/ThermalModel.hpp> // VBS1R-THERMAL
 #include <Poseidon/World/Entities/Vehicles/Tracks.hpp>
+#include <Poseidon/World/Terrain/GroundDents.hpp>
 #include <Poseidon/Graphics/Rendering/GeometryPageCameraDemand.hpp>
 #include <Poseidon/Graphics/Rendering/GeometryPageProjectedDemand.hpp>
 #include <Poseidon/Graphics/Rendering/GeometryPagePrivateAutoFine.hpp>
@@ -41,11 +50,13 @@
 #include <Poseidon/Dev/Diag/FixedStepStats.hpp> // REN-THR-004: ticks per frame beside the frame hash
 #include <Poseidon/Dev/Diag/FramePaceTrace.hpp> // PACE-001: per-frame pacing trace
 #include "EngineWgpu.hpp"
+#include "EarthTileCache.hpp"
 #include "EarthRoadCoverage.hpp"
 #include "EarthGroundDetail.hpp"
 #include "TerrainWgpuTidewaterDetail.hpp"
 #include <Poseidon/World/Terrain/EarthStreamingMode.hpp>
 #include <Poseidon/World/Terrain/EarthMoonFrame.hpp>
+#include <Poseidon/World/Terrain/EarthClimateSnow.hpp>
 #include "ForestSnowSurface.hpp"
 #include <typeinfo>
 #include "GeometryOwnerLedger.hpp"
@@ -69,7 +80,9 @@
 #include "TextureBankWgpu.hpp"
 
 #include <Poseidon/Core/Application.hpp>
+#include <Poseidon/Core/Progress.hpp> // PIPE-WARM-WAIT: ProgressRefresh / ProgressAdvance
 #include <Poseidon/Core/Global.hpp>
+#include <Poseidon/World/Weather/SeasonFoliage.hpp>
 #include <Poseidon/Dev/Debug/DebugOverlay.hpp>
 #include <Poseidon/Foundation/Framework/AppFrame.hpp>
 #include <Poseidon/Foundation/Framework/Log.hpp>
@@ -89,7 +102,9 @@
 #include <Poseidon/Graphics/Rendering/AsciiSearch.hpp>
 #include <Poseidon/Graphics/Rendering/UniformClothAdmission.hpp>
 #include <Poseidon/World/Entities/Infantry/Person.hpp>
+#include <Poseidon/AI/AIUnit.hpp> // SUPPRESSION-FX: the player's suppression
 #include <Poseidon/World/Entities/Vehicles/House.hpp>
+#include <Poseidon/World/Effects/WindowGlass.hpp>
 #include <Poseidon/World/Scene/Pass1Submit.hpp>
 #include <Poseidon/World/Entities/Infantry/Head.hpp> // FACE-001 diagnostics
 #include <Poseidon/World/Scene/Thing.hpp>
@@ -98,6 +113,7 @@
 #include <Poseidon/Graphics/Rendering/RenderFlags.hpp>
 #include <Poseidon/Graphics/Rendering/DecalDepth.hpp>
 #include <Poseidon/Graphics/Rendering/Lighting/Material.hpp> // TexMaterial::Combine (GPU-driven material extract)
+#include "EngineWgpuOfpMaterial.hpp"                              // OFP-MATERIALS lanes
 #include "EngineWgpuReflect.hpp"                                  // REFLECT-001 surface class lanes
 #include <Poseidon/Graphics/Rendering/Lighting/MuzzleFlashAppearance.hpp>
 #include <Poseidon/Asset/Formats/Material/EmatMaterialAdapter.hpp>
@@ -121,7 +137,9 @@
 #include <Poseidon/World/Effects/SmokeSystem.hpp>                // the one wind authority (grass sway, cloud drift)
 #include <Poseidon/World/Effects/FireVolumes.hpp>                // FIRE-001
 #include <Poseidon/Graphics/Rendering/Effects/MuzzleBurst.hpp>   // BOOM-005
+#include <Poseidon/World/Weather/LightningDirector.hpp>
 #include <Poseidon/World/Effects/MudSpray.hpp>                   // MUD-001
+#include <Poseidon/World/Effects/ImpactDebris.hpp>                // IMPACT-001
 #include <Poseidon/Graphics/Shared/PNGWriter.hpp>
 #include <Poseidon/Graphics/Shared/ScreenshotWriter.hpp>
 #include <Poseidon/Graphics/Textures/ProceduralTexture.hpp>
@@ -133,6 +151,7 @@
 #include <Poseidon/Foundation/Types/Memtype.h> // DWORD
 
 #include <SDL3/SDL.h>
+#include <stb_image.h>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -145,13 +164,16 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <Poseidon/IO/Streams/QBStream.hpp>
 #include <filesystem>
 #include <fstream>
 #include <iterator> // std::prev (parked-model LRU)
 #include <map>
 #include <memory>
 #include <limits>
+#include <chrono>
 #include <mutex>
+#include <thread>
 #include <span>
 #include <unordered_map>
 
@@ -161,6 +183,10 @@ namespace Poseidon
 // Engine's built-in software occlusion-buffer cull (Scene.cpp). GPU Hi-Z occlusion replaces it
 // for the retained set, so it is forced off while GPU occlusion is active (see PushSceneCamera).
 extern bool EnableObjOcc;
+
+// Flag cloth cost lines (OP_FLAG_CLOTH_STATS=1), Detector.cpp.
+bool FlagClothStatsOn();
+void FlagClothNoteUpload(double micros);
 
 namespace
 {
@@ -184,6 +210,36 @@ static float NativeSkyDomeScale()
     }();
     return scale;
 }
+
+// FAR-FOREST-AERIAL (WGR_OFP_AERIAL): Reforger's aerial perspective (RFG-192, Atmosphere.emat
+// AerialPerspectiveStrength 5.735) on OFP worlds, which otherwise get only the power-ramp distance fog
+// (clear to the last few hundred metres, so a forest 3 km out keeps its near contrast). Extinction
+// sigma per metre: green Rayleigh plus Mie (x1.1), times the strength, times the weather-fog ramp
+// RFG-206 gives native worlds (none at fog 0, full at 0.2). WGR_OFP_AERIAL=0 off, 1 = Reforger's
+// strength, any other positive number = that strength; WGR_OFP_AERIAL_FOG_FLOOR keeps a share at fog 0.
+// ON BY DEFAULT since 2026-11-15 (owner: "yes to reforger style haze"): strength 3, fog floor 1, airlight
+// 0.5 -- the setting the FAR-FOREST-REFORGER sheet showed (full strength washed the forest grey). The dev
+// panel's Foliage tab pins it off (graphics.cfg farForestHaze=0).
+static float FarForestOfpAerialSigma(float rayleighG, float mie, float weatherFog)
+{
+    static const float strength = []
+    {
+        const char* v = std::getenv("WGR_OFP_AERIAL");
+        if (v == nullptr)
+            return 3.0f;
+        const float f = std::strtof(v, nullptr);
+        return f == 1.0f ? 5.735f : std::max(f, 0.0f);
+    }();
+    static const float floor = []
+    {
+        const char* v = std::getenv("WGR_OFP_AERIAL_FOG_FLOOR");
+        return v != nullptr ? std::clamp(std::strtof(v, nullptr), 0.0f, 1.0f) : 1.0f;
+    }();
+    if (strength <= 0.0f)
+        return 0.0f;
+    const float fog = std::max(std::clamp(weatherFog / 0.2f, 0.0f, 1.0f), floor);
+    return (rayleighG + mie * 1.1f) * strength * fog;
+}
 bool GpuEmatCullNone(const Ref<TexMaterial>& surfMat);
 std::string GpuEmatFamily(const Ref<TexMaterial>& surfMat);
 bool GpuEmatIsGlass(const Ref<TexMaterial>& surfMat);
@@ -193,6 +249,9 @@ bool GpuEmatIsGlass(const Ref<TexMaterial>& surfMat);
 // is what says the alpha is coverage to blend rather than data, and the
 // solid-family exclusion keeps opaque walls out even in odd combinations.
 bool GpuEmatBlends(const Ref<TexMaterial>& surfMat);
+// WGR_MOSS: the habitat grid sent to the renderer (moss.rs MossGrid): MossGridSize^2 cells of MossGridCell m.
+static constexpr uint32_t MossGridSize = 256;
+static constexpr float MossGridCell = 0.5f;
 bool GpuTextureIsBarkOrTrunk(const TextureWgpu* texture);
 bool GpuSectionMaterialUsesLeafCardsUncached(const Ref<TexMaterial>& surfMat);
 bool GpuTextureIsBarkOrTrunkUncached(const TextureWgpu* texture);
@@ -290,6 +349,43 @@ static bool FaceTextureIsEnfusionComposite(const ShapeSection& section)
 // switch, because they are one change -- measuring them apart would report two numbers
 // neither of which is what the frame does. `WGR_SECTION_CLASS_CACHE=0` restores the
 // 2026-09-01 behaviour exactly, in the same binary, so the A/B needs no rebuild.
+// VCACHE-ORDER (WGR_VERTEX_CACHE_ORDER=1 on; default OFF: exact, but no measurable gain, 2026-11-16 below): the retained mesh's triangles inside each
+// section the GPU path owns (opaque or cutout: SectionGpuOwned) are reordered for the post-transform vertex
+// cache (render::mesh::OptimizeSectionVertexCache). Same triangles, same section ranges, depth-tested and
+// unblended, so the same image with fewer vertex shader runs -- Grove's 150k-face near leaves are drawn by the
+// prepass, the colour pass and every shadow cascade. Blended sections keep their authored order. Vegetation
+// only (trees, bushes, forests): a building's coplanar overlay faces in one section would z-fight in a new order.
+static bool VertexCacheOrderEnabled()
+{
+    static const bool on = [] {
+        // Timed 2026-11-16 (Grove singles + forest M0, 2-3 reps): within noise at every pose (e.g. meadow edge
+        // 12.65 vs 12.60 ms, forest close 21.93 vs 21.99): the near leaves are not vertex-shader bound.
+        const char* v = std::getenv("WGR_VERTEX_CACHE_ORDER");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
+static bool VertexCacheOrderFor(MapType mapType)
+{
+    return VertexCacheOrderEnabled() &&
+           (mapType == MapTree || mapType == MapSmallTree || mapType == MapBush || mapType == MapForestBorder ||
+            mapType == MapForestTriangle || mapType == MapForestSquare);
+}
+
+static void VertexCacheOrder(const Shape& s, std::vector<VertexIndex>& indices)
+{
+    if (indices.size() < 6)
+        return;
+    AutoArray<render::mesh::MeshSection> secs;
+    render::mesh::BuildSections(s, secs);
+    AutoArray<render::mesh::MeshSection> owned;
+    for (int i = 0; i < secs.Size() && i < s.NSections(); i++)
+        if (SectionGpuOwned(s.GetSection(i)) && secs[i].end <= int(indices.size()))
+            owned.Add(secs[i]);
+    render::mesh::OptimizeSectionVertexCache(indices.data(), owned);
+}
+
 static bool SectionClassCacheEnabled()
 {
     static const bool on = []
@@ -322,6 +418,24 @@ bool ContainsNoCase(const char* text, const std::string& part)
                                       : ContainsNoCaseAllocating(text, part);
 }
 
+// WGR_ADMIT_TRACE=<name part>: log the retained-path admission of every shape whose name contains it
+// (SceneObjectCreated + RegisterGpuModel's level walk). Default off. (GROVE-TWIG-FIX trace)
+static const std::string& AdmitTraceFilter()
+{
+    static const std::string f = []
+    {
+        const char* v = std::getenv("WGR_ADMIT_TRACE");
+        return std::string(v != nullptr ? v : "");
+    }();
+    return f;
+}
+static bool AdmitTraced(const LODShapeWithShadow* shape)
+{
+    const std::string& f = AdmitTraceFilter();
+    return !f.empty() && shape != nullptr && shape->Name() != nullptr && ContainsNoCase(shape->Name(), f);
+}
+
+
 // Small imported lamp meshes use an emissive material as a legacy visibility marker. In HDR the
 // same value is physical radiance and blooms into a sun-sized disc. Their physical illumination
 // comes from paired static marker lights; keep the mesh itself at compact visible radiance.
@@ -339,6 +453,17 @@ float StaticEmitterRadianceTargetUncached(const Ref<TexMaterial>& surfMat)
     if (surfMat.IsNull())
         return 1.0f;
     const char* path = surfMat->GetName().Data();
+    // Fab tunnel lamp glass (op_tunfab\lights\*.rvmat, emmisive ~{1, 0.72, 0.42}): authored as real light
+    // like the lights family below, but the 0.08 peak made of it a dim grey disc in a dark tunnel
+    // (owner 2026-11-14: "the glass does not glow when the lamp is on"). Kept below 1 so it stays a night
+    // emitter; the retained path's own 0.5 peak clamp still applies.
+    if (ContainsNoCase(path, "op_tunfab\\lights\\"))
+        return 0.9f;
+    // MAT-LEGACY-RVMAT-SKINNED (2026-12-02): an addon's own lamp glass under \lights\, given through
+    // CfgTextureToMaterial (MGS4 RAY eye ray_auge_an.rvmat): like the tunnel glass, a real light and
+    // not a street-lamp fixture to be dimmed to 0.08 -- at 0.08 the lit eye stayed a dark disc.
+    if (ContainsNoCase(path, "\\lights\\") && GTexMaterialBank.IsTextureRvMaterial(surfMat.GetRef()))
+        return 0.9f;
     // The lamp HOUSINGS (`\lamps\`, `lamphalogen`) all measure emissive 0, so this arm only
     // ever bites through the searchlight lens the fixtures share.
     if (ContainsNoCase(path, "\\lamps\\") || ContainsNoCase(path, "lamphalogen") ||
@@ -558,6 +683,18 @@ bool MaterialEmitsAtNight(const Ref<TexMaterial>& surfMat)
     if (StaticEmitterRadianceTarget(surfMat) < 1.0f)
         return true;
     return MaterialIsWindow(surfMat);
+}
+
+// TUNNEL-LAMPGLASS: lamp glass (RVMAT light fixtures, and on the per-draw path also shining faces
+// without RVMAT) glows under the ground. WGR_TUNNEL_LAMPGLASS=0 turns it off on both paths.
+bool TunnelLampGlassEnabled()
+{
+    static const bool on = []
+    {
+        const char* v = std::getenv("WGR_TUNNEL_LAMPGLASS");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
 }
 
 // Scale that lands a material's emissive at its family's target peak. Materials already at or
@@ -1172,6 +1309,15 @@ class VertexBufferWgpu : public VertexBuffer
     std::vector<std::unique_ptr<VertexBufferWgpu>> poseCopies;
     uint64_t poseFrame = 0;
     size_t nextPoseCopy = 0;
+    // Flag cloth (GCurrentClothPose): one copy per flag drawn from this buffer, re-uploaded only
+    // when that flag's cloth has stepped since (revision). lastFrame lets unseen flags' copies go.
+    struct ClothCopy
+    {
+        std::unique_ptr<VertexBufferWgpu> copy;
+        uint32_t revision = 0;
+        uint64_t lastFrame = 0;
+    };
+    std::unordered_map<const void*, ClothCopy> clothCopies;
 
     // GPU skinning state
     // `skinned` flips on once SetSkinData has uploaded the bind pose + weights
@@ -1530,6 +1676,12 @@ class VertexBufferWgpu : public VertexBuffer
         std::vector<uint8_t> bones(static_cast<size_t>(vertexCount) * 4, 0);
         std::vector<uint8_t> weights(static_cast<size_t>(vertexCount) * 4, 0);
         const AnimationRTWeight* wData = weightTable.Data();
+        // PERF-GPU-PARTS: the bind pose keeps the authored tangent frame and the second UV set
+        // as BuildVertices writes them -- a vehicle's normal-mapped paint and Multi materials
+        // read both. (It used to upload zeros there, which only soldiers ever met.)
+        const bool hasTangentFrame = bindShape.HasTangentFrame() && bindShape.NTangent() >= vertexCount &&
+                                     bindShape.NBinormal() >= vertexCount;
+        const bool hasUv1 = bindShape.HasUV1();
         for (int i = 0; i < vertexCount; i++)
         {
             const Vector3 p = bindShape.OrigPos(i);
@@ -1537,6 +1689,20 @@ class VertexBufferWgpu : public VertexBuffer
             verts[i].pos = Vector3P(p.X(), p.Y(), p.Z());
             verts[i].norm = Vector3P(-n.X(), -n.Y(), -n.Z());
             verts[i].t0 = bindShape.UV(i);
+            verts[i].t1 = hasUv1 ? bindShape.UV1(i) : bindShape.UV(i);
+            verts[i].conform = 0;
+            if (hasTangentFrame)
+            {
+                const Vector3 t = bindShape.Tangent(i);
+                const Vector3 b = bindShape.Binormal(i);
+                verts[i].tangent = Vector3P(-t.X(), -t.Y(), -t.Z());
+                verts[i].binormal = Vector3P(-b.X(), -b.Y(), -b.Z());
+            }
+            else
+            {
+                verts[i].tangent = Vector3P(0, 0, 0);
+                verts[i].binormal = Vector3P(0, 0, 0);
+            }
 
             const AnimationRTWeight& w = wData[i];
             const int n4 = w.Size() < 4 ? w.Size() : 4;
@@ -1576,6 +1742,8 @@ class VertexBufferWgpu : public VertexBuffer
         link->engine->EnqueueCpuMeshSetSkin(slot, std::move(verts), std::move(bones), std::move(weights));
         skinned = true;
     }
+
+    bool IsGpuSkinned() const override { return skinned; }
 
     void SetPalette(const Matrix4* mats, int count) override
     {
@@ -1971,7 +2139,11 @@ EngineWgpu::EngineWgpu(const GraphicsEngineParams& params) : _windowed(params.us
     }
     // RFG-162: asked once here, before any render thread exists (SupportsRiverSurfaces is called
     // from the loader while frames are in flight).
-    _riverSurfaces = wgr_river_supported(_renderer) != 0;
+    _riverSurfaces = wgr_river_supported(WGR_OWNED(_renderer)) != 0;
+    // TUNNEL-GRADE: a start file may name the LUT strip (the grade's numbers are tunables, read from
+    // the environment by the renderer itself).
+    if (const char* lut = std::getenv("WGR_TUNNEL_GRADE_LUT_FILE"); lut && lut[0] != '\0')
+        SetTunnelGradeLut(lut);
 
     _gpuMemoryProbe.Register(
         "WGPU.Dynamic", 0.35f,
@@ -2195,13 +2367,27 @@ EngineWgpu::EngineWgpu(const GraphicsEngineParams& params) : _windowed(params.us
     }
 
     if (const char* value = std::getenv("WGR_CONTACT_SHADOWS"))
-        _smTuning.contactShadows = static_cast<int>(std::clamp(std::strtol(value, nullptr, 10), 0L, 2L));
+        _smTuning.contactShadows = static_cast<int>(std::clamp(std::strtol(value, nullptr, 10), 0L, 3L));
+    // SUN-PCSS (2026-11-08): contact mode 3, DEFAULT ON (owner, 2026-11-08). WGR_SUN_PCSS=0 = the
+    // previous budget mode 2 (=1 forces mode 3). WGR_SUN_PCSS_DEG = the source radius (degrees).
+    if (const char* value = std::getenv("WGR_SUN_PCSS"))
+        _smTuning.contactShadows = std::strtol(value, nullptr, 10) != 0 ? 3 : 2;
+    if (const char* value = std::getenv("WGR_SUN_PCSS_DEG")) {
+        const float radius = std::strtof(value, nullptr);
+        if (std::isfinite(radius)) _smTuning.sunPcssDeg = std::clamp(radius, 0.0f, 8.0f);
+    }
     if (const char* value = std::getenv("WGR_SUN_ANGULAR_RADIUS")) {
         const float radius = std::strtof(value, nullptr);
         if (std::isfinite(radius)) _smTuning.sunAngularRadius = std::clamp(radius, 0.0f, 8.0f);
     }
-    LOG_INFO(Graphics, "CSM contact shadows: mode={} sun angular radius={} degrees (prototype)",
-             _smTuning.contactShadows, _smTuning.sunAngularRadius);
+    if (const char* value = std::getenv("WGR_CLOUD_SUN_ANGULAR_RADIUS")) {
+        const float radius = std::strtof(value, nullptr);
+        if (std::isfinite(radius)) _smTuning.cloudSunAngularRadius = std::clamp(radius, 0.0f, 8.0f);
+    }
+    LOG_INFO(Graphics, "CSM contact shadows: mode={} sun angular radius={} degrees, under cloud up to {} degrees, "
+             "SUN-PCSS source {} degrees",
+             _smTuning.contactShadows, _smTuning.sunAngularRadius, _smTuning.cloudSunAngularRadius,
+             _smTuning.sunPcssDeg);
 
     // GPU-driven rendering (docs/gpu-culling-and-depth-plan.md Stage 3b). When on, the
     // landscape/world hooks register shapes + stream retained instances and the CPU colour
@@ -2284,8 +2470,15 @@ EngineWgpu::EngineWgpu(const GraphicsEngineParams& params) : _windowed(params.us
     }
     if (const char* m = std::getenv("WGR_TONEMAP"))
     {
-        _tonemap.hable = std::strtol(m, nullptr, 10) != 0;
-        _tonemapAuto = false;
+        // TONE-AGX: a curve NAME (agx/tony/hable) is read by the renderer (tonemap.rs) and only
+        // picks which filmic curve runs; it keeps the curve on and the per-ToD grade live. Only
+        // the historical numeric form (0/1) is a manual override here.
+        const bool named = std::isalpha(static_cast<unsigned char>(m[0])) != 0;
+        if (!named)
+        {
+            _tonemap.hable = std::strtol(m, nullptr, 10) != 0;
+            _tonemapAuto = false;
+        }
     }
     if (const char* en = std::getenv("WGR_HDR_ENCODE"))
     {
@@ -2657,12 +2850,12 @@ EngineWgpu::~EngineWgpu()
             if (const auto it = _meshIdOf.find(mesh); it != _meshIdOf.end())
             {
                 _ops.meshDestroy++;
-                wgr_mesh_destroy(_renderer, it->second);
+                wgr_mesh_destroy(WGR_OWNED(_renderer), it->second);
             }
         }
         _gpuMeshes.clear();
         _meshIdOf.clear();
-        wgr_destroy(_renderer);
+        wgr_destroy(WGR_OWNED(_renderer));
         _renderer = nullptr;
     }
     if (_window)
@@ -2675,6 +2868,18 @@ EngineWgpu::~EngineWgpu()
 AbstractTextBank* EngineWgpu::TextBank()
 {
     return _wbank;
+}
+
+
+// OVERCAST-GLOOM: the Sky tab's value, or POSEIDON_OVERCAST_GLOOM=<0..1> for capture runs (--no-dev
+// cannot reach the slider). Clamped to 0..1.
+static float EffectiveOvercastGloom(float authored)
+{
+    static const float env = [] {
+        const char* v = std::getenv("POSEIDON_OVERCAST_GLOOM");
+        return v != nullptr ? static_cast<float>(std::atof(v)) : -1.0f;
+    }();
+    return std::clamp(env >= 0.0f ? env : authored, 0.0f, 1.0f);
 }
 
 void EngineWgpu::ResetForRemount()
@@ -2861,7 +3066,7 @@ bool EngineWgpu::SetSwapInterval(int interval)
     {
         return false;
     }
-    if (!_renderer || !wgr_set_present_mode(_renderer, interval))
+    if (!_renderer || !wgr_set_present_mode(WGR_OWNED(_renderer), interval))
     {
         LOG_WARN(Graphics, "Wgpu: requested VSync interval {} is unavailable", interval);
         return false;
@@ -2875,6 +3080,23 @@ bool EngineWgpu::SetSwapInterval(int interval)
 // each shadowing light's reach -- deliberately generous (it ignores the cone, so a caster
 // beside the beam is still submitted) because the cost of a false positive is one clipped
 // draw and the cost of a false negative is a missing shadow, which is a visible bug.
+bool EngineWgpu::LocalShadowHeroThisFrame() const
+{
+    static const bool wanted = []
+    {
+        // Same reading as every other WGR_* switch on the Rust side: trimmed, "0" = off.
+        const char* v = std::getenv("WGR_LOCAL_SHADOW_HERO");
+        if (!v)
+            return true;
+        std::string t(v);
+        const auto b = t.find_first_not_of(" \t\r\n");
+        const auto e = t.find_last_not_of(" \t\r\n");
+        t = b == std::string::npos ? std::string() : t.substr(b, e - b + 1);
+        return t != "0";
+    }();
+    return wanted && _localShadowCount > 0 && _localShadowLights[0].cubeFace < 0;
+}
+
 float EngineWgpu::LocalShadowReachFor(int k) const
 {
     static const bool matchLight = [] {
@@ -2992,7 +3214,7 @@ void EngineWgpu::ResizeSurface(int w, int h)
     _h = h;
     if (_renderer)
     {
-        wgr_resize(_renderer, U32(w), U32(h));
+        wgr_resize(WGR_OWNED(_renderer), U32(w), U32(h));
     }
 }
 
@@ -3307,6 +3529,8 @@ void EngineWgpu::InitDraw(bool clear, PackedColor color)
 // draws the next coarser resident level. A level needed again is rebuilt from the shape (still in
 // RAM) and restored at once. WGR_LOD_STREAM=0 = everything stays resident (the old behaviour).
 static uint64_t cpuVbReleasedBytes = 0, cpuVbReleases = 0; // CPU-VB-STREAM totals for the log
+// FOREST-RELOAD churn counters (render-thread replay -> the LOD streaming log line, per interval).
+static std::atomic<uint32_t> GChurnInstanceAdd{0}, GChurnInstanceRemove{0}, GChurnModelRegister{0}, GChurnModelRetire{0};
 
 void EngineWgpu::UpdateLodStreaming()
 {
@@ -3373,6 +3597,8 @@ void EngineWgpu::UpdateLodStreaming()
                     op.indices.resize(size_t(ni));
                     render::mesh::BuildVertices(*s, op.verts.data());
                     render::mesh::BuildIndices(*s, op.indices.data());
+                    if (lm.vertexCacheOrder)
+                        VertexCacheOrder(*s, op.indices); // LOD-STREAM: the same bytes RegisterGpuModel built
                     _resourceOps.push_back(std::move(op));
                     lm.evicted = false;
                     _retainedMeshOfLevel[s] = lm.mesh; // CPU buffers may share it again
@@ -3407,17 +3633,28 @@ void EngineWgpu::UpdateLodStreaming()
             _lodStreamEvictedBytes += lm.bytes;
         }
     }
+    // WGR_LOD_STREAM_LOG_S: the summary interval (default 10 s; 1 for a per-second churn trace).
+    static const double logInterval = [] { const char* v = std::getenv("WGR_LOD_STREAM_LOG_S"); return v ? std::max(0.25, std::atof(v)) : 10.0; }();
     static double lastLog = 0;
-    if (now - lastLog >= 10.0)
+    static uint64_t intervalEvictedBytes = 0, intervalRestoredBytes = 0;
+    intervalEvictedBytes += evictedNow;
+    intervalRestoredBytes += restoredNow;
+    if (now - lastLog >= logInterval)
     {
         lastLog = now;
         LOG_INFO(Graphics, "LOD streaming: {:.0f} MB of LOD levels evicted ({} evictions, {} restores, {} refused by "
-                           "the renderer as shared); CPU-path buffers released: {} ({:.0f} MB as built) (WGR_LOD_STREAM, "
-                           "WGR_CPU_VB_STREAM)",
+                           "the renderer as shared; this interval {:.1f} MB evicted, {:.1f} MB restored); CPU-path "
+                           "buffers released: {} ({:.0f} MB as built); retained churn: +{} -{} instances, +{} -{} "
+                           "models (WGR_LOD_STREAM, WGR_CPU_VB_STREAM)",
                  _lodStreamEvictedBytes / 1048576.0, _lodStreamEvictions, _lodStreamRestores,
-                 _lodStreamEvictRefused.load(std::memory_order_relaxed), cpuVbReleases, cpuVbReleasedBytes / 1048576.0);
+                 _lodStreamEvictRefused.load(std::memory_order_relaxed), intervalEvictedBytes / 1048576.0,
+                 intervalRestoredBytes / 1048576.0, cpuVbReleases, cpuVbReleasedBytes / 1048576.0,
+                 GChurnInstanceAdd.exchange(0, std::memory_order_relaxed),
+                 GChurnInstanceRemove.exchange(0, std::memory_order_relaxed),
+                 GChurnModelRegister.exchange(0, std::memory_order_relaxed),
+                 GChurnModelRetire.exchange(0, std::memory_order_relaxed));
+        intervalEvictedBytes = intervalRestoredBytes = 0;
     }
-    (void)evictedNow; (void)restoredNow;
 }
 
 void EngineWgpu::Clear(bool clearZ, bool clearColor, PackedColor color)
@@ -3505,52 +3742,103 @@ void EngineWgpu::ApplyPendingRendererSettings(PendingRendererSettings& p)
     };
     if (p.suppressWorldDirty)
     {
-        wgr_set_suppress_world_objects(_renderer, p.suppressWorld);
+        wgr_set_suppress_world_objects(WGR_OWNED(_renderer), p.suppressWorld);
         p.suppressWorldDirty = false;
     }
     if (p.cullDebugDirty)
     {
-        wgr_set_cull_debug(_renderer, p.cullDrawSpheres, p.cullDisableFrustum, p.cullOcclusion);
+        wgr_set_cull_debug(WGR_OWNED(_renderer), p.cullDrawSpheres, p.cullDisableFrustum, p.cullOcclusion);
         p.cullDebugDirty = false;
     }
     if (p.temporalDirty)
     {
-        wgr_set_temporal_tuning(_renderer, &p.temporal);
+        wgr_set_temporal_tuning(WGR_OWNED(_renderer), &p.temporal);
         p.temporalDirty = false;
     }
     if (p.grassSpacingDirty)
     {
-        wgr_grass_set_card_spacing(_renderer, p.grassCardSpacing);
+        wgr_grass_set_card_spacing(WGR_OWNED(_renderer), p.grassCardSpacing);
         p.grassSpacingDirty = false;
     }
     if (p.mudDirty)
     {
-        wgr_set_mud_emitters(_renderer, p.mudEmitters.data(), static_cast<uint32_t>(p.mudEmitters.size()));
+        wgr_set_mud_emitters(WGR_OWNED(_renderer), p.mudEmitters.data(), static_cast<uint32_t>(p.mudEmitters.size()));
         static auto nextMudLog = std::chrono::steady_clock::now();
         if (std::chrono::steady_clock::now() >= nextMudLog)
         {
             nextMudLog = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             LOG_INFO(Graphics, "Mud: {} spray(s) this frame, {} blobs thrown so far", p.mudEmitters.size(),
-                     wgr_get_mud_emitted(_renderer));
+                     wgr_get_mud_emitted(WGR_OWNED(_renderer)));
         }
         p.mudEmitters.clear();
         p.mudDirty = false;
     }
+    if (!p.debrisBursts.empty())
+    {
+        wgr_add_debris_bursts(WGR_OWNED(_renderer), p.debrisBursts.data(), static_cast<uint32_t>(p.debrisBursts.size()));
+        static auto nextDebrisLog = std::chrono::steady_clock::now();
+        if (std::chrono::steady_clock::now() >= nextDebrisLog)
+        {
+            nextDebrisLog = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            LOG_INFO(Graphics, "Debris: {} impact(s) this frame, {} pieces thrown so far", p.debrisBursts.size(),
+                     wgr_get_debris_emitted(WGR_OWNED(_renderer)));
+        }
+        p.debrisBursts.clear();
+    }
+    if (!p.lightningData.empty())
+    {
+        wgr_set_lightning(WGR_OWNED(_renderer), p.lightningData.data(), static_cast<uint32_t>(p.lightningData.size()));
+        p.lightningData.clear();
+    }
+    if (!p.shockData.empty())
+    {
+        wgr_set_shock_waves(WGR_OWNED(_renderer), p.shockData.data(), static_cast<uint32_t>(p.shockData.size()));
+        p.shockData.clear();
+    }
+    if (!p.jetFxData.empty())
+    {
+        wgr_set_jet_fx(WGR_OWNED(_renderer), p.jetFxData.data(), static_cast<uint32_t>(p.jetFxData.size()));
+        p.jetFxData.clear();
+    }
     if (!p.muzzleFlashData.empty())
     {
-        wgr_fire_set_muzzle_flashes(_renderer, p.muzzleFlashData.data(), static_cast<uint32_t>(p.muzzleFlashData.size()));
+        wgr_fire_set_muzzle_flashes(WGR_OWNED(_renderer), p.muzzleFlashData.data(), static_cast<uint32_t>(p.muzzleFlashData.size()));
         p.muzzleFlashData.clear();
+    }
+    if (p.thermalDirty)
+    {
+        wgr_set_thermal(WGR_OWNED(_renderer), p.thermalData.empty() ? nullptr : p.thermalData.data(),
+                        static_cast<uint32_t>(p.thermalData.size()));
+        p.thermalDirty = false;
+    }
+    if (p.mossDirty)
+    {
+        wgr_moss_set_exclusions(WGR_OWNED(_renderer), p.mossExclusions.data(),
+                                static_cast<uint32_t>(p.mossExclusions.size() / 4));
+        p.mossDirty = false;
+    }
+    if (p.mossGridDirty)
+    {
+        wgr_moss_set_grid(WGR_OWNED(_renderer), p.mossGridOrigin, p.mossGrid.data(), MossGridSize);
+        p.mossGridDirty = false;
+    }
+    if (p.windowGlassDirty)
+    {
+        wgr_set_window_glass_breaks(WGR_OWNED(_renderer), p.windowGlassBreaks.data(),
+                                    static_cast<uint32_t>(p.windowGlassBreaks.size() / 4));
+        p.windowGlassDirty = false;
     }
     if (p.fireDirty)
     {
-        wgr_set_fire_sources(_renderer, p.fireSources.empty() ? nullptr : p.fireSources.data(),
+        wgr_set_fire_sources(WGR_OWNED(_renderer), p.fireSources.empty() ? nullptr : p.fireSources.data(),
                              static_cast<uint32_t>(p.fireSources.size()));
+        wgr_set_fire_wind(WGR_OWNED(_renderer), p.fireWind);
         p.fireDirty = false;
         static auto nextLog = std::chrono::steady_clock::now();
         if (!p.fireSources.empty() && std::chrono::steady_clock::now() >= nextLog)
         {
             nextLog = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-            const uint64_t stats = wgr_get_fire_stats(_renderer);
+            const uint64_t stats = wgr_get_fire_stats(WGR_OWNED(_renderer));
             LOG_INFO(Graphics, "Fire: {} reported, {} boxes, {} solver steps; first at {:.1f} {:.1f} {:.1f} r {:.2f} i {:.2f}",
                      p.fireSources.size(), stats & 0xffffffffu, stats >> 32, p.fireSources[0].pos_radius[0],
                      p.fireSources[0].pos_radius[1], p.fireSources[0].pos_radius[2], p.fireSources[0].pos_radius[3],
@@ -3561,13 +3849,13 @@ void EngineWgpu::ApplyPendingRendererSettings(PendingRendererSettings& p)
     {
         // SMK-038. Params first, then the particles: with mode 0 the renderer drops both on
         // the floor, so the order only matters for readability.
-        wgr_set_smoke_volume(_renderer, &p.smokeVolume);
-        wgr_set_smoke_volume_blobs(_renderer, p.smokeVolumeBlobs.empty() ? nullptr : p.smokeVolumeBlobs.data(),
+        wgr_set_smoke_volume(WGR_OWNED(_renderer), &p.smokeVolume);
+        wgr_set_smoke_volume_blobs(WGR_OWNED(_renderer), p.smokeVolumeBlobs.empty() ? nullptr : p.smokeVolumeBlobs.data(),
                                    static_cast<uint32_t>(p.smokeVolumeBlobs.size()));
         p.smokeVolumeDirty = false;
         // Read the counters straight back: they are the only thing that separates
         // "selected but no smoke reached the field" from "selected and marching".
-        const uint64_t stats = wgr_get_smoke_volume_stats(_renderer);
+        const uint64_t stats = wgr_get_smoke_volume_stats(WGR_OWNED(_renderer));
         SmokeVolumetricParams& vol = GSmokeVolumetric();
         vol.blobs = static_cast<long long>(stats & 0xffffffffu);
         vol.framesMarched = static_cast<long long>(stats >> 32);
@@ -3585,7 +3873,17 @@ void EngineWgpu::ApplyPendingRendererSettings(PendingRendererSettings& p)
         {
             lastSoftEnabled = wantSoft;
             lastSoftFade = soft.fade;
-            wgr_set_soft_particles(_renderer, static_cast<uint32_t>(wantSoft), soft.fade);
+            wgr_set_soft_particles(WGR_OWNED(_renderer), static_cast<uint32_t>(wantSoft), soft.fade);
+        }
+    }
+    {
+        // REFLECT-001 R.5: the reflection quality level (options row, or the WGR_REFLECT* pin).
+        static int lastReflectionLevel = -1;
+        const int level = Poseidon::ReflectionQualityLevel();
+        if (level != lastReflectionLevel)
+        {
+            lastReflectionLevel = level;
+            wgr_set_reflection_quality(WGR_OWNED(_renderer), static_cast<uint32_t>(level));
         }
     }
     {
@@ -3596,33 +3894,33 @@ void EngineWgpu::ApplyPendingRendererSettings(PendingRendererSettings& p)
         if (static_cast<int>(enfusionCards) != lastEnfusionCards)
         {
             lastEnfusionCards = static_cast<int>(enfusionCards);
-            wgr_grass_set_card_tone_enabled(_renderer, enfusionCards ? 0u : 1u);
+            wgr_grass_set_card_tone_enabled(WGR_OWNED(_renderer), enfusionCards ? 0u : 1u);
             LOG_INFO(Graphics, "Wgpu grass cards: photo tone normalisation {} ({})", enfusionCards ? "OFF" : "on",
                      enfusionCards ? "Reforger clutter atlas is authored albedo" : "photo plates");
         }
     }
     if (p.grassParamsDirty)
     {
-        timed("grass params", [&] { wgr_grass_set_params(_renderer, &p.grassParams); });
+        timed("grass params", [&] { wgr_grass_set_params(WGR_OWNED(_renderer), &p.grassParams); });
         p.grassParamsDirty = false;
     }
     if (p.cullParamsDirty)
     {
-        wgr_set_cull_params(_renderer, p.cullDrawDistance, p.cullCamLeft, p.cullLodInvWidth, p.cullPixelLimit);
+        wgr_set_cull_params(WGR_OWNED(_renderer), p.cullDrawDistance, p.cullCamLeft, p.cullLodInvWidth, p.cullPixelLimit);
         p.cullParamsDirty = false;
     }
     if (p.farParamsDirty)
     {
-        timed("far params", [&] { wgr_far_set_params(_renderer, p.farNearCutoff, p.farDistance, p.farPixelLimit, p.farEnabled); });
+        timed("far params", [&] { wgr_far_set_params(WGR_OWNED(_renderer), p.farNearCutoff, p.farDistance, p.farPixelLimit, p.farEnabled); });
         p.farParamsDirty = false;
     }
     if (p.canopyDirty)
     {
         if (p.canopyBand && !p.canopyTop.empty() && !p.canopyCover.empty())
-            timed("canopy", [&] { wgr_terrain_set_canopy_band(_renderer, p.canopyN, p.canopyZ0, p.canopyZ1,
+            timed("canopy", [&] { wgr_terrain_set_canopy_band(WGR_OWNED(_renderer), p.canopyN, p.canopyZ0, p.canopyZ1,
                                                                p.canopyTop.data(), p.canopyCover.data()); });
         else
-            timed("canopy", [&] { wgr_terrain_set_canopy(_renderer, p.canopyN, p.canopyTop.empty() ? nullptr : p.canopyTop.data(),
+            timed("canopy", [&] { wgr_terrain_set_canopy(WGR_OWNED(_renderer), p.canopyN, p.canopyTop.empty() ? nullptr : p.canopyTop.data(),
                                    p.canopyCover.empty() ? nullptr : p.canopyCover.data()); });
         p.canopyDirty = false;
         p.canopyBand = false;
@@ -3630,19 +3928,21 @@ void EngineWgpu::ApplyPendingRendererSettings(PendingRendererSettings& p)
     // REN-THR-013
     if (p.renderParamsDirty)
     {
-        timed("render params", [&] { wgr_set_render_params(_renderer, &p.renderParams); });
+        timed("render params", [&] { wgr_set_render_params(WGR_OWNED(_renderer), &p.renderParams); });
         p.renderParamsDirty = false;
     }
     if (p.skyExtrasDirty)
     {
         // Frame-owned copy: the producer may already be editing the next frame.
         const SkySettings& s = p.skyExtras;
-        wgr_set_cirrus_mode(_renderer, s.cirrusEnabled ? (s.cirrusVolumetric ? 2u : 1u) : 0u);
-        wgr_set_cirrus_puffiness(_renderer, s.cirrusPuffiness, s.cirrusPuffVariation);
-        wgr_set_cirrus_look(_renderer, s.cirrusAmount, s.cirrusMatchDeck);
-        wgr_set_cirrus_softness(_renderer, s.cirrusSoftness);
-        wgr_set_fog_far_close(_renderer, s.fogFarClose);
-        wgr_set_god_rays(_renderer, s.godRays ? 1u : 0u, s.godRayIntensity, s.godRayDensity,
+        wgr_set_cirrus_mode(WGR_OWNED(_renderer), s.cirrusEnabled ? (s.cirrusVolumetric ? 2u : 1u) : 0u);
+        wgr_set_cirrus_puffiness(WGR_OWNED(_renderer), s.cirrusPuffiness, s.cirrusPuffVariation);
+        wgr_set_cirrus_look(WGR_OWNED(_renderer), s.cirrusAmount, s.cirrusMatchDeck);
+        wgr_set_cirrus_softness(WGR_OWNED(_renderer), s.cirrusSoftness);
+        wgr_set_cloud_base_shade(WGR_OWNED(_renderer), s.cloudBaseShade);
+        wgr_set_overcast_gloom(WGR_OWNED(_renderer), EffectiveOvercastGloom(s.overcastGloom));
+        wgr_set_fog_far_close(WGR_OWNED(_renderer), s.fogFarClose);
+        wgr_set_god_rays(WGR_OWNED(_renderer), s.godRays ? 1u : 0u, s.godRayIntensity, s.godRayDensity,
                          s.godRayDistance, s.godRayG, s.godRayCloudInfluence,
                          static_cast<uint32_t>(std::max(s.godRaySteps, 0)),
                          static_cast<uint32_t>(std::max(s.godRayResDiv, 0)));
@@ -3653,7 +3953,7 @@ void EngineWgpu::ApplyPendingRendererSettings(PendingRendererSettings& p)
     }
     if (p.roadConformDirty)
     {
-        wgr_set_road_conform(_renderer, p.roadConform.liftFlat, p.roadConform.liftPerMetre,
+        wgr_set_road_conform(WGR_OWNED(_renderer), p.roadConform.liftFlat, p.roadConform.liftPerMetre,
                              p.roadConform.liftMaxFrac);
         p.roadConformDirty = false;
         if (std::getenv("WGR_SETTINGS_QUEUE_TRACE"))
@@ -3661,82 +3961,92 @@ void EngineWgpu::ApplyPendingRendererSettings(PendingRendererSettings& p)
     }
     if (p.skyRuntimeDirty)
     {
-        timed("sky runtime", [&] { wgr_set_sky_runtime(_renderer, &p.skyRuntime); });
+        timed("sky runtime", [&] { wgr_set_sky_runtime(WGR_OWNED(_renderer), &p.skyRuntime); });
         p.skyRuntimeDirty = false;
     }
     if (p.terrainParamsDirty)
     {
-        timed("terrain params", [&] { wgr_terrain_set_params(_renderer, &p.terrainParams); });
+        timed("terrain params", [&] { wgr_terrain_set_params(WGR_OWNED(_renderer), &p.terrainParams); });
         p.terrainParamsDirty = false;
     }
     if (!p.snowData.empty())
     {
-        timed("snow", [&] { wgr_terrain_set_snow(_renderer, p.snowData.data(), static_cast<uint32_t>(p.snowData.size())); });
+        timed("snow", [&] { wgr_terrain_set_snow(WGR_OWNED(_renderer), p.snowData.data(), static_cast<uint32_t>(p.snowData.size())); });
         p.snowData.clear();
     }
     if (!p.mudData.empty())
     {
-        timed("mud", [&] { wgr_terrain_set_mud(_renderer, p.mudData.data(), static_cast<uint32_t>(p.mudData.size())); });
+        timed("mud", [&] { wgr_terrain_set_mud(WGR_OWNED(_renderer), p.mudData.data(), static_cast<uint32_t>(p.mudData.size())); });
         p.mudData.clear();
     }
     if (!p.mudFarData.empty())
     {
-        timed("mud far", [&] { wgr_terrain_set_mud_far(_renderer, p.mudFarData.data(), static_cast<uint32_t>(p.mudFarData.size())); });
+        timed("mud far", [&] { wgr_terrain_set_mud_far(WGR_OWNED(_renderer), p.mudFarData.data(), static_cast<uint32_t>(p.mudFarData.size())); });
         p.mudFarData.clear();
     }
     if (!p.craterNearData.empty())
     {
-        wgr_terrain_set_craters(_renderer, p.craterNearData.data(), static_cast<uint32_t>(p.craterNearData.size()), 0);
+        wgr_terrain_set_craters(WGR_OWNED(_renderer), p.craterNearData.data(), static_cast<uint32_t>(p.craterNearData.size()), 0);
         p.craterNearData.clear();
     }
     if (!p.craterFarData.empty())
     {
-        wgr_terrain_set_craters(_renderer, p.craterFarData.data(), static_cast<uint32_t>(p.craterFarData.size()), 1);
+        wgr_terrain_set_craters(WGR_OWNED(_renderer), p.craterFarData.data(), static_cast<uint32_t>(p.craterFarData.size()), 1);
         p.craterFarData.clear();
     }
     if (!p.snowMarkData.empty())
     {
-        wgr_terrain_set_snow_marks(_renderer, p.snowMarkData.data(), static_cast<uint32_t>(p.snowMarkData.size()));
+        wgr_terrain_set_snow_marks(WGR_OWNED(_renderer), p.snowMarkData.data(), static_cast<uint32_t>(p.snowMarkData.size()));
         p.snowMarkData.clear();
+    }
+    if (!p.groundDentData.empty())
+    {
+        wgr_terrain_set_ground_dents(WGR_OWNED(_renderer), p.groundDentData.data(), static_cast<uint32_t>(p.groundDentData.size()));
+        p.groundDentData.clear();
     }
     if (!p.grassCraterData.empty())
     {
-        wgr_grass_set_craters(_renderer, p.grassCraterData.data(), static_cast<uint32_t>(p.grassCraterData.size()));
+        wgr_grass_set_craters(WGR_OWNED(_renderer), p.grassCraterData.data(), static_cast<uint32_t>(p.grassCraterData.size()));
         p.grassCraterData.clear();
     }
     if (p.mudWater >= 0.0f)
     {
-        wgr_terrain_set_mud_water(_renderer, p.mudWater);
+        wgr_terrain_set_mud_water(WGR_OWNED(_renderer), p.mudWater);
         p.mudWater = -1.0f;
     }
     if (!p.sandData.empty())
     {
-        timed("sand", [&] { wgr_terrain_set_sand(_renderer, p.sandData.data(), static_cast<uint32_t>(p.sandData.size())); });
+        timed("sand", [&] { wgr_terrain_set_sand(WGR_OWNED(_renderer), p.sandData.data(), static_cast<uint32_t>(p.sandData.size())); });
         p.sandData.clear();
     }
     if (p.terrainHolesDirty)
     {
-        wgr_terrain_set_holes(_renderer, p.terrainHoles.empty() ? nullptr : p.terrainHoles.data(),
+        wgr_terrain_set_holes(WGR_OWNED(_renderer), p.terrainHoles.empty() ? nullptr : p.terrainHoles.data(),
                               static_cast<uint32_t>(p.terrainHoles.size() / 4));
         p.terrainHolesDirty = false;
     }
     if (p.cameraUndergroundDirty)
     {
-        wgr_set_camera_underground(_renderer, p.cameraUnderground);
+        wgr_set_camera_underground(WGR_OWNED(_renderer), p.cameraUnderground);
         p.cameraUndergroundDirty = false;
     }
     if (p.smokeDirty)
     {
-        wgr_set_smoke_shadow(_renderer, p.smokeBlobs.empty() ? nullptr : p.smokeBlobs.data(),
+        wgr_set_smoke_shadow(WGR_OWNED(_renderer), p.smokeBlobs.empty() ? nullptr : p.smokeBlobs.data(),
                              U32(p.smokeBlobs.size()), p.smokeStrength);
         p.smokeDirty = false;
     }
     if (p.skyScalarsDirty)
     {
-        wgr_set_cloud_shadow_strength(_renderer, p.cloudShadowStrength);
-        wgr_set_star_intensity(_renderer, p.starIntensity);
-        wgr_set_lens_flare(_renderer, p.lensFlare);
+        wgr_set_cloud_shadow_strength(WGR_OWNED(_renderer), p.cloudShadowStrength);
+        wgr_set_star_intensity(WGR_OWNED(_renderer), p.starIntensity);
+        wgr_set_lens_flare(WGR_OWNED(_renderer), p.lensFlare);
         p.skyScalarsDirty = false;
+    }
+    if (p.leafLossDirty)
+    {
+        wgr_set_leaf_season(WGR_OWNED(_renderer), p.leafLoss, p.leafTurn);
+        p.leafLossDirty = false;
     }
     {
         // RFG-085: the sky-bake gate follows the Streaming tab's levers. Pushed only when a
@@ -3748,28 +4058,28 @@ void EngineWgpu::ApplyPendingRendererSettings(PendingRendererSettings& p)
         {
             lastMinEnclosed = levers.skyBakeMinEnclosed;
             lastBudgetMb = levers.skyVolumeBudgetMb;
-            wgr_set_sky_bake_gate(_renderer, lastMinEnclosed, static_cast<uint32_t>(std::max(lastBudgetMb, 0)));
+            wgr_set_sky_bake_gate(WGR_OWNED(_renderer), lastMinEnclosed, static_cast<uint32_t>(std::max(lastBudgetMb, 0)));
         }
     }
     // PERF-022
     if (p.planarPadDirty)
     {
-        wgr_set_planar_reflection_pad(_renderer, p.planarReflectionPad);
+        wgr_set_planar_reflection_pad(WGR_OWNED(_renderer), p.planarReflectionPad);
         p.planarPadDirty = false;
     }
     if (p.waterParamsDirty)
     {
-        timed("water params", [&] { wgr_water_set_params(_renderer, &p.waterParams); });
+        timed("water params", [&] { wgr_water_set_params(WGR_OWNED(_renderer), &p.waterParams); });
         p.waterParamsDirty = false;
     }
     if (p.rainWaterDirty)
     {
         if(p.rainWaterPaired)
-            wgr_rain_water_set_publication(_renderer,&p.rainWaterPublication,
+            wgr_rain_water_set_publication(WGR_OWNED(_renderer),&p.rainWaterPublication,
                 p.rainWaterCells.empty()?nullptr:p.rainWaterCells.data(),U32(p.rainWaterCells.size()),
                 p.rainWaterFineCells.empty()?nullptr:p.rainWaterFineCells.data(),U32(p.rainWaterFineCells.size()));
         else
-            wgr_rain_water_set_grid(_renderer, &p.rainWaterParams,
+            wgr_rain_water_set_grid(WGR_OWNED(_renderer), &p.rainWaterParams,
                 p.rainWaterCells.empty() ? nullptr : p.rainWaterCells.data(),
                 U32(p.rainWaterCells.size()), p.rainWaterRevision);
         p.rainWaterCells.clear();
@@ -3778,12 +4088,12 @@ void EngineWgpu::ApplyPendingRendererSettings(PendingRendererSettings& p)
     }
     if (p.waterInteractionDirty)
     {
-        wgr_water_set_interaction_params(_renderer, &p.waterInteraction);
+        wgr_water_set_interaction_params(WGR_OWNED(_renderer), &p.waterInteraction);
         p.waterInteractionDirty = false;
     }
     if (!p.waterEvents.empty())
     {
-        wgr_water_submit_interactions(_renderer, p.waterEvents.data(), U32(p.waterEvents.size()));
+        wgr_water_submit_interactions(WGR_OWNED(_renderer), p.waterEvents.data(), U32(p.waterEvents.size()));
         p.waterEvents.clear();
     }
 }
@@ -3937,7 +4247,7 @@ void EngineWgpu::FillGeometryMeshFacts(GeometryAllocationReport& report, const r
         std::vector<WgrMeshHandleFact> facts(ids.size());
         WgrMeshHandleFactSummary totals{};
         ++report.rendererMeshFactCalls;
-        const bool valid = wgr_get_mesh_handle_facts(_renderer,
+        const bool valid = wgr_get_mesh_handle_facts(WGR_OWNED(_renderer),
             WgrSlice<uint64_t>{ids.data(), U32(ids.size())}, facts.data(), U32(facts.size()), &totals) != 0;
         if (!valid || totals.handles_requested != ids.size() || totals.handles_inspected > facts.size() ||
             uint64_t(totals.present) + totals.absent + totals.invalid != totals.handles_inspected ||
@@ -4043,7 +4353,7 @@ void EngineWgpu::FillGeometryMeshFacts(GeometryAllocationReport& report, const r
             std::vector<WgrRegisteredMeshRef> references(ids.size());
             WgrRegisteredMeshRefSummary census{};
             ++report.rendererRegisteredRefsCalls;
-            const uint32_t status = wgr_registered_mesh_refs(_renderer,
+            const uint32_t status = wgr_registered_mesh_refs(WGR_OWNED(_renderer),
                 WgrSlice<uint64_t>{ids.data(), static_cast<uint32_t>(ids.size())}, references.data(),
                 static_cast<uint32_t>(references.size()), &census);
             // Both observations are made consecutively on this renderer owner;
@@ -4097,7 +4407,7 @@ void EngineWgpu::FillGeometryMeshFacts(GeometryAllocationReport& report, const r
                 std::vector<WgrMeshHandleFact> ackFacts(ids.size());
                 WgrMeshHandleFactSummary ackTotals{};
                 WgrMeshSnapshotAck ack{};
-                const uint32_t state = wgr_request_mesh_snapshot_ack(_renderer, handles.epoch,
+                const uint32_t state = wgr_request_mesh_snapshot_ack(WGR_OWNED(_renderer), handles.epoch,
                     WgrSlice<uint64_t>{ids.data(), static_cast<uint32_t>(ids.size())}, ackFacts.data(),
                     static_cast<uint32_t>(ackFacts.size()), &ackTotals, &ack);
                 report.rendererMeshAckState = state;
@@ -4125,7 +4435,7 @@ void EngineWgpu::FillGeometryMeshFacts(GeometryAllocationReport& report, const r
                     report.rendererMeshAckPoolLiveBytes = ack.pool_live_bytes;
                     report.rendererMeshAckPoolCapacityBytes = ack.pool_capacity_bytes; report.rendererMeshAckPoolRetiredBytes = ack.pool_retired_bytes;
                 }
-                else if (ack.ticket) wgr_cancel_mesh_snapshot_ack(_renderer, ack.ticket);
+                else if (ack.ticket) wgr_cancel_mesh_snapshot_ack(WGR_OWNED(_renderer), ack.ticket);
             }
         }
     }
@@ -4208,7 +4518,7 @@ void EngineWgpu::DrainResourceOps(std::vector<ResourceOp>& ops)
             if (!op.crownCentres.empty())
             {
                 const uint32_t base = wgr_register_crown_centres(
-                    _renderer, WgrSlice<WgrVec4>{op.crownCentres.data(), U32(op.crownCentres.size())});
+                    WGR_OWNED(_renderer), WgrSlice<WgrVec4>{op.crownCentres.data(), U32(op.crownCentres.size())});
                 for (size_t vi = 0; vi < op.verts.size() && vi < op.crownComp.size(); vi++)
                 {
                     op.verts[vi].conform = base + op.crownComp[vi];
@@ -4217,7 +4527,7 @@ void EngineWgpu::DrainResourceOps(std::vector<ResourceOp>& ops)
             // RFG-127: retained geometry is never rewritten in place, so identical copies
             // (a prefab's colour variants) share one pool allocation.
             _meshIdOf[op.mesh] = wgr_mesh_create_shared(
-                _renderer, AsMeshVerts(op.verts),
+                WGR_OWNED(_renderer), AsMeshVerts(op.verts),
                 WgrSlice<uint32_t>{reinterpret_cast<const uint32_t*>(op.indices.data()), U32(op.indices.size())});
             if (_geometryOwnerLedger)
             {
@@ -4248,9 +4558,9 @@ void EngineWgpu::DrainResourceOps(std::vector<ResourceOp>& ops)
                 {
                     const uint64_t retirement = lifetime->ReleaseProducer(it->second);
                     handedOver = retirement == 0;
-                    lifetime->Dispatch(retirement, [&](uint64_t handle) { wgr_mesh_destroy(_renderer, handle); });
+                    lifetime->Dispatch(retirement, [&](uint64_t handle) { wgr_mesh_destroy(WGR_OWNED(_renderer), handle); });
                 }
-                else wgr_mesh_destroy(_renderer, it->second);
+                else wgr_mesh_destroy(WGR_OWNED(_renderer), it->second);
                 if (_geometryOwnerLedger)
                 {
                     _geometryOwnerLedger->ProducerOwnershipReleased(_geometryOwnerEpoch, op.mesh);
@@ -4311,7 +4621,7 @@ void EngineWgpu::DrainResourceOps(std::vector<ResourceOp>& ops)
                 const uint64_t retirement = op.cpu->sharedLifetime.FallBackToStandalone();
                 bool dispatched = false;
                 op.cpu->sharedLifetime.Dispatch(retirement, [&](uint64_t handle) {
-                    wgr_mesh_destroy(_renderer, handle); dispatched = true;
+                    wgr_mesh_destroy(WGR_OWNED(_renderer), handle); dispatched = true;
                 });
                 if (dispatched && _geometryOwnerLedger)
                     _geometryOwnerLedger->AllocationRetired(_geometryOwnerEpoch, op.cpu->sharedProducer);
@@ -4323,7 +4633,7 @@ void EngineWgpu::DrainResourceOps(std::vector<ResourceOp>& ops)
                 _geometryOwnerLedger->MarkIncomplete(_geometryOwnerEpoch, render::GeometryOwnerLedger::Reason::Capacity);
             GGeometryPoolFill.Note(1, op.cpu->verts.size() * sizeof(SVertex) + op.cpu->indices.size() * sizeof(uint32_t));
             op.cpu->renderer =
-                wgr_mesh_create(_renderer, AsMeshVerts(op.cpu->verts),
+                wgr_mesh_create(WGR_OWNED(_renderer), AsMeshVerts(op.cpu->verts),
                                 WgrSlice<uint32_t>{reinterpret_cast<const uint32_t*>(op.cpu->indices.data()),
                                                    U32(op.cpu->indices.size())});
             if (_geometryOwnerLedger)
@@ -4344,7 +4654,7 @@ void EngineWgpu::DrainResourceOps(std::vector<ResourceOp>& ops)
                 const auto retirement = witness->Bind(op.cpu->renderer);
                 bool dispatched = false;
                 witness->Dispatch(retirement, [&](uint64_t handle) {
-                    wgr_mesh_destroy(_renderer, handle); dispatched = true;
+                    wgr_mesh_destroy(WGR_OWNED(_renderer), handle); dispatched = true;
                 });
                 if (dispatched && _geometryOwnerLedger)
                     _geometryOwnerLedger->QueueAllocationRetirementScheduled(_geometryOwnerEpoch, op.cpu->producer);
@@ -4362,14 +4672,14 @@ void EngineWgpu::DrainResourceOps(std::vector<ResourceOp>& ops)
             {
                 break;
             }
-            wgr_mesh_update(_renderer, op.cpu->renderer, AsMeshVerts(op.verts));
-            wgr_mesh_set_skin(_renderer, op.cpu->renderer, op.bones, op.weights);
+            wgr_mesh_update(WGR_OWNED(_renderer), op.cpu->renderer, AsMeshVerts(op.verts));
+            wgr_mesh_set_skin(WGR_OWNED(_renderer), op.cpu->renderer, op.bones, op.weights);
             break;
         }
         case ResourceOp::MeshEvict:
         {
             const auto it = _meshIdOf.find(op.mesh);
-            if (it != _meshIdOf.end() && it->second && !wgr_mesh_evict(_renderer, it->second))
+            if (it != _meshIdOf.end() && it->second && !wgr_mesh_evict(WGR_OWNED(_renderer), it->second))
                 _lodStreamEvictRefused.fetch_add(1, std::memory_order_relaxed);
             break;
         }
@@ -4377,7 +4687,7 @@ void EngineWgpu::DrainResourceOps(std::vector<ResourceOp>& ops)
         {
             const auto it = _meshIdOf.find(op.mesh);
             if (it != _meshIdOf.end() && it->second)
-                wgr_mesh_restore(_renderer, it->second, AsMeshVerts(op.verts),
+                wgr_mesh_restore(WGR_OWNED(_renderer), it->second, AsMeshVerts(op.verts),
                     WgrSlice<uint32_t>{reinterpret_cast<const uint32_t*>(op.indices.data()), U32(op.indices.size())});
             break;
         }
@@ -4388,9 +4698,9 @@ void EngineWgpu::DrainResourceOps(std::vector<ResourceOp>& ops)
         case ResourceOp::LodStreamTick:
         {
             // Renderer ids are drain-side; translate to producer handles here.
-            const uint32_t n = wgr_lod_distance_demand(_renderer, 1, nullptr, 0);
+            const uint32_t n = wgr_lod_distance_demand(WGR_OWNED(_renderer), 1, nullptr, 0);
             std::vector<uint8_t> byRenderer(n, 255);
-            if (n) wgr_lod_distance_demand(_renderer, 1, byRenderer.data(), n);
+            if (n) wgr_lod_distance_demand(WGR_OWNED(_renderer), 1, byRenderer.data(), n);
             uint32_t maxProducer = 0;
             for (const auto& [producer, rid] : _modelIdOf) maxProducer = std::max(maxProducer, producer);
             std::vector<uint8_t> byProducer(size_t(maxProducer) + 1, 255);
@@ -4407,7 +4717,8 @@ void EngineWgpu::DrainResourceOps(std::vector<ResourceOp>& ops)
             if (_geometryOwnerLedger) _geometryOwnerLedger->ModelRetired(_geometryOwnerEpoch, op.model);
             if (const auto it = _modelIdOf.find(op.model); it != _modelIdOf.end())
             {
-                wgr_model_retire(_renderer, it->second);
+                wgr_model_retire(WGR_OWNED(_renderer), it->second);
+                GChurnModelRetire.fetch_add(1, std::memory_order_relaxed);
                 _modelIdOf.erase(it);
             }
             break;
@@ -4495,10 +4806,28 @@ void EngineWgpu::DrainResourceOps(std::vector<ResourceOp>& ops)
                 const auto it = _meshIdOf.find(sec.mesh);
                 sec.mesh = it != _meshIdOf.end() ? it->second : 0;
             }
+            GChurnModelRegister.fetch_add(1, std::memory_order_relaxed);
             _modelIdOf[op.model] = wgr_model_register(
-                _renderer, op.sphereRadius, WgrSlice<WgrModelLod>{op.lods.data(), U32(op.lods.size())},
+                WGR_OWNED(_renderer), op.sphereRadius, WgrSlice<WgrModelLod>{op.lods.data(), U32(op.lods.size())},
                 WgrSlice<WgrModelSection>{op.sections.data(), U32(op.sections.size())},
                 WgrSlice<WgrModelMaterial>{op.materials.data(), U32(op.materials.size())}, op.name.c_str());
+            if (!op.voxTexels.empty() && _modelIdOf[op.model] != WGR_INVALID_MODEL)
+            {
+                const uint32_t accepted = wgr_forest_vox_set(WGR_OWNED(_renderer), _modelIdOf[op.model], op.voxFarLevel,
+                    WgrSlice<float>{op.voxBounds, 8}, WgrSlice<uint32_t>{op.voxTexels.data(), U32(op.voxTexels.size())},
+                    op.name.c_str());
+                if (!accepted)
+                    LOG_WARN(Graphics, "FOREST-VOX brick refused for {} (feature off in the renderer or atlas full)", op.name);
+            }
+            // CLUSTER-LOD: the DAG's sections were registered above; hand over its cut data.
+            if (!op.clusters.empty() && _modelIdOf[op.model] != WGR_INVALID_MODEL)
+            {
+                const uint32_t accepted = wgr_model_set_clusters(WGR_OWNED(_renderer), _modelIdOf[op.model],
+                    WgrSlice<WgrModelCluster>{op.clusters.data(), U32(op.clusters.size())});
+                if (accepted == 0)
+                    LOG_WARN(Graphics, "CLUSTER-LOD refused for {} ({} clusters): it keeps its LOD 0", op.name,
+                             op.clusters.size());
+            }
             if (op.modelAdmissionReceipt)
             {
                 if (_modelIdOf[op.model] == WGR_INVALID_MODEL) op.modelAdmissionReceipt->ConsumeRejected();
@@ -4554,7 +4883,7 @@ void EngineWgpu::DrainResourceOps(std::vector<ResourceOp>& ops)
             }
             std::vector<WgrGeometryAllocationRow> rows(op.geometryReport->rows);
             WgrGeometryAllocationSummary summary{};
-            const bool valid = wgr_get_geometry_allocation_report(_renderer,
+            const bool valid = wgr_get_geometry_allocation_report(WGR_OWNED(_renderer),
                 WgrSlice<uint32_t>{ids.data(), static_cast<uint32_t>(ids.size())},
                 op.geometryReport->rows, op.geometryReport->visits, rows.data(), static_cast<uint32_t>(rows.size()), &summary) != 0;
             if (valid && summary.rows_written <= rows.size())
@@ -4648,7 +4977,7 @@ void EngineWgpu::DrainResourceOps(std::vector<ResourceOp>& ops)
             {
                 std::array<WgrMeshHandleFact, Observation::MaxMeshes> facts{};
                 WgrMeshHandleFactSummary summary{};
-                evidence.getterSucceeded = wgr_get_mesh_handle_facts(_renderer,
+                evidence.getterSucceeded = wgr_get_mesh_handle_facts(WGR_OWNED(_renderer),
                     WgrSlice<uint64_t>{handles.data(), static_cast<uint32_t>(packet->MeshCount())},
                     facts.data(), static_cast<uint32_t>(packet->MeshCount()), &summary) != 0;
                 if (evidence.getterSucceeded)
@@ -4684,7 +5013,7 @@ void EngineWgpu::DrainResourceOps(std::vector<ResourceOp>& ops)
             if (!handle && fixture.standaloneWitness) handle = fixture.standaloneWitness->Snapshot().handle;
             WgrMeshHandleFact fact{};
             WgrMeshHandleFactSummary summary{};
-            const bool valid = handle && wgr_get_mesh_handle_facts(_renderer,
+            const bool valid = handle && wgr_get_mesh_handle_facts(WGR_OWNED(_renderer),
                 WgrSlice<uint64_t>{&handle, 1}, &fact, 1, &summary) != 0 &&
                 summary.handles_requested == 1 && summary.handles_inspected == 1 && summary.complete == 1 &&
                 summary.flags == 0 && summary.duplicate_handles == 0 && fact.mesh_handle == handle &&
@@ -4717,7 +5046,7 @@ void EngineWgpu::DrainResourceOps(std::vector<ResourceOp>& ops)
         case ResourceOp::LodDemandStart:
         {
             const auto& request = *op.lodDemand;
-            const auto result = wgr_start_lod_demand(_renderer, request.epoch,
+            const auto result = wgr_start_lod_demand(WGR_OWNED(_renderer), request.epoch,
                 WgrSlice<uint32_t>{request.models.data(), static_cast<uint32_t>(request.models.size())}, request.frames);
             _lodDemandOwnerEpoch = result == 1 ? request.epoch : 0;
             _lodDemandOwnerStatus = result == 1 ? GeometryReportStatus::Pending : result == 0 ? GeometryReportStatus::Unsupported :
@@ -4730,7 +5059,7 @@ void EngineWgpu::DrainResourceOps(std::vector<ResourceOp>& ops)
             break;
         }
         case ResourceOp::LodDemandCancel:
-            wgr_cancel_lod_demand(_renderer, op.lodDemand->epoch);
+            wgr_cancel_lod_demand(WGR_OWNED(_renderer), op.lodDemand->epoch);
             break;
         }
     }
@@ -4832,17 +5161,17 @@ void EngineWgpu::DrainOverlayTexOps(std::vector<OverlayTexOp>& ops)
         switch (op.kind)
         {
         case OverlayTexOp::Create:
-            _overlayTexIdOf[op.handle] = wgr_texture_create(_renderer, U32(op.w), U32(op.h), WGR_TEXTURE_RGBA8, 1, 0,
+            _overlayTexIdOf[op.handle] = wgr_texture_create(WGR_OWNED(_renderer), U32(op.w), U32(op.h), WGR_TEXTURE_RGBA8, 1, 0,
                                                             op.rgba.data(), U32(op.rgba.size()));
             break;
         case OverlayTexOp::Update:
             if (const auto it = _overlayTexIdOf.find(op.handle); it != _overlayTexIdOf.end())
-                wgr_texture_update(_renderer, it->second, op.rgba.data(), U32(op.rgba.size()));
+                wgr_texture_update(WGR_OWNED(_renderer), it->second, op.rgba.data(), U32(op.rgba.size()));
             break;
         case OverlayTexOp::Destroy:
             if (const auto it = _overlayTexIdOf.find(op.handle); it != _overlayTexIdOf.end())
             {
-                wgr_texture_destroy(_renderer, it->second);
+                wgr_texture_destroy(WGR_OWNED(_renderer), it->second);
                 _overlayTexIdOf.erase(it);
             }
             break;
@@ -4921,13 +5250,14 @@ void EngineWgpu::DrainInstanceOps(std::vector<InstanceOp>& ops)
                 if (valid)
                 {
                     if (op.handle >= _instSlotOf.size()) _instSlotOf.resize(size_t(op.handle)+1,InvalidInstanceSlot);
-                    _instSlotOf[op.handle] = wgr_instance_add(_renderer,&expected);
+                    _instSlotOf[op.handle] = wgr_instance_add(WGR_OWNED(_renderer),&expected);
+                    GChurnInstanceAdd.fetch_add(1, std::memory_order_relaxed);
                 }
             }
             else
             {
                 WgrInstanceCpuFact prior{};
-                const auto factStatus = valid ? wgr_instance_cpu_fact(_renderer,request.previousRenderer,&prior,sizeof(prior),1) : 0;
+                const auto factStatus = valid ? wgr_instance_cpu_fact(WGR_OWNED(_renderer),request.previousRenderer,&prior,sizeof(prior),1) : 0;
                 const bool alreadyAbsent = op.kind == InstanceOp::Remove && op.handle < _instSlotOf.size() &&
                     _instSlotOf[op.handle] == InvalidInstanceSlot && factStatus == WGR_INSTANCE_CPU_FACT_ABSENT;
                 valid = valid && op.handle < _instSlotOf.size() &&
@@ -4938,7 +5268,7 @@ void EngineWgpu::DrainInstanceOps(std::vector<InstanceOp>& ops)
                 {
                     valid = valid && request.action == Receipt::Action::Update &&
                         std::memcmp(&op.inst,&request.expected,sizeof(op.inst)) == 0;
-                    if (valid) wgr_instance_update(_renderer,request.previousRenderer,&expected);
+                    if (valid) wgr_instance_update(WGR_OWNED(_renderer),request.previousRenderer,&expected);
                 }
                 else
                 {
@@ -4948,7 +5278,7 @@ void EngineWgpu::DrainInstanceOps(std::vector<InstanceOp>& ops)
                     {
                         // A bounded retry after an already-consumed Remove only
                         // reobserves the historical generation; never issue a stale remove.
-                        if (!alreadyAbsent) wgr_instance_remove(_renderer,request.previousRenderer);
+                        if (!alreadyAbsent) { wgr_instance_remove(WGR_OWNED(_renderer),request.previousRenderer); GChurnInstanceRemove.fetch_add(1, std::memory_order_relaxed); }
                         _instSlotOf[op.handle] = InvalidInstanceSlot;
                         SetRetailWorldConsumerBirth(op.handle,0);
                     }
@@ -5064,7 +5394,7 @@ void EngineWgpu::DrainInstanceOps(std::vector<InstanceOp>& ops)
                         }
                     }
                     WgrMeshHandleFactSummary summary{};
-                    if(complete) complete=wgr_get_mesh_handle_facts(_renderer,
+                    if(complete) complete=wgr_get_mesh_handle_facts(WGR_OWNED(_renderer),
                         WgrSlice<uint64_t>{handles.data(),uint32_t(count)},facts.data(),uint32_t(count),&summary)!=0 &&
                         summary.complete==1 && summary.record_scope_valid==1 && !summary.flags && !summary.reserved &&
                         !summary.invalid && !summary.duplicate_handles && summary.handles_requested==count &&
@@ -5073,7 +5403,7 @@ void EngineWgpu::DrainInstanceOps(std::vector<InstanceOp>& ops)
                         complete=facts[i].mesh_handle==handles[i] && facts[i].state==1 &&
                             !facts[i].reserved && facts[i].vertex_bytes && facts[i].index_bytes;
                     if(complete) {
-                        inst.model=it->second;wgr_instance_update(_renderer,_instSlotOf[op.handle],&inst);
+                        inst.model=it->second;wgr_instance_update(WGR_OWNED(_renderer),_instSlotOf[op.handle],&inst);
                         fixture.consumedModel=inst.model;
                         report.producerModel=op.inst.model;report.fallbackSelected=false;
                         report.hierarchyCutModel=op.inst.model;
@@ -5112,14 +5442,14 @@ void EngineWgpu::DrainInstanceOps(std::vector<InstanceOp>& ops)
                         if(complete) handles[i]=found->second;
                     }
                     WgrMeshHandleFactSummary summary{};
-                    if(complete) complete=it->second!=WGR_INVALID_MODEL && wgr_get_mesh_handle_facts(_renderer,
+                    if(complete) complete=it->second!=WGR_INVALID_MODEL && wgr_get_mesh_handle_facts(WGR_OWNED(_renderer),
                         WgrSlice<uint64_t>{handles.data(),uint32_t(count)},facts.data(),uint32_t(count),&summary)!=0 &&
                         summary.complete==1 && summary.record_scope_valid==1 && !summary.flags && !summary.reserved && !summary.invalid &&
                         !summary.duplicate_handles && summary.handles_requested==count && summary.handles_inspected==count && summary.present==count;
                     for(size_t i=0;complete && i<count;++i) complete=facts[i].mesh_handle==handles[i] && facts[i].state==1 &&
                         !facts[i].reserved && facts[i].vertex_bytes && facts[i].index_bytes;
                     if(complete) {
-                        inst.model=it->second;wgr_instance_update(_renderer,_instSlotOf[op.handle],&inst);
+                        inst.model=it->second;wgr_instance_update(WGR_OWNED(_renderer),_instSlotOf[op.handle],&inst);
                         fixture.consumedInstance=_instSlotOf[op.handle];fixture.consumedModel=inst.model;
                         report.fallbackSelected=false;report.producerModel=op.inst.model;
                         if(report.diskPilot && !report.coarseResident && op.inst.model==fixture.models[fixture.pageCoarseSlot]) {
@@ -5135,11 +5465,12 @@ void EngineWgpu::DrainInstanceOps(std::vector<InstanceOp>& ops)
             inst.model = it->second;
             if (op.kind == InstanceOp::Add)
             {
-                _instSlotOf[op.handle] = wgr_instance_add(_renderer, &inst);
+                _instSlotOf[op.handle] = wgr_instance_add(WGR_OWNED(_renderer), &inst);
+                GChurnInstanceAdd.fetch_add(1, std::memory_order_relaxed);
                 if (_instSlotOf[op.handle] && op.worldBirth) SetRetailWorldConsumerBirth(op.handle,op.worldBirth);
             }
             else
-                wgr_instance_update(_renderer, _instSlotOf[op.handle], &inst);
+                wgr_instance_update(WGR_OWNED(_renderer), _instSlotOf[op.handle], &inst);
             // Producer instance slots recycle at enqueue. Model identities are
             // monotonic/private: a foreign Add on the same slot is not this fixture.
             if(_geometryPageFixtureObservation && op.handle==_geometryPageFixtureObservation->instance &&
@@ -5155,7 +5486,8 @@ void EngineWgpu::DrainInstanceOps(std::vector<InstanceOp>& ops)
                 _geometryPageFixtureObservation->consumedInstance=UINT32_MAX;
                 _geometryPageFixtureObservation->consumedModel=UINT32_MAX;
             }
-            wgr_instance_remove(_renderer, _instSlotOf[op.handle]);
+            wgr_instance_remove(WGR_OWNED(_renderer), _instSlotOf[op.handle]);
+            GChurnInstanceRemove.fetch_add(1, std::memory_order_relaxed);
             _instSlotOf[op.handle] = InvalidInstanceSlot;
             break;
         }
@@ -5226,7 +5558,7 @@ void EngineWgpu::RunConsumerBlock(WgrFrame& frame, PushFrameBacking& backing, Fr
     {
         auto& pending = *_geometryMainCountPending;
         WgrMainTargetCountResult fact{};
-        const bool ready = wgr_main_target_count_fact(_renderer, &fact, sizeof(fact), 1) == 1 &&
+        const bool ready = wgr_main_target_count_fact(WGR_OWNED(_renderer), &fact, sizeof(fact), 1) == 1 &&
             fact.struct_size == sizeof(fact) && fact.version == 1 && fact.submitted == 1 &&
             fact.token == pending.token && fact.model_id == pending.rendererModel &&
             fact.source_generation == pending.sourceGeneration && fact.cull_epoch == pending.cullEpoch &&
@@ -5269,7 +5601,7 @@ void EngineWgpu::RunConsumerBlock(WgrFrame& frame, PushFrameBacking& backing, Fr
         if (!pending.completionReported)
         {
             WgrMainTargetCompletionResult completion{};
-            const bool completed = wgr_main_target_completion_fact(_renderer, &completion,
+            const bool completed = wgr_main_target_completion_fact(WGR_OWNED(_renderer), &completion,
                 sizeof(completion), 1) == 1 && completion.struct_size == sizeof(completion) &&
                 completion.version == 1 && completion.state == WGR_MAIN_TARGET_COMPLETION_COMPLETED &&
                 completion.token == pending.token && completion.model_id == pending.rendererModel &&
@@ -5314,7 +5646,7 @@ void EngineWgpu::RunConsumerBlock(WgrFrame& frame, PushFrameBacking& backing, Fr
             const uint32_t bit = 1u << cascade;
             if (pending.shadowReportedMask & bit) continue;
             WgrMainTargetCountResult shadowFact{};
-            const bool shadowReady = wgr_shadow_target_count_fact(_renderer, cascade, &shadowFact,
+            const bool shadowReady = wgr_shadow_target_count_fact(WGR_OWNED(_renderer), cascade, &shadowFact,
                     sizeof(shadowFact), 1) == 1 &&
                 shadowFact.struct_size == sizeof(shadowFact) && shadowFact.version == 1 &&
                 shadowFact.submitted == 1 && shadowFact.token == pending.token &&
@@ -5358,7 +5690,7 @@ void EngineWgpu::RunConsumerBlock(WgrFrame& frame, PushFrameBacking& backing, Fr
             pending.shadowReportedMask |= bit;
         }
         WgrMainTargetCountResult giFact{};
-        const bool giReady = wgr_gi_target_count_fact(_renderer, &giFact,
+        const bool giReady = wgr_gi_target_count_fact(WGR_OWNED(_renderer), &giFact,
                 sizeof(giFact), 1) == 1 &&
             giFact.struct_size == sizeof(giFact) && giFact.version == 1 &&
             giFact.submitted == 1 && giFact.token == pending.token &&
@@ -5403,7 +5735,7 @@ void EngineWgpu::RunConsumerBlock(WgrFrame& frame, PushFrameBacking& backing, Fr
             pending.giReported = true;
         }
         WgrMainTargetCountResult local0Fact{};
-        const bool local0Ready = wgr_local_shadow0_target_count_fact(_renderer, &local0Fact,
+        const bool local0Ready = wgr_local_shadow0_target_count_fact(WGR_OWNED(_renderer), &local0Fact,
                 sizeof(local0Fact), 1) == 1 &&
             local0Fact.struct_size == sizeof(local0Fact) && local0Fact.version == 1 &&
             local0Fact.submitted == 1 && local0Fact.token == pending.token &&
@@ -5448,7 +5780,7 @@ void EngineWgpu::RunConsumerBlock(WgrFrame& frame, PushFrameBacking& backing, Fr
             pending.local0Reported = true;
         }
         WgrMainTargetCountResult reflectionFact{};
-        const bool reflectionReady = wgr_reflection_target_count_fact(_renderer, &reflectionFact,
+        const bool reflectionReady = wgr_reflection_target_count_fact(WGR_OWNED(_renderer), &reflectionFact,
                 sizeof(reflectionFact), 1) == 1 &&
             reflectionFact.struct_size == sizeof(reflectionFact) && reflectionFact.version == 1 &&
             reflectionFact.submitted == 1 && reflectionFact.token == pending.token &&
@@ -5493,7 +5825,7 @@ void EngineWgpu::RunConsumerBlock(WgrFrame& frame, PushFrameBacking& backing, Fr
             pending.reflectionReported = true;
         }
         WgrMainTargetCountResult sky0Fact{};
-        const bool sky0Ready = wgr_sky0_target_count_fact(_renderer, &sky0Fact,
+        const bool sky0Ready = wgr_sky0_target_count_fact(WGR_OWNED(_renderer), &sky0Fact,
                 sizeof(sky0Fact), 1) == 1 &&
             sky0Fact.struct_size == sizeof(sky0Fact) && sky0Fact.version == 1 &&
             sky0Fact.submitted == 1 && sky0Fact.token == pending.token &&
@@ -5604,11 +5936,11 @@ void EngineWgpu::RunConsumerBlock(WgrFrame& frame, PushFrameBacking& backing, Fr
     if (requestMainCount) { callCpuToken = 0; mainResult = {}; }
     if (_retailWorldStableFrame) ArmRetailWorldStableFrame();
     const int32_t renderReturnStatus = requestMainCount
-        ? wgr_render_frame_main_target_count(_renderer, &frame, &mainRequest,
+        ? wgr_render_frame_main_target_count(WGR_OWNED(_renderer), &frame, &mainRequest,
             sizeof(mainRequest), 1, &mainResult, sizeof(mainResult), 1)
         : callCpuToken
-            ? wgr_render_frame_cpu_timings(_renderer, &frame, callCpuToken, &callCpu, sizeof(callCpu), 1)
-            : wgr_render_frame(_renderer, &frame);
+            ? wgr_render_frame_cpu_timings(WGR_OWNED(_renderer), &frame, callCpuToken, &callCpu, sizeof(callCpu), 1)
+            : wgr_render_frame(WGR_OWNED(_renderer), &frame);
     if (requestMainCount)
     {
         static unsigned rows = 0;
@@ -5642,7 +5974,7 @@ void EngineWgpu::RunConsumerBlock(WgrFrame& frame, PushFrameBacking& backing, Fr
             std::array<uint64_t,32> ids{}; std::array<WgrMeshHandleFact,32> rows{};
             for(size_t i=0;i<count;++i) ids[i]=candidates[i].rendererHandle;
             WgrMeshHandleFactSummary summary{};
-            bool valid=wgr_get_mesh_handle_facts(_renderer,{ids.data(),U32(count)},rows.data(),U32(count),&summary)!=0 &&
+            bool valid=wgr_get_mesh_handle_facts(WGR_OWNED(_renderer),{ids.data(),U32(count)},rows.data(),U32(count),&summary)!=0 &&
                 summary.handles_requested==count && summary.handles_inspected==count && summary.complete==1 &&
                 summary.flags==0 && summary.invalid==0 && summary.duplicate_handles==0 && summary.record_scope_valid==1 &&
                 summary.reserved==0 && uint64_t(summary.present)+summary.absent==count;
@@ -5811,6 +6143,14 @@ bool EngineWgpu::ProducerMayTouchRenderer()
     return g_rendererQuiescent.load(std::memory_order_acquire);
 }
 
+// RendererOwnerCheck.hpp: the thread rule every direct wgr_*(_renderer) call is checked against.
+bool WgrRendererOwnedHere()
+{
+    if (Threads::IsRenderThread())
+        return true;
+    return Threads::IsMainThreadOrUncaptured() && g_rendererQuiescent.load(std::memory_order_acquire);
+}
+
 EngineWgpu* EngineWgpu::s_self = nullptr;
 
 bool EngineWgpu::TryAcquireProducerWindow()
@@ -5963,7 +6303,7 @@ void EngineWgpu::WaitRenderIdle()
 
 void EngineWgpu::RenderThreadMain()
 {
-    Foundation::SetCurrentThreadName("wgr-render");
+    Threads::SetThreadRole(Threads::ThreadRole::Render, "wgr-render");
     for (;;)
     {
         WgrFrame* frame = nullptr;
@@ -6209,6 +6549,20 @@ void EngineWgpu::NextFrame()
             const float airScale = std::clamp(1.0f / NativeSkyDomeScale(), 0.01f, 9.99f);
             fogEnabled = 2.0f + 10.0f * std::round(airScale * 100.0f) + std::clamp(sigma * 1000.0f, 0.0f, 0.999f);
         }
+        else if (const float ofpSigma = FarForestOfpAerialSigma(_sky.rayleigh[1], _sky.mie, snap.weatherFog);
+                 ofpSigma > 0.0f && snap.hasScene &&
+                 _hdrEnabled && _sky.enabled && GLandscape != nullptr && fogInvRange > 0.0f)
+        {
+            // FAR-FOREST-AERIAL: the same exponential haze on OFP worlds (physical airlight, no dome scale).
+            // WGR_OFP_AERIAL_AIR scales the airlight the haze blends toward (default 0.5 since 2026-11-15; 1 = physical).
+            static const float ofpAir = []
+            {
+                const char* v = std::getenv("WGR_OFP_AERIAL_AIR");
+                const float f = v != nullptr ? std::strtof(v, nullptr) : 0.5f;
+                return std::clamp(f > 0.0f ? f : 1.0f, 0.01f, 9.99f);
+            }();
+            fogEnabled = 2.0f + 10.0f * std::round(ofpAir * 100.0f) + std::clamp(ofpSigma * 1000.0f, 0.0f, 0.999f);
+        }
 
         // Sun light for GPU-lit terrain, matching GL33's material upload:
         // light colour x eye accommodation, plus the raw travel direction
@@ -6309,8 +6663,13 @@ void EngineWgpu::NextFrame()
         // hoisted so it also fades the shadow darkness. The terrain/object ambient greys via the
         // env->SH bake (clouds are in the env map) so the ambient lift here is modest.
         float cloudDim = 0.0f;
+        // LIGHT-SOFT: how far the sun has grown from a disc into a cloud-lit aureole [0,1]. Starts
+        // earlier than cloudDim (thin cloud already blurs the disc before it dims the beam).
+        float cloudSoft = 0.0f;
         if (_sky.enabled && _sky.cloudCoverage > 0.0f && !(EarthStreaming::Enabled() && EarthStreaming::MoonFrameActive()))
         {
+            const float cs = std::clamp((_sky.cloudCoverage - 0.05f) / (0.75f - 0.05f), 0.0f, 1.0f);
+            cloudSoft = cs * cs * (3.0f - 2.0f * cs);
             // Saturate by ~0.8 coverage: the sky reads as fully overcast there, so the light should
             // be fully diffuse by then too (higher coverage only thickens the deck).
             const float ct = std::clamp((_sky.cloudCoverage - 0.1f) / (0.8f - 0.1f), 0.0f, 1.0f);
@@ -6363,8 +6722,57 @@ void EngineWgpu::NextFrame()
             // first -- which is what stops one point light near the camera from silently
             // consuming every view.
             const int localShadowWanted = localShadow.enabled ? std::max(localShadow.maxLights, 0) : 0;
+            // LOCAL-SHADOW-STABLE (licht-aa plan 18.11., phase 4.1): which lights own a view, and in
+            // which slot, is chosen once here with hysteresis and a stable slot order
+            // (LocalShadowSlots.hpp), so a walk past a row of lamps no longer swaps their views every
+            // few metres. WGR_LOCAL_SHADOW_STABLE=0 restores the old rule (score order, slot 0
+            // upward) for A/B; WGR_LOCAL_SHADOW_MARGIN sets the hysteresis band (default 4 ranks).
             int localShadowSlots = 0;
-            int localShadowLights = 0;
+            std::vector<int> localShadowFirst;
+            {
+                static thread_local std::vector<Poseidon::LocalShadowSlots::Candidate> cands;
+                cands.clear();
+                cands.reserve(selected);
+                for (size_t i = 0; i < selected; ++i)
+                {
+                    const auto& l = snap.lights[i];
+                    cands.push_back({l.pos.X(), l.pos.Y(), l.pos.Z(), l.spot});
+                }
+                Poseidon::LocalShadowSlots::Settings st;
+                st.wantedLights = localShadowWanted;
+                st.maxViews = kMaxLocalShadows;
+                static const bool stable = []
+                {
+                    const char* v = std::getenv("WGR_LOCAL_SHADOW_STABLE");
+                    return !(v && v[0] == '0');
+                }();
+                static const int margin = []
+                {
+                    const char* v = std::getenv("WGR_LOCAL_SHADOW_MARGIN");
+                    return v ? std::clamp<int>(static_cast<int>(std::strtol(v, nullptr, 10)), 0, 64) : 4;
+                }();
+                st.stable = stable;
+                st.margin = margin;
+                static const bool hero = []
+                {
+                    const char* v = std::getenv("WGR_LOCAL_SHADOW_HERO");
+                    return !(v && v[0] == '0');
+                }();
+                st.heroFirst = hero;
+                const Poseidon::LocalShadowSlots::Result res = Poseidon::LocalShadowSlots::Choose(
+                    cands.data(), static_cast<int>(cands.size()), st, _localShadowOwners);
+                localShadowFirst = res.firstView;
+                localShadowSlots = res.viewsUsed;
+                // Phase-4.1 counter: how often a slot position changed owner. WGR_LOCAL_SHADOW_STATS=1
+                // logs the running sum every 300 frames, for the camera-run test.
+                static long long ownerChanges = 0, framesCounted = 0;
+                ownerChanges += res.ownerChanges;
+                ++framesCounted;
+                if (POSEIDON_GETENV_ONCE("WGR_LOCAL_SHADOW_STATS") && framesCounted % 300 == 0)
+                    LOG_INFO(Graphics, "Local shadow slots: stable={} frames={} ownerChanges={} lights={} views={}",
+                             stable ? 1 : 0, framesCounted, ownerChanges, res.lightsKept + res.lightsAdded,
+                             res.viewsUsed);
+            }
             for (size_t i = 0; i < selected; ++i)
             {
                 const render::frame::PresentationSnapshot::LocalLight& src = snap.lights[i];
@@ -6384,8 +6792,14 @@ void EngineWgpu::NextFrame()
                 // headlight read as a disc with an edge on a wall. The channel now carries
                 // the beam's shaping exponent instead, so the profile is per light and the
                 // 64-byte struct is untouched.
-                pl.ambient = {src.ambient.R(), src.ambient.G(), src.ambient.B(),
-                              Poseidon::Dev::GSpotBeam().shape};
+                // TUNNEL-LIGHT: a NEGATIVE ambient.w asks for the Unreal-style falloff window (the
+                // shader takes abs() for the shape). Points never read the shape, so the sign is
+                // free for them as well.
+                {
+                    const float shape = Poseidon::Dev::GSpotBeam().shape;
+                    const float w = src.ueFalloff ? -(shape > 0.0f ? shape : 1.0f) : shape;
+                    pl.ambient = {src.ambient.R(), src.ambient.G(), src.ambient.B(), w};
+                }
                 // LGT-010: dir.w is the light KIND, and it carries the shadow slot with it
                 // rather than growing WgrLight -- that struct is size-asserted at 64 bytes
                 // on both sides of the ABI, and the shader's only test is `> 0.5` for
@@ -6395,11 +6809,10 @@ void EngineWgpu::NextFrame()
                 //   2 + slot = spot, shadowed by local view `slot`
                 float kind = src.spot ? 1.0f : 0.0f;
                 const int needSlots = src.spot ? 1 : 6;
-                if (localShadowLights < localShadowWanted && localShadowSlots + needSlots <= kMaxLocalShadows)
+                if (i < localShadowFirst.size() && localShadowFirst[i] >= 0 &&
+                    localShadowFirst[i] + needSlots <= kMaxLocalShadows)
                 {
-                    const int first = localShadowSlots;
-                    localShadowSlots += needSlots;
-                    ++localShadowLights;
+                    const int first = localShadowFirst[i];
                     // The encoding, and why a point cannot share the spot's. dir.w > 0.5 is
                     // what MAKES a light a spot in lights_contrib, so a point light could not
                     // be given a positive slot without turning into a cone -- which is exactly
@@ -6416,15 +6829,38 @@ void EngineWgpu::NextFrame()
                         L.dir[0] = src.dir.X(), L.dir[1] = src.dir.Y(), L.dir[2] = src.dir.Z();
                         L.coneOuter = src.coneOuter;
                         L.startAtten = src.startAtten;
-                        L.endAttenScale = src.spot ? 10.0f : src.endAttenScale;
+                        L.endAttenScale = src.endAttenScale; // TUNNEL-LIGHT: spots carry theirs now
                         L.cubeFace = src.spot ? -1 : f;
                     }
                 }
                 // LGT-014: a POINT light's dir.xyz is unused by the shader, so the reach
                 // multiplier rides in dir.x rather than growing the 64-byte light struct.
                 // A spot keeps its axis there and keeps the historical 10x reach.
-                pl.dir = src.spot ? WgrVec4{src.dir.X(), src.dir.Y(), src.dir.Z(), kind}
-                                  : WgrVec4{src.endAttenScale, 0.0f, 0.0f, kind};
+                // TUNNEL-LIGHT: a spot's reach multiplier rides in the LENGTH of its axis -- 1 (a
+                // unit axis) is the historical 10x, anything above 1.01 is the multiplier itself.
+                // The shader normalises the axis.
+                // LAMP-CORE: the emitter's radius rides in the FRACTION of dir.w. Every kind code
+                // above is an integer and every reader decodes it by sign, `> 0.5`, `> 1.5` and
+                // i32() truncation, so a fraction in [0, 0.5) taken AWAY FROM ZERO changes none of
+                // them. The fraction is f = 0.5 * (1 - q), q = sourceRadius / startAtten in (0, 1];
+                // q = 1 (no radius, or one not below the core) gives f = 0 exactly: today's light,
+                // bit for bit. The shader: q = 1 - 2 * fract(abs(dir.w)) (lighting::light_flat_ratio).
+                if (src.sourceRadius > 0.0f && src.startAtten > 0.0f && src.sourceRadius < src.startAtten)
+                {
+                    const float q = std::clamp(src.sourceRadius / src.startAtten, 0.002f, 1.0f);
+                    const float f = 0.5f * (1.0f - q);
+                    kind = kind < 0.0f ? kind - f : kind + f;
+                }
+                if (src.spot)
+                {
+                    const bool own = std::abs(src.endAttenScale - 10.0f) > 1e-3f;
+                    const float len = own ? std::max(src.endAttenScale, 1.02f) : 1.0f;
+                    pl.dir = WgrVec4{src.dir.X() * len, src.dir.Y() * len, src.dir.Z() * len, kind};
+                }
+                else
+                {
+                    pl.dir = WgrVec4{src.endAttenScale, 0.0f, 0.0f, kind};
+                }
                 _lights.push_back(pl);
             }
             _localShadowCount = localShadowSlots;
@@ -6529,7 +6965,10 @@ void EngineWgpu::NextFrame()
         // sides cannot disagree about whether the path exists.
         //
         // WGR_SHADOW_LEGACY_GATE=1 restores the old gate (and the old `_smCamPos` handling with it).
-        const bool gpuDrivenShadowCasters = _gpuDriven && (!_gpuInstances.empty() || !_earthWorldgenInstances.empty() || _geometryPageFixtureActive);
+        // (WW-SHADOW-GATE: the Whole World tree models are retained instances too -- a forest with nothing else casting
+        // must not lose the whole sun map)
+        const bool gpuDrivenShadowCasters = _gpuDriven && (!_gpuInstances.empty() || !_earthWorldgenInstances.empty() ||
+                                                           !_earthTreeInstances.empty() || _geometryPageFixtureActive);
         // GRASS is a third independent caster set, and the Rust side already knew that: its own
         // gate is `casters.is_empty() && !gpu_shadows && !grass.casts_shadows()` (gfx3d/mod.rs:4404).
         // Mirroring only the gpu_shadows term left a frame with no CPU casters and an empty
@@ -6725,9 +7164,15 @@ void EngineWgpu::NextFrame()
                           static_cast<float>(_smCascades.omniCount), _smTuning.fadeRange, _smTuning.biasBase};
                 sb.ctlb = {1.0f / static_cast<float>(_smCascadeRes), darkness, _smTuning.normalOffset, _smTuning.pcf};
                 sb.cam_fwd = {_cameras[i].dir[0], _cameras[i].dir[1], _cameras[i].dir[2],
-                              static_cast<float>(std::clamp(_smTuning.contactShadows, 0, 2))};
+                              static_cast<float>(std::clamp(_smTuning.contactShadows, 0, 3))};
+                // LIGHT-SOFT: the PCSS source is the sun's disc under a clear sky and grows toward
+                // cloudSunAngularRadius with the cloud cover (larger source = wider penumbra).
+                const float sunDeg = std::clamp(
+                    _smTuning.contactShadows == 3 ? _smTuning.sunPcssDeg : _smTuning.sunAngularRadius, 0.0f, 8.0f);
+                const float cloudDeg = std::clamp(_smTuning.cloudSunAngularRadius, 0.0f, 8.0f);
+                const float sourceDeg = cloudDeg > sunDeg ? sunDeg + (cloudDeg - sunDeg) * cloudSoft : sunDeg;
                 sb.sun_dir = {_smCascades.sunDir.x, _smCascades.sunDir.y, _smCascades.sunDir.z,
-                              std::tan(std::clamp(_smTuning.sunAngularRadius, 0.0f, 8.0f) * (3.14159265f / 180.0f))};
+                              std::tan(sourceDeg * (3.14159265f / 180.0f))};
                 // LGT-010: one perspective view per shadowing spot. The light list was built
                 // for THIS frame just above, so `_localShadowCount` is already final here.
                 {
@@ -6771,10 +7216,16 @@ void EngineWgpu::NextFrame()
                     // shader to layer 4 while the renderer had put the light's map in layer 0,
                     // and sampling a layer that does not exist reads as "occluded everywhere".
                     // One number, one source.
+                    // LIGHT-HERO: the fraction .25 tells the shaders the atlas uses the hero layout
+                    // (view 0, a spot -- the torch in the player's hand -- owns a 3x3 block of a 6x6
+                    // grid). The renderer gets the same verdict in local_flags bit 2; every reader
+                    // of first_layer truncates, so the layer itself is unchanged.
+                    const bool heroTiles = LocalShadowHeroThisFrame();
                     sb.local_ctl = {static_cast<float>(_localShadowCount), ls.darkness,
                                     1.0f / static_cast<float>(_smCascadeRes > 0 ? _smCascadeRes
                                                                               : std::max(_smTuning.resolution, 1024)),
-                                    static_cast<float>(sunShadowActive ? _smCascades.count : 0)};
+                                    static_cast<float>(sunShadowActive ? _smCascades.count : 0) +
+                                        (heroTiles ? 0.25f : 0.0f)};
                 }
             }
         }
@@ -6944,10 +7395,16 @@ void EngineWgpu::NextFrame()
             // become what the cache describes. Committed HERE, where the pass is actually sent.
             if (sunShadowActive)
             {
-                frame.shadow.cascade_keep_mask = _smKeepMask;
+                // SHADOW-CACHE: bits 8..11 = split (static layer + this frame's dynamic casters),
+                // 16..19 = re-draw that static layer first (UpdateShadowStaticCache).
+                frame.shadow.cascade_keep_mask = _smKeepMask | (_smSplitMask << 8) | (_smStaticRefreshMask << 16);
                 for (int c = 0; c < 4; c++)
+                {
                     if (_smRefreshMask & (1u << c))
                         _smCache[c] = _smCachePending[c];
+                    if (_smStaticRefreshMask & (1u << c))
+                        _smStatic[c] = _smStaticPending[c];
+                }
             }
             // Casters are camera-relative to the camera captured in AddShadowCaster (NOT
             // _currentCamera, which may have advanced to a HUD/weapon camera by now); the
@@ -6996,6 +7453,17 @@ void EngineWgpu::NextFrame()
                     flags |= 1u; // WgrShadowPass::local_flags bit 0
                 if (ls.forceRefresh)
                     flags |= 2u; // bit 1 -- re-render everything this frame
+                // LIGHT-HERO: bit 2 = the hero tile layout this frame. When it flips, every tile
+                // moves, so nothing cached in the old layout may be sampled: re-render all.
+                {
+                    static bool prevHero = false;
+                    const bool hero = LocalShadowHeroThisFrame();
+                    if (hero)
+                        flags |= 4u;
+                    if (hero != prevHero)
+                        flags |= 2u;
+                    prevHero = hero;
+                }
                 frame.shadow.local_flags = flags;
                 uint32_t dirty = 0u;
                 for (int k = 0; k < kMaxLocalShadows; k++)
@@ -7847,6 +8315,9 @@ void EngineWgpu::SetFarProxyInstances(const FarProxyInstance* data, size_t count
                       offsetof(FarProxyInstance, colour) == offsetof(WgrFarInstance, colour) &&
                       offsetof(FarProxyInstance, flags) == offsetof(WgrFarInstance, flags),
                   "Engine::FarProxyInstance fields must sit where WgrFarInstance's do");
+    // WORLD-LEAK: this call supersedes any queued upload still waiting for the render thread.
+    _farProxyGeneration->fetch_add(1, std::memory_order_acq_rel);
+    _farProxyRows = data != nullptr ? count : 0;
     if (!_renderer)
         return;
     if (!FarSettings().enabled)
@@ -7860,10 +8331,10 @@ void EngineWgpu::SetFarProxyInstances(const FarProxyInstance* data, size_t count
     }
     if (data == nullptr || count == 0)
     {
-        wgr_far_set_instances(_renderer, WgrSlice<WgrFarInstance>{nullptr, 0});
+        wgr_far_set_instances(WGR_OWNED(_renderer), WgrSlice<WgrFarInstance>{nullptr, 0});
         return;
     }
-    wgr_far_set_instances(_renderer,
+    wgr_far_set_instances(WGR_OWNED(_renderer),
                           WgrSlice<WgrFarInstance>{reinterpret_cast<const WgrFarInstance*>(data), U32(count)});
 }
 
@@ -7883,11 +8354,30 @@ void EngineWgpu::SetFarProxyInstancesOwned(std::vector<FarProxyInstance>&& insta
         SetFarProxyInstances(instances.data(), instances.size());
         return;
     }
+    // WORLD-LEAK: the upload carries its generation. A world switch clears the set directly
+    // (Landscape::ClearNativeFarResidency -> SetFarProxyInstances(nullptr, 0)), and a queued
+    // upload still in _resourceOps then would land AFTER that clear and put the previous world's
+    // proxies back on the next one.
+    const uint64_t generation = _farProxyGeneration->fetch_add(1, std::memory_order_acq_rel) + 1;
+    _farProxyRows = instances.size();
     auto owned = std::make_shared<std::vector<FarProxyInstance>>(std::move(instances));
-    QueueRendererCallback([owned](WgrRenderer* r) {
+    QueueRendererCallback([owned, generation, current = _farProxyGeneration](WgrRenderer* r) {
+        if (current->load(std::memory_order_acquire) != generation)
+            return; // superseded by a later set or clear
         wgr_far_set_instances(r, WgrSlice<WgrFarInstance>{reinterpret_cast<const WgrFarInstance*>(owned->data()),
                                                           static_cast<uint32_t>(owned->size())});
     });
+}
+
+Engine::WorldResidue EngineWgpu::GetWorldResidue() const
+{
+    WorldResidue r;
+    r.retainedObjects = _gpuInstances.size();
+    r.proxyParents = _gpuProxies.size();
+    r.farObjects = _farGpuInstances.size();
+    r.clutterObjects = _clutterGpuInstances.size();
+    r.farProxyRows = _farProxyRows;
+    return r;
 }
 
 // RFG-162: rivers as water (river/mod.rs). WGR_RIVERS=0 at load keeps the opaque ribbons.
@@ -7909,7 +8399,7 @@ void EngineWgpu::SetRiverSurfaces(const float* vertices, size_t floatCount, cons
         return;
     const size_t usable = vertices != nullptr ? floatCount / 8 * 8 : 0;
     const uint32_t triangles = wgr_river_set_mesh(
-        _renderer, WgrSlice<float>{usable ? vertices : nullptr, U32(usable)},
+        WGR_OWNED(_renderer), WgrSlice<float>{usable ? vertices : nullptr, U32(usable)},
         WgrSlice<uint32_t>{usable && indices ? indices : nullptr, U32(usable ? indexCount : 0)},
         WgrSlice<float>{look, U32(look ? lookCount : 0)});
     LOG_INFO(Graphics, "Wgpu rivers: {} vertices, {} triangles drawn as water (RFG-162)", usable / 8, triangles);
@@ -8000,7 +8490,18 @@ void EngineWgpu::PushSceneCamera()
                 _pendingSet.cullDrawDistance = snap.objectDrawDistance;
                 _pendingSet.cullCamLeft = static_cast<float>(camera->Left());
                 _pendingSet.cullLodInvWidth = snap.lodInvWidth;
-                _pendingSet.cullPixelLimit = 0.125f;
+                // ARMA-GREY-BOXES: the GPU cull's sub-pixel test is diameter < pixel_limit *
+                // lod_scale * lod_inv_width * d, so scaling pixel_limit by visibility / LOD width
+                // makes it test at Scene::GetVisibilityInvWidth() while lod_inv_width keeps
+                // picking the LOD. The far tier's complement reads the same product
+                // (far/mod.rs set_cull_complement), so it stays the exact complement and stops
+                // drawing boxes where the real model is now drawn. No ABI change.
+                // WGR_SUBPIXEL_GOVERNED=1 makes the ratio 1 (the old value).
+                const float visibilityRatio =
+                    snap.lodInvWidth > 0.0f && snap.visibilityInvWidth > 0.0f
+                        ? std::min(1.0f, snap.visibilityInvWidth / snap.lodInvWidth)
+                        : 1.0f;
+                _pendingSet.cullPixelLimit = 0.125f * visibilityRatio;
                 _pendingSet.cullParamsDirty = true;
             }
         }
@@ -8116,10 +8617,159 @@ WgrTexture EngineWgpu::EarthSandDetail()
     if (!_earthSandDetail && _renderer)
     {
         const std::vector<uint8_t> detail = BuildTidewaterDetail();
-        _earthSandDetail = wgr_texture_create(_renderer, TidewaterDetailSize, TidewaterDetailSize, WGR_TEXTURE_RGBA8, 1,
+        _earthSandDetail = wgr_texture_create(WGR_OWNED(_renderer), TidewaterDetailSize, TidewaterDetailSize, WGR_TEXTURE_RGBA8, 1,
                                               WGR_TEXTURE_GEN_MIPS, detail.data(), uint32_t(detail.size()));
     }
     return _earthSandDetail;
+}
+
+// FABLEFLIGHT WP2: the ground-material atlas (assets/earth/ground/earth_ground_layers.png, made by
+// scripts/Prepare-EarthGroundMaterials.py) beside the executable, else under the working directory. On in the Whole
+// World (WGR_EARTH_GROUND_MATERIALS=0 off); a missing file logs once and leaves the ground as before.
+WgrTexture EngineWgpu::EarthGroundMaterials()
+{
+    if (_earthGroundMaterialsTried || !_renderer)
+        return _earthGroundMaterials;
+    _earthGroundMaterialsTried = true;
+    // on by default in the Whole World (2026-11-16, owner: "default as they beat what we have"); =0 off
+    const char* flag = std::getenv("WGR_EARTH_GROUND_MATERIALS");
+    if ((flag && std::strcmp(flag, "0") == 0) || !EarthStreaming::Enabled())
+        return 0;
+    std::vector<std::filesystem::path> candidates;
+    if (const char* base = SDL_GetBasePath())
+        candidates.push_back(std::filesystem::u8path(base) / "assets/earth/ground/earth_ground_layers.png");
+    candidates.push_back("assets/earth/ground/earth_ground_layers.png");
+    for (const auto& path : candidates)
+    {
+        int w = 0, h = 0, channels = 0;
+        stbi_uc* pixels = stbi_load(path.string().c_str(), &w, &h, &channels, 4);
+        if (!pixels)
+            continue;
+        if (w == h && w >= 256 && (w & (w - 1)) == 0)
+        {
+            // EARTH-GROUND3 (scripts/Prepare-EarthGround3.py): layers 8..15 in a second atlas of the same size,
+            // stacked under the first into one w x 2w texture (shader3d egm_tile reads the rows from its size);
+            // @OP_FabGround's compiled Megascans slots (op_fab_ground\earth_ground3_fab.bin, Fab Standard
+            // License, the development guidelines rule 1g) overlay the CC0 ones when that pack is mounted (WGR_FAB_GROUND=0: CC0 only).
+            std::vector<uint8_t> stacked;
+            const auto path3 = path.parent_path() / "earth_ground3_layers.png";
+            int w3 = 0, h3 = 0, c3 = 0;
+            if (stbi_uc* p3 = stbi_load(path3.string().c_str(), &w3, &h3, &c3, 4))
+            {
+                if (w3 == w && h3 == h)
+                {
+                    // EARTH-MATERIAL-GROUND round 3: two more tile rows for layers 16..19 (16 glacier ice, 17 snow
+                    // cliff; Megascans from @OP_FabGround, else the CC0 snow and cliff scans stand in), so 2.5 halves
+                    const size_t half = size_t(w) * h * 4;
+                    stacked.resize(half * 2 + half / 2);
+                    std::memcpy(stacked.data(), pixels, half);
+                    std::memcpy(stacked.data() + half, p3, half);
+                    const char* fab = std::getenv("WGR_FAB_GROUND");
+                    constexpr const char* blob = "op_fab_ground\\earth_ground3_fab.bin";
+                    const uint32_t tile = uint32_t(w) / 4;
+                    const size_t slotBytes = size_t(tile) * tile * 2 * 4;
+                    // a slot's two tiles into the stacked atlas: atlas layer L at column L % 4, rows 2 (L / 4) and
+                    // 2 (L / 4) + 1 (layers 8..15 in the second half)
+                    const auto place = [&](uint32_t layer, const uint8_t* px)
+                    {
+                        const size_t x0 = size_t(layer % 4) * tile, y0 = size_t(layer / 4) * 2 * tile;
+                        for (size_t row = 0; row < size_t(tile) * 2; ++row)
+                            std::memcpy(stacked.data() + ((y0 + row) * size_t(w) + x0) * 4, px + row * tile * 4, size_t(tile) * 4);
+                    };
+                    for (const auto [to, from] : {std::pair{16u, 11u}, std::pair{17u, 10u}, std::pair{18u, 12u}, std::pair{19u, 13u}})
+                    {
+                        const size_t tw = size_t(w) / 4;
+                        for (size_t row = 0; row < tw * 2; ++row)
+                            std::memcpy(stacked.data() + ((size_t(to / 4) * 2 * tw + row) * size_t(w) + size_t(to % 4) * tw) * 4,
+                                        stacked.data() + ((size_t(from / 4) * 2 * tw + row) * size_t(w) + size_t(from % 4) * tw) * 4, tw * 4);
+                    }
+                    // "EG3F": slots 0..7 = atlas layers 8..15; "EG3G" (EARTH-MATERIAL-GROUND round 2): the slot is the
+                    // atlas layer, 0..19 but the class tiles' 7
+                    const auto apply = [&](auto&& read) -> int
+                    {
+                        char magic[4] = {};
+                        uint32_t count = 0;
+                        if (!read(magic, 4) || !read(&count, 4))
+                            return 0;
+                        const bool g = std::memcmp(magic, "EG3G", 4) == 0;
+                        if (!g && std::memcmp(magic, "EG3F", 4) != 0)
+                            return 0;
+                        int applied = 0;
+                        std::vector<uint8_t> px(slotBytes);
+                        for (uint32_t k = 0; k < count && k < 20; ++k)
+                        {
+                            uint32_t slot = 0;
+                            if (!read(&slot, 4) || !read(px.data(), slotBytes))
+                                break;
+                            const uint32_t layer = g ? slot : slot + 8;
+                            if (layer >= 20 || layer == 7)
+                                break;
+                            place(layer, px.data());
+                            ++applied;
+                        }
+                        return applied;
+                    };
+                    if ((fab == nullptr || fab[0] != '0') && tile == 512)
+                    {
+                        int applied = 0;
+                        // (a private look-test of a blob not yet packed: WGR_EARTH_FAB_BLOB=<file>; never shipped)
+                        if (const char* local = std::getenv("WGR_EARTH_FAB_BLOB"); local && *local)
+                        {
+                            std::ifstream file(std::filesystem::u8path(local), std::ios::binary);
+                            applied = apply([&](void* d, size_t n) { return bool(file.read(static_cast<char*>(d), std::streamsize(n))); });
+                        }
+                        else if (QIFStreamB::AutoBank(blob))
+                        {
+                            QIFStreamB file;
+                            file.AutoOpen(blob);
+                            applied = apply([&](void* d, size_t n) { file.read(static_cast<char*>(d), int(n)); return !file.fail(); });
+                        }
+                        LOG_INFO(Graphics, "Earth ground materials: {} Megascans layer(s) from @OP_FabGround", applied);
+                    }
+                }
+                stbi_image_free(p3);
+            }
+            _earthGround3Atlas = !stacked.empty();
+            const uint8_t* data = _earthGround3Atlas ? stacked.data() : pixels;
+            const uint32_t height = _earthGround3Atlas ? uint32_t(h) * 2 + uint32_t(h) / 2 : uint32_t(h);
+            _earthGroundMaterials = wgr_texture_create(WGR_OWNED(_renderer), uint32_t(w), height, WGR_TEXTURE_RGBA8, 1,
+                                                       WGR_TEXTURE_GEN_MIPS, data, uint32_t(size_t(w) * height * 4));
+        }
+        stbi_image_free(pixels);
+        LOG_INFO(Graphics, "Earth ground materials: {} ({}x{}){}{}", path.string(), w, h,
+                 _earthGroundMaterials ? "" : " -- not a square power-of-two atlas, ignored",
+                 _earthGround3Atlas ? ", EARTH-GROUND3 layers stacked under it" : "");
+        return _earthGroundMaterials;
+    }
+    LOG_WARN(Graphics, "Earth ground materials: assets/earth/ground/earth_ground_layers.png "
+                       "was not found; the ground stays as before");
+    return 0;
+}
+
+void EngineWgpu::SetEarthGroundClasses(const uint8_t* rgba, uint32_t size, float x, float z, float span,
+                                       const uint8_t* rgba2, const uint8_t* rgba3)
+{
+    const WgrTexture atlas = EarthGroundMaterials();
+    if (!atlas || !rgba || size != 128)
+        return;
+    EngineWgpu::AcquireProducerWindow("Earth ground classes");
+    // the atlas's free tile: column 3, row 3 (scripts/Prepare-EarthGroundMaterials.py leaves it flat)
+    wgr_texture_update_region(WGR_OWNED(_renderer), atlas, 0, 1536, 1536, size, size, rgba, size * size * 4);
+    // EARTH-GROUND2: its own classes in column 3, row 2
+    if (rgba2)
+    {
+        wgr_texture_update_region(WGR_OWNED(_renderer), atlas, 0, 1536, 1024, size, size, rgba2, size * size * 4);
+        _earthClasses2 = true;
+    }
+    // EARTH-GROUND3: the biome mask beside it (column 3, row 2, texels 128..255)
+    if (rgba3 && _earthGround3Atlas)
+    {
+        wgr_texture_update_region(WGR_OWNED(_renderer), atlas, 0, 1536 + 128, 1024, size, size, rgba3, size * size * 4);
+        _earthClasses3 = true;
+    }
+    _earthClassOrigin[0] = x;
+    _earthClassOrigin[1] = z;
+    _earthClassOrigin[2] = span;
 }
 
 void EngineWgpu::SubmitEarthNodes(WgrMesh grid, uint32_t indexCount, const std::vector<EarthNodeDraw>& nodes)
@@ -8146,7 +8796,7 @@ void EngineWgpu::SubmitEarthNodes(WgrMesh grid, uint32_t indexCount, const std::
         d.conform1 = {node.conform[4], node.conform[5], node.conform[6], node.conform[7]};
         d.conform2 = {node.conform[8], node.conform[9], node.conform[10], node.conform[11]};
         if (_earthTileAtlas && _earthTileLookup)
-            d.mat_reflect0 = {node.ref19[0], node.ref19[1], 1.0f, 0.0f}; // mercator offsets from the node's own corner
+            d.mat_reflect0 = {node.ref19[0], node.ref19[1], 1.0f, base->mat_reflect0.w}; // mercator offsets from the node's own corner (.w: EARTH-MATERIAL-GROUND)
     }
 }
 
@@ -8204,6 +8854,23 @@ void EngineWgpu::SubmitEarthHorizon(WgrMesh mesh, uint32_t indexCount, WgrTextur
         d.mat_reflect0 = {float(std::floor(mx * Scale)), float(std::floor(my * Scale)), groundDetail ? 1.0f : 2.0f, 0.0f};
         d.mat_reflect1 = {1.0f, 0.0f, 0.0f, 0.0f};
         d.reflect_specular_texture_id = _earthTileLookup;
+        // EARTH-MATERIAL-GROUND (on unless WGR_EARTH_MATERIAL_GROUND=0; read every frame, so one launch A/Bs it): the
+        // ground from calibrated materials by WorldCover's shares (the elevation pyramid's cover atlas, EARTH-COVER)
+        // instead of the photograph, at every distance (shader3d earth_material_ground); the photograph's de-lit hue at
+        // WGR_EARTH_MATERIAL_TINT (0..1, round 4 default 0: no photograph at all -- reflect0.w exactly 1, and the tile
+        // pyramid then fetches only the globe's coarse levels, EarthTileCache::PhotoWanted). The far draws take the
+        // material atlas too: its lane carries the cover atlas's slot (gfx3d), and their shader path reads no other part.
+        // WW-GROUND-AUTO (EarthTileCache::PhotoShare): by the camera's height the photograph takes over -- a share s in
+        // (0, 1) is reflect0.w = 2 + 0.49 s (the materials toward the photo's hue and then into it), and from s = 1 the
+        // material path is not drawn at all (the photograph alone, as the menu's "Satellite photo").
+        const float photoShare = EarthTileCache::MaterialGround() ? EarthTileCache::PhotoShare() : 1.0f;
+        if (EarthTileCache::MaterialGround() && photoShare < 0.999f)
+        {
+            const float tint = EarthTileCache::MaterialTint();
+            d.mat_reflect0.w = photoShare > 0.001f ? 2.0f + 0.49f * photoShare : 1.0f + 0.98f * tint;
+            if (!groundDetail)
+                d.earth_material_texture_id = EarthGroundMaterials();
+        }
     }
     d.world.m[0] = d.world.m[5] = d.world.m[10] = d.world.m[15] = 1.0f;
     d.world.m[12] = -camera.pos[0];
@@ -8228,9 +8895,35 @@ void EngineWgpu::SubmitEarthHorizon(WgrMesh mesh, uint32_t indexCount, WgrTextur
         // Reuse these lanes as an explicitly marked high/low ECEF origin, keeping
         // world-metre grain stable through camera movement and geographic rebases.
         d.mat_light_diffuse = {split.high[0],split.high[1],split.high[2],0};
-        d.mat_light_ambient = {split.low[0],split.low[1],split.low[2],1};
+        // .w > 0.5 marks detailed ground (shader3d ground_detail); above 1 it carries the EARTH-GROUND-POM mode
+        // (shader3d egm_relief_mode): 1 + bit 0 the 2026-11-29 relief (WGR_EARTH_GROUND_POM_V2=1; default off: in the
+        // 2026-11-29 A/B its soft self-shadow read as an overall darkening, not as relief)
+        // + 2 x bit 1 the debug view (WGR_EARTH_POM_DEBUG=1). Both read every frame, so one launch can A/B them.
+        const char* pomV2 = std::getenv("WGR_EARTH_GROUND_POM_V2");
+        const char* pomDebug = std::getenv("WGR_EARTH_POM_DEBUG");
+        // WW-GROUND-POM (+ 4 x bit 2; on unless WGR_EARTH_GROUND_POM_WW=0): v2's depths (6..25 cm) and reach (full to
+        // 25 m) with the old hard self-shadow, so the relief is visible (rule 1f2) without v2's overall darkening
+        const char* pomWw = std::getenv("WGR_EARTH_GROUND_POM_WW");
+        const float pomMode = float((pomV2 && pomV2[0] == '1' ? 1 : 0) + (pomDebug && pomDebug[0] == '1' ? 2 : 0) +
+                                    (pomWw && pomWw[0] == '0' ? 0 : 4));
+        d.mat_light_ambient = {split.low[0],split.low[1],split.low[2],1.0f + pomMode};
         // the beaches' Tidewater sand (shader3d earth_tw_sand) reads its noise from this, in the Stage1 slot
         d.normal_texture_id = EarthSandDetail();
+        d.earth_material_texture_id = EarthGroundMaterials(); // FABLEFLIGHT WP2, 0 unless switched on
+        if (d.earth_material_texture_id)
+        {
+            d.mat_local_specular = {_earthClassOrigin[0], _earthClassOrigin[1], _earthClassOrigin[2], 0.0f};
+            // EARTH-GROUND2 (WGR_EARTH_GROUND2=1, read every frame; off by default): the cover-driven layers
+            // (shader3d earth_ground_materials), once its class tile is in the atlas
+            const char* ground2 = std::getenv("WGR_EARTH_GROUND2");
+            d.mat_light_diffuse.w = !(ground2 && ground2[0] == '0') && _earthClasses2 ? 1.0f : 0.0f; // default on (owner 2026-11-29)
+            // EARTH-GROUND3 (WGR_EARTH_GROUND3=1, read every frame; default OFF until it meets its GPU gate, coordinator
+            // 2026-11-29): SmartImposter's biome-masked ground over GROUND2 (shader3d earth_ground_materials:
+            // light_diffuse.w = 2). Its biome mask is built whenever GROUND2 is, so the switch can be flipped live.
+            const char* ground3 = std::getenv("WGR_EARTH_GROUND3");
+            if (d.mat_light_diffuse.w > 0.5f && _earthClasses3 && ground3 && ground3[0] == '1')
+                d.mat_light_diffuse.w = 2.0f;
+        }
     }
     else
     {
@@ -8278,8 +8971,76 @@ void EngineWgpu::SubmitEarthHorizon(WgrMesh mesh, uint32_t indexCount, WgrTextur
             }
         }
     }
+    // EARTH-SNOW / EARTH-BAYS (shader3d es_*): reflect1.y carries bits -- 1 the climate's snow, 2 the bays' beach
+    // (wet swash, wrack line), 4..12 the surface kind (SetLastEarthSnowKind), 8..15 the time of year -- and,
+    // on a draw without the tile pyramid (reflect1.x 0: no lookup in .z), the origin's latitude and longitude in
+    // .z and .w for the shader's own. The Earth branch returns before any reflection code reads them.
+    if (!EarthStreaming::MoonFrameActive() && !foreignFrame)
+    {
+        uint32_t bits = 0;
+        if (EarthClimateSnow::Enabled())
+        {
+            const float w = EarthClimateSnow::WinterNorth(Glob.clock.GetTimeInYear());
+            bits |= 1u | (uint32_t(std::lround(std::clamp((w + 1.0f) * 127.5f, 0.0f, 255.0f))) << 8);
+        }
+        if (const char* bays = std::getenv("WGR_EARTH_BAYS"); bays && bays[0] == '1')
+            bits |= 2u;
+        // EARTH-RELIEF (shader3d, reflect1.y bit 4; read every frame so one launch A/Bs it)
+        if (const char* relief = std::getenv("WGR_EARTH_RELIEF"); relief && relief[0] == '1')
+            bits |= 16u;
+        // EARTH-MATERIAL-GROUND cost split (bits 16..17; 1 no scan layings, 2 the cover read alone): a profiling switch
+        if (const char* prof = std::getenv("WGR_EARTH_MATERIAL_PROFILE"); prof && prof[0] >= '1' && prof[0] <= '2')
+            bits |= uint32_t(prof[0] - '0') << 16;
+        // WW-CANOPY-SHADE (bit 18; on unless WGR_EARTH_CANOPY_SHADE=0, read every frame): past the shadow map's 200..400 m
+        // the ground under the tree models keeps their average shade, so no lit ring follows the camera (shader3d)
+        if (const char* canopy = std::getenv("WGR_EARTH_CANOPY_SHADE"); !(canopy && canopy[0] == '0'))
+            bits |= 1u << 18;
+        // WW-GROUND-FAR-SHADOW (bit 19; on unless WGR_EARTH_GROUND_FAR_SHADOW=0): the ground reads the sun's map to its
+        // end, not only to 400 m. WW-CANOPY-ALT (bit 20; on unless WGR_EARTH_CANOPY_ALT=0, only with WW-GROUND-AUTO):
+        // the forest floor fades by the camera's height, not by the distance (shader3d)
+        if (const char* farShadow = std::getenv("WGR_EARTH_GROUND_FAR_SHADOW"); !(farShadow && farShadow[0] == '0'))
+            bits |= 1u << 19;
+        if (const char* alt = std::getenv("WGR_EARTH_CANOPY_ALT"); !(alt && alt[0] == '0') && EarthTileCache::GroundAuto())
+            bits |= 1u << 20;
+        if (bits)
+        {
+            d.mat_reflect1.y = float(bits);
+            if (d.mat_reflect1.x <= 0.5f)
+            {
+                const auto origin = EarthStreaming::Locations().Get();
+                d.mat_reflect1.z = float(origin.latitude);
+                d.mat_reflect1.w = float(origin.longitude);
+            }
+        }
+    }
     _draws3d.push_back(d);
     _cmds.push_back(WgrCmd{WGR_CMD_DRAW_3D,U32(_draws3d.size()-1)});
+}
+
+void EngineWgpu::SetLastEarthBuilding()
+{
+    if (_draws3d.empty() || (_draws3d.back().flags & WGR_DRAW3D_EARTH_SURFACE) == 0)
+        return;
+    auto& d = _draws3d.back();
+    d.mat_reflect1.y = float(uint32_t(std::max(d.mat_reflect1.y, 0.0f) + 0.5f) | 32u);
+}
+
+void EngineWgpu::SetLastEarthFacades()
+{
+    if (_draws3d.empty() || (_draws3d.back().flags & WGR_DRAW3D_EARTH_SURFACE) == 0)
+        return;
+    auto& d = _draws3d.back();
+    d.mat_reflect1.y = float(uint32_t(std::max(d.mat_reflect1.y, 0.0f) + 0.5f) | 64u);
+}
+
+void EngineWgpu::SetLastEarthSnowKind(int kind)
+{
+    if (_draws3d.empty() || (_draws3d.back().flags & WGR_DRAW3D_EARTH_SURFACE) == 0)
+        return;
+    auto& d = _draws3d.back();
+    const uint32_t bits = uint32_t(std::max(d.mat_reflect1.y, 0.0f) + 0.5f);
+    if (bits)
+        d.mat_reflect1.y = float((bits & ~(3u << 2)) | ((uint32_t(kind) & 3u) << 2));
 }
 
 void EngineWgpu::SubmitDynamicMesh(WgrMesh mesh, uint32_t indexCount, const float world[16], WgrTexture texture, uint32_t sampler,
@@ -8310,6 +9071,54 @@ void EngineWgpu::SubmitDynamicMesh(WgrMesh mesh, uint32_t indexCount, const floa
     d.mat_sun_diffuse = {diffuse.R(), diffuse.G(), diffuse.B(), 0};
     _draws3d.push_back(d);
     _cmds.push_back(WgrCmd{WGR_CMD_DRAW_3D, U32(_draws3d.size() - 1)});
+}
+
+void EngineWgpu::SubmitDynamicEmitter(WgrMesh mesh, uint32_t indexCount, const float world[16], WgrTexture texture, float glow)
+{
+    const size_t before = _draws3d.size();
+    SubmitDynamicMesh(mesh, indexCount, world, texture, 0);
+    if (_draws3d.size() != before + 1)
+        return;
+    auto& d = _draws3d.back();
+    d.flags |= WGR_DRAW3D_NIGHT_EMITTER;
+    d.mat_emissive = {glow, glow, glow, 0};
+}
+
+void EngineWgpu::SubmitEarthRoads2(WgrMesh mesh, uint32_t indexCount, WgrTexture fallback)
+{
+    const size_t before = _draws3d.size();
+    SubmitEarthHorizon(mesh, indexCount, fallback, 0, false);
+    if (_draws3d.size() != before + 1)
+        return;
+    auto& d = _draws3d.back();
+    // reflect0.w = 7: the road material (shader3d earth_road2); xyz as the ground's tile mode 1
+    d.mat_reflect0 = {0.0f, 0.0f, 0.0f, 7.0f};
+    // WW-ROAD-SEAT (on unless WGR_EARTH_ROAD_SEAT=0, read every frame): conform mode -2, shader3d vs_main -- the ribbon
+    // sinks where the drawn ground leaves the patch heights it was built on, and from 30..120 m its depth is pulled
+    // toward the camera along each vertex's own ray, so neither floats nor drowns under the node grid's chords
+    if (const char* seat = std::getenv("WGR_EARTH_ROAD_SEAT"); !(seat && seat[0] == '0'))
+        d.conform2 = {0.0f, 0.0f, -2.0f, 0.0f};
+    const float snow = d.mat_reflect1.y; // (EARTH-SNOW bits, kept through the pyramid's reflect1 below)
+    if (_earthTileAtlas && _earthTileLookup && !EarthStreaming::MoonFrameActive())
+    {
+        const auto origin = EarthStreaming::Locations().Get();
+        const double lat = std::clamp(origin.latitude, -85.0511287798066, 85.0511287798066);
+        const double lon = Earth::WrapLongitude(origin.longitude);
+        constexpr double Scale = double(1 << 19);
+        const double mx = (lon + 180.0) / 360.0;
+        const double my = (1.0 - std::asinh(std::tan(lat * Earth::Pi / 180.0)) / Earth::Pi) * 0.5;
+        d.texture_id = _earthTileAtlas;
+        d.sampler = 3;
+        d.mat_specular.w = 0.0f;
+        // (7.25: the photograph is not loaded -- the pure material ground -- so the ribbon's shoulders fade into a
+        // verge colour, not into the imagery; shader3d earth_road)
+        d.mat_reflect0 = {float(std::floor(mx * Scale)), float(std::floor(my * Scale)), 1.0f,
+                          (!EarthTileCache::MaterialGround() || EarthTileCache::MaterialTint() > 0.0f ||
+                           EarthTileCache::PhotoShare() > 0.001f) ? 7.0f : 7.25f};
+        d.mat_reflect1 = {1.0f, snow, 0.0f, 0.0f};
+        d.reflect_specular_texture_id = _earthTileLookup;
+    }
+    SetLastEarthSnowKind(1); // a ploughed road under snow
 }
 
 IWaterRenderer* EngineWgpu::GetWaterRenderer()
@@ -8422,9 +9231,52 @@ void EngineWgpu::BeginMeshTL(const Shape& sMesh, int spec, bool dynamic)
     // draws (including shadow views) must not overwrite a queued wreck pose.
     const bool destructionPose = object && object->IsDestroyed() && object->GetDestructType() != DestructTree;
     const bool helicopterPose = captureHelicopterPose && object && dyn_cast<const Helicopter>(object);
+    // Flag cloth: every flag of a model shares this buffer and each carries its own pose, so each
+    // flag keeps its own copy, uploaded only when its cloth has stepped (30 Hz) -- every other
+    // draw of it, shadow views included, reuses the copy as a rigid flag reuses the shared
+    // buffer. A flag is ~90 vertices; the create is queued and the update goes through the
+    // uploader, so neither needs the producer window (taking it would put the frame back in
+    // lockstep while a flag is on screen). An update can reach a frame the render worker is
+    // still drawing: that frame then shows the same flag one step early, nothing worse.
+    if (GCurrentClothPose.owner && !buf->skinned)
+    {
+        auto& entry = buf->clothCopies[GCurrentClothPose.owner];
+        if (!entry.copy)
+        {
+            entry.copy.reset(static_cast<VertexBufferWgpu*>(CreateVertexBuffer(sMesh, VBDynamic)));
+            entry.revision = GCurrentClothPose.revision - 1;
+        }
+        if (auto* copy = entry.copy.get())
+        {
+            if (entry.revision != GCurrentClothPose.revision)
+            {
+                const bool stats = Poseidon::FlagClothStatsOn();
+                const auto t0 = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                copy->bufferDirty = true;
+                copy->Update(sMesh, true);
+                entry.revision = GCurrentClothPose.revision;
+                if (stats)
+                    Poseidon::FlagClothNoteUpload(
+                        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+            }
+            entry.lastFrame = _cpuPoseFrame;
+            if ((_cpuPoseFrame & 255) == 0 && buf->clothCopies.size() > 1)
+            {
+                // Flags not drawn for ~10 s (or gone; a reused address only costs one upload).
+                std::erase_if(buf->clothCopies,
+                              [&](const auto& kv) { return kv.second.lastFrame + 1200 < _cpuPoseFrame; });
+            }
+            _currentCpuPose = copy;
+            _currentCpuPoseSource = &sMesh;
+            return;
+        }
+        buf->clothCopies.erase(GCurrentClothPose.owner);
+    }
     // A newly streamed LOD can still have a static source buffer even though
     // this object is destroyed; the private copy must nevertheless be dynamic.
-    if ((destructionPose || (helicopterPose && buf->isDynamic)) && !buf->skinned)
+    // PERF-GPU-PARTS: a part-skinned vehicle's wreck morph is CPU vertex work no palette can
+    // express, so a destroyed one still takes the private CPU-posed copy (its parts at rest).
+    if ((destructionPose && (!buf->skinned || buf->partSkinned)) || (helicopterPose && buf->isDynamic && !buf->skinned))
     {
         AcquireProducerWindow(destructionPose ? "destruction CPU pose" : "helicopter CPU pose");
         if (buf->poseFrame != _cpuPoseFrame)
@@ -8959,6 +9811,30 @@ static void TraceObjectSnowRetainedGates(const Object& obj, int mode, bool eligi
         shape->GetAllowAnimation(), mode, conform, visual, missing,
         (hints & ClipLandKeep) != 0, (hints & ClipLandOn) != 0, uint32_t(hints),
         entity && entity->HasConfiguredGeometryAnimations(), ObjectSnowRetainedPoseAllowed(obj, *shape));
+}
+
+// EYE-FACE-RVMAT: the CfgTextureToMaterial .rvmat of a section's CURRENT face texture (what a
+// setObjectTexture swap put there), or null. Authored materials win: a section whose own material did
+// not come from that lookup returns null. Memoised per texture and thread (a pointer hash per section).
+static TexMaterial* FaceTextureRvMaterial(const ShapeSection& section)
+{
+    if (!section.surfMat.IsNull() && !GTexMaterialBank.IsTextureRvMaterial(section.surfMat.GetRef()))
+        return nullptr;
+    Texture* tex = section.properties.GetTexture();
+    if (!tex)
+        return nullptr;
+    thread_local std::unordered_map<const Texture*, TexMaterial*> memo;
+    auto it = memo.find(tex);
+    if (it == memo.end())
+    {
+        TexMaterial* found = GTexMaterialBank.TextureToRvMaterial(tex);
+        it = memo.emplace(tex, found).first;
+        if (found)
+            LOG_INFO(Graphics, "EYE-FACE-RVMAT: drawn face texture {} carries {} (section material {})",
+                     tex->Name() ? tex->Name() : "<none>", found->GetName().Data(),
+                     section.surfMat.IsNull() ? "<none>" : section.surfMat->GetName().Data());
+    }
+    return it->second;
 }
 
 void EngineWgpu::DrawSectionTL(const Shape& sMesh, int beg, int end)
@@ -9615,6 +10491,57 @@ void EngineWgpu::DrawSectionTL(const Shape& sMesh, int beg, int end)
             }
         }
     }
+    // MAT-LEGACY-RVMAT-SKINNED: an addon's legacy (SP3X) section that CfgTextureToMaterial gave an .rvmat
+    // (MAT-LEGACY-RVMAT) reaches this per-draw path whenever its model is animated or skinned -- a soldier
+    // model, or a mech body worn as a cargo proxy (MGS4 RAY, 2026-11-29). The authored-material block
+    // above binds only a Stage1 normal, and the `_nohq` enhancement sits in its `else`, so such a section
+    // got neither normal nor SMDI: the statue with the same textures shone, the walking mech did not.
+    // Same resolvers as the retained set (RegisterGpuModel), so both paths agree. Gated on the lookup's
+    // own materials: authored RVMATs (Arma 1-3) and OFP '#' classes draw exactly as before.
+    // WGR_LEGACY_RVMAT_SKINNED=0 switches it off for an A/B in one binary.
+    uint64_t legacyRvSpecular = 0;
+    {
+        static const bool legacyRvSkinned = []
+        {
+            const char* value = std::getenv("WGR_LEGACY_RVMAT_SKINNED");
+            return !(value && value[0] == '0');
+        }();
+        const ShapeSection& rvSection = sMesh.GetSection(beg);
+        if (legacyRvSkinned && productionMaterialTarget && !unassignedMaterialTarget &&
+            GTexMaterialBank.IsTextureRvMaterial(rvSection.surfMat.GetRef()))
+        {
+            bool normalAdded = false;
+            if (d.normal_texture_id == 0 && _materialDebug.view == MaterialDebugSettings::View::FullMaterial &&
+                !_materialDebug.disableNormalMap)
+            {
+                bool rgPacked = false;
+                bool nativeCavity = false;
+                if (const uint64_t normal = ResolveMaterialNormalMap(rvSection, &rgPacked, &nativeCavity, nullptr))
+                {
+                    d.normal_texture_id = normal;
+                    if (rgPacked)
+                        d.flags |= WGR_DRAW3D_NORMAL_RG;
+                    if (nativeCavity)
+                        d.flags |= WGR_DRAW3D_NATIVE_CAVITY;
+                    normalAdded = true;
+                }
+            }
+            legacyRvSpecular = ResolveMaterialSpecularMap(rvSection);
+            static std::unordered_set<const TexMaterial*> loggedLegacyRvSkinned;
+            static std::mutex loggedLegacyRvSkinnedMutex;
+            bool firstForMaterial = false;
+            {
+                const std::lock_guard<std::mutex> lock(loggedLegacyRvSkinnedMutex);
+                firstForMaterial = loggedLegacyRvSkinned.insert(rvSection.surfMat.GetRef()).second;
+            }
+            if (firstForMaterial)
+                LOG_INFO(Graphics,
+                         "Wgpu material: per-draw legacy rvmat {} normal={} ({}) specular map={} "
+                         "(MAT-LEGACY-RVMAT-SKINNED)",
+                         rvSection.surfMat->GetName().Data(), d.normal_texture_id != 0 ? "bound" : "NONE",
+                         normalAdded ? "added here" : "from the RVMAT block", legacyRvSpecular ? "bound" : "NONE");
+        }
+    }
     static const bool traceDirectNormals = std::getenv("WGR_DIRECT_NORMAL_TRACE") != nullptr;
     if ((d.flags & WGR_DRAW3D_NORMAL_RG) != 0 && traceDirectNormals)
     {
@@ -9965,6 +10892,34 @@ void EngineWgpu::DrawSectionTL(const Shape& sMesh, int beg, int end)
     {
         d.flags |= WGR_DRAW3D_MONITOR;
     }
+    // GROVE-LOOK2: Grove's opaque leaf pieces light as leaves on this path too (shader3d.wgsl).
+    if (GCurrentIsVegetation && d.alpha_ref <= 0.0f && texture && GroveLeafLookEnabled() &&
+        IsGroveLeafAtlasName(texture->Name()))
+    {
+        d.flags |= WGR_DRAW3D_GROVE_LEAF;
+    }
+    // ROAD-ASPHALT2 (WGR_ROAD_ASPHALT2, default on; owner 2026-11-21: "the tarmac texture is bad"): a road on
+    // the stock asphalt (silnice.paa, asfaltka.paa) is drawn with the rebuilt asphalt (material-overrides.json,
+    // the texture name keeps the original identity) and takes the procedural wear in the shader (asphalt.wgsl).
+    {
+        static const bool roadAsphalt2 = []
+        {
+            const char* v = std::getenv("WGR_ROAD_ASPHALT2");
+            return v == nullptr || v[0] == '\0' || v[0] != '0';
+        }();
+        if (roadAsphalt2 && texture && desc.surface == render::SurfaceMode::OnSurface &&
+            texture->NameMemo(TextureWgpu::SlotRoadAsphalt, [](const char* name)
+                              {
+                                  if (name == nullptr)
+                                      return false;
+                                  std::string n(name);
+                                  std::transform(n.begin(), n.end(), n.begin(),
+                                                 [](unsigned char c) { return char(std::tolower(c)); });
+                                  std::replace(n.begin(), n.end(), '/', '\\');
+                                  return n == "data\\silnice.paa" || n == "data\\asfaltka.paa";
+                              }))
+            d.flags |= WGR_DRAW3D_ROAD_ASPHALT;
+    }
     // MAT-053: a blended, depth-test-only section whose texture is MOSTLY SOLID. The renderer's
     // depth prepass then lays depth for its fully solid texels. Two routes reach here: the
     // back-to-front revisit of an object's blend sections (MAT-048 made it depth-test only), and
@@ -10172,8 +11127,20 @@ void EngineWgpu::DrawSectionTL(const Shape& sMesh, int beg, int end)
     }
     else
     {
-        const Color emissive = _curMaterial.emmisive;
-        const float scale = StaticEmitterRadianceScale(debugSection.surfMat, emissive);
+        // EYE-FACE-RVMAT (2026-12-02): the emitter follows the texture that is ACTUALLY drawn. A
+        // setObjectTexture swap persists on the section's face texture, but the material set beside it
+        // in Animate did not reach this draw for the MGS4 RAY body worn as a cargo proxy (log: the eye's
+        // ray_auge_an.rvmat found, never drawn). So the CfgTextureToMaterial .rvmat of the current face
+        // texture is read here and its emissive added as TexMaterial::Combine would. Authored materials
+        // win; only sections without one, or with one from the same lookup, are considered.
+        Ref<TexMaterial> emitMat = debugSection.surfMat;
+        Color emissive = _curMaterial.emmisive;
+        if (TexMaterial* faceMat = FaceTextureRvMaterial(debugSection); faceMat && faceMat != debugSection.surfMat.GetRef())
+        {
+            emissive = emissive + faceMat->_emmisive * GetAccomodateEye();
+            emitMat = faceMat;
+        }
+        const float scale = StaticEmitterRadianceScale(emitMat, emissive);
         // WGR_NO_EMISSIVE=1 zeroes the sun-independent term for everything on this
         // path. Diagnostic only: emissive is the one lane that survives sunset, so
         // if a surface stays lit at midnight this gate says in one run whether the
@@ -10190,9 +11157,60 @@ void EngineWgpu::DrawSectionTL(const Shape& sMesh, int beg, int end)
                           emissive.B() * scale * emissiveGate, emissive.A()};
         // Fixtures keep their emissive through the night; everything else (vegetation
         // included) has it faded out with the sun in the shader.
-        if (MaterialEmitsAtNight(debugSection.surfMat))
+        if (MaterialEmitsAtNight(emitMat))
         {
             d.flags |= WGR_DRAW3D_NIGHT_EMITTER;
+        }
+        // VEH-LAMP-GLOW (2026-12-02): a headlight / tail-light selection of a vehicle whose light is on
+        // (L) glows in its own texture colour, day and night -- OFP's "shining" lamp glass, which the
+        // wgpu path drew as plain lit texture (the light reached the ground, the glass stayed dark:
+        // Peugeot 406, owner report). The engine marks the sections in EntityAI::Animate.
+        // WGR_LAMP_GLOW sets the level (default 1 = full texture brightness, 0 = off).
+        static const float lampGlow = []
+        {
+            const char* value = std::getenv("WGR_LAMP_GLOW");
+            return value && *value ? std::max(0.0f, float(std::atof(value))) : 1.0f;
+        }();
+        if (lampGlow > 0.0f && AnimationSection::IsLampLitSection(&debugSection))
+        {
+            d.mat_emissive.x = std::max(d.mat_emissive.x, lampGlow * emissiveGate);
+            d.mat_emissive.y = std::max(d.mat_emissive.y, lampGlow * emissiveGate);
+            d.mat_emissive.z = std::max(d.mat_emissive.z, lampGlow * emissiveGate);
+            d.flags |= WGR_DRAW3D_NIGHT_EMITTER;
+            static std::unordered_set<const void*> loggedLampShapes;
+            static std::mutex loggedLampShapesMutex;
+            const std::lock_guard<std::mutex> lock(loggedLampShapesMutex);
+            if (loggedLampShapes.insert(&sMesh).second)
+                LOG_INFO(Graphics, "VEH-LAMP-GLOW: lit lamp section drawn (shape level {}, texture {})",
+                         static_cast<const void*>(&sMesh),
+                         debugSection.properties.GetTexture() && debugSection.properties.GetTexture()->Name()
+                             ? debugSection.properties.GetTexture()->Name()
+                             : "<none>");
+        }
+        // MAT-LEGACY-RVMAT-SKINNED: say once per material what an addon emitter (eye glass) gets here.
+        if (!emitMat.IsNull() && GTexMaterialBank.IsTextureRvMaterial(emitMat.GetRef()) &&
+            (emissive.R() > 0.0f || emissive.G() > 0.0f || emissive.B() > 0.0f))
+        {
+            static std::unordered_set<const void*> loggedAddonEmitters;
+            static std::mutex loggedAddonEmittersMutex;
+            const std::lock_guard<std::mutex> lock(loggedAddonEmittersMutex);
+            if (loggedAddonEmitters.insert(emitMat.GetRef()).second)
+                LOG_INFO(Graphics,
+                         "Wgpu material: addon emitter {} emissive=({:.2f},{:.2f},{:.2f}) scale={:.2f} night={} via={}",
+                         emitMat->GetName().Data(), emissive.R(), emissive.G(), emissive.B(), scale,
+                         MaterialEmitsAtNight(emitMat) ? 1 : 0,
+                         emitMat.GetRef() == debugSection.surfMat.GetRef() ? "section" : "face texture");
+        }
+        // TUNNEL-GLOW / TUNNEL-LAMPGLASS on the per-draw path (the retained twins are set in
+        // RegisterGpuModel): lamp glass glows under the ground only (shader3d.wgsl); above the
+        // ground the draw is unchanged. WGR_TUNNEL_LAMPGLASS=0 turns both off here.
+        if (TunnelLampGlassEnabled())
+        {
+            if (debugSection.surfMat.IsNull() && debugSection.material == static_cast<int>(MSShining))
+                d.flags |= WGR_DRAW3D_SHINING_GLOW;
+            else if (!debugSection.surfMat.IsNull() && StaticEmitterRadianceTarget(debugSection.surfMat) < 1.0f &&
+                     !MaterialIsWindow(debugSection.surfMat))
+                d.flags |= WGR_DRAW3D_LIGHT_GLOW_UNDERGROUND;
         }
     }
     d.mat_sun_ambient = {ambient.R() * sunEn * ematTint[0], ambient.G() * sunEn * ematTint[1],
@@ -10270,6 +11288,14 @@ void EngineWgpu::DrawSectionTL(const Shape& sMesh, int beg, int end)
     FillReflectLanes(d, static_cast<const Object*>(GetDrawObject()), sMesh.GetSection(beg).properties.GetTexture(),
                      reflSection->surfMat.GetRef());
     d.reflect_specular_texture_id = d.mat_reflect1.x > 0.5f ? reflSpecular : 0;
+    // MAT-LEGACY-RVMAT-SKINNED (above): the SMDI map for the highlight. A classified section that found
+    // none in its own walk takes this one too; it is the same material's SpecularDetail.
+    if (legacyRvSpecular != 0)
+    {
+        if (d.reflect_specular_texture_id == 0)
+            d.reflect_specular_texture_id = legacyRvSpecular;
+        d.flags |= WGR_DRAW3D_SPECULAR_MAP;
+    }
     if (const auto* person = dyn_cast<const Person>(static_cast<const Object*>(GetDrawObject())))
     {
         const auto* ownerShape = person->GetShape();
@@ -10733,6 +11759,70 @@ static bool BarkOrTrunkName(const char* path)
                     ContainsNoCase(path, "_trunk"));
 }
 
+// WGR_MOSS: which objects can carry moss, decided once per shape. Moss grows on bark, stone,
+// concrete, brick and old walls; never on buildings, metal, paint or glass. Map type first (the
+// world's own classification), then the names of the first LOD's textures and materials.
+enum MossClass : uint8_t { MossNone = 0, MossYes = 1, MossTrunk = 2, MossDeny = 3 };
+
+static bool MossNameHas(const char* name, std::initializer_list<const char*> keys)
+{
+    if (!name || !*name)
+        return false;
+    for (const char* k : keys)
+        if (ContainsNoCase(name, k))
+            return true;
+    return false;
+}
+
+static MossClass MossClassOf(const LODShapeWithShadow* shape)
+{
+    if (!shape)
+        return MossNone;
+    static std::unordered_map<const LODShapeWithShadow*, MossClass> cache;
+    if (const auto it = cache.find(shape); it != cache.end())
+        return it->second;
+    MossClass c = MossNone;
+    const auto mt = shape->GetMapType();
+    switch (mt)
+    {
+    case MapTree: c = MossTrunk; break;
+    case MapForestBorder: case MapForestTriangle: case MapForestSquare: c = MossYes; break;
+    case MapSmallTree: case MapBush: c = MossNone; break;
+    case MapBuilding: case MapHouse: case MapChurch: case MapChapel: case MapFuelstation: case MapHospital:
+    case MapViewTower: case MapLighthouse: case MapBusStop: c = MossDeny; break;
+    default:
+    {
+        bool allow = mt == MapRock || mt == MapWall || mt == MapCross || mt == MapFountain || mt == MapBunker || mt == MapFortress;
+        bool deny = false;
+        const std::initializer_list<const char*> yes = {"stone", "rock", "kamen", "skal", "beton", "concrete", "brick", "cihl",
+            "zed", "zid", "wall", "ruin", "rozval", "bark", "trunk", "kmen", "kura", "parez", "stump", "pahyl", "log", "klad", "cliff", "boulder"};
+        const std::initializer_list<const char*> no = {"glass", "sklo", "okno", "okna", "window", "metal", "kov", "plech", "iron",
+            "steel", "zelez", "paint", "door", "dvere", "vrata", "gate", "interier", "interior", "car", "auto", "leaf", "list", "plast"};
+        if (shape->NLevels() > 0)
+        {
+            if (const Shape* s = shape->Level(0))
+            {
+                for (int i = 0; i < s->NSections() && i < 64; ++i)
+                {
+                    const auto& sec = s->GetSection(i);
+                    const Texture* t = sec.properties.GetTexture();
+                    const char* tn = t ? t->GetName().Data() : nullptr;
+                    const char* mn = !sec.surfMat.IsNull() ? sec.surfMat->GetName().Data() : nullptr;
+                    if (MossNameHas(tn, no) || MossNameHas(mn, no))
+                        deny = true;
+                    else if (MossNameHas(tn, yes) || MossNameHas(mn, yes))
+                        allow = true;
+                }
+            }
+        }
+        c = deny ? MossDeny : (allow ? MossYes : MossNone);
+        break;
+    }
+    }
+    cache[shape] = c;
+    return c;
+}
+
 bool GpuTextureIsBarkOrTrunkUncached(const TextureWgpu* texture)
 {
     return BarkOrTrunkName(texture ? texture->Name() : nullptr);
@@ -11169,6 +12259,31 @@ bool ClassifyGpuSection(const Shape& s, uint64_t mesh, const AutoArray<render::m
 // subtracts cam_pos), world bounding-sphere center + uniform scale (both read by the cull).
 // `cp` is the terrain-conform plane (cp.mode: 0 rigid, 1 ForestPlain bilinear plane, 2 ClipLand
 // per-vertex SurfaceY); packed into conform0/1/2 exactly like the per-draw path (WgrDraw3D).
+// FOREST-DESTRUCT: WGR_FOREST_DESTRUCT_FAR=0 leaves a damaged block's far levels (union mesh, FOREST-VOX brick)
+// as they are: its fallen trees then show standing past ~290 m.
+static bool ForestDestructFarEnabled()
+{
+    static const bool on = [] { const char* v = std::getenv("WGR_FOREST_DESTRUCT_FAR"); return !(v && v[0] == '0'); }();
+    return on;
+}
+
+// FOREST-DESTRUCT: `obj` is a FOREST-PROXY block (its first proxy level says `proxyground`) that has lost a tree
+static bool ForestBlockOwnTrees(const Object& obj)
+{
+    if (!obj.PartsRemoved() || !ForestDestructFarEnabled())
+        return false;
+    const LODShapeWithShadow* shape = obj.GetShape();
+    for (int level = 0; shape && level < shape->NLevels(); ++level)
+    {
+        if (!shape->IsNormalLevel(level))
+            continue;
+        const Shape* s = shape->LevelOpaque(level);
+        if (s && s->NProxies() > 0)
+            return s->FindProperty("proxyground") >= 0;
+    }
+    return false;
+}
+
 WgrInstance BuildGpuInstance(const Object& obj, uint32_t model, const ConformPlane& cp)
 {
     WgrInstance inst{};
@@ -11252,6 +12367,9 @@ WgrInstance BuildGpuInstance(const Object& obj, uint32_t model, const ConformPla
         if (mt == MapBush)
         {
             inst.flags |= WGR_INSTANCE_CANOPY_BUSH;
+            // GROVE-SINGLES: a bush built with its origin at the foot (model y >= ~-sink), not OFP's centred box
+            if (s->Min().Y() > -0.3f)
+                inst.flags |= WGR_INSTANCE_BUSH_GROUNDED;
         }
         else if (mt == MapTree || mt == MapSmallTree)
         {
@@ -11264,6 +12382,8 @@ WgrInstance BuildGpuInstance(const Object& obj, uint32_t model, const ConformPla
             inst.flags |= WGR_INSTANCE_CANOPY_FOREST;
         }
     }
+    if (ForestBlockOwnTrees(obj))
+        inst.flags |= WGR_INSTANCE_FOREST_OWN_TREES;
 
     // WGR_CONFORM_DEBUG: dump each retained instance's conform mode + how far its origin
     // floats above the terrain, so a "floating tree" can be identified by shape name and its
@@ -11408,6 +12528,358 @@ static ConformPlane GpuConformFor(Object& obj, const LODShapeWithShadow& shape, 
     return cp;
 }
 
+// FOREST-VOX (WGR_FOREST_VOX=1): bake a forest model's LOD 0 into the 64x32x64 voxel brick the
+// renderer ray-marches in place of the coarse levels (forest_vox/vox.wgsl). Each face is sampled
+// on a low-discrepancy pattern at ~4 samples per voxel face; a sample counts as leaf where its
+// texture passes the cutout (alpha >= 0.5), and adds its share of the face's area and its linear
+// albedo to its voxel. A voxel's opacity across one edge is then 1 - exp(-k * area / volume * e)
+// (k = WGR_FOREST_VOX_DENSITY, default 0.8: crown cards are near-vertical, projected ~0.64), its
+// colour the area-weighted mean, dilated into empty neighbours so linear filtering at a crown's
+// edge never fades toward black. Returns false for a level with nothing to bake.
+// `material` receives the baked leaf/bark samples' area-weighted mean section material: diffuse rgb
+// then ambient rgb (the factors gpu_driven.wgsl multiplies the sun and the ambient light by). It is
+// logged either way; with WGR_FOREST_VOX_MATERIAL=1 each sample's colour is also multiplied by its
+// section's diffuse, so the volume carries the same material darkening as the mesh it replaces.
+static bool BakeForestVoxBrick(const Shape& s, std::vector<uint32_t>& texels, float bounds[6], uint32_t& filled,
+                               float material[6])
+{
+    constexpr int BX = 64, BY = 32, BZ = 64;
+    float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+    for (int i = 0; i < s.NSections(); ++i)
+    {
+        const ShapeSection& sec = s.GetSection(i);
+        if (sec.properties.Special() & (IsHidden | IsHiddenProxy))
+            continue;
+        for (Offset f = sec.beg; f < sec.end; s.NextFace(f))
+        {
+            const Poly& poly = s.Face(f);
+            for (int v = 0; v < poly.N(); ++v)
+            {
+                Vector3Val p = s.Pos(poly.GetVertex(v));
+                for (int a = 0; a < 3; ++a)
+                {
+                    lo[a] = std::min(lo[a], p[a]);
+                    hi[a] = std::max(hi[a], p[a]);
+                }
+            }
+        }
+    }
+    if (!(hi[0] > lo[0] && hi[1] > lo[1] && hi[2] > lo[2]))
+        return false;
+    const int dims[3] = {BX, BY, BZ};
+    float vox[3];
+    for (int a = 0; a < 3; ++a)
+    {
+        const float pad = (hi[a] - lo[a]) * 0.01f + 0.05f;
+        lo[a] -= pad;
+        hi[a] += pad;
+        vox[a] = (hi[a] - lo[a]) / dims[a];
+        bounds[a] = lo[a];
+        bounds[a + 3] = hi[a];
+    }
+    const float e = std::min(vox[0], std::min(vox[1], vox[2]));
+    const float voxVolume = vox[0] * vox[1] * vox[2];
+    static const float density = [] {
+        const char* v = std::getenv("WGR_FOREST_VOX_DENSITY");
+        const float d = v ? static_cast<float>(std::atof(v)) : 0.8f;
+        return d > 0.0f ? d : 0.8f;
+    }();
+    const size_t n = size_t(BX) * BY * BZ;
+    std::vector<float> area(n, 0.0f), rgb(n * 3, 0.0f);
+    // GROVE-SEASONS: per voxel, the area of DECIDUOUS leaf samples (a Grove section of season kind 1-6 whose
+    // texel is green-dominant: not the cards' twig wood, not a conifer). Appended to the brick as one byte per
+    // voxel (share of the voxel's area) so vox.wgsl thins and colours only those leaves.
+    const bool seasons = Poseidon::SeasonFoliage::GroveSeasonsEnabled();
+    std::vector<float> decid(seasons ? n : 0, 0.0f);
+    bool anyDecid = false;
+    const auto toLinear = [](uint32_t byte) {
+        const float v = byte / 255.0f;
+        return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+    };
+    struct Decoded
+    {
+        std::vector<uint32_t> argb;
+        int w = 0, h = 0;
+        bool ok = false;
+    };
+    std::unordered_map<const Texture*, Decoded> decoded;
+    const float samplesPerM2 = 4.0f / (e * e);
+    // The material is NOT multiplied into the colour: it reaches the renderer as two scalars
+    // (voxBounds[6..7]) and vox.wgsl applies the diffuse to the sun term and the ambient to the
+    // sky term only, as gpu_driven.wgsl's legacy path folds them (WGR_FOREST_VOX_MATERIAL=0: off).
+    constexpr bool bakeMaterial = false;
+    double matSum[6] = {0, 0, 0, 0, 0, 0}, matArea = 0;
+    for (int i = 0; i < s.NSections(); ++i)
+    {
+        const ShapeSection& sec = s.GetSection(i);
+        if (sec.properties.Special() & (IsHidden | IsHiddenProxy))
+            continue;
+        const Texture* tex = sec.properties.GetTexture();
+        Decoded* d = nullptr;
+        if (tex != nullptr)
+        {
+            auto [it, inserted] = decoded.try_emplace(tex);
+            if (inserted)
+                it->second.ok = static_cast<const TextureWgpu*>(tex)->DecodeSmallMipArgb(128, it->second.argb,
+                                                                                         it->second.w, it->second.h);
+            d = it->second.ok ? &it->second : nullptr;
+        }
+        // The section's folded material, as RegisterGpuModel's section path builds it.
+        TLMaterial sm;
+        CreateMaterial(sm, HWhite, sec.material);
+        if (sec.surfMat)
+        {
+            TLMaterial mod;
+            sec.surfMat->Combine(mod, sm);
+            sm = mod;
+        }
+        const float matDiffuse[3] = {std::clamp(sm.diffuse.R(), 0.0f, 2.0f), std::clamp(sm.diffuse.G(), 0.0f, 2.0f),
+                                     std::clamp(sm.diffuse.B(), 0.0f, 2.0f)};
+        const float matAmbient[3] = {std::clamp(sm.ambient.R(), 0.0f, 2.0f), std::clamp(sm.ambient.G(), 0.0f, 2.0f),
+                                     std::clamp(sm.ambient.B(), 0.0f, 2.0f)};
+        const unsigned seasonKind = seasons && tex != nullptr ? GroveSeasonKind(tex->Name()) : 0u;
+        const bool deciduous = seasonKind >= 1u && seasonKind <= 6u;
+        for (Offset f = sec.beg; f < sec.end; s.NextFace(f))
+        {
+            const Poly& poly = s.Face(f);
+            for (int k = 2; k < poly.N(); ++k)
+            {
+                const int vi[3] = {poly.GetVertex(0), poly.GetVertex(k - 1), poly.GetVertex(k)};
+                const Vector3 p0 = s.Pos(vi[0]), p1 = s.Pos(vi[1]), p2 = s.Pos(vi[2]);
+                const float triArea = 0.5f * (p1 - p0).CrossProduct(p2 - p0).Size();
+                if (!(triArea > 1e-6f))
+                    continue;
+                const int count = std::clamp(static_cast<int>(triArea * samplesPerM2 + 0.5f), 1, 8192);
+                const float share = triArea / count;
+                const bool hasUv = s.NTex() > std::max(vi[0], std::max(vi[1], vi[2]));
+                for (int j = 0; j < count; ++j)
+                {
+                    // R2 low-discrepancy pair, folded into the triangle.
+                    float r1 = std::fmod(0.5f + 0.7548776662f * (j + 1), 1.0f);
+                    float r2 = std::fmod(0.5f + 0.5698402910f * (j + 1), 1.0f);
+                    if (r1 + r2 > 1.0f)
+                    {
+                        r1 = 1.0f - r1;
+                        r2 = 1.0f - r2;
+                    }
+                    const float w0 = 1.0f - r1 - r2;
+                    const Vector3 p = p0 * w0 + p1 * r1 + p2 * r2;
+                    uint32_t argb = 0xFF404A30u; // no texture: a dark leaf green, fully covered
+                    if (d != nullptr && hasUv)
+                    {
+                        const UVPair& t0 = s.UV(vi[0]);
+                        const UVPair& t1 = s.UV(vi[1]);
+                        const UVPair& t2 = s.UV(vi[2]);
+                        float u = t0.u * w0 + t1.u * r1 + t2.u * r2;
+                        float v = t0.v * w0 + t1.v * r1 + t2.v * r2;
+                        u -= std::floor(u);
+                        v -= std::floor(v);
+                        const int x = std::min(d->w - 1, static_cast<int>(u * d->w));
+                        const int y = std::min(d->h - 1, static_cast<int>(v * d->h));
+                        argb = d->argb[size_t(y) * d->w + x];
+                    }
+                    if (((argb >> 24) & 0xFF) < 128)
+                        continue;
+                    int c[3];
+                    bool in = true;
+                    for (int a = 0; a < 3; ++a)
+                    {
+                        c[a] = static_cast<int>((p[a] - lo[a]) / vox[a]);
+                        in = in && c[a] >= 0 && c[a] < dims[a];
+                    }
+                    if (!in)
+                        continue;
+                    const size_t idx = size_t(c[0]) + size_t(BX) * (size_t(c[1]) + size_t(BY) * size_t(c[2]));
+                    area[idx] += share;
+                    const float gain[3] = {bakeMaterial ? matDiffuse[0] : 1.0f, bakeMaterial ? matDiffuse[1] : 1.0f,
+                                           bakeMaterial ? matDiffuse[2] : 1.0f};
+                    rgb[idx * 3 + 0] += share * gain[0] * toLinear((argb >> 16) & 0xFF);
+                    rgb[idx * 3 + 1] += share * gain[1] * toLinear((argb >> 8) & 0xFF);
+                    rgb[idx * 3 + 2] += share * gain[2] * toLinear(argb & 0xFF);
+                    if (deciduous)
+                    {
+                        const int cr = (argb >> 16) & 0xFF, cg = (argb >> 8) & 0xFF, cb = argb & 0xFF;
+                        if (cg > std::max(cr, cb))
+                        {
+                            decid[idx] += share;
+                            anyDecid = true;
+                        }
+                    }
+                    for (int a = 0; a < 3; ++a)
+                    {
+                        matSum[a] += share * matDiffuse[a];
+                        matSum[a + 3] += share * matAmbient[a];
+                    }
+                    matArea += share;
+                }
+            }
+        }
+    }
+    for (int a = 0; a < 6; ++a)
+        material[a] = matArea > 0 ? static_cast<float>(matSum[a] / matArea) : 1.0f;
+    // Mean colour per covered voxel, and the model's mean for the last fill.
+    std::vector<float> col(n * 3, 0.0f);
+    std::vector<uint8_t> has(n, 0);
+    double mean[3] = {0, 0, 0}, meanW = 0;
+    filled = 0;
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (area[i] <= 0.0f)
+            continue;
+        for (int a = 0; a < 3; ++a)
+        {
+            col[i * 3 + a] = rgb[i * 3 + a] / area[i];
+            mean[a] += rgb[i * 3 + a];
+        }
+        meanW += area[i];
+        has[i] = 1;
+        ++filled;
+    }
+    if (filled == 0)
+        return false;
+    static const int nb[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    for (int pass = 0; pass < 3; ++pass)
+    {
+        std::vector<uint8_t> next = has;
+        for (int z = 0; z < BZ; ++z)
+            for (int y = 0; y < BY; ++y)
+                for (int x = 0; x < BX; ++x)
+                {
+                    const size_t i = size_t(x) + size_t(BX) * (size_t(y) + size_t(BY) * size_t(z));
+                    if (has[i])
+                        continue;
+                    float sum[3] = {0, 0, 0};
+                    int k = 0;
+                    for (const auto& o : nb)
+                    {
+                        const int xx = x + o[0], yy = y + o[1], zz = z + o[2];
+                        if (xx < 0 || yy < 0 || zz < 0 || xx >= BX || yy >= BY || zz >= BZ)
+                            continue;
+                        const size_t j = size_t(xx) + size_t(BX) * (size_t(yy) + size_t(BY) * size_t(zz));
+                        if (!has[j])
+                            continue;
+                        for (int a = 0; a < 3; ++a)
+                            sum[a] += col[j * 3 + a];
+                        ++k;
+                    }
+                    if (k == 0)
+                        continue;
+                    for (int a = 0; a < 3; ++a)
+                        col[i * 3 + a] = sum[a] / k;
+                    next[i] = 1;
+                }
+        has.swap(next);
+    }
+    const auto toSrgb = [](float v) {
+        v = std::clamp(v, 0.0f, 1.0f);
+        const float s8 = v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+        return static_cast<uint32_t>(std::lround(s8 * 255.0f));
+    };
+    texels.assign(n, 0);
+    for (size_t i = 0; i < n; ++i)
+    {
+        float c[3];
+        for (int a = 0; a < 3; ++a)
+            c[a] = has[i] ? col[i * 3 + a] : static_cast<float>(mean[a] / meanW);
+        const float lad = area[i] / voxVolume;
+        const float opacity = 1.0f - std::exp(-density * lad * e);
+        const uint32_t alpha = static_cast<uint32_t>(std::lround(std::clamp(opacity, 0.0f, 1.0f) * 255.0f));
+        // RGBA8 little-endian: r in the low byte.
+        texels[i] = toSrgb(c[0]) | (toSrgb(c[1]) << 8) | (toSrgb(c[2]) << 16) | (alpha << 24);
+    }
+    if (anyDecid)
+    {
+        // n / 4 words, voxel i in byte (i & 3) of word i / 4 (forest_vox set_brick's season share)
+        texels.resize(n + n / 4, 0u);
+        for (size_t i = 0; i < n; ++i)
+        {
+            const float share = area[i] > 0.0f ? std::clamp(decid[i] / area[i], 0.0f, 1.0f) : 0.0f;
+            texels[n + i / 4] |= static_cast<uint32_t>(std::lround(share * 255.0f)) << (8u * (i & 3u));
+        }
+    }
+    return true;
+}
+
+// FOREST-VOX-BC: the disk cache key of a brick: everything BakeForestVoxBrick reads. The decoded texture texels are
+// hashed (not just the texture names), so a replaced texture is a miss, never a stale brick.
+static uint64_t ForestVoxBrickKey(const Shape& s)
+{
+    namespace C = Poseidon::ForestVoxCache;
+    uint64_t h = 0xcbf29ce484222325ull;
+    h = C::HashValue(C::Version, h);
+    static const float density = [] {
+        const char* v = std::getenv("WGR_FOREST_VOX_DENSITY");
+        const float d = v ? static_cast<float>(std::atof(v)) : 0.8f;
+        return d > 0.0f ? d : 0.8f;
+    }();
+    h = C::HashValue(density, h);
+    const bool seasons = Poseidon::SeasonFoliage::GroveSeasonsEnabled();
+    h = C::HashValue(seasons, h);
+    std::unordered_map<const Texture*, uint64_t> texHash;
+    for (int i = 0; i < s.NSections(); ++i)
+    {
+        const ShapeSection& sec = s.GetSection(i);
+        if (sec.properties.Special() & (IsHidden | IsHiddenProxy))
+            continue;
+        const Texture* tex = sec.properties.GetTexture();
+        uint64_t th = 0;
+        if (tex != nullptr)
+        {
+            auto [it, inserted] = texHash.try_emplace(tex, 0);
+            if (inserted)
+            {
+                std::vector<uint32_t> argb;
+                int w = 0, hh = 0;
+                uint64_t t = 0xcbf29ce484222325ull;
+                if (static_cast<const TextureWgpu*>(tex)->DecodeSmallMipArgb(128, argb, w, hh))
+                {
+                    t = C::HashValue(w, t);
+                    t = C::HashValue(hh, t);
+                    t = C::Hash(argb.data(), argb.size() * sizeof(uint32_t), t);
+                }
+                else
+                    t = C::HashValue(1, t); // undecodable: the bake takes its no-texture colour
+                const RString name = tex->Name();
+                t = C::Hash(name.Data(), strlen(name.Data()), t);
+                it->second = t;
+            }
+            th = it->second;
+        }
+        h = C::HashValue(th, h);
+        TLMaterial sm;
+        CreateMaterial(sm, HWhite, sec.material);
+        if (sec.surfMat)
+        {
+            TLMaterial mod;
+            sec.surfMat->Combine(mod, sm);
+            sm = mod;
+        }
+        const float m[6] = {sm.diffuse.R(), sm.diffuse.G(), sm.diffuse.B(), sm.ambient.R(), sm.ambient.G(), sm.ambient.B()};
+        h = C::Hash(m, sizeof(m), h);
+        const bool hasUvAll = s.NTex() > 0;
+        h = C::HashValue(hasUvAll, h);
+        for (Offset f = sec.beg; f < sec.end; s.NextFace(f))
+        {
+            const Poly& poly = s.Face(f);
+            h = C::HashValue(poly.N(), h);
+            for (int v = 0; v < poly.N(); ++v)
+            {
+                const int vi = poly.GetVertex(v);
+                const Vector3 p = s.Pos(vi);
+                const float pf[3] = {p[0], p[1], p[2]};
+                h = C::Hash(pf, sizeof(pf), h);
+                if (s.NTex() > vi)
+                {
+                    const UVPair& t = s.UV(vi);
+                    const float uv[2] = {t.u, t.v};
+                    h = C::Hash(uv, sizeof(uv), h);
+                }
+            }
+        }
+    }
+    return h | 1;
+}
+
 // §9 Approach A: flood-fill a merged forest LOD mesh into per-tree connected components so each
 // tree gets its own crown centre for spherical (radial) normals. A forest is one authored mesh
 // with all trees' cards baked into a single vertex/index table (no per-tree placement), so the
@@ -11520,6 +12992,112 @@ static uint32_t BuildForestCrownComponents(const std::vector<SVertex>& verts, co
         centresOut.push_back(WgrVec4{float(sx[c] * inv), float(sy[c] * inv), float(sz[c] * inv), 0.0f});
     }
     return ncomp;
+}
+
+// GROVE-TWIG-FIX (docs/handover/GROVE-P0.md): Grove Studio's `--twig-cards` trees draw their foliage
+// as free-floating alpha cards sampling `<tree>_twigs_ca.paa`. The forest flood fill above makes every
+// one of those cards its own crown, so the canopy bend turned each card into a little dome of its own
+// and the tree read as a flat, evenly lit sheet (pale lime cut-outs in game, 2026-11-14). For such a
+// LOD the whole tree is ONE crown: centre = centroid of the twig-card corners, w = an outer crown
+// radius (1.3 x the RMS distance of those corners, a uniform ball's RMS is 0.775 R) which vs_gpu reads
+// as "Grove twig crown" (crown openness AO). Any other model keeps w = 0 and is untouched.
+// WGR_GROVE_TWIG_LOOK=0 turns it off.
+static bool SectionIsGroveTwig(const ShapeSection& section)
+{
+    Texture* face = section.properties.GetTexture();
+    return face != nullptr && IsGroveTwigAtlasName(face->Name());
+}
+
+// GROVE-LOOK2: the near level's opaque leaf pieces get the same one-crown-per-tree (crown occlusion and the
+// crown's sun block in fs_gpu): inner leaves darker than the lit outer shell. WGR_GROVE_LEAF_LOOK=0 = off.
+static bool SectionIsGroveCrown(const ShapeSection& section)
+{
+    if (SectionIsGroveTwig(section))
+        return true;
+    Texture* face = section.properties.GetTexture();
+    return GroveLeafLookEnabled() && face != nullptr && IsGroveLeafAtlasName(face->Name());
+}
+
+// GROVE-LOOK2 round 8: a Grove crown's radius from the HORIZONTAL spread of its leaves (1.3 x the RMS radius a
+// uniform ball with that horizontal spread has: sqrt(1.5 x mean(dx^2 + dz^2))). The 3D RMS made a tall narrow
+// crown (a spruce: 15 m of cone, 2-3 m wide) a sphere ~3x wider than the tree, so every needle card sat deep inside
+// it and fs_gpu's crown sun term (WGR_GROVE_TWIG_CROWN_SUN, Beer-Lambert along the sun ray) took ~all of its direct
+// sun: black conifer singles and edge spruces. Round crowns barely change. WGR_GROVE_CROWN_RADIUS_H=0 = old 3D RMS.
+static bool GroveCrownRadiusHorizontal()
+{
+    static const bool on = []
+    {
+        const char* v = std::getenv("WGR_GROVE_CROWN_RADIUS_H");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+
+static double GroveCrownRadius(double sumD2, double sumH2, uint64_t n)
+{
+    return GroveCrownRadiusHorizontal() ? 1.3 * std::sqrt(1.5 * sumH2 / double(n)) : 1.3 * std::sqrt(sumD2 / double(n));
+}
+
+// The crown as an ELLIPSOID: vertical semi-axis = aspect x the horizontal radius, aspect = RMS vertical spread over
+// RMS spread per horizontal axis (1 for a ball, ~3-5 for a spruce). With the horizontal radius alone a spruce's
+// crown ball sat above its lower whorls and the sun path through it still blacked them (village spruces at 200 m);
+// the ellipsoid follows the cone. vs_gpu / fs_gpu scale y by 1 / aspect. 1 when WGR_GROVE_CROWN_RADIUS_H=0.
+static double GroveCrownAspect(double sumV2, double sumH2)
+{
+    if (!GroveCrownRadiusHorizontal() || !(sumH2 > 0.0))
+        return 1.0;
+    return std::clamp(std::sqrt(sumV2 / (0.5 * sumH2)), 1.0, 4.8);
+}
+
+static void CollapseGroveTwigCrown(const Shape& s, const std::vector<SVertex>& verts, std::vector<WgrVec4>& centres,
+                                   std::vector<uint32_t>& comp)
+{
+    if (!GroveTwigLookEnabled())
+        return;
+    const auto corners = [&](auto&& visit)
+    {
+        for (int i = 0; i < s.NSections(); i++)
+        {
+            const ShapeSection& sec = s.GetSection(i);
+            if (!SectionIsGroveCrown(sec))
+                continue;
+            for (Offset f = sec.beg; f < sec.end; s.NextFace(f))
+            {
+                const Poly& poly = s.Face(f);
+                for (int c = 0; c < poly.N(); c++)
+                {
+                    const uint32_t v = uint32_t(poly.GetVertex(c));
+                    if (v < verts.size())
+                        visit(verts[v].pos);
+                }
+            }
+        }
+    };
+    double sx = 0, sy = 0, sz = 0;
+    uint64_t n = 0;
+    corners([&](const Vector3P& p) { sx += p.X(); sy += p.Y(); sz += p.Z(); n++; });
+    if (n == 0)
+        return;
+    const double cx = sx / double(n), cy = sy / double(n), cz = sz / double(n);
+    double s2 = 0, h2 = 0;
+    corners([&](const Vector3P& p)
+            {
+                const double dx = p.X() - cx, dy = p.Y() - cy, dz = p.Z() - cz;
+                s2 += dx * dx + dy * dy + dz * dz;
+                h2 += dx * dx + dz * dz;
+            });
+    // w = radius + 1000 x round(10 x aspect) when the crown is taller than wide (vs_gpu splits it again)
+    const double aspect = GroveCrownAspect(s2 - h2, h2);
+    const int aspectCode = aspect > 1.05 ? int(std::lround(aspect * 10.0)) : 0;
+    const float radius = float(GroveCrownRadius(s2, h2, n));
+    if (!(radius > 0.0f))
+        return;
+    static int logged = 0;
+    if (logged++ < 4)
+        LOG_INFO(Graphics, "GROVE-TWIG crown: {} card crowns -> 1, centre ({:.2f}, {:.2f}, {:.2f}) radius {:.2f} m",
+                 centres.size(), cx, cy, cz, radius);
+    centres.assign(1, WgrVec4{float(cx), float(cy), float(cz), std::min(radius, 999.0f) + 1000.0f * float(aspectCode)});
+    comp.assign(verts.size(), 0u);
 }
 
 } // namespace
@@ -13670,7 +15248,7 @@ void EngineWgpu::PublishGeometryPageFixtureObservation(const WgrFrame& frame, in
     report.demandViews.enabled=demandViewsEnabled;
     if(demandViewsEnabled&&report.mainFrameReturned) {
         WgrDemandViewSnapshot snapshot;
-        if(wgr_demand_view_snapshot(_renderer,&snapshot,sizeof(snapshot),1)==1&&
+        if(wgr_demand_view_snapshot(WGR_OWNED(_renderer),&snapshot,sizeof(snapshot),1)==1&&
            snapshot.version==1&&snapshot.struct_bytes==sizeof(snapshot)&&
            snapshot.view_count==36&&snapshot.status>=1&&snapshot.status<=3&&
            snapshot.generation&&snapshot.generation!=UINT64_MAX&&snapshot.instance_epoch&&
@@ -13706,7 +15284,7 @@ void EngineWgpu::PublishGeometryPageFixtureObservation(const WgrFrame& frame, in
     }
     if(report.mainFrameReturned) {
         WgrGeometryPassFacts f{};
-        if(wgr_geometry_pass_facts(_renderer,&f,sizeof(f),2)==1 &&
+        if(wgr_geometry_pass_facts(WGR_OWNED(_renderer),&f,sizeof(f),2)==1 &&
             f.version==2 && f.struct_bytes==sizeof(f) && f.enabled==1 && !f.reserved && !f.reserved2 &&
             f.frame>0 && f.frame!=UINT64_MAX && f.cascade_count<=4 && f.local_count<=24) {
             auto& p=report.passFacts;
@@ -13730,7 +15308,7 @@ void EngineWgpu::PublishGeometryPageFixtureObservation(const WgrFrame& frame, in
         valid=valid && fixture->rendererMeshes[i]!=0;
     }
     std::array<WgrMeshHandleFact,64> facts{}; WgrMeshHandleFactSummary summary{};
-    if(valid) valid=wgr_get_mesh_handle_facts(_renderer,WgrSlice<uint64_t>{fixture->rendererMeshes.data(),uint32_t(fixture->meshes.size())},
+    if(valid) valid=wgr_get_mesh_handle_facts(WGR_OWNED(_renderer),WgrSlice<uint64_t>{fixture->rendererMeshes.data(),uint32_t(fixture->meshes.size())},
         facts.data(),fixture->meshes.size(),&summary)!=0 && summary.complete==1 && !summary.flags && !summary.duplicate_handles &&
         summary.handles_requested==fixture->meshes.size() && summary.handles_inspected==fixture->meshes.size() &&
         !summary.invalid && !summary.reserved && summary.record_scope_valid==1 &&
@@ -13840,7 +15418,7 @@ void EngineWgpu::PublishGeometryPageFixtureObservation(const WgrFrame& frame, in
         // Same serialized renderer-owner operation, after actual render status0 and full private association cut.
         // No live GScene/Camera getters, no new I/O/worker work, and no selection mutation.
         WgrMainCameraTuple tuple{};report.cameraTupleStatus=7;
-        if(report.mainFrameReturned&&wgr_main_camera_tuple(_renderer,&tuple,sizeof(tuple),1)==1&&
+        if(report.mainFrameReturned&&wgr_main_camera_tuple(WGR_OWNED(_renderer),&tuple,sizeof(tuple),1)==1&&
             tuple.version==1&&tuple.struct_bytes==sizeof(tuple)&&!tuple.reserved&&tuple.status>=1&&tuple.status<=6) {
             report.cameraTupleStatus=tuple.status;report.cameraTupleGeneration=tuple.generation;
             report.cameraTupleVersion=tuple.version;report.cameraTupleStructBytes=tuple.struct_bytes;
@@ -13965,6 +15543,51 @@ float EngineWgpu::MaterialSpecularScale(const ShapeSection& section, uint64_t sp
 // A procedural SMDI stand-in is a genuine constant (`color(1,0,1,0,SMDI)` is a
 // specular level of zero) and is generated like any other, so it binds here too --
 // which matters, because on the Super family they outnumber the file maps.
+// PIPE-WARM-WAIT (2026-12-01): the mission loading screen holds until the object pipelines the
+// renderer has queued (start-up prewarm list plus anything asked for since) are built. Only after a
+// shader change is there anything to wait for; a warm cache returns at once. Meanwhile the boost
+// workers help, and the progress bar advances by finished pipelines.
+// WGR_PIPELINE_WAIT_MAX_S caps the wait (default 300 s, 0 = do not wait).
+void EngineWgpu::WaitPipelinesWarm()
+{
+    static const int maxSeconds = []
+    {
+        const char* value = std::getenv("WGR_PIPELINE_WAIT_MAX_S");
+        return value && *value ? std::max(0, std::atoi(value)) : 300;
+    }();
+    if (maxSeconds <= 0)
+        return;
+    uint32_t pending = wgr_pipelines_pending();
+    if (pending == 0)
+        return;
+    const uint32_t first = pending;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto limit = t0 + std::chrono::seconds(maxSeconds);
+    LOG_INFO(Graphics, "PIPE-WARM-WAIT: loading screen waits for {} object pipelines (cap {} s)", first,
+             maxSeconds);
+    wgr_pipelines_boost(1);
+    ProgressAdd(float(first));
+    uint32_t shown = first;
+    while (pending > 0 && std::chrono::steady_clock::now() < limit)
+    {
+        ProgressRefresh();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        pending = wgr_pipelines_pending();
+        if (pending < shown)
+        {
+            ProgressAdvance(float(shown - pending));
+            shown = pending;
+        }
+    }
+    wgr_pipelines_boost(0);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+    if (pending == 0)
+        LOG_INFO(Graphics, "PIPE-WARM-WAIT: {} pipelines ready after {} ms", first, ms.count());
+    else
+        LOG_WARN(Graphics, "PIPE-WARM-WAIT: gave up after {} ms, {} of {} pipelines still compiling", ms.count(),
+                 pending, first);
+}
+
 uint64_t EngineWgpu::ResolveMaterialSpecularMap(const ShapeSection& section)
 {
     if (!section.surfMat)
@@ -15623,6 +17246,47 @@ render::RegistrationCost EngineWgpu::QueryRegistrationCost(const LODShapeWithSha
         });
 }
 
+// CLUSTER-LOD switches (docs/handover/CLUSTER-LOD-STATIC.md). Default ON again since 2026-11-18 (off 11-17..18 cost Grove forests 3x GPU, 24 vs 66-72 ms; WGR_CLUSTER_LOD=0 off): builds a cluster
+// DAG for every retained model whose finest registered level has at least
+// WGR_CLUSTER_LOD_MIN_TRIS triangles (default 4096); the renderer reads the same switch.
+static bool ClusterLodEnabled()
+{
+    static const bool on = [] { const char* v = std::getenv("WGR_CLUSTER_LOD"); return !(v && std::strcmp(v, "0") == 0); }();
+    return on;
+}
+static uint32_t ClusterLodMinTriangles()
+{
+    static const uint32_t n = [] {
+        const char* v = std::getenv("WGR_CLUSTER_LOD_MIN_TRIS");
+        const long parsed = v ? std::strtol(v, nullptr, 10) : 0;
+        return parsed > 0 ? uint32_t(parsed) : 4096u;
+    }();
+    return n;
+}
+static uint32_t ClusterLodClusterTriangles()
+{
+    static const uint32_t n = [] {
+        const char* v = std::getenv("WGR_CLUSTER_LOD_TRIS");
+        const long parsed = v ? std::strtol(v, nullptr, 10) : 0;
+        return parsed >= 32 && parsed <= 256 ? uint32_t(parsed) : 128u;
+    }();
+    return n;
+}
+// GROVE-OPAQUE (docs/handover/GROVE-TREES.md): a model whose LOD 0 carries `clusterfoliage=1` (Grove's
+// opaque-leaf trees) builds its DAG with the sloppy fallback, so its separate leaves simplify at all.
+// WGR_CLUSTER_FOLIAGE=0 ignores the property (the leaves then stay one stuck level: no reduction).
+static bool ClusterFoliageEnabled()
+{
+    static const bool on = [] { const char* v = std::getenv("WGR_CLUSTER_FOLIAGE"); return !(v && std::strcmp(v, "0") == 0); }();
+    return on;
+}
+
+static bool ClusterLodPermissive()
+{
+    static const bool on = [] { const char* v = std::getenv("WGR_CLUSTER_LOD_PERMISSIVE"); return v && v[0] == '1'; }();
+    return on;
+}
+
 uint32_t EngineWgpu::RegisterGpuModel(LODShapeWithShadow* shape, bool earthRoadCoverage)
 {
     if (auto found = _gpuModels.find(shape); found != _gpuModels.end())
@@ -15794,6 +17458,7 @@ uint32_t EngineWgpu::RegisterGpuModel(LODShapeWithShadow* shape, bool earthRoadC
     } textureCaptureScope{_wbank};
 
     std::vector<WgrModelLod> lods;
+    std::vector<int> lodShapeLevels; // FOREST-PROXY: the shape level of each registered LOD
     std::vector<WgrModelSection> sections;
     std::vector<WgrModelMaterial> materials;
     bool eligible = true;
@@ -15813,6 +17478,19 @@ uint32_t EngineWgpu::RegisterGpuModel(LODShapeWithShadow* shape, bool earthRoadC
     // rest. Neither => Full (the GPU draws the whole object; the CPU draw is suppressed).
     bool hasProxies = false;
     bool hasComplement = false;
+    // CLUSTER-LOD (default on; WGR_CLUSTER_LOD=0 off): the finest registered level's mesh data, for the DAG.
+    struct ClusterCapture
+    {
+        bool wanted = false, valid = false;
+        bool foliage = false; // GROVE-OPAQUE: LOD 0 says `clusterfoliage=1` (and WGR_CLUSTER_FOLIAGE != 0)
+        int level = -1, firstRegisteredLevel = -2;
+        std::vector<SVertex> verts;
+        std::vector<uint32_t> indices;
+        // GROVE-TAPER: per section of the captured level, in push order: Grove bark (`*_bark_co.paa`), which a
+        // foliage DAG must simplify as a surface, not thin or sloppy-simplify like the leaves.
+        std::vector<uint8_t> wood;
+    } clusterCapture;
+    clusterCapture.wanted = ClusterLodEnabled();
 
     // Legacy A1 vegetation under `ca\plants` is present in the object stream, but several
     // card/branch sections disappear after retained-model ownership (visible around Sara
@@ -16047,8 +17725,24 @@ uint32_t EngineWgpu::RegisterGpuModel(LODShapeWithShadow* shape, bool earthRoadC
         {
             break;
         }
+        if (AdmitTraced(shape))
+        {
+            static int n = 0;
+            if (n++ < 24)
+                LOG_INFO(Graphics, "ADMIT-TRACE level {} {} res={} verts={} sections={} proxies={} owned={} proxyonly={} complement={}",
+                         shape->Name(), level, shape->Resolution(level), s->NVertex(), s->NSections(), s->NProxies(),
+                         levelHasOwned ? 1 : 0, s->FindProperty("proxyonly") >= 0 ? 1 : 0, hasComplement ? 1 : 0);
+        }
         if (!levelHasOwned)
         {
+            // FOREST-PROXY: a `proxyonly` level (a forest block whose trees are proxies, drawn as their own
+            // instances) registers EMPTY instead of being skipped, so the cull picks "nothing" for the block
+            // near the camera rather than its next, coarse level drawn over the trees.
+            if (s->FindProperty("proxyonly") >= 0)
+            {
+                lods.push_back(WgrModelLod{shape->Resolution(level), U32(sections.size()), 0u, 0u});
+                lodShapeLevels.push_back(level);
+            }
             continue;
         }
         // Terrain-conformed shapes (ClipLand fences / individual vegetation): the GPU-driven
@@ -16101,6 +17795,23 @@ uint32_t EngineWgpu::RegisterGpuModel(LODShapeWithShadow* shape, bool earthRoadC
                 render::mesh::BuildVertices(*s, verts.data());
             }
             render::mesh::BuildIndices(*s, indices.data());
+            if (VertexCacheOrderFor(mapType))
+                VertexCacheOrder(*s, indices);
+        }
+        // CLUSTER-LOD: keep a copy of the finest registered level's exact mesh data (only while
+        // no LOD is registered yet, so the copy that survives is lods[0]'s -- checked below).
+        if (clusterCapture.wanted && lods.empty())
+        {
+            clusterCapture.valid = !isForest && !levelConform && mapType != MapChurch &&
+                                   uint32_t(ni / 3) >= ClusterLodMinTriangles();
+            if (clusterCapture.valid)
+            {
+                clusterCapture.verts = verts;
+                clusterCapture.indices.assign(indices.begin(), indices.end());
+                clusterCapture.level = level;
+                clusterCapture.wood.clear();
+                clusterCapture.foliage =ClusterFoliageEnabled() && s->FindProperty("clusterfoliage") >= 0;
+            }
         }
         // §9 Approach A: for forests, flood-fill this LOD into per-tree components and bake each
         // vertex's crown-centre index into its conform word (forests are mode 0/1 conform, which
@@ -16111,9 +17822,15 @@ uint32_t EngineWgpu::RegisterGpuModel(LODShapeWithShadow* shape, bool earthRoadC
         // where the real base exists (REN-THR-008).
         std::vector<WgrVec4> crownCentres;
         std::vector<uint32_t> crownComp;
-        if (isForest)
+        // FOREST-PROXY: a forest tree drawn as its block's proxy child (`forestcrowns`) keeps the forest's
+        // per-crown radial normals (its instance says WGR_INSTANCE_CANOPY_FOREST, EmitGpuProxies)
+        if (isForest || s->FindProperty("forestcrowns") >= 0)
         {
             BuildForestCrownComponents(verts, indices, crownCentres, crownComp);
+            // GROVE-TWIG-FIX: Grove's baked twig cards float free of the wood, so the flood fill gives
+            // every card its own "crown" and bends its normals around the card's own centre.
+            if (!isForest)
+                CollapseGroveTwigCrown(*s, verts, crownCentres, crownComp);
         }
         // Both halves of this are 32-bit now: VertexIndex (Core/Types.hpp) and the
         // wgr_mesh_create index slice. The pool buffer was always Uint32 and merely
@@ -16181,6 +17898,7 @@ uint32_t EngineWgpu::RegisterGpuModel(LODShapeWithShadow* shape, bool earthRoadC
             lm.mesh = mesh;
             lm.level = level;
             lm.streamable = !isForest && !levelConform && shape->GetMapType() != MapChurch;
+            lm.vertexCacheOrder = VertexCacheOrderFor(mapType);
             lm.bytes = uint64_t(nv) * sizeof(SVertex) + uint64_t(ni) * sizeof(uint32_t);
             levelMeshes.push_back(lm);
         }
@@ -16200,6 +17918,7 @@ uint32_t EngineWgpu::RegisterGpuModel(LODShapeWithShadow* shape, bool earthRoadC
 
         const uint32_t base = U32(sections.size());
         uint32_t count = 0;
+        std::vector<int> levelSourceSections; // TREE-LOD-CELLS: the shape section of each pushed one
         // The section loop: classification (which uploads the face texture and classifies its
         // alpha), material resolution (.rvmat/.emat reads on first sight, their maps' uploads),
         // and the flags. Inclusive of the texture buckets TextureWgpu fills; LandSave subtracts.
@@ -16482,6 +18201,51 @@ uint32_t EngineWgpu::RegisterGpuModel(LODShapeWithShadow* shape, bool earthRoadC
             // stands in. Ordering matters: ResolveMaterialBaseColour above is what
             // populates the translation cache both of these read.
             mat.specular_texture_id = ResolveMaterialSpecularMap(s->GetSection(i));
+            // OFP-MATERIALS (WGR_OFP_MATERIALS=1): an OFP section names no RVMAT, so its SMDI / AS lanes are empty.
+            // A replacement that ships its own PBR map (materials.json arh / orm) binds it in the SMDI lane; every
+            // section gets its family's roughness / metal / reflectance (OfpMaterial.hpp) in ofp_pbr.
+            if (OfpMaterialsEnabled() && s->GetSection(i).surfMat.IsNull())
+            {
+                Texture* face = s->GetSection(i).properties.GetTexture();
+                const char* faceName = face != nullptr ? face->Name() : nullptr;
+                if (faceName != nullptr && *faceName)
+                {
+                    OfpMaterial::Params p = ResolveOfpMaterial(faceName, shape->Name(), false);
+                    uint32_t ofpFlags = 0;
+                    if (const auto* legacy = _materialDebug.legacyEnhancement ? _wbank->LegacyPbr(faceName) : nullptr)
+                    {
+                        if (!legacy->family.empty())
+                            if (const auto f = OfpMaterial::FamilyFromName(legacy->family); f != OfpMaterial::Family::None)
+                                p = OfpFamilyPreset(f);
+                        if (legacy->roughness >= 0.0f) p.roughness = legacy->roughness;
+                        if (legacy->metal >= 0.0f) p.metal = legacy->metal;
+                        if (legacy->reflectance >= 0.0f) p.reflectance = legacy->reflectance;
+                        if (!legacy->pbr.empty() && mat.specular_texture_id == 0)
+                        {
+                            Ref<Texture> pbrTex = _wbank->Load(legacy->pbr.c_str());
+                            auto* pbrWgpu = static_cast<TextureWgpu*>(pbrTex.GetRef());
+                            if (const uint64_t h = pbrWgpu ? pbrWgpu->EnsureUploaded() : 0)
+                            {
+                                mat.specular_texture_id = h;
+                                ofpFlags |= OfpMaterial::kFlagOwnMap | (legacy->pbrOrm ? OfpMaterial::kFlagOrm : 0u) |
+                                            (legacy->aoInAlbedo ? OfpMaterial::kFlagAoInAlbedo : 0u);
+                                // the map's own roughness replaces the preset; the albedo derivation is for
+                                // textures that have nothing else
+                                p.derive = 0.0f;
+                            }
+                        }
+                    }
+                    // An RVMAT-less SMDI cannot exist; any specular map bound by now is ours or absent.
+                    const auto packed = OfpMaterial::Pack(p, ofpFlags);
+                    mat.ofp_pbr[0] = packed[0];
+                    mat.ofp_pbr[1] = packed[1];
+                    static std::atomic<int> loggedOfp{0};
+                    if (loggedOfp.fetch_add(1, std::memory_order_relaxed) < 24)
+                        LOG_INFO(Graphics, "OFP-MATERIALS section: model={} texture={} family={} rough={:.2f} metal={:.2f} map={}",
+                                 shape->Name(), faceName, OfpMaterial::FamilyName(p.family), p.roughness, p.metal,
+                                 (ofpFlags & OfpMaterial::kFlagOwnMap) != 0 ? 1 : 0);
+                }
+            }
             // Stage1. Same ordering dependency: the translation cache is populated
             // by ResolveMaterialBaseColour above.
             bool normalRgPacked = false;
@@ -16499,12 +18263,157 @@ uint32_t EngineWgpu::RegisterGpuModel(LODShapeWithShadow* shape, bool earthRoadC
             // every material that names none exactly where it was.
             mat.normal_power = ResolveMaterialNormalPower(s->GetSection(i));
             mat.far_normals = ResolveMaterialFarNormals(s->GetSection(i));
+            // GROVE-LOOK2: a Grove tree drawn as its own instance (not a merged forest) has no crown table, so
+            // its crown -- centre height and outer radius, model metres, the trunk at the origin -- rides in
+            // far_normals with bit 13 (native crown) clear: bit 31 = Grove crown, bits 0-11 radius, 14-25
+            // centre y (0.1 m). vs_gpu then gives its leaves and twig cards the crown occlusion and fs_gpu
+            // the crown's sun block (inner leaves darker than the lit shell).
+            if (mat.far_normals == 0u && GroveLeafLookEnabled() && SectionIsGroveCrown(s->GetSection(i)))
+            {
+                double sy = 0.0, sx = 0.0, sz = 0.0;
+                uint64_t n = 0;
+                const auto each = [&](auto&& visit)
+                {
+                    for (int k = 0; k < s->NSections(); k++)
+                    {
+                        const ShapeSection& cs = s->GetSection(k);
+                        if (!SectionIsGroveCrown(cs))
+                            continue;
+                        for (Offset f = cs.beg; f < cs.end; s->NextFace(f))
+                        {
+                            const Poly& poly = s->Face(f);
+                            for (int c = 0; c < poly.N(); c++)
+                                visit(s->Pos(poly.GetVertex(c)));
+                        }
+                    }
+                };
+                each([&](const Vector3& p) { sx += p.X(); sy += p.Y(); sz += p.Z(); n++; });
+                if (n > 0)
+                {
+                    const double cx = sx / double(n), cy = sy / double(n), cz = sz / double(n);
+                    double s2 = 0.0, h2 = 0.0;
+                    each([&](const Vector3& p)
+                         {
+                             const double dx = p.X() - cx, dy = p.Y() - cy, dz = p.Z() - cz;
+                             s2 += dx * dx + dy * dy + dz * dz;
+                             h2 += dx * dx + dz * dz;
+                         });
+                    const double radius = GroveCrownRadius(s2, h2, n);
+                    // bits 26-30: the crown's aspect, 1 + q / 8 (see GroveCrownAspect)
+                    const uint32_t aq = uint32_t(std::clamp(std::lround((GroveCrownAspect(s2 - h2, h2) - 1.0) * 8.0), 0L, 31L));
+                    const uint32_t rq = uint32_t(std::clamp(radius * 10.0, 1.0, 4095.0));
+                    const uint32_t yq = uint32_t(std::clamp(cy * 10.0, 0.0, 4095.0));
+                    mat.far_normals = 0x80000000u | rq | (yq << 14) | (aq << 26);
+                    static int loggedCrown = 0;
+                    if (loggedCrown++ < 4)
+                        LOG_INFO(Graphics, "GROVE-CROWN section: model={} lod={} section={} centre y {:.2f} radius {:.2f} m",
+                                 shape->Name(), level, i, cy, radius);
+                }
+            }
+            // FOREST-TREES paired cutouts: a LOD that says `facepairs=1` (the generated forest blocks,
+            // ForestBlock.cpp) has the reverse twin of every cutout face at the same place. The cutout
+            // variant is drawn double-sided (RFG-188) and then rejects every non-native back face in the
+            // fragment shader, so each of those cards was rasterised twice in the prepass and colour, and
+            // cast twice (no culling) into every cascade. Variant 2 draws them back-face culled in every
+            // pass: the same pixels, the same depth, half the cutout fragments. Native crowns (far_normals
+            // bit 13) keep their back faces and stay in variant 1. WGR_PAIRED_CUTOUT=0 turns it off.
+            {
+                static const bool pairedCutout = []
+                {
+                    const char* v = std::getenv("WGR_PAIRED_CUTOUT");
+                    return !(v && v[0] == '0' && v[1] == '\0');
+                }();
+                if (pairedCutout && sec.variant == 1u && (mat.far_normals & 0x2000u) == 0u &&
+                    s->FindProperty("facepairs") >= 0)
+                    sec.variant = 2u;
+            }
             // Crown self-occlusion volume; zero lanes when unnamed (no-op).
             {
                 float aoP0[4], aoP1[4];
                 ResolveMaterialCrownAo(s->GetSection(i), aoP0, aoP1);
                 mat.crown_ao_p0 = {aoP0[0], aoP0[1], aoP0[2], aoP0[3]};
                 mat.crown_ao_p1 = {aoP1[0], aoP1[1], aoP1[2], aoP1[3]};
+            }
+            // FOREST-INTERIOR: a LOD that says `forestinterior=<height> <floor>` (the generated forest
+            // blocks, ForestBlock.cpp) darkens its trees' AMBIENT from `floor` at the block's ground to 1 at
+            // `height` metres: under a closed canopy the trunks and lower crowns see little sky, while the
+            // sun still reaches them through the gaps the shadow maps leave. Per vertex (gpu_driven.wgsl
+            // vs_gpu, the crown_ao varying), ambient only in the fragment shader. The block's ground is
+            // model y = 0 (ForestBlock moves the lowest trunk base there). Its crown_ao_p0 is free: forest
+            // canopies never take the model-space crown volume. WGR_FOREST_INTERIOR=0 turns it off.
+            {
+                static const bool forestInterior = []
+                {
+                    const char* v = std::getenv("WGR_FOREST_INTERIOR");
+                    return !(v && v[0] == '0' && v[1] == '\0');
+                }();
+                const bool undergrowthInterior = forestInterior && s->FindProperty("undergrowthinterior") >= 0;
+                const char* interiorName = undergrowthInterior ? "undergrowthinterior" : "forestinterior";
+                const int prop = forestInterior ? s->FindProperty(interiorName) : -1;
+                if (prop >= 0)
+                {
+                    float height = 0.0f, floorAmbient = 1.0f;
+                    if (std::sscanf(static_cast<const char*>(s->PropertyValue(interiorName)), "%f %f", &height,
+                                    &floorAmbient) == 2 && height > 0.0f)
+                    {
+                        sec.flags |= WGR_MODEL_SECTION_FOREST_INTERIOR;
+                        // The generated trees' floor can be lifted without a repack (WGR_TREE_INTERIOR_FLOOR=0.6); the
+                        // undergrowth keeps the value its pack says.
+                        if (!undergrowthInterior)
+                        {
+                            static const float treeFloor = []
+                            {
+                                const char* v = std::getenv("WGR_TREE_INTERIOR_FLOOR");
+                                return v && *v ? static_cast<float>(std::atof(v)) : 0.0f;
+                            }();
+                            floorAmbient = std::max(floorAmbient, treeFloor);
+                        }
+                        mat.crown_ao_p0 = {height, std::clamp(floorAmbient, 0.0f, 1.0f), 0.0f, 0.0f};
+                    }
+                }
+                // BARK-POM: the opaque (bark) sections of a `barkpom` LOD; the shader reads the flag only
+                // when it was built with WGR_BARK_POM=1.
+                if (mat.alpha_ref <= 0.0f && s->FindProperty("barkpom") >= 0)
+                    sec.flags |= WGR_MODEL_SECTION_BARK_POM;
+                // GROVE-TWIG-FIX: Grove's baked twig cards (see CollapseGroveTwigCrown) skip the leaf glow
+                // and the near-field ambient lift in fs_gpu.
+                if (mat.alpha_ref > 0.0f && GroveTwigLookEnabled() && SectionIsGroveTwig(s->GetSection(i)))
+                {
+                    sec.flags |= WGR_MODEL_SECTION_GROVE_TWIG;
+                    static int loggedTwig = 0;
+                    if (loggedTwig++ < 4)
+                        LOG_INFO(Graphics, "GROVE-TWIG section: model={} lod={} section={}", shape->Name(), level, i);
+                }
+                // GROVE-SEASONS (OP_GROVE_SEASONS, default on): the season kind of a Grove leaf / twig-card section
+                // (veg_sway.wgsl grove_season_*). Nothing is set while the flag is off, so the shaders' season
+                // path never runs and the summer crown is the same bytes as before.
+                if (Poseidon::SeasonFoliage::GroveSeasonsEnabled())
+                {
+                    Texture* face = s->GetSection(i).properties.GetTexture();
+                    const unsigned kind = face != nullptr ? GroveSeasonKind(face->Name()) : 0u;
+                    if (kind != 0u)
+                    {
+                        sec.flags |= (kind << WGR_MODEL_SECTION_GROVE_SEASON_SHIFT) & WGR_MODEL_SECTION_GROVE_SEASON_MASK;
+                        static int loggedSeason = 0;
+                        if (loggedSeason++ < 6)
+                            LOG_INFO(Graphics, "GROVE-SEASONS section: model={} lod={} section={} texture={} kind={}",
+                                     shape->Name(), level, i, face->Name(), kind);
+                    }
+                }
+                // GROVE-LOOK2: Grove's opaque leaf pieces (no alpha test) light as leaves, not as bark.
+                if (mat.alpha_ref <= 0.0f && GroveLeafLookEnabled())
+                {
+                    Texture* face = s->GetSection(i).properties.GetTexture();
+                    if (face != nullptr && IsGroveBarkName(face->Name()))
+                        sec.flags |= WGR_MODEL_SECTION_GROVE_BARK;
+                    if (face != nullptr && IsGroveLeafAtlasName(face->Name()))
+                    {
+                        sec.flags |= WGR_MODEL_SECTION_GROVE_LEAF;
+                        static int loggedLeaf = 0;
+                        if (loggedLeaf++ < 4)
+                            LOG_INFO(Graphics, "GROVE-LEAF section: model={} lod={} section={}", shape->Name(), level, i);
+                    }
+                }
             }
             if (nativeCavity)
             {
@@ -16523,6 +18432,42 @@ uint32_t EngineWgpu::RegisterGpuModel(LODShapeWithShadow* shape, bool earthRoadC
             {
                 sec.flags |= WGR_MODEL_SECTION_NORMAL_RG;
             }
+            // OBJECT-POM (the development guidelines 1f2): an opaque section of an `objectpom` LOD with its own normal map (the height
+            // rides that map's R); the shader reads the flag only when built with it (shaders/mod.rs)
+            if (!normalRgPacked && mat.normal_texture_id != 0 && mat.alpha_ref <= 0.0f && s->FindProperty("objectpom") >= 0)
+            {
+                sec.flags |= WGR_MODEL_SECTION_OBJECT_POM;
+            }
+            // OFP-BUILDINGS-V2 (1f2): a retail texture replaced through the material catalogue by an entry with
+            // "pom": true (its normal map's R is a height) gets the same parallax on any model.
+            else if (!normalRgPacked && mat.normal_texture_id != 0 && mat.alpha_ref <= 0.0f && _wbank != nullptr)
+            {
+                Texture* face = s->GetSection(i).properties.GetTexture();
+                float alignRows = 0.0f, alignMetres = 0.0f;
+                if (face != nullptr && face->Name() && *face->Name() &&
+                    _wbank->LegacyMaterialAlignsDownslope(face->Name(), &alignRows, &alignMetres))
+                {
+                    sec.flags |= WGR_MODEL_SECTION_ALIGN_DOWNSLOPE;
+                    // ROOF-ANTITILE: rows per repeat and metres per repeat ride the two detail-normal strengths no
+                    // legacy section uses (native PBR preview only); 1.0 (their default) = not given
+                    if (alignRows > 1.5f)
+                        mat.detail_normal_strength.z = alignRows;
+                    if (alignMetres > 1.5f)
+                        mat.detail_normal_strength.w = alignMetres;
+                    // the quarter-turned UVs leave the model's clamped range: the replacement tiles, so wrap
+                    mat.sampler &= ~U32(Sampler2DFlags::ClampU | Sampler2DFlags::ClampV);
+                    static int loggedAlign = 0;
+                    if (loggedAlign++ < 8)
+                        LOG_INFO(Graphics, "ALIGN-DOWNSLOPE: {} (model {})", face->Name(), shape->Name());
+                }
+                if (face != nullptr && face->Name() && *face->Name() && _wbank->LegacyMaterialHasPom(face->Name()))
+                {
+                    sec.flags |= WGR_MODEL_SECTION_OBJECT_POM;
+                    static int loggedPom = 0;
+                    if (loggedPom++ < 8)
+                        LOG_INFO(Graphics, "OBJECT-POM: catalogue height on {} (model {})", face->Name(), shape->Name());
+                }
+            }
             // DZ-003: an EnvironmentMap in the material is the declaration "this surface is
             // reflective". Rides in the section's flags word (WgrModelMaterial is
             // size-locked); the shader adds a Fresnel-weighted sky reflection for it and
@@ -16536,6 +18481,26 @@ uint32_t EngineWgpu::RegisterGpuModel(LODShapeWithShadow* shape, bool earthRoadC
             if (MaterialEmitsAtNight(s->GetSection(i).surfMat))
             {
                 sec.flags |= WGR_MODEL_SECTION_NIGHT_EMITTER;
+            }
+            // TUNNEL-GLOW: a legacy shining face (lamp glass, signal lamps) had its emissive faded
+            // to zero at every hour like vegetation compensation, so a lit lamp's glass was dark
+            // and nothing could bloom. The shader now lights it at night and under the ground
+            // (gpu_driven.wgsl SECTION_SHINING_GLOW) and keeps the daytime fade itself.
+            if (s->GetSection(i).surfMat.IsNull() &&
+                s->GetSection(i).material == static_cast<int>(MSShining))
+            {
+                sec.flags |= WGR_MODEL_SECTION_NIGHT_EMITTER | WGR_MODEL_SECTION_SHINING_GLOW;
+            }
+            // TUNNEL-LAMPGLASS: an RVMAT light fixture (lamp glass under `\lights\` etc.) keeps its family
+            // cap (0.08 / 0.015) in the open, which left it dark in a tunnel and below every bloom
+            // threshold; the shader lifts it to the shining face's peak under the ground only.
+            // WGR_TUNNEL_LAMPGLASS=0 restores the capped glass everywhere.
+            {
+                const Ref<TexMaterial>& fm = s->GetSection(i).surfMat;
+                if (TunnelLampGlassEnabled() && !fm.IsNull() && StaticEmitterRadianceTarget(fm) < 1.0f && !MaterialIsWindow(fm))
+                {
+                    sec.flags |= WGR_MODEL_SECTION_LIGHT_GLOW_UNDERGROUND;
+                }
             }
             if (MaterialIsReflective(s->GetSection(i)))
             {
@@ -17034,6 +18999,21 @@ uint32_t EngineWgpu::RegisterGpuModel(LODShapeWithShadow* shape, bool earthRoadC
                     }
                 }
             }
+            // LEAFSPEC: a LOD that says `leafspec=<strength> <power>` (the undergrowth's broadleaf plants) gets a
+            // waxy Blinn-Phong sun highlight on its sections: the normal maps break it up per leaf. A material's own
+            // specular wins. WGR_LEAFSPEC=0 turns it off.
+            if (static const bool leafSpecOn = []
+                {
+                    const char* v = std::getenv("WGR_LEAFSPEC");
+                    return !(v && v[0] == '0' && v[1] == '\0');
+                }();
+                leafSpecOn && mat.specular.x + mat.specular.y + mat.specular.z <= 0.0f && s->FindProperty("leafspec") >= 0)
+            {
+                float strength = 0.0f, power = 1.0f;
+                if (std::sscanf(static_cast<const char*>(s->PropertyValue("leafspec")), "%f %f", &strength, &power) == 2 &&
+                    strength > 0.0f)
+                    mat.specular = {strength, strength, strength, power};
+            }
             if (const float specScale = MaterialSpecularScale(s->GetSection(i), mat.specular_texture_id);
                 specScale < 1.0f)
             {
@@ -17083,7 +19063,7 @@ uint32_t EngineWgpu::RegisterGpuModel(LODShapeWithShadow* shape, bool earthRoadC
                     return !(value && value[0] == '0' && value[1] == '\0');
                 }();
                 const auto atlas = forestAtlasEnabled && s->NProxies() == 0 ? ForestSnowSurface::AdmitAtlas(shape->Name(), level, shape->Resolution(level),
-                    face && face->SourceName() ? face->SourceName() : "", sec.variant == 1 && mat.alpha_ref > 0,
+                    face && face->SourceName() ? face->SourceName() : "", (sec.variant == 1 || sec.variant == 2) && mat.alpha_ref > 0,
                     originalAlbedo, ordinary) : ForestSnowSurface::Atlas::None;
                 sec.flags |= ForestSnowSurface::Encode(atlas);
                 static const bool snowAtlasTrace = std::getenv("WGR_TREE_SNOW_TRACE") != nullptr;
@@ -17096,7 +19076,13 @@ uint32_t EngineWgpu::RegisterGpuModel(LODShapeWithShadow* shape, bool earthRoadC
                 sec.flags |= WGR_MODEL_SECTION_NO_OBJECT_SNOW;
             ++g_bakedSections;
             g_bakedSectionTris += sec.index_count / 3;
+            if (clusterCapture.valid && clusterCapture.level == level && lods.empty())
+            {
+                const Texture* woodFace = s->GetSection(i).properties.GetTexture();
+                clusterCapture.wood.push_back(woodFace != nullptr && IsGroveBarkName(woodFace->Name()) ? 1 : 0);
+            }
             sections.push_back(sec);
+            levelSourceSections.push_back(i);
             materials.push_back(mat);
             count++;
             if (render::GObjectAdmitProfile.active)
@@ -17106,13 +19092,197 @@ uint32_t EngineWgpu::RegisterGpuModel(LODShapeWithShadow* shape, bool earthRoadC
         // candidate, but it may have been degenerate). Empty owned LODs are CPU-drawn instead.
         if (count > 0)
         {
-            lods.push_back(WgrModelLod{shape->Resolution(level), base, count, 0});
+            // FOREST-TREES: `shadowcoarser=1` on a LOD (the generated forest blocks' nearest one) makes
+            // the shadow views cast from the next coarser level (is_decal bit 3, cull.wgsl). The main
+            // view is unchanged. WGR_SHADOW_COARSER=0 ignores the property.
+            static const bool shadowCoarser = []
+            {
+                const char* v = std::getenv("WGR_SHADOW_COARSER");
+                return !(v && v[0] == '0' && v[1] == '\0');
+            }();
+            uint32_t lodFlags = shadowCoarser && s->FindProperty("shadowcoarser") >= 0 ? 8u : 0u;
+            // TREE-LOD-FADE: `lodfade=1` on LOD 0 (the generated forest blocks) dithers the main view's
+            // LOD 0 -> 1 switch per pixel instead of popping the whole block (is_decal bit 4, cull.wgsl,
+            // gpu_driven.wgsl lod_fade_rejected). On by default; WGR_TREE_LOD_FADE=0 ignores the property.
+            static const bool treeLodFade = []
+            {
+                const char* v = std::getenv("WGR_TREE_LOD_FADE");
+                return !(v && v[0] == '0' && v[1] == '\0');
+            }();
+            if (treeLodFade && level == 0 && s->FindProperty("lodfade") >= 0)
+                lodFlags |= 16u;
+            // TREE-LOD-CELLS: the LOD 0 and 1 of a `lodfade` model built by cells (ForestBlock --lod-cells
+            // gathers their faces by the cell a tree stands in, then by texture) get each section's model-space
+            // column -- horizontal disc and height range -- packed into the high bits of its variant word
+            // (cull.wgsl cell_skipped). The main view then skips a section outside the frustum, or one on the
+            // side of the fade band where TREE-LOD-FADE rejects every pixel of it anyway (LOD 0 past the far
+            // edge, LOD 1 inside the near edge), so the picture is unchanged and only the work goes. Bits: 0-1 variant, 2 flag, 3-9 / 10-16 centre x / z (1 m, +-63),
+            // 17-22 radius (1 m, <= 63, sway margin included), 23-26 / 27-31 y low / high (3 m, bias 8).
+            // Sections that do not fit the encoding stay unflagged and are always drawn.
+            // WGR_TREE_LOD_CELLS=0 leaves every section unflagged.
+            static const bool treeLodCells = []
+            {
+                const char* v = std::getenv("WGR_TREE_LOD_CELLS");
+                return !(v && v[0] == '0' && v[1] == '\0');
+            }();
+            const bool cellLevel = (lodFlags & 16u) != 0u ||
+                (treeLodFade && level == 1 && shape->LevelOpaque(0) && shape->LevelOpaque(0)->FindProperty("lodfade") >= 0);
+            if (treeLodCells && cellLevel && levelSourceSections.size() == count)
+            {
+                constexpr float kSwayMargin = 3.0f;
+                uint32_t flagged = 0;
+                for (uint32_t k = 0; k < count; ++k)
+                {
+                    WgrModelSection& out = sections[base + k];
+                    if (out.variant > 3u)
+                        continue;
+                    const ShapeSection& sx = s->GetSection(levelSourceSections[k]);
+                    float lo[3] = {1e30f, 1e30f, 1e30f};
+                    float hi[3] = {-1e30f, -1e30f, -1e30f};
+                    for (Offset f = sx.beg; f < sx.end; s->NextFace(f))
+                    {
+                        const Poly& poly = s->Face(f);
+                        for (int v = 0; v < poly.N(); v++)
+                        {
+                            Vector3Val p = s->Pos(poly.GetVertex(v));
+                            for (int a = 0; a < 3; a++)
+                            {
+                                lo[a] = floatMin(lo[a], p[a]);
+                                hi[a] = floatMax(hi[a], p[a]);
+                            }
+                        }
+                    }
+                    if (lo[0] > hi[0])
+                        continue;
+                    const int cx = int(std::lround(0.5f * (lo[0] + hi[0])));
+                    const int cz = int(std::lround(0.5f * (lo[2] + hi[2])));
+                    // farthest corner of the xz box from the rounded centre, + rounding + sway
+                    const float ex = floatMax(std::fabs(hi[0] - float(cx)), std::fabs(lo[0] - float(cx)));
+                    const float ez = floatMax(std::fabs(hi[2] - float(cz)), std::fabs(lo[2] - float(cz)));
+                    const int r = int(std::ceil(std::sqrt(ex * ex + ez * ez) + kSwayMargin));
+                    const int ylo = int(std::floor((lo[1] - kSwayMargin) / 3.0f)) + 8;
+                    const int yhi = int(std::ceil((hi[1] + kSwayMargin) / 3.0f)) + 8;
+                    if (cx < -63 || cx > 63 || cz < -63 || cz > 63 || r > 63 || ylo < 0 || ylo > 15 || yhi < 0 ||
+                        yhi > 31)
+                        continue;
+                    out.variant |= 4u | (uint32_t(cx + 64) << 3) | (uint32_t(cz + 64) << 10) | (uint32_t(r) << 17) |
+                                   (uint32_t(ylo) << 23) | (uint32_t(yhi) << 27);
+                    ++flagged;
+                }
+                static int logged = 0;
+                if (logged < 8 && flagged > 0)
+                {
+                    ++logged;
+                    LOG_INFO(Graphics, "TREE-LOD-CELLS {}: {} of {} LOD {} sections bounded", shape->Name(), flagged,
+                             count, level);
+                }
+            }
+            if (lods.empty())
+                clusterCapture.firstRegisteredLevel = level;
+            lods.push_back(WgrModelLod{shape->Resolution(level), base, count, lodFlags});
+            lodShapeLevels.push_back(level);
             if (!levelMeshes.empty() && levelMeshes.back().level == level)
                 levelMeshes.back().lodIndex = int(lods.size()) - 1;
         }
     }
 
     uint32_t model = WGR_INVALID_MODEL;
+    // CLUSTER-LOD: a DAG over the finest registered level. Its clusters become more sections of
+    // this model (copies of their source section's row, addressing a dedicated cluster mesh) and
+    // their cut data rides the ModelRegister op to wgr_model_set_clusters.
+    std::vector<WgrModelCluster> modelClusters;
+    if (eligible && !lods.empty() && clusterCapture.valid &&
+        clusterCapture.level == clusterCapture.firstRegisteredLevel)
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        const WgrModelLod lod0 = lods[0];
+        const uint64_t lod0Mesh = lod0.section_count ? sections[lod0.section_base].mesh : 0;
+        std::vector<render::cluster::SectionRange> ranges;
+        bool oneMesh = lod0Mesh != 0;
+        for (uint32_t k = 0; k < lod0.section_count && oneMesh; ++k)
+        {
+            const WgrModelSection& sec = sections[lod0.section_base + k];
+            oneMesh = sec.mesh == lod0Mesh;
+            ranges.push_back({sec.index_begin, sec.index_count,
+                              // low bits only: TREE-LOD-CELLS packs a cell column above bit 1
+                              // (cull.wgsl SECTION_VARIANT_MASK), which kept every tree out of the DAG
+                              (sec.variant & 3u) == 0u && materials[lod0.section_base + k].alpha_ref <= 0.0f,
+                              clusterCapture.wood.size() == lod0.section_count && clusterCapture.wood[k] != 0});
+        }
+        render::cluster::Options options;
+        options.clusterTriangles = ClusterLodClusterTriangles();
+        options.permissive = ClusterLodPermissive();
+        options.foliage = clusterCapture.foliage;
+        // WGR_FOLIAGE_THIN=0: foliage DAGs go back to the sloppy fallback (crowns go bare at range).
+        static const bool thinFoliage = []
+        { const char* v = std::getenv("WGR_FOLIAGE_THIN"); return !(v && std::strcmp(v, "0") == 0); }();
+        options.thinFoliage = thinFoliage;
+        render::cluster::Result dag;
+        // CLUSTER-LOD-CACHE: the same DAG from disk when this exact mesh was built before (exact
+        // replay, ClusterLodBuild.hpp); a load used to rebuild every one, 20-26 s on Everon.
+        render::cluster::CacheOutcome cached;
+        if (oneMesh &&
+            render::cluster::BuildCached(clusterCapture.verts, clusterCapture.indices, ranges, options, dag, &cached) &&
+            !dag.vertices.empty())
+        {
+            uint64_t clusterMesh = 0;
+            {
+                _ops.meshCreate++;
+                ResourceOp op;
+                op.kind = ResourceOp::MeshCreate;
+                op.mesh = AllocateProducerMesh();
+                if (op.mesh)
+                {
+                    op.verts = std::move(dag.vertices);
+                    op.indices.assign(dag.indices.begin(), dag.indices.end());
+                    clusterMesh = op.mesh;
+                    _resourceOps.push_back(std::move(op));
+                }
+            }
+            if (clusterMesh)
+            {
+                _gpuMeshes.insert(clusterMesh);
+                modelMeshes.push_back(clusterMesh);
+                const uint32_t first = U32(sections.size());
+                sections.reserve(sections.size() + dag.clusters.size());
+                materials.reserve(materials.size() + dag.clusters.size());
+                modelClusters.reserve(dag.clusters.size());
+                for (const render::cluster::Cluster& c : dag.clusters)
+                {
+                    WgrModelSection sec = sections[lod0.section_base + c.section];
+                    const WgrModelMaterial mat = materials[lod0.section_base + c.section];
+                    sec.mesh = clusterMesh;
+                    sec.index_begin = c.indexBegin;
+                    sec.index_count = c.indexCount;
+                    WgrModelCluster mc{};
+                    mc.section = U32(sections.size());
+                    std::copy(c.sphere, c.sphere + 4, mc.sphere);
+                    std::copy(c.selfBounds, c.selfBounds + 4, mc.self_bounds);
+                    std::copy(c.parentBounds, c.parentBounds + 4, mc.parent_bounds);
+                    mc.self_error = c.selfError;
+                    mc.parent_error = c.parentError;
+                    mc._pad[0] = c.level; // GROVE-OPAQUE level band (cluster_lod.rs model_texels)
+                    mc.flags = options.foliage ? 1u : 0u; // GROVE-OPAQUE: foliage DAG (shadow views cut it)
+                    sections.push_back(sec);
+                    materials.push_back(mat);
+                    modelClusters.push_back(mc);
+                }
+                LOG_INFO(Graphics,
+                         "CLUSTER-LOD {}: level {} {} tris in {} sections -> {} clusters / {} groups, cut {}..{} tris, "
+                         "first section {}, {} ms ({}; key {:.1f} ms, io {:.1f} ms)",
+                         shape->Name(), clusterCapture.level, dag.sourceTriangles, lod0.section_count,
+                         dag.clusters.size(), dag.groups, dag.coarsestTriangles, dag.leafTriangles, first,
+                         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(),
+                         cached.prefetched ? "cache hit, read ahead" : cached.hit ? "cache hit" : cached.stored ? "built, cached" : "built",
+                         cached.keyMs, cached.ioMs);
+                // EARTH-LOAD-TREES: the next launch reads this entry ahead (ClusterLodBuild PrefetchNamed)
+                if (cached.hit || cached.stored)
+                    render::cluster::NoteNameKey(shape->Name(), cached.key);
+            }
+        }
+        clusterCapture.verts = {};
+        clusterCapture.indices = {};
+    }
     if (eligible && !lods.empty() && !sections.empty())
     {
         AdmitTimer ffiTimer(&render::GObjectAdmitProfile.modelRegisterMs);
@@ -17134,7 +19304,118 @@ uint32_t EngineWgpu::RegisterGpuModel(LODShapeWithShadow* shape, bool earthRoadC
         op.lods = std::move(lods);
         op.sections = std::move(sections); // .mesh fields are producer handles; drain translates
         op.materials = std::move(materials);
+        op.clusters = std::move(modelClusters);
         op.name = static_cast<const char*>(shape->Name());
+        // FOREST-VOX (WGR_FOREST_VOX=1, default off): a forest block's coarse levels draw as a
+        // voxel volume baked from LOD 0. The first registered level under an eighth of LOD 0's
+        // triangles (at least 48) is where the mesh turns into a box, and where the volume starts.
+        // On by default (FOREST-VOX-DEFAULT); WGR_FOREST_VOX=0 turns it off, here and in the renderer.
+        static const bool forestVox = [] { const char* v = std::getenv("WGR_FOREST_VOX"); return !(v && v[0] == '0'); }();
+        // WGR_FOREST_VOX_TREES=1 (default off): single trees and bushes too, same rule. The
+        // renderer then sizes its atlas for 128 bricks instead of 32 (forest_vox TREE_COLS).
+        static const bool forestVoxTrees = [] {
+            const char* v = std::getenv("WGR_FOREST_VOX_TREES");
+            return v && v[0] == '1';
+        }();
+        const bool voxCandidate =
+            isForest || (forestVoxTrees && (mapType == MapTree || mapType == MapSmallTree || mapType == MapBush));
+        if (forestVox && voxCandidate && op.lods.size() >= 2 && shape->NLevels() > 0)
+        {
+            const auto lodTris = [&](size_t l) {
+                uint64_t t = 0;
+                const WgrModelLod& lod = op.lods[l];
+                for (uint32_t k = lod.section_base; k < lod.section_base + lod.section_count && k < op.sections.size(); ++k)
+                    t += op.sections[k].index_count / 3;
+                return t;
+            };
+            const uint64_t tris0 = lodTris(0);
+            uint32_t farLevel = 0;
+            // FOREST-PROXY: a level saying `voxsource` is both the far level and what the brick is baked from
+            // (the block's own LOD 0 holds only its trees' proxies).
+            int bakeLevel = 0;
+            for (size_t l = 0; l < op.lods.size() && l < lodShapeLevels.size(); ++l)
+                if (Shape* ls = shape->LevelOpaque(lodShapeLevels[l]); ls && ls->FindProperty("voxsource") >= 0)
+                {
+                    farLevel = U32(l);
+                    bakeLevel = lodShapeLevels[l];
+                    break;
+                }
+            for (size_t l = 1; farLevel == 0 && l < op.lods.size(); ++l)
+                if (lodTris(l) < std::max<uint64_t>(48, tris0 / 8))
+                {
+                    farLevel = U32(l);
+                    break;
+                }
+            uint32_t filled = 0;
+            float voxMaterial[6] = {1, 1, 1, 1, 1, 1};
+            const auto t0 = std::chrono::steady_clock::now();
+            // FOREST-VOX-BC: a warm load takes the baked brick from the disk cache (ForestVoxCache.hpp).
+            bool brickOk = false, brickCached = false;
+            uint64_t brickKey = 0;
+            const std::filesystem::path brickRoot =
+                Poseidon::ForestVoxCache::Enabled() ? Poseidon::ForestVoxCache::DefaultRoot() : std::filesystem::path{};
+            if (farLevel > 0 && !brickRoot.empty())
+            {
+                brickKey = ForestVoxBrickKey(*shape->Level(bakeLevel));
+                Poseidon::ForestVoxCache::Brick cached;
+                if (Poseidon::ForestVoxCache::Load(brickRoot, brickKey, cached))
+                {
+                    op.voxTexels = std::move(cached.texels);
+                    std::copy(cached.bounds, cached.bounds + 6, op.voxBounds);
+                    std::copy(cached.material, cached.material + 6, voxMaterial);
+                    filled = cached.filled;
+                    brickOk = brickCached = true;
+                }
+            }
+            if (farLevel > 0 && !brickOk)
+                brickOk = BakeForestVoxBrick(*shape->Level(bakeLevel), op.voxTexels, op.voxBounds, filled, voxMaterial);
+            if (brickOk && !brickCached && brickKey != 0)
+            {
+                Poseidon::ForestVoxCache::Brick fresh;
+                std::copy(op.voxBounds, op.voxBounds + 6, fresh.bounds);
+                std::copy(voxMaterial, voxMaterial + 6, fresh.material);
+                fresh.filled = filled;
+                fresh.texels = op.voxTexels;
+                Poseidon::ForestVoxCache::Store(brickRoot, brickKey, fresh);
+            }
+            if (farLevel > 0 && brickOk)
+            {
+                op.voxFarLevel = farLevel;
+                LOG_INFO(Graphics, "FOREST-VOX brick {}: far level {} of {} (lod0 {} tris, far {} tris), {} voxels covered, "
+                         "bounds {:.1f},{:.1f},{:.1f}..{:.1f},{:.1f},{:.1f}, {} ms{}", shape->Name(), farLevel, op.lods.size(),
+                         tris0, lodTris(farLevel), filled, op.voxBounds[0], op.voxBounds[1], op.voxBounds[2],
+                         op.voxBounds[3], op.voxBounds[4], op.voxBounds[5],
+                         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(),
+                         brickCached ? " (disk cache)" : "");
+                // The tone question (handover open problem 2): what the mesh multiplies its light by.
+                LOG_INFO(Graphics, "FOREST-VOX material {}: diffuse {:.3f},{:.3f},{:.3f} ambient {:.3f},{:.3f},{:.3f}{}",
+                         shape->Name(), voxMaterial[0], voxMaterial[1], voxMaterial[2], voxMaterial[3], voxMaterial[4],
+                         voxMaterial[5], "");
+                // Grey-scale factors in practice (the OFP blocks' materials are neutral): their mean
+                // goes to the renderer, which scales the sun by the diffuse and the sky by the ambient.
+                op.voxBounds[6] = (voxMaterial[0] + voxMaterial[1] + voxMaterial[2]) / 3.0f;
+                op.voxBounds[7] = (voxMaterial[3] + voxMaterial[4] + voxMaterial[5]) / 3.0f;
+                // Single trees and bushes (WGR_FOREST_VOX_TREES) keep full light. The stock str* trees
+                // fold a diffuse of ~0.25, and their volumes came out far darker than their meshes
+                // (owner's main PC 2026-11-05, run baumton-d624c97, mean luma over the changed pixels
+                // at the edge pose: mesh 67.2, volume with the material 51.4, without 64.0); the forest
+                // blocks the factor was tuned on (luma within 2-3 %) keep it.
+                // WGR_FOREST_VOX_TREE_MATERIAL=1 gives the trees their material again, for the A/B.
+                static const bool treeMaterial = [] {
+                    const char* v = std::getenv("WGR_FOREST_VOX_TREE_MATERIAL");
+                    return v && v[0] == '1';
+                }();
+                if (!isForest && !treeMaterial)
+                {
+                    op.voxBounds[6] = 1.0f;
+                    op.voxBounds[7] = 1.0f;
+                }
+            }
+            else
+            {
+                op.voxTexels.clear();
+            }
+        }
         model = op.model;
         _resourceOps.push_back(std::move(op));
         _gpuModelLodMeshes[shape] = std::move(levelMeshes);
@@ -17143,6 +19424,13 @@ uint32_t EngineWgpu::RegisterGpuModel(LODShapeWithShadow* shape, bool earthRoadC
     // the one most likely to be the answer on imported content: every bail above is narrow and
     // env-gated, while "no section survived ClassifyGpuSection" is what a whole material family
     // the classifier does not recognise looks like.
+    if (AdmitTraced(shape))
+    {
+        static int n = 0;
+        if (n++ < 6)
+            LOG_INFO(Graphics, "ADMIT-TRACE model {} eligible={} reject={} model={} lods={} sections={}", shape->Name(),
+                     eligible ? 1 : 0, AdmitRejectName(rejectWhy), model, lods.size(), sections.size());
+    }
     if (model == WGR_INVALID_MODEL && rejectWhy == AdmitReject::Admitted)
     {
         rejectWhy = AdmitReject::NoOwnedSection;
@@ -17250,6 +19538,8 @@ bool EvictTexturesOnModelRelease()
 
 bool IsTerrainPageTexture(const TextureWgpu* texture)
 {
+    if (texture && texture->TerrainBound())
+        return true;
     const char* name = texture ? texture->Name() : nullptr;
     if (!name)
         return false;
@@ -17750,6 +20040,469 @@ void EngineWgpu::OnShapeDestroyed(const LODShape* shape)
     DestroyGpuModel(key);
 }
 
+// FOREST-EDGE-SOFT (WGR_FOREST_EDGE_SOFT, default on; =0 off). OFP forest blocks are 50 m squares and
+// triangles, so every wood ends in a ruler-straight row. A block side is a forest EDGE where the ground just
+// past it is covered by no other forest block of the landscape object grid (3x3 cells around the block). Trees
+// within 4.5 m of an open side meander out/in along it (value noise in WORLD along-edge coordinates, so
+// collinear neighbours continue the same line), the outer row is thinned, some edge trees are young (0.6-0.9)
+// and some thinned ones stand 3-6 m outside as saplings. A pure function of world positions: deterministic and
+// identical on every machine. Visual only -- collision/AI stay the block's. When a block registers, its
+// registered neighbours are re-composed, so the result does not depend on load order.
+struct EngineWgpu::ForestEdgeCtx
+{
+    struct P2
+    {
+        float x, z;
+    };
+    std::vector<P2> own;                 // this block's tree hull, CCW, world XZ
+    std::vector<std::vector<P2>> others; // neighbouring forest footprints, CCW, world XZ
+};
+
+namespace
+{
+using FeP2 = EngineWgpu::ForestEdgeCtx::P2;
+
+bool ForestEdgeSoftEnabled()
+{
+    static const bool on = [] { const char* v = std::getenv("WGR_FOREST_EDGE_SOFT"); return !(v && v[0] == '0'); }();
+    return on;
+}
+
+std::vector<FeP2> ConvexHullCCW(std::vector<FeP2> p)
+{
+    std::sort(p.begin(), p.end(), [](const FeP2& a, const FeP2& b) { return a.x < b.x || (a.x == b.x && a.z < b.z); });
+    if (p.size() < 3)
+        return p;
+    auto cross = [](const FeP2& o, const FeP2& a, const FeP2& b)
+    { return (a.x - o.x) * (b.z - o.z) - (a.z - o.z) * (b.x - o.x); };
+    std::vector<FeP2> h(2 * p.size());
+    size_t k = 0;
+    for (size_t i = 0; i < p.size(); ++i)
+    {
+        while (k >= 2 && cross(h[k - 2], h[k - 1], p[i]) <= 0.0f)
+            --k;
+        h[k++] = p[i];
+    }
+    for (size_t i = p.size() - 1, t = k + 1; i > 0; --i)
+    {
+        while (k >= t && cross(h[k - 2], h[k - 1], p[i - 1]) <= 0.0f)
+            --k;
+        h[k++] = p[i - 1];
+    }
+    h.resize(k - 1);
+    return h;
+}
+
+// max over edges of the outward distance: <= 0 inside a CCW convex polygon
+float HullOutside(const std::vector<FeP2>& h, float x, float z)
+{
+    float d = -1.0e9f;
+    for (size_t i = 0; i < h.size(); ++i)
+    {
+        const FeP2& a = h[i];
+        const FeP2& b = h[(i + 1) % h.size()];
+        const float ex = b.x - a.x, ez = b.z - a.z;
+        const float len = std::sqrt(ex * ex + ez * ez);
+        if (len < 1.0e-3f)
+            continue;
+        d = std::max(d, ((x - a.x) * ez - (z - a.z) * ex) / len);
+    }
+    return d;
+}
+
+uint32_t FeHash(int32_t a, int32_t b, uint32_t c)
+{
+    uint32_t h = static_cast<uint32_t>(a) * 0x8da6b343u ^ static_cast<uint32_t>(b) * 0xd8163841u ^ c * 0xcb1ab31fu;
+    h ^= h >> 15;
+    h *= 0x2c1b3c6du;
+    h ^= h >> 12;
+    h *= 0x297a2d39u;
+    h ^= h >> 15;
+    return h;
+}
+float FeHash01(int32_t a, int32_t b, uint32_t c) { return (FeHash(a, b, c) & 0xffffffu) * (1.0f / 16777216.0f); }
+
+// 1D value noise in [0,1], smooth
+float FeNoise(float t, uint32_t seed)
+{
+    const float f = std::floor(t);
+    const float u = t - f;
+    const float s = u * u * (3.0f - 2.0f * u);
+    const int32_t i = static_cast<int32_t>(f);
+    return FeHash01(i, 0, seed) * (1.0f - s) + FeHash01(i + 1, 0, seed) * s;
+}
+
+struct ForestEdgeResult
+{
+    float dx = 0.0f, dz = 0.0f, scale = 1.0f;
+    bool drop = false;
+};
+
+ForestEdgeResult ForestEdgeFor(const EngineWgpu::ForestEdgeCtx& ctx, float bx, float bz)
+{
+    constexpr float kBand = 4.5f;  // only trees this close to a side of the block's tree hull are touched
+    constexpr float kProbe = 8.0f; // probe this far past the tree for a neighbouring forest
+    constexpr float kCover = 3.0f; // a neighbour's tree hull, dilated by this, counts as forest
+    ForestEdgeResult r;
+    const auto& h = ctx.own;
+    if (h.size() < 3)
+        return r;
+    float edgeW = 0.0f, meander = 0.0f, onx = 0.0f, onz = 0.0f;
+    for (size_t i = 0; i < h.size(); ++i)
+    {
+        const FeP2& a = h[i];
+        const FeP2& b = h[(i + 1) % h.size()];
+        float tx = b.x - a.x, tz = b.z - a.z;
+        const float len = std::sqrt(tx * tx + tz * tz);
+        if (len < 1.0f)
+            continue;
+        tx /= len;
+        tz /= len;
+        const float nx = tz, nz = -tx; // outward for CCW
+        const float din = -((bx - a.x) * nx + (bz - a.z) * nz);
+        if (din < -0.5f || din > kBand)
+            continue;
+        const float along = (bx - a.x) * tx + (bz - a.z) * tz;
+        if (along < -kBand || along > len + kBand)
+            continue;
+        const float pd = std::max(din, 0.0f) + kProbe;
+        const float qx = bx + nx * pd, qz = bz + nz * pd;
+        bool covered = false;
+        for (const auto& o : ctx.others)
+            if (o.size() >= 3 && HullOutside(o, qx, qz) <= kCover)
+            {
+                covered = true;
+                break;
+            }
+        if (covered)
+            continue;
+        // canonical along-edge axis in world space, seeded by the edge's line (direction + offset)
+        float cx = tx, cz = tz;
+        if (cx < 0.0f || (cx == 0.0f && cz < 0.0f))
+        {
+            cx = -cx;
+            cz = -cz;
+        }
+        const float t = bx * cx + bz * cz;
+        const float off = (bx * nx + bz * nz) + din;
+        const uint32_t seed = FeHash(static_cast<int32_t>(std::lround(std::atan2(nz, nx) * 10.0f)),
+                                     static_cast<int32_t>(std::lround(off)), 0x5eedu);
+        const float m = (FeNoise(t / 14.0f, seed) * 2.0f - 1.0f) * 2.6f +
+                        (FeNoise(t / 4.5f, seed ^ 0x9e3779b9u) * 2.0f - 1.0f) * 0.9f;
+        const float w = 1.0f - std::clamp(din, 0.0f, kBand) / kBand;
+        r.dx += nx * m * w;
+        r.dz += nz * m * w;
+        if (w > edgeW)
+        {
+            edgeW = w;
+            meander = m;
+            onx = nx;
+            onz = nz;
+        }
+    }
+    if (edgeW <= 0.0f)
+        return r;
+    const float pl = std::sqrt(r.dx * r.dx + r.dz * r.dz);
+    if (pl > 3.5f)
+    {
+        r.dx *= 3.5f / pl;
+        r.dz *= 3.5f / pl;
+    }
+    const int32_t qx = static_cast<int32_t>(std::lround(bx * 4.0f)), qz = static_cast<int32_t>(std::lround(bz * 4.0f));
+    const float h0 = FeHash01(qx, qz, 1u), h1 = FeHash01(qx, qz, 2u), h2 = FeHash01(qx, qz, 3u);
+    if (edgeW > 0.66f) // the outer row: thin it, more in the bays
+    {
+        const float pDrop = 0.3f + 0.2f * std::clamp(-meander / 2.6f, 0.0f, 1.0f);
+        if (h0 < pDrop)
+        {
+            if (h1 < 0.4f && meander > -1.0f) // a sapling a few metres out instead
+            {
+                const float out = 3.0f + 3.0f * h2;
+                r.dx += onx * out;
+                r.dz += onz * out;
+                r.scale = 0.35f + 0.25f * FeHash01(qx, qz, 4u);
+            }
+            else
+                r.drop = true;
+            return r;
+        }
+    }
+    if (h1 < 0.55f * edgeW) // young edge trees
+        r.scale = 0.6f + 0.3f * h2;
+    return r;
+}
+
+// a forest block's tree hull in world XZ (tree bases, as BuildGpuProxyChild places them)
+std::vector<FeP2> ForestTreeHull(const Matrix4& T, Shape& s)
+{
+    std::vector<FeP2> pts;
+    pts.reserve(s.NProxies());
+    for (int i = 0; i < s.NProxies(); ++i)
+    {
+        const ProxyObject& proxy = s.Proxy(i);
+        const LODShapeWithShadow* ps = proxy.obj ? proxy.obj->GetShape() : nullptr;
+        if (!ps)
+            continue;
+        const Matrix4& local = proxy.obj->Transform();
+        const Vector3 base = local.Position() - (local.FastTransform(ps->BoundingCenter()) - local.Position());
+        const Vector3 w = T.FastTransform(base);
+        pts.push_back({w.X(), w.Z()});
+    }
+    return ConvexHullCCW(std::move(pts));
+}
+
+Shape* ForestProxyLevel(LODShapeWithShadow* shape)
+{
+    for (int level = 0; shape && level < shape->NLevels(); ++level)
+    {
+        if (!shape->IsNormalLevel(level))
+            continue;
+        Shape* s = shape->LevelOpaque(level);
+        if (s && s->NProxies() > 0)
+            return s->FindProperty("proxyground") >= 0 ? s : nullptr;
+    }
+    return nullptr;
+}
+
+bool IsStockForestName(const char* name)
+{
+    if (!name)
+        return false;
+    const char* b1 = std::strrchr(name, '\\');
+    const char* b2 = std::strrchr(name, '/');
+    const char* slash = b1 > b2 ? b1 : b2;
+    const char* base = slash ? slash + 1 : name;
+    return (base[0] == 'l' || base[0] == 'L') && (base[1] == 'e' || base[1] == 'E') &&
+           (base[2] == 's' || base[2] == 'S');
+}
+} // namespace
+
+// the forest-edge context of `parent` (whose proxy level is `s`); false when it does not apply. `nbrs`
+// collects the neighbouring per-tree forest blocks (for the re-compose on registration).
+bool EngineWgpu::BuildForestEdgeCtx(const Object* parent, Shape& s, ForestEdgeCtx& out,
+                                    std::vector<Object*>* nbrs) const
+{
+    if (!ForestEdgeSoftEnabled() || !GLandscape || s.FindProperty("proxyground") < 0)
+        return false;
+    out.own = ForestTreeHull(parent->Transform(), s);
+    if (out.own.size() < 3)
+        return false;
+    out.others.clear();
+    const int cx = toIntFloor(parent->Position().X() * InvLandGrid);
+    const int cz = toIntFloor(parent->Position().Z() * InvLandGrid);
+    for (int z = cz - 1; z <= cz + 1; ++z)
+        for (int x = cx - 1; x <= cx + 1; ++x)
+        {
+            if (x < 0 || z < 0 || x >= LandRange || z >= LandRange)
+                continue;
+            const ObjectList& list = GLandscape->GetObjects(z, x);
+            for (int i = 0; i < list.Size(); ++i)
+            {
+                Object* o = list[i];
+                if (!o || o == parent)
+                    continue;
+                LODShapeWithShadow* os = o->GetShape();
+                if (!os)
+                    continue;
+                if (Shape* ps = ForestProxyLevel(os))
+                {
+                    auto hull = ForestTreeHull(o->Transform(), *ps);
+                    if (hull.size() >= 3)
+                        out.others.push_back(std::move(hull));
+                    if (nbrs)
+                        nbrs->push_back(o);
+                }
+                else if (IsStockForestName(os->Name()))
+                {
+                    const Vector3 mn = os->Min(), mx = os->Max();
+                    std::vector<FeP2> box;
+                    for (int c = 0; c < 4; ++c)
+                    {
+                        const Vector3 w = o->Transform().FastTransform(
+                            Vector3((c & 1) ? mx.X() : mn.X(), 0.0f, (c & 2) ? mx.Z() : mn.Z()));
+                        box.push_back({w.X(), w.Z()});
+                    }
+                    out.others.push_back(ConvexHullCCW(std::move(box)));
+                }
+            }
+        }
+    return true;
+}
+
+// FOREST-PROXY: the GPU instance of one proxy child of `s` (the parent's reference LOD). Used when the
+// children are created (EmitGpuProxies) AND when a moved parent re-composes them (SceneObjectMoved): a forest
+// block is dropped onto the ground after it registers, so a creation-only rule was lost on that move (the first
+// measurement drew every tree unscaled, unflagged, to the view distance). Furniture: parentT * proxy transform.
+// A forest block's proxies (`proxyground=<sink>` on that level: ForestBlock --proxy-trees, or any tool writing
+// the same contract, docs/handover/FOREST-TREES-HANDOVER.md "per-tree API") are trees: the proxy frame carries
+// yaw and lean, the triangle's short edge the tree's scale (SetDirectionAndUp drops it), the tree stands on the
+// ground under its own trunk (the block is conformed to its land plane only as a whole), sunk by <sink>, and the
+// instance says WGR_INSTANCE_CANOPY_FOREST and, unless WGR_FOREST_VOX=0, WGR_INSTANCE_FOREST_NEAR: the main-view
+// cull drops it past the FOREST-VOX band, where the block's voxel volume has taken over.
+// FOREST-RELOAD: the resolution of the level a forest block hands its proxy trees over to (its first
+// `voxsource` level past the proxy level, else the next normal level); 0 when there is none. cull.wgsl
+// keeps the block's trees in the main view until that level's FOREST-VOX band has faded in.
+// WGR_FOREST_NEAR_BLOCK_BAND=0 = the old fixed band (A/B from one binary).
+static float ForestBlockHandoverResolution(const LODShapeWithShadow* shape, int refLevel)
+{
+    static const bool blockBand = [] { const char* v = std::getenv("WGR_FOREST_NEAR_BLOCK_BAND"); return !(v && v[0] == '0'); }();
+    if (!blockBand || !shape || refLevel < 0)
+        return 0.0f;
+    int next = -1;
+    for (int level = refLevel + 1; level < shape->NLevels(); ++level)
+    {
+        if (!shape->IsNormalLevel(level))
+            continue;
+        if (next < 0)
+            next = level;
+        if (const Shape* ls = shape->LevelOpaque(level); ls && ls->FindProperty("voxsource") >= 0)
+            return shape->Resolution(level);
+    }
+    return next >= 0 ? shape->Resolution(next) : 0.0f;
+}
+
+// FOREST-DESTRUCT: the trunk base of a forest proxy tree in its block's model frame (BuildGpuProxyChild's rule)
+static Vector3 ForestProxyBaseLocal(const ProxyObject& proxy, const LODShapeWithShadow& pshape)
+{
+    const Matrix4& local = proxy.obj->Transform();
+    return local.Position() - (local.FastTransform(pshape.BoundingCenter()) - local.Position());
+}
+
+// FOREST-DESTRUCT: `v` turned by `angle` about unit `axis` (Rodrigues)
+static Vector3 RotateAbout(Vector3Par v, Vector3Par axis, float angle)
+{
+    const float c = std::cos(angle), sn = std::sin(angle);
+    return v * c + axis.CrossProduct(v) * sn + axis * ((axis * v) * (1.0f - c));
+}
+
+static WgrInstance BuildGpuProxyChild(const Matrix4& parentT, Shape& s, const ProxyObject& proxy,
+                                      const LODShapeWithShadow& pshape, uint32_t model,
+                                      const EngineWgpu::ForestEdgeCtx* edge = nullptr, float handoverRes = 0.0f,
+                                      const Object* parent = nullptr, int tree = -2, int piece = 0)
+{
+    if (s.FindProperty("proxyground") < 0)
+        return BuildGpuProxyInstance(parentT * proxy.obj->Transform(), model);
+    static const bool forestVoxNear = [] { const char* v = std::getenv("WGR_FOREST_VOX"); return !(v && v[0] == '0'); }();
+    const float sink = static_cast<float>(std::atof(static_cast<const char*>(s.PropertyValue("proxyground"))));
+    float scale = 1.0f;
+    if (proxy.selection >= 0)
+    {
+        const NamedSelection& sel = s.NamedSel(proxy.selection);
+        if (sel.Size() == 3)
+        {
+            const Vector3 a = s.Pos(sel[0]), b = s.Pos(sel[1]), c = s.Pos(sel[2]);
+            scale = floatMin(a.Distance(b), floatMin(a.Distance(c), b.Distance(c)));
+            if (!(scale > 0.05f && scale < 20.0f))
+                scale = 1.0f;
+        }
+    }
+    // the trunk base (the tree model's origin) in the parent frame, before the proxy loader moved the position
+    // onto the model's bounding centre
+    const Matrix4& local = proxy.obj->Transform();
+    const Vector3 centreOffset = local.FastTransform(pshape.BoundingCenter()) - local.Position();
+    const Vector3 baseLocal = local.Position() - centreOffset;
+    // FOREST-EDGE-SOFT: shift / shrink / drop the trees along an open block side (ForestEdgeFor)
+    Vector3 base = parentT.FastTransform(baseLocal);
+    ForestEdgeResult er;
+    if (edge)
+        er = ForestEdgeFor(*edge, base.X(), base.Z());
+    if (er.drop)
+        scale *= 1.0e-3f; // a degenerate instance; kept so a later re-compose can bring it back
+    else
+        scale *= er.scale;
+    Matrix4 scaled = local;
+    scaled.SetScale(scale);
+    scaled.SetPosition(baseLocal + centreOffset * scale);
+    Matrix4 world = parentT * scaled;
+    if (er.dx != 0.0f || er.dz != 0.0f)
+    {
+        world.SetPosition(world.Position() + Vector3(er.dx, 0.0f, er.dz));
+        base = base + Vector3(er.dx, 0.0f, er.dz);
+    }
+    float groundY = base.Y();
+    if (GLandscape)
+    {
+        const float ground = GLandscape->SurfaceY(base.X(), base.Z()) - sink - (er.drop ? 50.0f : 0.0f);
+        const Vector3 pos = world.Position();
+        world.SetPosition(Vector3(pos.X(), pos.Y() + ground - base.Y(), pos.Z()));
+        groundY = ground;
+    }
+    // FOREST-DESTRUCT: a felled tree turns about its trunk base (Object::PartTreeFall)
+    // TREE-FALL: a simulated tree (Object::PartTreePose) falls as a body. Piece 0 is the tree's own instance: the
+    // whole tree lying, or the STUMP (cut above the break) of a tree that snapped; piece 1 is the top of a snapped tree
+    // (cut below the break, hinged at it).
+    uint32_t cutFlags = 0;
+    float cutLocal = 0.0f, jagLocal = 0.0f, jagPhase = 0.0f;
+    bool felled = false;
+    if (parent && parent->PartsRemoved())
+    {
+        if (tree == -2)
+            tree = parent->PartTreeAt(baseLocal);
+        Object::PartTreePoseData pose;
+        Vector3 axis;
+        float angle = 0.0f;
+        if (tree >= 0 && parent->PartTreePose(tree, pose))
+        {
+            felled = true;
+            const float sc = std::max(world.Scale(), 1.0e-3f);
+            const Vector3 origin(base.X(), groundY, base.Z()); // the model's origin: the trunk's foot
+            const bool snapped = pose.cutHeight > 0.0f;
+            if (snapped)
+            {
+                cutLocal = pose.cutHeight / sc;
+                jagLocal = std::min(0.3f, 0.12f * pose.cutHeight) / sc;
+                jagPhase = pose.jagPhase;
+            }
+            if (piece == 0 && snapped)
+            {
+                cutFlags = WGR_INSTANCE_TREE_CUT_BELOW; // the stump stands where the tree stood
+            }
+            else
+            {
+                if (snapped)
+                    cutFlags = WGR_INSTANCE_TREE_CUT_ABOVE;
+                Vector3 dir(pose.dirX, 0.0f, pose.dirZ);
+                const Vector3 ax(dir.Z(), 0.0f, -dir.X()); // up x dir: turning about it tips the top toward dir
+                const Vector3 trunk = RotateAbout(Vector3(0.0f, 1.0f, 0.0f), ax, pose.tilt); // the top's axis now
+                auto turn = [&](Vector3Par v) { return RotateAbout(RotateAbout(v, ax, pose.tilt), trunk, pose.roll); };
+                const Vector3 hingeOld = origin + Vector3(0.0f, snapped ? pose.cutHeight : 0.0f, 0.0f);
+                const Vector3 hingeNew = origin + Vector3(0.0f, pose.hingeHeight, 0.0f) - dir * pose.slideBack;
+                Matrix4 turned = world;
+                turned.SetDirectionAndUp(turn(world.Direction()), turn(world.DirectionUp()));
+                turned.SetScale(world.Scale());
+                turned.SetPosition(hingeNew + turn(world.Position() - hingeOld));
+                world = turned;
+            }
+        }
+        else if (piece == 0 && tree >= 0 && parent->PartTreeFall(tree, axis, angle) && angle != 0.0f)
+        {
+            felled = true;
+            const Vector3 pivot(base.X(), groundY + sink, base.Z());
+            Matrix4 turned = world;
+            turned.SetDirectionAndUp(RotateAbout(world.Direction(), axis, angle),
+                                     RotateAbout(world.DirectionUp(), axis, angle));
+            turned.SetScale(world.Scale());
+            turned.SetPosition(pivot + RotateAbout(world.Position() - pivot, axis, angle));
+            world = turned;
+        }
+    }
+    WgrInstance inst = BuildGpuProxyInstance(world, model);
+    // FOREST-DESTRUCT: the trees of a block that has lost one carry it to the view distance (ForestBlockOwnTrees)
+    const bool ownTrees = parent && ForestBlockOwnTrees(*parent);
+    inst.flags |= WGR_INSTANCE_CANOPY_FOREST | (forestVoxNear && !ownTrees ? WGR_INSTANCE_FOREST_NEAR : 0u);
+    if (felled)
+        inst.flags |= WGR_INSTANCE_TREE_FELLED | cutFlags;
+    if (cutFlags != 0u)
+    {
+        inst.conform0.x = cutLocal; // gpu_driven.wgsl tree_cut_pos
+        inst.conform1.y = jagLocal;
+        inst.conform1.z = jagPhase;
+    }
+    if (forestVoxNear && handoverRes > 0.0f)
+        std::memcpy(&inst._pad, &handoverRes, sizeof(float)); // cull.wgsl FOREST-PROXY band (f32 bits)
+    return inst;
+}
+
 // §12d: register the parent's eligible interior furniture proxies as GPU child instances. A
 // proxy rides the parent's transform (world = parentTransform * proxyLocalTransform), so for a
 // static parent it is a static instance. Only Full-coverage proxy shapes (self-contained: no
@@ -17783,6 +20536,10 @@ bool EngineWgpu::EmitGpuProxies(Object* parent, LODShapeWithShadow* shape)
     GpuProxySet set;
     set.refLevel = refLevel;
     const Matrix4 parentT = parent->Transform();
+    const bool forestProxies = s->FindProperty("proxyground") >= 0; // FOREST-PROXY (BuildGpuProxyChild)
+    ForestEdgeCtx edgeCtx;
+    std::vector<Object*> edgeNbrs;
+    const bool edgeOn = forestProxies && BuildForestEdgeCtx(parent, *s, edgeCtx, &edgeNbrs);
     bool allEligible = true; // every proxy moved to the GPU? (gates the parent's Full-downgrade)
     for (int i = 0; i < s->NProxies(); i++)
     {
@@ -17809,8 +20566,19 @@ bool EngineWgpu::EmitGpuProxies(Object* parent, LODShapeWithShadow* shape)
             allEligible = false;
             continue; // this proxy stays on the CPU (Object::DrawProxies draws it)
         }
-        const Matrix4 world = parentT * proxy.obj->Transform();
-        const WgrInstance inst = BuildGpuProxyInstance(world, pmodel);
+        const WgrInstance inst = BuildGpuProxyChild(parentT, *s, proxy, *pshape, pmodel, edgeOn ? &edgeCtx : nullptr,
+                                                    forestProxies ? ForestBlockHandoverResolution(shape, refLevel) : 0.0f,
+                                                    forestProxies ? parent : nullptr);
+        if (forestProxies)
+        {
+            static int traced = 0;
+            if (traced < 3)
+            {
+                ++traced;
+                LOG_INFO(Graphics, "FOREST-PROXY child {} of {}: model {} scale {:.2f} radius {:.1f} flags {}", i,
+                         shape->Name(), pshape->Name(), inst.center.w, pshape->BoundingSphere(), inst.flags);
+            }
+        }
         _ops.instanceAdd++;
         const uint32_t slot = EnqueueInstanceAdd(inst);
         RetainGpuModel(pshape);
@@ -17821,6 +20589,18 @@ bool EngineWgpu::EmitGpuProxies(Object* parent, LODShapeWithShadow* shape)
     if (!set.children.empty())
     {
         _gpuProxies[parent] = std::move(set);
+        // TREE-FALL: a block re-registered with felled trees (streaming): their stumps were built above, their tops here
+        if (forestProxies && parent->PartsRemoved())
+        {
+            SceneObjectPartTreeChanged(parent, 0); // builds the block's fall cache
+            SyncAllForestTops(parent);
+        }
+    }
+    // FOREST-EDGE-SOFT: the registered neighbours saw this block missing; re-compose them (order independence)
+    for (Object* n : edgeNbrs)
+    {
+        if (_gpuProxies.count(n))
+            RecomposeGpuProxyChildren(n);
     }
     return allEligible;
 }
@@ -17838,7 +20618,179 @@ void EngineWgpu::RemoveGpuProxies(const Object* parent)
         EnqueueInstanceRemove(child.slot);
         ReleaseGpuModel(child.shape);
     }
+    // TREE-FALL: the tops of the block's snapped trees (each is one more reference to its tree's model)
+    if (auto cit = _forestFallCache.find(parent); cit != _forestFallCache.end())
+    {
+        for (size_t t = 0; t < cit->second.topSlot.size(); ++t)
+        {
+            if (cit->second.topSlot[t] == UINT32_MAX)
+                continue;
+            const int ci = t < cit->second.childOfTree.size() ? cit->second.childOfTree[t] : -1;
+            _ops.instanceRemove++;
+            EnqueueInstanceRemove(cit->second.topSlot[t]);
+            if (ci >= 0 && ci < static_cast<int>(it->second.children.size()))
+                ReleaseGpuModel(it->second.children[ci].shape);
+        }
+    }
     _gpuProxies.erase(it);
+    _forestFallCache.erase(parent);
+}
+
+// TREE-FALL: the top of a tree that snapped is a second instance of the tree's own model, cut below the break
+// (piece 1 of BuildGpuProxyChild); the tree's own child instance becomes the stump. Created at the first pose,
+// updated while it falls, removed when the tree stands again or the block's proxies go.
+void EngineWgpu::SyncForestTop(Object* obj, int tree)
+{
+    auto pit = _gpuProxies.find(obj);
+    auto cit = _forestFallCache.find(obj);
+    LODShapeWithShadow* shape = obj ? obj->GetShape() : nullptr;
+    if (pit == _gpuProxies.end() || cit == _forestFallCache.end() || !shape || tree < 0)
+        return;
+    ForestFallCache& cache = cit->second;
+    if (static_cast<size_t>(tree) >= cache.childOfTree.size() || cache.childOfTree[tree] < 0)
+        return;
+    if (cache.topSlot.size() <= static_cast<size_t>(tree))
+        cache.topSlot.resize(tree + 1, UINT32_MAX);
+    const GpuProxyChild& child = pit->second.children[cache.childOfTree[tree]];
+    uint32_t& slot = cache.topSlot[tree];
+    Object::PartTreePoseData pose;
+    const bool wantTop = obj->PartsRemoved() && obj->PartTreePose(tree, pose) && pose.cutHeight > 0.0f;
+    if (!wantTop)
+    {
+        if (slot != UINT32_MAX)
+        {
+            _ops.instanceRemove++;
+            EnqueueInstanceRemove(slot);
+            ReleaseGpuModel(child.shape);
+            slot = UINT32_MAX;
+        }
+        return;
+    }
+    Shape* s = shape->LevelOpaque(pit->second.refLevel);
+    if (!s || child.proxyIndex >= s->NProxies())
+        return;
+    const ProxyObject& proxy = s->Proxy(child.proxyIndex);
+    const LODShapeWithShadow* pshape = proxy.obj ? proxy.obj->GetShape() : nullptr;
+    if (!pshape)
+        return;
+    const WgrInstance inst =
+        BuildGpuProxyChild(obj->Transform(), *s, proxy, *pshape, child.model, cache.edgeOn ? cache.edge.get() : nullptr,
+                           ForestBlockHandoverResolution(shape, pit->second.refLevel), obj, tree, 1);
+    if (slot == UINT32_MAX)
+    {
+        _ops.instanceAdd++;
+        slot = EnqueueInstanceAdd(inst);
+        RetainGpuModel(child.shape);
+    }
+    else
+    {
+        _ops.instanceUpdate++;
+        EnqueueInstanceUpdate(slot, inst);
+    }
+}
+
+void EngineWgpu::SyncAllForestTops(Object* obj)
+{
+    auto cit = _forestFallCache.find(obj);
+    if (cit == _forestFallCache.end())
+        return;
+    const int n = static_cast<int>(cit->second.childOfTree.size());
+    for (int t = 0; t < n; ++t)
+        SyncForestTop(obj, t);
+}
+
+// FOREST-DESTRUCT: one tree of a forest block fell further (ForestPlain::SimulateTreeFalls), was felled
+// from a save, or stood up again (ResetStatus). Only that tree's child instance is re-posed: one queued
+// instance update, no re-upload of the block. The block's edge context and the child -> tree map are
+// built once per block that has lost a tree.
+void EngineWgpu::SceneObjectPartTreeChanged(Object* obj, int tree)
+{
+    auto pit = _gpuProxies.find(obj);
+    LODShapeWithShadow* shape = obj ? obj->GetShape() : nullptr;
+    if (pit == _gpuProxies.end() || !shape)
+        return;
+    Shape* s = shape->LevelOpaque(pit->second.refLevel);
+    if (!s || s->FindProperty("proxyground") < 0)
+        return;
+    auto cit = _forestFallCache.find(obj);
+    const bool ownTrees = ForestBlockOwnTrees(*obj);
+    if (cit != _forestFallCache.end() && cit->second.ownTrees != ownTrees)
+    {
+        // the block lost its first tree or stood up again: its own instance and every child change flags
+        cit->second.ownTrees = ownTrees;
+        if (auto it = _gpuInstances.find(obj); it != _gpuInstances.end())
+        {
+            const ConformPlane cp = GpuConformFor(*obj, *shape, _gpuConformShapes.count(shape) != 0);
+            _ops.instanceUpdate++;
+            EnqueueInstanceUpdate(it->second.slot, BuildGpuInstance(*obj, it->second.model, cp));
+        }
+        RecomposeGpuProxyChildren(obj);
+        return;
+    }
+    if (cit == _forestFallCache.end() || cit->second.childTree.size() != pit->second.children.size())
+    {
+        ForestFallCache cache;
+        cache.edge = std::make_shared<ForestEdgeCtx>();
+        cache.edgeOn = BuildForestEdgeCtx(obj, *s, *cache.edge, nullptr);
+        for (const GpuProxyChild& child : pit->second.children)
+        {
+            int t = -1;
+            if (child.proxyIndex < s->NProxies())
+            {
+                const ProxyObject& proxy = s->Proxy(child.proxyIndex);
+                if (proxy.obj && proxy.obj->GetShape())
+                    t = obj->PartTreeAt(ForestProxyBaseLocal(proxy, *proxy.obj->GetShape()));
+            }
+            cache.childTree.push_back(t);
+            if (t >= 0)
+            {
+                if (cache.childOfTree.size() <= static_cast<size_t>(t))
+                    cache.childOfTree.resize(t + 1, -1);
+                cache.childOfTree[t] = static_cast<int>(cache.childTree.size()) - 1;
+            }
+        }
+        static int traced = 0;
+        if (traced < 4)
+        {
+            ++traced;
+            int mapped = 0;
+            for (int t : cache.childTree)
+                mapped += t >= 0 ? 1 : 0;
+            LOG_INFO(Graphics, "FOREST-DESTRUCT {}: {} of {} proxy trees map to a trunk", shape->Name(), mapped,
+                     cache.childTree.size());
+        }
+        cache.ownTrees = false;
+        cit = _forestFallCache.insert_or_assign(obj, std::move(cache)).first;
+        if (ownTrees)
+        {
+            cit->second.ownTrees = true;
+            if (auto it = _gpuInstances.find(obj); it != _gpuInstances.end())
+            {
+                const ConformPlane cp = GpuConformFor(*obj, *shape, _gpuConformShapes.count(shape) != 0);
+                _ops.instanceUpdate++;
+                EnqueueInstanceUpdate(it->second.slot, BuildGpuInstance(*obj, it->second.model, cp));
+            }
+            RecomposeGpuProxyChildren(obj); // every child: flags (and this tree's pose)
+            return;
+        }
+    }
+    const ForestFallCache& cache = cit->second;
+    const Matrix4 parentT = obj->Transform();
+    const float handover = ForestBlockHandoverResolution(shape, pit->second.refLevel);
+    if (tree < 0 || static_cast<size_t>(tree) >= cache.childOfTree.size() || cache.childOfTree[tree] < 0)
+        return;
+    {
+        const GpuProxyChild& child = pit->second.children[cache.childOfTree[tree]];
+        const ProxyObject& proxy = s->Proxy(child.proxyIndex);
+        const LODShapeWithShadow* pshape = proxy.obj ? proxy.obj->GetShape() : nullptr;
+        if (!pshape)
+            return;
+        const WgrInstance inst = BuildGpuProxyChild(parentT, *s, proxy, *pshape, child.model,
+                                                    cache.edgeOn ? cache.edge.get() : nullptr, handover, obj, tree);
+        _ops.instanceUpdate++;
+        EnqueueInstanceUpdate(child.slot, inst);
+    }
+    SyncForestTop(obj, tree);
 }
 
 namespace
@@ -18005,7 +20957,17 @@ void EngineWgpu::ReportDayzDependencyCensus(const Object* parent, const LODShape
 
 void EngineWgpu::SceneObjectCreated(Object* obj)
 {
-    if (!_gpuDriven || !_renderer || !obj)
+    if (obj != nullptr && AdmitTraced(obj->GetShape()))
+    {
+        static int n = 0;
+        if (n++ < 6)
+            LOG_INFO(Graphics, "ADMIT-TRACE created {} gpuDriven={} static={} destroyed={} hidden={} already={}",
+                     obj->GetShape()->Name(), _gpuDriven ? 1 : 0, obj->Static() ? 1 : 0, obj->IsDestroyed() ? 1 : 0,
+                     obj->ScriptHidden() ? 1 : 0, _gpuInstances.count(obj));
+    }
+    // (ScriptHidden: an Arma 2/3 mission hid it with hideObject. Object streaming re-registers
+    // a returning cell's objects through here, and that must not bring it back on screen.)
+    if (!_gpuDriven || !_renderer || !obj || obj->ScriptHidden())
     {
         return;
     }
@@ -18057,6 +21019,16 @@ void EngineWgpu::SceneObjectCreated(Object* obj)
     {
         AdmitTimer registerTimer(&render::GObjectAdmitProfile.registerMs);
         model = RegisterGpuModel(shape);
+    }
+    if (AdmitTraced(shape))
+    {
+        static int n = 0;
+        const auto w = _gpuModelReject.find(shape);
+        const auto c = _gpuModelCoverage.find(shape);
+        if (n++ < 6)
+            LOG_INFO(Graphics, "ADMIT-TRACE registered {} model={} reject={} coverage={}", shape->Name(), model,
+                     w != _gpuModelReject.end() ? AdmitRejectName(w->second) : "(none)",
+                     c != _gpuModelCoverage.end() ? static_cast<int>(c->second) : -1);
     }
     if (model == WGR_INVALID_MODEL)
     {
@@ -18502,7 +21474,8 @@ void EngineWgpu::ClearFarObjects()
 // camera, where the grass system's impostor cards read as flat photographs. GPU-driven like the
 // far tier, but WITHOUT WGR_INSTANCE_FAR_AUTHORED (which pins the coarsest LOD): the cull walks
 // the model's coverage ladder as for any object, so a plant at the camera draws its LOD0.
-bool EngineWgpu::SceneClutterObjectCreated(uint32_t id, LODShapeWithShadow* shape, const Matrix4& transform)
+bool EngineWgpu::SceneClutterObjectCreated(uint32_t id, LODShapeWithShadow* shape, const Matrix4& transform,
+                                           uint32_t flags)
 {
     if (!_gpuDriven || !_renderer || !shape)
         return false;
@@ -18512,7 +21485,7 @@ bool EngineWgpu::SceneClutterObjectCreated(uint32_t id, LODShapeWithShadow* shap
     if (model == WGR_INVALID_MODEL || _gpuConformShapes.count(shape))
         return false;
     WgrInstance inst = BuildGpuProxyInstance(transform, model);
-    inst.flags = 0;
+    inst.flags = flags;
     const uint32_t slot = EnqueueInstanceAdd(inst);
     ++_ops.instanceAdd;
     RetainGpuModel(shape);
@@ -18523,7 +21496,11 @@ bool EngineWgpu::SceneClutterObjectCreated(uint32_t id, LODShapeWithShadow* shap
 void EngineWgpu::UpdateNativeClutter(const Vector3& camera)
 {
     if (_terrain && GLandscape)
+    {
         _terrain->UpdateNativeClutterMeshes(*GLandscape, camera);
+        _terrain->UpdateFloorClutter(*GLandscape, camera);
+        _terrain->UpdateSnowClutter(*GLandscape, camera);
+    }
 }
 
 void EngineWgpu::SceneClutterObjectRemoved(uint32_t id)
@@ -18540,7 +21517,11 @@ void EngineWgpu::SceneClutterObjectRemoved(uint32_t id)
 void EngineWgpu::ClearClutterObjects()
 {
     if (_terrain)
+    {
         _terrain->ResetNativeClutterMeshes(true);
+        _terrain->ResetFloorClutter(true);
+        _terrain->ResetSnowClutter(true);
+    }
     while (!_clutterGpuInstances.empty())
         SceneClutterObjectRemoved(_clutterGpuInstances.begin()->first);
 }
@@ -18588,7 +21569,7 @@ Engine::TemporalInfo EngineWgpu::GetTemporalInfo()
     if (!_renderer)
         return out;
     WgrTemporalInfo w{};
-    wgr_get_temporal_info(_renderer, &w);
+    wgr_get_temporal_info(WGR_OWNED(_renderer), &w);
     out.renderWidth = static_cast<int>(w.render_width);
     out.renderHeight = static_cast<int>(w.render_height);
     out.outputWidth = static_cast<int>(w.output_width);
@@ -18632,6 +21613,34 @@ std::string EngineWgpu::DlssStatusReason()
 #endif
 }
 
+// HW-RT phase 1: the renderer's ray-tracing status text (rt/mod.rs), optional export like the DLSS
+// sentence above, so an older wgpu_renderer.dll still loads and reports "unknown".
+std::string EngineWgpu::GetRayTracingStatus()
+{
+    if (!_renderer)
+        return "Hardware ray tracing: renderer not created.";
+#ifdef _WIN32
+    using GetRtStatusFn = uint32_t (*)(WgrRenderer*, char*, size_t);
+    const HMODULE module = GetModuleHandleA("wgpu_renderer.dll");
+    const auto getStatus =
+        module ? reinterpret_cast<GetRtStatusFn>(GetProcAddress(module, "wgr_get_raytracing_status")) : nullptr;
+    if (!getStatus)
+        return "Hardware ray tracing: unknown (this wgpu_renderer.dll has no status export).";
+    char buf[2048];
+    const uint32_t len = getStatus(_renderer, buf, sizeof(buf));
+    if (len == 0)
+        return {};
+    buf[sizeof(buf) - 1] = 0;
+    return buf;
+#else
+    char buf[2048];
+    if (wgr_get_raytracing_status(WGR_OWNED(_renderer), buf, sizeof(buf)) == 0)
+        return {};
+    buf[sizeof(buf) - 1] = 0;
+    return buf;
+#endif
+}
+
 // The renderer builds every multisampled pipeline against a launch-time sample count,
 // so this cannot apply live. GameApplication seeds WGR_MSAA from graphics.cfg BEFORE
 // the engine exists; here we only record the wish and say when it lands.
@@ -18644,7 +21653,7 @@ void EngineWgpu::SetMsaaSamples(int samples)
     if (!_renderer)
         return;
     WgrTemporalInfo w{};
-    wgr_get_temporal_info(_renderer, &w);
+    wgr_get_temporal_info(WGR_OWNED(_renderer), &w);
     const int active = static_cast<int>(w.msaa_samples) <= 1 ? 0 : static_cast<int>(w.msaa_samples);
     // with the DLSS route up the renderer boots without MSAA whatever is asked (lib.rs)
     if (w.dlss_route && active == 0)
@@ -18751,11 +21760,19 @@ void EngineWgpu::SceneObjectMoved(Object* obj)
     it->second.pos = obj->Transform().Position();
     it->second.mode = cp.mode;
     // §12d: the parent moved, so its furniture children's composite transforms change too.
+    RecomposeGpuProxyChildren(obj);
+}
+
+void EngineWgpu::RecomposeGpuProxyChildren(Object* obj)
+{
+    LODShapeWithShadow* shape = obj->GetShape();
     auto pit = _gpuProxies.find(obj);
-    if (pit != _gpuProxies.end())
+    if (shape && pit != _gpuProxies.end())
     {
         Shape* s = shape->LevelOpaque(pit->second.refLevel);
         const Matrix4 parentT = obj->Transform();
+        ForestEdgeCtx edgeCtx;
+        const bool edgeOn = s && BuildForestEdgeCtx(obj, *s, edgeCtx, nullptr);
         for (const auto& child : pit->second.children)
         {
             if (!s || child.proxyIndex >= s->NProxies())
@@ -18767,11 +21784,19 @@ void EngineWgpu::SceneObjectMoved(Object* obj)
             {
                 continue;
             }
-            const Matrix4 world = parentT * proxy.obj->Transform();
-            const WgrInstance pinst = BuildGpuProxyInstance(world, child.model);
+            // FOREST-PROXY: the same rule as at creation (scale, ground, flags) -- a forest block is dropped
+            // onto the ground AFTER it registers, so this path re-composes every tree once at load
+            const LODShapeWithShadow* pshape = proxy.obj->GetShape();
+            const WgrInstance pinst = pshape ? BuildGpuProxyChild(parentT, *s, proxy, *pshape, child.model,
+                                                                  edgeOn ? &edgeCtx : nullptr,
+                                                                  ForestBlockHandoverResolution(shape, pit->second.refLevel),
+                                                                  obj)
+                                             : BuildGpuProxyInstance(parentT * proxy.obj->Transform(), child.model);
             _ops.instanceUpdate++;
             EnqueueInstanceUpdate(child.slot, pinst);
         }
+        if (obj->PartsRemoved())
+            SyncAllForestTops(obj); // TREE-FALL: the snapped trees' tops
     }
 }
 
@@ -19468,6 +22493,250 @@ static bool CascadeRefreshTurn(int cascade, uint64_t tick)
     return ((tick + static_cast<uint64_t>(cascade)) & 1u) == 0; // every other frame
 }
 
+// SHADOW-CACHE (2026-11-07). WGR_SHADOW_CACHE=1.
+//
+// Idea credit: SamG-Coder/solstice (MIT, crates/solstice-render), "a cascade is only redrawn when
+// its view changes". Solstice's scene is static; ours is not, so the cascade is split instead of
+// kept, and no code was taken from it.
+//
+// The far-cascade reuse above KEEPS a whole layer, so everything in it lags: a vehicle's shadow
+// in cascade 3 by up to three frames, a swaying crown's likewise. Here every cascade has a second,
+// STATIC layer in the renderer holding only what cannot change from one frame to the next: the
+// retained (GPU-driven) set minus its canopies -- buildings, walls, rocks, map furniture. Each
+// frame the renderer copies the static layer into the cascade and draws on top of it, with the
+// same matrix, everything that can change: the CPU casters (vehicles, units, anything animated or
+// not retained), grass, and the canopy instances (bush/tree/forest), which sway and shed leaves.
+// So a moving thing's shadow is drawn this frame, every frame, in every cascade; only the static
+// geometry's depth is re-used.
+//
+// That re-use is exact while a fresh fit of the cascade would put the static geometry on the
+// same pixels. The box is snapped to its own pixel grid (ShadowMath SnapTexel), so a camera move
+// is a whole-pixel shift of the window (CascadeTexelDrift 0) and the layer is sampled through the
+// carried matrix exactly as the far-cascade reuse does. What does break it: the sun turning (the
+// whole projection rotates), a rescaled box (a zoom changed the quantised radius), the receivers
+// leaving the old box, or the retained set changing (the renderer checks that one itself, along
+// with the matrix it is handed). Drift is measured in shadow-map pixels and the static layer is
+// re-drawn before it reaches WGR_SHADOW_CACHE_DRIFT (default 0.05 px, twenty times below a
+// texel); at most one cascade per frame re-draws for drift so they do not all re-draw on one
+// frame, with a hard re-draw at twice the limit. Camera travel bounds the staleness of the
+// static set's LOD choice (picked from the camera's distance): a re-draw after
+// WGR_SHADOW_CACHE_TRAVEL x the cascade's reach (default 2%, at least 0.5 m).
+// SHADOW-CACHE AUTO (WGR_SHADOW_CACHE_AUTO, default on with the cache). A split cascade and a whole
+// one draw the same image -- that is the cache's contract -- so which cascades split is purely a
+// cost question, and the answer depends on the scene: a town's cascade 1 is mostly static walls
+// and splits cheaply, a forest's cascades are mostly swaying canopies, and splitting them only
+// adds a 4-byte-per-texel layer copy and a second cull. So it is measured, not guessed: the
+// shadow cost (shadow cull + every cascade region, GPU timers) is averaged over a window with the
+// current choice, then over a window with ONE cascade flipped; the flip is kept only when it is
+// cheaper by more than 3% (and 0.02 ms). The cascades are probed in turn, continuously, so the
+// choice follows the scene. Switching a cascade never changes what it draws.
+uint32_t EngineWgpu::ShadowCacheAutoMask(int count)
+{
+    static const bool autoOn = []
+    {
+        const char* v = std::getenv("WGR_SHADOW_CACHE_AUTO");
+        return !(v && v[0] == '0');
+    }();
+    if (!autoOn || !_renderer || count <= 0)
+        return 0xFu;
+    constexpr int kSettle = 12; // frames: the GPU timers lag the submission by a few
+    constexpr int kWindow = 90;
+    float gpu[WGR_GPU_TIMER_REGION_COUNT];
+    if (wgr_get_gpu_timings(_renderer, gpu, WGR_GPU_TIMER_REGION_COUNT) == 0)
+        return 0xFu;
+    float total = std::max(0.0f, gpu[WGR_GPU_TIMER_OBJ_CULL_SHADOW]);
+    total += std::max(0.0f, gpu[WGR_GPU_TIMER_SHADOW_CASCADE_0]) + std::max(0.0f, gpu[WGR_GPU_TIMER_SHADOW_CASCADE_1]) +
+             std::max(0.0f, gpu[WGR_GPU_TIMER_SHADOW_CASCADE_2]) + std::max(0.0f, gpu[WGR_GPU_TIMER_SHADOW_CASCADE_3]);
+    ShadowCacheAuto& a = _smAuto;
+    if (a.count != count)
+    {
+        a = {};
+        a.count = count;
+    }
+    if (++a.frames > kSettle)
+    {
+        a.sum += total;
+        ++a.samples;
+    }
+    if (a.samples >= kWindow)
+    {
+        const float mean = static_cast<float>(a.sum / a.samples);
+        if (a.probe < 0)
+        {
+            a.base = mean;
+            a.probe = a.next;
+            a.next = (a.next + 1) % count;
+        }
+        else
+        {
+            const bool better = mean < a.base - std::max(0.02f, 0.03f * a.base);
+            if (better)
+                a.mask ^= 1u << a.probe;
+            static uint32_t lastLogged = 0xFFFFFFFFu;
+            if (better && a.mask != lastLogged)
+            {
+                lastLogged = a.mask;
+                LOG_INFO(Graphics, "Wgpu shadow cache auto: split mask 0x{:X} (cascade {} {}: {:.3f} -> {:.3f} ms)",
+                         a.mask & ((1u << count) - 1u), a.probe, ((a.mask >> a.probe) & 1u) ? "split" : "whole",
+                         a.base, mean);
+            }
+            a.probe = -1;
+        }
+        a.frames = 0;
+        a.sum = 0.0;
+        a.samples = 0;
+    }
+    const uint32_t m = a.probe >= 0 ? (a.mask ^ (1u << a.probe)) : a.mask;
+    return m & ((1u << count) - 1u);
+}
+
+bool EngineWgpu::UpdateShadowStaticCache()
+{
+    static const bool enabled = []
+    {
+        const char* v = std::getenv("WGR_SHADOW_CACHE");
+        const bool on = v && v[0] == '1';
+        LOG_INFO(Graphics, "Wgpu shadow cache: {} (WGR_SHADOW_CACHE)", on ? "on" : "off");
+        return on;
+    }();
+    static const float driftSoft = []
+    {
+        const char* v = std::getenv("WGR_SHADOW_CACHE_DRIFT");
+        const float f = v && *v ? static_cast<float>(std::atof(v)) : 0.05f;
+        return f > 0.0f ? f : 0.05f;
+    }();
+    static const float travelFrac = []
+    {
+        const char* v = std::getenv("WGR_SHADOW_CACHE_TRAVEL");
+        const float f = v && *v ? static_cast<float>(std::atof(v)) : 0.02f;
+        return f > 0.0f ? f : 0.02f;
+    }();
+    static const uint32_t cascadeMask = []
+    {
+        const char* v = std::getenv("WGR_SHADOW_CACHE_CASCADES");
+        return v && *v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) & 0xFu : 0xFu;
+    }();
+    if (!enabled || !_gpuDriven || ShadowLegacyGateEnabled())
+        return false;
+    const int count = std::clamp(_smCascades.count, 0, 4);
+    ++_smCacheTick;
+    const uint32_t splitMask = cascadeMask & ShadowCacheAutoMask(count);
+    if (_smStaticStats.considered >= 1800)
+    {
+        LOG_INFO(Graphics,
+                 "Wgpu shadow cache: {} of {} cascade updates re-used the static layer; re-drawn: {} new/changed, "
+                 "{} uncovered, {} drift, {} travel, {} staggered; max drift {:.4f} px",
+                 _smStaticStats.reused, _smStaticStats.considered, _smStaticStats.invalid, _smStaticStats.uncovered,
+                 _smStaticStats.drift, _smStaticStats.travel, _smStaticStats.soft, _smStaticStats.maxDrift);
+        _smStaticStats = {};
+    }
+    const shadow::Vec3 camNow{_smCamPos[0], _smCamPos[1], _smCamPos[2]};
+    bool softUsed = false;
+    for (int k = 0; k < count; k++)
+    {
+        // Rotate which cascade is asked first, so the one staggered re-draw a frame takes turns.
+        const int c = static_cast<int>((static_cast<uint64_t>(k) + _smCacheTick) % static_cast<uint64_t>(count));
+        // WGR_SHADOW_CACHE_CASCADES: which cascades split (bit c). One left out renders whole, every
+        // frame, exactly as with the cache off.
+        if (((splitMask >> c) & 1u) == 0)
+        {
+            _smStatic[c].valid = false;
+            continue;
+        }
+        ShadowStaticCacheEntry fresh;
+        fresh.valid = true;
+        fresh.vp = _smCascades.camRelVP[c];
+        fresh.camPos[0] = _smCamPos[0];
+        fresh.camPos[1] = _smCamPos[1];
+        fresh.camPos[2] = _smCamPos[2];
+        fresh.split = _smCascades.splitViewDist[c];
+        fresh.omniRadius = _smCascades.omniRadius[c];
+        fresh.count = count;
+        fresh.omniCount = _smCascades.omniCount;
+        fresh.resolution = _smCascadeRes;
+        const ShadowStaticCacheEntry& old = _smStatic[c];
+        ++_smStaticStats.considered;
+        bool reuse = old.valid && old.count == fresh.count && old.omniCount == fresh.omniCount &&
+                     old.resolution == fresh.resolution && old.split == fresh.split &&
+                     old.omniRadius == fresh.omniRadius;
+        shadow::Mat4 carried;
+        if (!reuse)
+            ++_smStaticStats.invalid;
+        else
+        {
+            const shadow::Vec3 camAt{old.camPos[0], old.camPos[1], old.camPos[2]};
+            carried = shadow::CarryCascadeVP(old.vp, camAt, camNow);
+            const float drift = shadow::CascadeTexelDrift(carried, fresh.vp, _smCascades.receiverCorners[c],
+                                                          _smCascades.sunDir, _smCascades.zPad, fresh.resolution);
+            const shadow::Vec3 moved = camNow - camAt;
+            const float travel = std::sqrt(shadow::Dot(moved, moved));
+            const float reach = fresh.omniRadius > 0.0f ? fresh.omniRadius : fresh.split;
+            const float travelSoft = std::max(0.5f, travelFrac * reach);
+            _smStaticStats.maxDrift = std::max(_smStaticStats.maxDrift, drift);
+            // An omni tier's receivers are a SPHERE of omniRadius round the camera (SelectShadowTier),
+            // but its receiverCorners are the corners of the cube around it, which lie outside its
+            // own box by construction (r*sqrt(2) across) -- tested as is, an omni layer never
+            // counts as covered. Test the sphere's extreme points along the light's own axes.
+            std::array<shadow::Vec3, 8> receivers = _smCascades.receiverCorners[c];
+            if (fresh.omniRadius > 0.0f)
+            {
+                const float r = fresh.omniRadius;
+                for (int a = 0; a < 3; a++)
+                {
+                    shadow::Vec3 axis{carried.at(a, 0), carried.at(a, 1), carried.at(a, 2)};
+                    // Along the light's depth axis the fit has no guard texel: the sphere touches the
+                    // box's near/far planes exactly, so stay 2% inside them (depth is not snapped).
+                    axis = shadow::Normalize(axis) * (a == 2 ? 0.98f * r : r);
+                    receivers[2 * a] = axis;
+                    receivers[2 * a + 1] = axis * -1.0f;
+                }
+                receivers[6] = receivers[0];
+                receivers[7] = receivers[1];
+            }
+            // Covered at least as well as a fresh fit would cover them (which leaves 0..1 px on its far
+            // side, so the far-cascade reuse's fixed 2 px margin failed cascade 0 every frame), up to
+            // the 2 px PCF margin that reuse asks for.
+            const float marginFresh = shadow::CascadeReceiverMargin(fresh.vp, receivers, _smCascades.sunDir,
+                                                                    _smCascades.zPad, fresh.resolution);
+            const float marginKept = shadow::CascadeReceiverMargin(carried, receivers, _smCascades.sunDir,
+                                                                   _smCascades.zPad, fresh.resolution);
+            if (marginKept < std::min(marginFresh, 2.0f) - 1e-3f)
+            {
+                reuse = false;
+                ++_smStaticStats.uncovered;
+            }
+            else if (drift > 2.0f * driftSoft)
+            {
+                reuse = false;
+                ++_smStaticStats.drift;
+            }
+            else if (travel > 2.0f * travelSoft)
+            {
+                reuse = false;
+                ++_smStaticStats.travel;
+            }
+            else if ((drift > driftSoft || travel > travelSoft) && !softUsed)
+            {
+                reuse = false;
+                softUsed = true;
+                ++_smStaticStats.soft;
+            }
+        }
+        _smSplitMask |= 1u << c;
+        if (reuse)
+        {
+            ++_smStaticStats.reused;
+            _smSampleVP[c] = carried;
+        }
+        else
+        {
+            _smStaticRefreshMask |= 1u << c;
+            _smStaticPending[c] = fresh;
+        }
+    }
+    return true;
+}
+
 void EngineWgpu::UpdateShadowCascadeCache()
 {
     static const bool enabled = []
@@ -19481,7 +22750,13 @@ void EngineWgpu::UpdateShadowCascadeCache()
     const int count = std::clamp(_smCascades.count, 0, 4);
     for (int c = 0; c < 4; c++)
         _smSampleVP[c] = _smCascades.camRelVP[c];
+    _smSplitMask = 0;
+    _smStaticRefreshMask = 0;
     if (!_smCascadesValid || count <= 0)
+        return;
+    // SHADOW-CACHE replaces the far-cascade reuse when it is on: a kept layer lags its moving
+    // casters, a split one does not.
+    if (UpdateShadowStaticCache())
         return;
     ++_smCacheTick;
     // One line per 1,800 updates: how often the far cascades were reused, and how often a
@@ -19620,6 +22895,11 @@ void EngineWgpu::AddShadowCaster(const Shape& sMesh, const Matrix4& modelToWorld
         conform0 = {GCurrentConformPlane.bcSurfaceY, 0.0f, 0.0f, 0.0f};
         conform2 = {0.0f, 0.0f, 2.0f, 0.0f};
     }
+    // VEG-SWAY-SHADOW, per-draw casters: the foliage kind (1 bush, 2 tree, 3 coherent native tree),
+    // published by SceneShadowPass from the caster's map type exactly as Object::Draw publishes it
+    // for the colour pass (mat_sun_ambient.w), so shadow_depth.wgsl bends the caster as shader3d
+    // bends the tree. 0 (everything else) casts unmoved.
+    conform2.w = GCurrentFoliageKind;
 
     WgrShadowCaster run{};
     bool haveRun = false;
@@ -19726,7 +23006,7 @@ bool EngineWgpu::DumpShadowMap(const char* path)
         const char* v = std::getenv("POSEIDON_SHADOW_DUMP_LAYER");
         return v ? static_cast<uint32_t>(std::max(0, std::atoi(v))) : 0u;
     }();
-    const uint32_t got = wgr_shadow_map_read(_renderer, dumpLayer, depth.data(), U32(depth.size()));
+    const uint32_t got = wgr_shadow_map_read(WGR_OWNED(_renderer), dumpLayer, depth.data(), U32(depth.size()));
     if (!got)
     {
         return false;
@@ -19750,7 +23030,7 @@ bool EngineWgpu::ShadowDepthProbe(const float* lightVP16, const float* triXYZ, i
         return false;
     }
     std::vector<float> top(static_cast<size_t>(res) * res);
-    if (!wgr_shadow_depth_probe(_renderer, lightVP16, triXYZ, U32(vertCount), U32(res), top.data()))
+    if (!wgr_shadow_depth_probe(WGR_OWNED(_renderer), lightVP16, triXYZ, U32(vertCount), U32(res), top.data()))
     {
         return false;
     }
@@ -19945,7 +23225,7 @@ void EngineWgpu::SetExposureSettings(const ExposureSettings& s)
 float EngineWgpu::GetAutoExposureScale() const
 {
     AcquireProducerWindow("exposure scale");
-    return _renderer ? wgr_get_exposure_scale(_renderer) : 1.0f;
+    return _renderer ? wgr_get_exposure_scale(WGR_OWNED(_renderer)) : 1.0f;
 }
 
 int EngineWgpu::GetWaterGpuTimings(float* outMs, int maxCount) const
@@ -20077,6 +23357,16 @@ const char* EngineWgpu::GetWaterGpuTimingName(int region) const
         "Weather cover: near draw",
         "Weather cover: far draw",
         "Layered ASL fog: transport",
+        "Fire: solver step",               // WGR_GPU_TIMER_FIRE_SIM
+        "Fire: march + veil",              // WGR_GPU_TIMER_FIRE_MARCH
+        "Smoke volume (SMK-038)",          // WGR_GPU_TIMER_SMOKE_VOLUME
+        "GI: voxel raster",                // WGR_GPU_TIMER_GI_VOXEL_RASTER (REN-GI-011)
+        "GI: voxel light + mips",          // WGR_GPU_TIMER_GI_VOXEL_LIGHT (REN-GI-011)
+        "GI: screen-space trace",          // WGR_GPU_TIMER_SSGI (REN-GI-012)
+        "Depth of field",                  // WGR_GPU_TIMER_DEPTH_OF_FIELD (DOF-GAMEPLAY)
+        "Objects: colour refill solid",    // WGR_GPU_TIMER_OBJ_COLOR_REFILL_SOLID (COLOUR-UNTIMED)
+        "Objects: colour refill alpha",    // WGR_GPU_TIMER_OBJ_COLOR_REFILL_ALPHA (COLOUR-UNTIMED)
+        "Forest voxel volume draw",        // WGR_GPU_TIMER_FOREST_VOX_DRAW (COLOUR-UNTIMED)
     };
     return (region >= 0 && region < (int)WGR_GPU_TIMER_REGION_COUNT) ? kNames[region] : "";
 }
@@ -20713,7 +24003,7 @@ void EngineWgpu::PublishRendererStats()
     if (_lodDemandOwnerEpoch && _renderer)
     {
         WgrLodDemandReport raw{};
-        if (wgr_poll_lod_demand(_renderer, _lodDemandOwnerEpoch, &raw) && raw.row_count <= 8)
+        if (wgr_poll_lod_demand(WGR_OWNED(_renderer), _lodDemandOwnerEpoch, &raw) && raw.row_count <= 8)
         {
             auto report = std::make_shared<LodDemandReport>();
             report->requestId = raw.epoch; report->currentFrame = raw.current_frame; report->lastSampleFrame = raw.last_sample_frame;
@@ -20745,7 +24035,7 @@ void EngineWgpu::PublishRendererStats()
         auto& report = *_geometryReportUnpublished;
         WgrMeshSnapshotAck ack{};
         WgrMeshHandleFactSummary totals{};
-        const uint32_t state = wgr_poll_mesh_snapshot_ack(_renderer, report.rendererMeshAckTicket,
+        const uint32_t state = wgr_poll_mesh_snapshot_ack(WGR_OWNED(_renderer), report.rendererMeshAckTicket,
             nullptr, 0, &totals, &ack);
         const bool sameCut = ack.ticket == report.rendererMeshAckTicket && ack.epoch == report.rendererMeshAckEpoch &&
             ack.state == state && ack.row_count == report.rendererMeshAckRequested && totals.complete == 1 && totals.flags == 0 &&
@@ -20766,7 +24056,7 @@ void EngineWgpu::PublishRendererStats()
         {
             report.rendererMeshAckValid = sameCut && state == 3 && ack.main_submission_serial != 0;
             report.rendererMeshAckSubmission = ack.main_submission_serial;
-            wgr_cancel_mesh_snapshot_ack(_renderer, report.rendererMeshAckTicket);
+            wgr_cancel_mesh_snapshot_ack(WGR_OWNED(_renderer), report.rendererMeshAckTicket);
         }
     }
     if (_geometryReportUnpublished && geometryPacketReady)
@@ -20791,7 +24081,7 @@ void EngineWgpu::PublishRendererStats()
     if (_renderer)
     {
         uint32_t rendered = 0, cached = 0;
-        if (wgr_get_local_shadow_stats(_renderer, &rendered, &cached) != 0)
+        if (wgr_get_local_shadow_stats(WGR_OWNED(_renderer), &rendered, &cached) != 0)
         {
             Poseidon::Dev::LocalShadowSettings& ls = Poseidon::Dev::GLocalShadowSettings();
             ls.viewsRendered = static_cast<int>(rendered);
@@ -20820,11 +24110,11 @@ void EngineWgpu::PublishRendererStats()
     _publishedMemoryStatsValid = GetGpuMemoryStatsFromRenderer(_publishedMemoryStats);
     {
         WgrMemoryStats raw{};
-        const bool ok = _renderer != nullptr && wgr_get_memory_stats(_renderer, &raw) != 0;
+        const bool ok = _renderer != nullptr && wgr_get_memory_stats(WGR_OWNED(_renderer), &raw) != 0;
         float gpu[WGR_GPU_TIMER_REGION_COUNT] = {};
         float cpu[WGR_GPU_TIMER_REGION_COUNT] = {};
-        const int gpuN = _renderer ? (int)wgr_get_gpu_timings(_renderer, gpu, WGR_GPU_TIMER_REGION_COUNT) : 0;
-        const int cpuN = _renderer ? (int)wgr_get_cpu_timings(_renderer, cpu, WGR_GPU_TIMER_REGION_COUNT) : 0;
+        const int gpuN = _renderer ? (int)wgr_get_gpu_timings(WGR_OWNED(_renderer), gpu, WGR_GPU_TIMER_REGION_COUNT) : 0;
+        const int cpuN = _renderer ? (int)wgr_get_cpu_timings(WGR_OWNED(_renderer), cpu, WGR_GPU_TIMER_REGION_COUNT) : 0;
         std::lock_guard<std::mutex> lock(_memStatsMutex);
         _lastMemStats = raw;
         _lastMemStatsValid = ok;
@@ -20998,7 +24288,7 @@ bool EngineWgpu::GetObjectStatsFromRenderer(ObjectStatsOut& out) const
     if (!_renderer)
         return false;
     WgrObjectStats s{};
-    if (wgr_get_object_stats(_renderer, &s) == 0)
+    if (wgr_get_object_stats(WGR_OWNED(_renderer), &s) == 0)
         return false;
     out.registeredInstances = s.registered_instances;
     out.valid = s.valid != 0;
@@ -21044,7 +24334,7 @@ bool EngineWgpu::GetGrassStatsFromRenderer(GrassStatsOut& out) const
     if (!_renderer)
         return false;
     WgrGrassStats s{};
-    if (wgr_get_grass_stats(_renderer, &s) == 0)
+    if (wgr_get_grass_stats(WGR_OWNED(_renderer), &s) == 0)
         return false;
     out.nearInstances = s.near_instances;
     out.midInstances = s.mid_instances;
@@ -21063,7 +24353,7 @@ bool EngineWgpu::GetGpuMemoryStatsFromRenderer(GpuMemoryStatsOut& out) const
     if (!_renderer)
         return false;
     WgrMemoryStats stats{};
-    if (wgr_get_memory_stats(_renderer, &stats) == 0)
+    if (wgr_get_memory_stats(WGR_OWNED(_renderer), &stats) == 0)
         return false;
     out.trackedBytes = stats.tracked_bytes;
     out.budgetBytes = stats.budget_bytes;
@@ -21316,7 +24606,8 @@ void EngineWgpu::SetTerrainHoles(const float* edges, int nEdges)
                 const float t = std::clamp((x - a) / (b - a), 0.0f, 1.0f);
                 return t * t * (3.0f - 2.0f * t);
             };
-            const float ambient = 1.0f - smooth(1.0f, 9.0f, nearest + 0.35f * depth);
+            // BLACK-UG B: the reach is measured from 1.5 m outside the outline (conform.wgsl CAVE_RIM_SKY).
+            const float ambient = 1.0f - smooth(1.0f, 9.0f, std::max(nearest - 1.5f, 0.0f) + 0.35f * depth);
             underground = smooth(0.05f, 0.25f, depth) * (1.0f - ambient);
         }
     }
@@ -21358,7 +24649,14 @@ void EngineWgpu::Screenshot(RString filename)
     WaitRenderIdle(); // exclusive renderer handle below (REN-THR-012)
     _pendingScreenshotPath = filename;
     if (_renderer)
-        wgr_screenshot_request(_renderer);
+        wgr_screenshot_request(WGR_OWNED(_renderer));
+}
+
+void EngineWgpu::SetEffectClockOverride(float dt)
+{
+    // VFX-VIDEO: process-wide in the renderer (frame_clock.rs); the worker reads it when it
+    // steps the effects. The caller sets it after Screenshot() has waited for render idle.
+    wgr_set_effect_clock_override(dt);
 }
 
 void EngineWgpu::FlushPendingScreenshot()
@@ -21400,12 +24698,12 @@ void EngineWgpu::FlushPendingScreenshot()
     WaitRenderIdle(); // exclusive renderer handle below (REN-THR-012)
 
     uint32_t width = 0, height = 0;
-    wgr_screenshot_take(_renderer, nullptr, 0, &width, &height);
+    wgr_screenshot_take(WGR_OWNED(_renderer), nullptr, 0, &width, &height);
     const uint64_t bytes = static_cast<uint64_t>(width) * height * 4;
     if (width == 0 || height == 0 || bytes > UINT32_MAX)
         return;
     std::vector<uint8_t> rgba(static_cast<size_t>(bytes));
-    if (wgr_screenshot_take(_renderer, rgba.data(), static_cast<uint32_t>(rgba.size()), &width, &height) != bytes)
+    if (wgr_screenshot_take(WGR_OWNED(_renderer), rgba.data(), static_cast<uint32_t>(rgba.size()), &width, &height) != bytes)
         return;
 
     std::vector<uint8_t> rgb(static_cast<size_t>(width) * height * 3);
@@ -21482,7 +24780,11 @@ void EngineWgpu::SyncWaterLookProfile()
         // saves whatever it holds on any edit, so the swatches were written unchanged), and
         // that pinned the old ultramarine deep swatch over any later default. A v3 profile's
         // colours were written by this code and are honoured.
-        out << "v 5\nwave " << s.waveAmp << ' ' << s.waveChoppy << ' ' << s.waveSpeed << ' ' << s.waveScale << '\n';
+        // v6 (UW-SICHT): an underwater density of exactly 1.0 in an older profile is the old
+        // default's automatic snapshot and loads as the current default (see the reader).
+        // v7 (2026-11-30): the underwater density default went back 0.3 -> 1.0 (owner); a v6 file holding
+        // exactly 0.3 is that short-lived default's automatic snapshot and loads as the current default.
+        out << "v 7\nwave " << s.waveAmp << ' ' << s.waveChoppy << ' ' << s.waveSpeed << ' ' << s.waveScale << '\n';
         out << "colour " << s.shallowColor[0] << ' ' << s.shallowColor[1] << ' ' << s.shallowColor[2] << ' '
             << s.deepColor[0] << ' ' << s.deepColor[1] << ' ' << s.deepColor[2] << '\n';
         out << "coast " << s.colorExt << ' ' << s.coastFade << ' ' << s.foamWidth << ' ' << s.foamIntensity << ' '
@@ -21524,6 +24826,10 @@ void EngineWgpu::SyncWaterLookProfile()
             out << "tidewaterSea " << t.seaConditions << ' ' << t.whitecaps << '\n';
             out << "tidewaterSpray " << t.spray << ' ' << t.sprayIntensity << '\n';
             out << "tidewaterGlow " << t.waterGlow << '\n';
+            out << "tidewaterGlitter " << (t.sunGlitter ? 1 : 0) << '\n';
+            // "tidewaterUltra2": the heightfield version (2026-11-04). The old key was written while the
+            // planar version was off by default, so it is ignored on load and the new default applies.
+            out << "tidewaterUltra2 " << (t.ultraWater ? 1 : 0) << '\n';
         }
         if (out.good())
             _waterLookDirty = false;
@@ -21627,6 +24933,19 @@ void EngineWgpu::SyncWaterLookProfile()
             // default (off); the current default applies. Thresholds and tuning are kept.
             if (version >= 4)
                 _waterLook.underwaterEffect = on != 0;
+            // v6 (UW-SICHT, 2026-11-29): the default moved 1.0 -> 0.3. A v5-or-older file holding
+            // exactly 1.0 never tuned it -- the Water tab saves the whole subset on any edit -- so
+            // the new default applies, the same rule as v5's reflection gain. Any other value was
+            // set by hand and is kept.
+            if ((version < 6 && _waterLook.underwaterDensity == 1.0f) ||
+                (version == 6 && _waterLook.underwaterDensity == 0.3f))
+            {
+                _waterLook.underwaterDensity = WaterSettings{}.underwaterDensity;
+                LOG_INFO(Graphics,
+                         "Water look: ignoring the v{} underwater density of '{}' (an automatic snapshot of the "
+                         "old default); the code default {:.2f} applies until it is edited in the Water tab",
+                         version, map, _waterLook.underwaterDensity);
+            }
         }
         else if (key == "backend")
         {
@@ -21674,6 +24993,18 @@ void EngineWgpu::SyncWaterLookProfile()
         {
             in >> _waterLook.tidewater.waterGlow;
         }
+        else if (key == "tidewaterGlitter")
+        {
+            int on = 1;
+            in >> on;
+            _waterLook.tidewater.sunGlitter = on != 0;
+        }
+        else if (key == "tidewaterUltra2")
+        {
+            int on = 1;
+            in >> on;
+            _waterLook.tidewater.ultraWater = on != 0;
+        }
         else
             in.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
     }
@@ -21691,6 +25022,48 @@ void EngineWgpu::AddGrassImpact(Vector3Par position, float radius)
     // an explosion flatten blades outward from the point of impact.
     _grassTracks[_nextGrassTrack] = WgrGrassTrack{position.X(), position.Z(), std::clamp(radius, 0.5f, 16.0f), 0.0f};
     _nextGrassTrack = (_nextGrassTrack + 1) % _grassTracks.size();
+}
+
+void EngineWgpu::SetReflectionQuality(int level)
+{
+    // REFLECT-001 R.5: read by the per-draw lane fill (the class lanes are the shading switch) and
+    // pushed to the renderer from ApplyPendingRendererSettings when it changes.
+    SetReflectionQualityLevel(level);
+}
+
+bool EngineWgpu::SetRenderTunable(const char* name, float value)
+{
+    // TUNNEL-OPTIK A1: the knob registry is global on the Rust side; logged once per set so a
+    // capture sweep can be matched to its values in the game log.
+    if (name == nullptr || name[0] == '\0')
+        return false;
+    // FOOTPRINT-POM: the same switch as the dev panel tick (an in-run A/B on the same prints);
+    // NaN resets it to on.
+    if (std::strcmp(name, "footprint_pom") == 0)
+    {
+        GroundDents::RuntimeOn().store(std::isnan(value) || value != 0.0f);
+        LOG_INFO(Graphics, "TUNE footprint_pom={} compiled={}", GroundDents::RuntimeOn().load() ? 1 : 0,
+                 GroundDents::Compiled() ? 1 : 0);
+        wgr_set_tunable(name, value); // no such knob on the Rust side: only its trace marker
+        return true;
+    }
+    wgr_set_tunable(name, value);
+    if (std::isnan(value))
+        LOG_INFO(Graphics, "TUNE {}=reset", name);
+    else
+        LOG_INFO(Graphics, "TUNE {}={}", name, value);
+    return true;
+}
+
+bool EngineWgpu::UsesGpuPartAnimation() const
+{
+    // POSEIDON_GPU_PARTS=0 keeps the CPU vertex rewrite (A/B).
+    static const bool on = []
+    {
+        const char* v = std::getenv("POSEIDON_GPU_PARTS");
+        return !(v && v[0] == '0');
+    }();
+    return on;
 }
 
 void EngineWgpu::SetGrassSettings(const GrassSettings& settings)
@@ -21772,8 +25145,11 @@ void EngineWgpu::SetGrassSettings(const GrassSettings& settings)
         // Calm is a valid live sample too: retaining the manual strength here
         // made a zero-wind field vibrate at the manual scroll speed.
         params.wind_direction = grassWindSnap.windDirectionRad * (180.0f / 3.14159265358979323846f);
-        params.wind_strength =
-            std::clamp(grassWindSnap.windSpeed * 0.20f * settings.windStrength, 0.0f, 3.0f);
+        // 0.30 per m/s (0.20 until 2026-11-01; owner: "grass is a bit more sensible to wind"), with a calm floor
+        // (owner, 2026-11-01: "grass should still move a bit more in calm wind, don't overdo it"): 0.45 was still
+        // too little in the owner's smoke test; at least 0.65 x gain.
+        params.wind_strength = std::clamp(
+            std::max(grassWindSnap.windSpeed * 0.30f, 0.65f) * settings.windStrength, 0.0f, 3.0f);
         if (settings.windScrollAuto)
         {
             params.wind_scroll = Poseidon::render::grass::GustScrollForWind(
@@ -21823,7 +25199,8 @@ void EngineWgpu::SetGrassSettings(const GrassSettings& settings)
         _terrain->SetEnfusionGroundEnabled(settings.enfusionGround);
     }
     const bool haveMapAtlas = _terrain && _terrain->GrassHasMapClutterAtlas();
-    const bool mapClutter = clutterSource == 0 && haveMapAtlas;
+    // ARMA-GRASS: Auto on an Arma 1 world draws the procedural meadow, not the A1 cards.
+    const bool mapClutter = clutterSource == 0 && haveMapAtlas && !_terrain->GrassMapClutterPrefersProcedural();
     const bool photoTuft = mapClutter || clutterSource == 2;
     params.use_photo_tuft = photoTuft ? 1.0f : 0.0f;
     // RFG-090: with Reforger's blade atlas on the near ring, the ring draws BLADES and the
@@ -22034,7 +25411,17 @@ void EngineWgpu::SetGrassSettings(const GrassSettings& settings)
         // term survives as a slow floor so a very slow crawl still leaves a mark.
         const bool movedEnough = moved2 >= trackSpacing * trackSpacing;
         const bool crawling = _grassTrackSampleTime >= 1.5f && moved2 >= 0.04f;
-        if (!_haveGrassTrackPos || movedEnough || crawling)
+        // GRASS-TRACKS: a tank or car the player drives leaves its two lines (below), not a trail
+        // of hull-wide discs; the live interactor still presses the grass under the hull.
+        bool drivesGroundVehicle = false;
+        for (int i = 0; i < grassSnap.groundVehicleCount; ++i)
+            drivesGroundVehicle |= grassSnap.groundVehicles[i].id == grassSnap.interactorId;
+        if (drivesGroundVehicle)
+        {
+            _lastGrassTrackPos = pos;
+            _haveGrassTrackPos = true;
+        }
+        else if (!_haveGrassTrackPos || movedEnough || crawling)
         {
             _grassTracks[_nextGrassTrack] = WgrGrassTrack{pos.X(), pos.Z(), params.interactor_radius, 0.0f};
             _nextGrassTrack = (_nextGrassTrack + 1) % _grassTracks.size();
@@ -22082,7 +25469,116 @@ void EngineWgpu::SetGrassSettings(const GrassSettings& settings)
         for (int i = 0; i < WGR_GRASS_DOWNWASH_COUNT; ++i)
             params.downwash[i] = nearest[i].wash;
     }
-    std::copy(_grassTracks.begin(), _grassTracks.end(), params.tracks);
+    // GRASS-TRACKS: every tank and car on the ground near the camera, AI ones too, presses two lines
+    // into the grass -- its tracks, or its wheels -- stamped by distance driven like the walked trail.
+    // A NEGATIVE radius marks a vehicle line: grass.wgsl lays it down flat, not a footprint's 55 %.
+    // A vehicle seen for the first time only remembers where it is, so a parked one leaves nothing,
+    // and a jump of more than 25 m (a respawn, a teleport) starts a new line instead of drawing one.
+    {
+        std::unordered_map<uintptr_t, Vector3> lastStamp;
+        lastStamp.reserve(static_cast<size_t>(grassSnap.groundVehicleCount));
+        int stampedLines = 0;
+        for (int i = 0; i < grassSnap.groundVehicleCount; ++i)
+        {
+            const render::frame::PresentationSnapshot::GroundVehicle& v = grassSnap.groundVehicles[i];
+            const Vector3 now(v.x, 0.0f, v.z);
+            const auto known = _grassVehicleLastStamp.find(v.id);
+            if (known == _grassVehicleLastStamp.end())
+            {
+                lastStamp[v.id] = now;
+                continue;
+            }
+            const Vector3 from = known->second;
+            const float moved = std::sqrt((now - from).SquareSizeXZ());
+            // (the outward bend, below: a 0.9 m press every 2.5 m -- dense and small, as the belt's are, it hardly
+            // showed; as the owner's chosen picture had them, each press bends a whorl of its own)
+            static const bool crushBelt = [] {
+                const char* v = std::getenv("WGR_GRASS_TRACK_CRUSH");
+                return v != nullptr && *v == '1';
+            }();
+            const float spacing = crushBelt ? std::max(0.5f, v.trackRadius * 0.6f) : 2.5f;
+            if (moved < spacing || moved > 25.0f)
+            {
+                lastStamp[v.id] = moved > 25.0f ? now : from;
+                continue;
+            }
+            // a fast vehicle covers several spacings per frame: fill the line in between
+            const int steps = std::min(static_cast<int>(moved / spacing), 8);
+            const float sideX = v.fwdZ, sideZ = -v.fwdX;
+            for (int k = 1; k <= steps; ++k)
+            {
+                const float t = static_cast<float>(k) / static_cast<float>(steps);
+                const float cx = from.X() + (now.X() - from.X()) * t;
+                const float cz = from.Z() + (now.Z() - from.Z()) * t;
+                // (a positive radius: the blades pressed down and bent out from the track, as a man's step or a shell
+                // burst bends them -- the owner chose it over the belt crushed straight down, 2026-11-01, side by side
+                // in Z-tank-trial's tank-grass-trail: "i like the second better". WGR_GRASS_TRACK_CRUSH=1, the belt.)
+                const float radius = crushBelt ? -v.trackRadius : std::max(0.9f, v.trackRadius * 2.0f);
+                for (const float side : {-1.0f, 1.0f})
+                {
+                    _grassTracks[_nextGrassTrack] = WgrGrassTrack{cx + side * sideX * v.trackOffset,
+                                                                  cz + side * sideZ * v.trackOffset, radius, 0.0f};
+                    _nextGrassTrack = (_nextGrassTrack + 1) % _grassTracks.size();
+                    ++stampedLines;
+                }
+            }
+            lastStamp[v.id] = now;
+        }
+        _grassVehicleLastStamp.swap(lastStamp);
+        // WGR_GRASS_TRACK_TRACE=1: every two seconds, what the vehicle stamping saw and did
+        static const bool trace = [] {
+            const char* e = std::getenv("WGR_GRASS_TRACK_TRACE");
+            return e && e[0] == '1';
+        }();
+        static float traceClock = 0.0f;
+        static int traceStamps = 0;
+        traceStamps += stampedLines;
+        traceClock += dt;
+        if (trace && traceClock >= 2.0f)
+        {
+            LOG_INFO(Graphics, "GRASS-TRACKS: {} ground vehicles, {} line stamps in {:.1f} s, first at {:.1f} {:.1f}",
+                     grassSnap.groundVehicleCount, traceStamps, traceClock,
+                     grassSnap.groundVehicleCount > 0 ? grassSnap.groundVehicles[0].x : 0.0f,
+                     grassSnap.groundVehicleCount > 0 ? grassSnap.groundVehicles[0].z : 0.0f);
+            traceClock = 0.0f;
+            traceStamps = 0;
+        }
+    }
+    // GRASS-TRACKS: the history holds four uploads' worth; send the live stamps the grass can reach
+    // from the camera, newest first, so the trail being made now is never the one left out.
+    {
+        const float reach = std::max(params.mid_radius, params.far_radius);
+        const Vector3 cameraPos = grassSnap.hasCamera ? grassSnap.cameraPos : (grassSnap.hasInteractor ? grassSnap.interactorPos : VZero);
+        size_t uploaded = 0;
+        for (size_t back = 1; back <= _grassTracks.size() && uploaded < WGR_GRASS_TRACK_COUNT; ++back)
+        {
+            const WgrGrassTrack& track = _grassTracks[(_nextGrassTrack + _grassTracks.size() - back) % _grassTracks.size()];
+            if (std::abs(track.radius) <= 0.01f || track.age >= trackLifetime)
+                continue;
+            const float dx = track.x - cameraPos.X();
+            const float dz = track.z - cameraPos.Z();
+            const float r = reach + std::abs(track.radius);
+            if (dx * dx + dz * dz > r * r)
+                continue;
+            params.tracks[uploaded++] = track;
+        }
+        static const bool traceUpload = [] {
+            const char* e = std::getenv("WGR_GRASS_TRACK_TRACE");
+            return e && e[0] == '1';
+        }();
+        static float uploadClock = 0.0f;
+        uploadClock += dt;
+        if (traceUpload && uploadClock >= 2.0f)
+        {
+            uploadClock = 0.0f;
+            LOG_INFO(Graphics, "GRASS-TRACKS: uploaded {} of {} (reach {:.0f} m, camera {:.1f} {:.1f}), newest {:.1f} {:.1f} r {:.2f}",
+                     uploaded, _grassTracks.size(), reach, cameraPos.X(), cameraPos.Z(),
+                     uploaded ? params.tracks[0].x : 0.0f, uploaded ? params.tracks[0].z : 0.0f,
+                     uploaded ? params.tracks[0].radius : 0.0f);
+        }
+        for (; uploaded < WGR_GRASS_TRACK_COUNT; ++uploaded)
+            params.tracks[uploaded] = WgrGrassTrack{};
+    }
     _pendingSet.grassParams = params;
     _pendingSet.grassParamsDirty = true;
     // PLACEMENT WITNESS. A capture pair that "looks the same" cannot tell an inert lever from a
@@ -22120,7 +25616,7 @@ void EngineWgpu::SetGrassSettings(const GrassSettings& settings)
 bool EngineWgpu::HasGrassPhotoClumps() const
 {
     AcquireProducerWindow("grass photo clumps");
-    return _renderer != nullptr && wgr_grass_have_photo_clumps(_renderer) != 0;
+    return _renderer != nullptr && wgr_grass_have_photo_clumps(WGR_OWNED(_renderer)) != 0;
 }
 
 bool EngineWgpu::HasGrassMapClutter() const
@@ -22246,6 +25742,31 @@ void EngineWgpu::SetDepthOfFieldSettings(const DepthOfFieldSettings& s)
     PushRenderParams();
 }
 
+// DOF-GAMEPLAY: pushed only on a change worth a frame -- the third-person subject distance moves
+// every frame, a 2 % change in it does not move the image.
+void EngineWgpu::SetGameplayDepthOfField(const GameplayDepthOfField& g)
+{
+    GameplayDepthOfField cmp = g;
+    if (g.active == _dofGame.active && !g.snap && g.autofocus == _dofGame.autofocus &&
+        std::abs(g.focusDistance - _dofGame.focusDistance) <= 0.02f * std::max(1.0f, _dofGame.focusDistance))
+    {
+        cmp.focusDistance = _dofGame.focusDistance;
+    }
+    if (std::abs(g.focusU - _dofGame.focusU) < 0.01f && std::abs(g.focusV - _dofGame.focusV) < 0.01f)
+    {
+        cmp.focusU = _dofGame.focusU;
+        cmp.focusV = _dofGame.focusV;
+    }
+    if (cmp == _dofGame)
+        return;
+    if (g.situation != _dofGame.situation || g.active != _dofGame.active)
+        LOG_INFO(Graphics, "Depth of field (gameplay): {} situation {} -- near {}px far {}px{}", g.active ? "on" : "off",
+                 g.situation, g.nearMax, g.farMax, g.autofocus ? ", autofocus" : "");
+    _dofGame = cmp;
+    PushRenderParams();
+    _dofGame.snap = false;
+}
+
 void EngineWgpu::PushRenderParams()
 {
     if (!_renderer)
@@ -22301,6 +25822,29 @@ void EngineWgpu::PushRenderParams()
         _dof.bokehThreshold,
         _dof.apertureBlades,
     };
+    // DOF-GAMEPLAY: Picture Mode wins while it is on; otherwise the gameplay chain, when active.
+    if (!_dof.enabled && _dofGame.active)
+    {
+        auto& d = p.depth_of_field;
+        d.enabled = 1u;
+        d.mode = 1u;
+        d.focus_distance = _dofGame.focusDistance;
+        d.sample_count = float(_dofGame.samples);
+        d.autofocus = _dofGame.autofocus ? 1u : 0u;
+        d.focus_u = _dofGame.focusU;
+        d.focus_v = _dofGame.focusV;
+        d.min_focus = _dofGame.minFocus;
+        d.near_k = _dofGame.nearK;
+        d.far_k = _dofGame.farK;
+        d.near_max = _dofGame.nearMax;
+        d.far_max = _dofGame.farMax;
+        d.sharp_diopters = _dofGame.sharpDiopters;
+        d.rate_in = _dofGame.rateIn;
+        d.rate_out = _dofGame.rateOut;
+        d.snap = _dofGame.snap ? 1u : 0u;
+        if (const char* dv = std::getenv("POSEIDON_DOF_DEBUG"))
+            d.debug_view = float(atoi(dv));
+    }
 
     // RFG-150: on a native Enfusion world the iris follows Reforger. Fitted against 15 Workbench
     // reference frames at one light (Morton, the tree pose and the owner's 13 problem poses, outdoor
@@ -22339,7 +25883,15 @@ void EngineWgpu::PushRenderParams()
     {
         const char* v = std::getenv("WGR_NATIVE_EXPOSURE_MAX");
         const float f = v != nullptr ? std::strtof(v, nullptr) : 0.0f;
-        return f > 0.0f ? f : 8.0f;
+        // RFG-INT: the owner asked for interiors as dark as on the OFP maps, whose legacy meter lifts at most
+        // _exposure.maxScale (1.1). The fitted Reforger meter lifted a room up to 8x, so a room with one small
+        // window was metered back to an even mid-grey. WGR_NATIVE_INTERIOR_EXPOSURE=0 restores the 8x ceiling.
+        static const bool reforgerInteriorExposure = []
+        {
+            const char* e = std::getenv("WGR_NATIVE_INTERIOR_EXPOSURE");
+            return e != nullptr && e[0] == '0';
+        }();
+        return f > 0.0f ? f : (reforgerInteriorExposure ? 8.0f : 1.1f);
     }();
     static const bool nativeExposureOn = []
     {
@@ -22389,7 +25941,14 @@ void EngineWgpu::PushRenderParams()
         // the first frame in tau mode, where there is no measured dt yet.
         _autoExposureRate > 0.0f ? _autoExposureRate : _exposure.rate,
         _exposure.skyWeight,
-        nativeExposure ? nativeExposureCompensation : 1.0f,
+        // OVERCAST-GLOOM: under a thick deck the iris cancels only part of the darkening, so a closing
+        // overcast reads gloomier instead of being metered back to the same brightness (1 = all)
+        nativeExposure ? nativeExposureCompensation
+                       : 1.0f - 0.4f * EffectiveOvercastGloom(_sky.overcastGloom) * [] {
+                             const float t = std::clamp(((GLandscape ? GLandscape->GetOvercast() : 0.0f) - 0.4f) / 0.6f,
+                                                        0.0f, 1.0f);
+                             return t * t * (3.0f - 2.0f * t);
+                         }(),
         // stock worlds: -(tonemap exposure), which the meter's highlight cap needs to know where
         // a pixel lands on the curve (exposure.wgsl fs_lum_first); native: Reforger's mask
         nativeExposure ? 1.0f : -std::max(p.tonemap.exposure, 1e-3f),
@@ -22583,12 +26142,206 @@ void EngineWgpu::PushRenderParams()
                 if (!sprays.empty())
                     _pendingSet.mudDirty = true;
             }
+            // IMPACT-001: the chips, splinters and sparks knocked out this frame. Taken every frame,
+            // even when empty: taking is what tells the engine a renderer draws them (ImpactDebris::Consumed),
+            // so the 2001 billboard chips step aside.
+            if (ImpactDebris::Enabled())
+            {
+                static std::vector<ImpactDebris::Burst> bursts;
+                ImpactDebris::Take(bursts);
+                for (const ImpactDebris::Burst& b : bursts)
+                {
+                    if (_pendingSet.debrisBursts.size() >= 512)
+                        break;
+                    _pendingSet.debrisBursts.push_back(WgrDebrisBurst{
+                        {b.pos.X(), b.pos.Y(), b.pos.Z(), b.pieces},
+                        {b.normal.X(), b.normal.Y(), b.normal.Z(), b.speed},
+                        // P6: a negative spread says the burst is a break's (debris/mod.rs Fracture)
+                        {b.dir.X(), b.dir.Y(), b.dir.Z(), b.fracture ? -std::max(b.spread, 1e-3f) : b.spread},
+                        // IMPACT-004: a negative size says the burst is of lumps (debris/mod.rs expand)
+                        {b.color[0], b.color[1], b.color[2], b.lumps ? -b.maxPiece : b.maxPiece},
+                        {b.elongation, b.flatness, b.sparks, b.restitution},
+                        // a negative detail says the dust is the ground's (a blast's dust ring)
+                        {b.jitter, b.lifeScale, b.dust, b.ground ? -std::max(b.detail, 1e-3f) : b.detail}});
+                }
+            }
+            // WGR_WINDOW_GLASS: the broken panes nearest the camera, for the glass shader to cut out
+            // (sent every frame; the list is small and the uniform it lands in is rewritten anyway).
+            if (WindowGlassEnabled())
+            {
+                const Camera* cam = GScene ? GScene->GetCamera() : nullptr;
+                WindowGlass::Collect(_pendingSet.windowGlassBreaks, cam ? cam->Position() : VZero,
+                                     WGR_WINDOW_GLASS_BREAKS_MAX);
+                _pendingSet.windowGlassDirty = true;
+            }
+            // VBS1R-THERMAL: the heat state of men and vehicles for the thermal imager, only while its view
+            // is on (and once more to switch it off)
+            {
+                static bool thermalWasOn = false;
+                const bool on = Thermal::ViewMode() != 0;
+                if (on || thermalWasOn)
+                {
+                    const Camera* cam = GScene ? GScene->GetCamera() : nullptr;
+                    const Vector3 eye = cam ? cam->Position() : VZero;
+                    Thermal::Collect(_pendingSet.thermalData, eye.X(), eye.Y(), eye.Z());
+                    _pendingSet.thermalDirty = true;
+                    thermalWasOn = on;
+                }
+            }
+            // WGR_MOSS: whatever moves near the camera (vehicles, soldiers, animals) keeps the moss
+            // off itself. Sent every frame; nearest first, WGR_MOSS_EXCLUSIONS_MAX at most.
+            if (GWorld)
+            {
+                const Camera* cam = GScene ? GScene->GetCamera() : nullptr;
+                const Vector3 eye = cam ? cam->Position() : VZero;
+                static std::vector<std::pair<float, std::array<float, 4>>> mossNear;
+                mossNear.clear();
+                auto consider = [&](const Entity* e) {
+                    if (!e || !e->GetShape())
+                        return;
+                    const Vector3 pos = e->RenderTransform().Position();
+                    const float r = std::max(0.5f, e->GetShape()->BoundingSphere()) + 0.3f;
+                    const float d2 = (pos - eye).SquareSize();
+                    if (d2 > Square(60.0f + r))
+                        return;
+                    mossNear.push_back({d2, {pos.X(), pos.Y(), pos.Z(), r}});
+                };
+                for (int i = 0; i < GWorld->NVehicles(); ++i)
+                    consider(GWorld->GetVehicle(i));
+                for (int i = 0; i < GWorld->NAnimals(); ++i)
+                    consider(GWorld->GetAnimal(i));
+                std::sort(mossNear.begin(), mossNear.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+                _pendingSet.mossExclusions.clear();
+                for (std::size_t i = 0; i < mossNear.size() && i < WGR_MOSS_EXCLUSIONS_MAX; ++i)
+                    _pendingSet.mossExclusions.insert(_pendingSet.mossExclusions.end(), mossNear[i].second.begin(),
+                                                      mossNear[i].second.end());
+                _pendingSet.mossDirty = true;
+            }
+            // WGR_MOSS: the habitat grid around the camera, rebuilt when the camera has moved 4 m or
+            // every 2 s (objects can be destroyed): footprints of moss-bearing objects (MossClassOf),
+            // then every building / metal / glass footprint cleared over them.
+            if (GLandscape)
+            {
+                const Camera* cam = GScene ? GScene->GetCamera() : nullptr;
+                const Vector3 eye = cam ? cam->Position() : VZero;
+                static Vector3 lastEye(1e9f, 0.0f, 1e9f);
+                static auto lastBuild = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+                const auto now = std::chrono::steady_clock::now();
+                if ((eye - lastEye).SquareSizeXZ() > 16.0f || now - lastBuild > std::chrono::seconds(2))
+                {
+                    lastEye = eye;
+                    lastBuild = now;
+                    constexpr float cell = MossGridCell;
+                    constexpr int n = int(MossGridSize);
+                    const float ox = std::floor(eye.X() / cell) * cell - 0.5f * n * cell;
+                    const float oz = std::floor(eye.Z() / cell) * cell - 0.5f * n * cell;
+                    std::vector<uint8_t>& g = _pendingSet.mossGrid;
+                    g.assign(size_t(n) * n, 0);
+                    static std::vector<std::pair<const Object*, MossClass>> deny;
+                    deny.clear();
+                    auto fill = [&](const Object* o, bool value, bool trunkOnly) {
+                        const LODShapeWithShadow* s = o->GetShape();
+                        const Matrix4& t = o->Transform();
+                        float xs[4], zs[4];
+                        if (trunkOnly)
+                        {
+                            const Vector3 p = t.Position();
+                            const float r = 1.0f;
+                            xs[0] = p.X() - r; zs[0] = p.Z() - r; xs[1] = p.X() + r; zs[1] = p.Z() - r;
+                            xs[2] = p.X() + r; zs[2] = p.Z() + r; xs[3] = p.X() - r; zs[3] = p.Z() + r;
+                        }
+                        else
+                        {
+                            const Vector3 mn = s->Min(), mx = s->Max();
+                            const float lx[4] = {mn.X(), mx.X(), mx.X(), mn.X()};
+                            const float lz[4] = {mn.Z(), mn.Z(), mx.Z(), mx.Z()};
+                            for (int k = 0; k < 4; ++k)
+                            {
+                                const Vector3 w = t.FastTransform(Vector3(lx[k], 0.0f, lz[k]));
+                                xs[k] = w.X(); zs[k] = w.Z();
+                            }
+                        }
+                        float x0 = xs[0], x1 = xs[0], z0 = zs[0], z1 = zs[0];
+                        for (int k = 1; k < 4; ++k)
+                        {
+                            x0 = std::min(x0, xs[k]); x1 = std::max(x1, xs[k]);
+                            z0 = std::min(z0, zs[k]); z1 = std::max(z1, zs[k]);
+                        }
+                        // a little margin: the habitat's own normal test does the fine work
+                        const float m = value ? 0.3f : 0.0f;
+                        const int i0 = std::max(0, int(std::floor((x0 - m - ox) / cell)));
+                        const int i1 = std::min(n - 1, int(std::floor((x1 + m - ox) / cell)));
+                        const int j0 = std::max(0, int(std::floor((z0 - m - oz) / cell)));
+                        const int j1 = std::min(n - 1, int(std::floor((z1 + m - oz) / cell)));
+                        for (int j = j0; j <= j1; ++j)
+                            for (int i = i0; i <= i1; ++i)
+                            {
+                                const float px = ox + (i + 0.5f) * cell, pz = oz + (j + 0.5f) * cell;
+                                bool inside = trunkOnly;
+                                if (!trunkOnly)
+                                {
+                                    int pos = 0, neg = 0;
+                                    for (int k = 0; k < 4; ++k)
+                                    {
+                                        const int k2 = (k + 1) & 3;
+                                        const float cr = (xs[k2] - xs[k]) * (pz - zs[k]) - (zs[k2] - zs[k]) * (px - xs[k]);
+                                        pos += cr >= -1e-4f;
+                                        neg += cr <= 1e-4f;
+                                    }
+                                    inside = pos == 4 || neg == 4;
+                                }
+                                if (!inside && !value)
+                                    continue;
+                                if (!inside)
+                                {
+                                    // eligible footprints keep their margin (the AABB ring around the quad)
+                                    const float ex = std::max({x0 - px, px - x1, 0.0f});
+                                    const float ez = std::max({z0 - pz, pz - z1, 0.0f});
+                                    if (ex > m || ez > m)
+                                        continue;
+                                }
+                                g[size_t(j) * n + i] = value ? 1 : 0;
+                            }
+                    };
+                    const float half = 0.5f * n * cell;
+                    const int cx0 = std::max(0, toIntFloor((eye.X() - half) * InvLandGrid));
+                    const int cx1 = std::min(LandRange - 1, toIntFloor((eye.X() + half) * InvLandGrid));
+                    const int cz0 = std::max(0, toIntFloor((eye.Z() - half) * InvLandGrid));
+                    const int cz1 = std::min(LandRange - 1, toIntFloor((eye.Z() + half) * InvLandGrid));
+                    for (int z = cz0; z <= cz1; ++z)
+                        for (int x = cx0; x <= cx1; ++x)
+                        {
+                            const ObjectList& list = GLandscape->GetObjects(z, x);
+                            for (int i = 0; i < list.Size(); ++i)
+                            {
+                                const Object* o = list[i];
+                                if (!o || !o->GetShape() || o->IsDestroyed())
+                                    continue;
+                                const MossClass c = MossClassOf(o->GetShape());
+                                if (c == MossYes || c == MossTrunk)
+                                    fill(o, true, c == MossTrunk);
+                                else if (c == MossDeny)
+                                    deny.push_back({o, c});
+                            }
+                        }
+                    for (const auto& d : deny)
+                        fill(d.first, false, false);
+                    _pendingSet.mossGridOrigin[0] = ox;
+                    _pendingSet.mossGridOrigin[1] = oz;
+                    _pendingSet.mossGridOrigin[2] = cell;
+                    _pendingSet.mossGridOrigin[3] = 0.0f;
+                    _pendingSet.mossGridDirty = true;
+                }
+            }
             // FIRE-001: the fires burning this frame (fireplaces, wrecks) for the volumetric fire
             {
                 static std::vector<FireVolumeReport> fires;
                 const Camera* cam = GScene ? GScene->GetCamera() : nullptr;
                 CollectFireVolumes(fires, cam ? cam->Position() : VZero);
                 const Vector3 wind = GLandscape ? GLandscape->GetWind() : VZero;
+                _pendingSet.fireWind[0] = wind.X();
+                _pendingSet.fireWind[1] = wind.Y();
+                _pendingSet.fireWind[2] = wind.Z();
                 _pendingSet.fireSources.resize(fires.size());
                 for (std::size_t i = 0; i < fires.size(); ++i)
                 {
@@ -22596,9 +26349,13 @@ void EngineWgpu::PushRenderParams()
                     float key;
                     std::memcpy(&key, &f.key, sizeof key);
                     WgrFireSource& w = _pendingSet.fireSources[i];
+                    // BLAST-AIR: another explosion's blast wave, sampled a third of the way up the
+                    // box, shoves this fire's flames and smoke (the fire's own blast is zero at its
+                    // centre)
+                    const Vector3 air = wind + GAirflow.SampleBlast(f.base + Vector3(0.0f, f.boxWidth * 0.33f, 0.0f));
                     w = WgrFireSource{{f.base.X(), f.base.Y(), f.base.Z(), f.radius},
-                                      {f.intensity, f.smoke, key, static_cast<float>(f.kind)},
-                                      {wind.X(), wind.Y(), wind.Z(), f.boxWidth}};
+                                      {f.intensity, f.smoke, key, static_cast<float>(f.kind) + (f.smoulder ? 0.25f : 0.0f)},
+                                      {air.X(), air.Y(), air.Z(), f.boxWidth}};
                     std::memcpy(w.color, f.color, sizeof w.color);
                     std::memcpy(w.floor, f.floor, sizeof w.floor);
                     std::memcpy(w.ceiling, f.ceiling, sizeof w.ceiling);
@@ -22609,6 +26366,66 @@ void EngineWgpu::PushRenderParams()
                 render::CollectMuzzleFlashes(_pendingSet.muzzleFlashData, Object::RenderTimeMs(),
                                              cam ? cam->Position().X() : 0.0f, cam ? cam->Position().Y() : 0.0f,
                                              cam ? cam->Position().Z() : 0.0f, 8);
+            }
+            // SHOCKWAVE: the blast shells alive this frame, relative to the camera; every frame while
+            // any is alive, then one empty header so the renderer forgets them
+            // SUPPRESSION-FX (WGR_SUPPRESSION_FX=1, default off): the player's own suppression rides in
+            // the same header (slot 2); the tonemap narrows and darkens the frame by it
+            {
+                const Camera* cam = GScene ? GScene->GetCamera() : nullptr;
+                Poseidon::BlastWaves& bw = Poseidon::BlastWaves::Instance();
+                float suppression = 0.0f;
+                {
+                    static const bool suppressionFx = []
+                    {
+                        const char* e = std::getenv("WGR_SUPPRESSION_FX");
+                        return e && *e && *e != '0';
+                    }();
+                    Person* player = suppressionFx && GWorld ? GWorld->PlayerOn() : nullptr;
+                    AIUnit* unit = player ? player->Brain() : nullptr;
+                    if (unit && cam && GWorld->CameraOn() == player)
+                        suppression = unit->GetSuppression();
+                }
+                const bool shockLive = cam && Poseidon::ShockwaveEnabled() && bw.Alive();
+                if (shockLive || suppression > 0.01f)
+                {
+                    if (shockLive)
+                        bw.CollectRender(_pendingSet.shockData, cam->Position());
+                    if (_pendingSet.shockData.size() < 4)
+                        _pendingSet.shockData.assign(4, 0.0f);
+                    _pendingSet.shockData[2] = std::clamp(suppression, 0.0f, 1.0f);
+                    _pendingSet.shockWasAlive = true;
+                }
+                else if (_pendingSet.shockWasAlive)
+                {
+                    _pendingSet.shockData.assign(4, 0.0f);
+                    _pendingSet.shockWasAlive = false;
+                }
+            }
+            // JET-FX (WGR_JET_FX): the fast airplanes near the camera, with their trails; every frame while
+            // any is in range, then one empty header so the renderer forgets them
+            {
+                const Camera* cam = GScene ? GScene->GetCamera() : nullptr;
+                if (cam && Poseidon::JetFx::Enabled())
+                    Poseidon::JetFx::Collect(_pendingSet.jetFxData, cam->Position().X(), cam->Position().Y(),
+                                             cam->Position().Z());
+                if (!_pendingSet.jetFxData.empty())
+                    _pendingSet.jetFxWasAlive = true;
+                else if (_pendingSet.jetFxWasAlive)
+                {
+                    _pendingSet.jetFxData.assign(4, 0.0f);
+                    _pendingSet.jetFxWasAlive = false;
+                }
+            }
+            // LIGHTNING-002: the storm's flashes alive this frame (lights, channel segments); sent
+            // every frame while any is alive, nothing at all otherwise
+            {
+                const Camera* cam = GScene ? GScene->GetCamera() : nullptr;
+                if (cam && Poseidon::Lightning::Enabled())
+                    Poseidon::Lightning::GLightning().CollectRender(_pendingSet.lightningData, cam->Position().X(),
+                                                                     cam->Position().Y(), cam->Position().Z());
+                else
+                    _pendingSet.lightningData.clear();
             }
             // The sun the smoke is lit by is the one SMK-035 already shades the billboards
             // with, so the two systems cannot disagree about the time of day.
@@ -22683,6 +26500,9 @@ void EngineWgpu::PushRenderParams()
         0u,
     };
 
+    wgr_set_ground_gloss(_smTuning.groundGlossGain, _smTuning.groundGlossRough,
+                         _smTuning.groundGlossDebug ? 1.0f : 0.0f, _smTuning.groundGlossWetRough);
+
     // VEG-SWAY — geometric wind on vegetation MODELS. Resolved here, next to the lighting
     // knobs it ships alongside, because this is the one place that already holds both the
     // foliage settings and the engine clock.
@@ -22730,14 +26550,18 @@ void EngineWgpu::PushRenderParams()
         // above 3 m/s exactly as before. Real trees are never perfectly still; a hard zero at
         // calm was a modelling choice, not a measurement. WGR_TREE_SWAY_CALM_FLOOR=0 restores
         // the pure-linear response for an A/B; values are clamped to [0, 2.5].
+        // 0.2 since 2026-11-01: with swayStrength raised to 0.6 the old 0.5 floor moved a calm canopy
+        // 1.7x as far; 0.7, 0.45 and 0.3 each still shook it too much in the owner's smoke tests ("in
+        // calm wind it must wobble less, but still noticeably"). 0.6 x 0.2 is 0.7x the old calm
+        // whole-tree movement; the boughs' own swing (frame.wgsl branch_sway_at) keeps it noticeable.
         static const float calmFloor = []() -> float {
             const char* v = std::getenv("WGR_TREE_SWAY_CALM_FLOOR");
             if (v == nullptr || *v == '\0')
-                return 0.5f;
+                return 0.2f;
             char* end = nullptr;
             const float parsed = std::strtof(v, &end);
             if (end == v)
-                return 0.5f;
+                return 0.2f;
             LOG_INFO(Graphics, "VEG-SWAY: WGR_TREE_SWAY_CALM_FLOOR={} — calm-wind response floor {:.3f}", v,
                      parsed);
             return std::clamp(parsed, 0.0f, 2.5f);
@@ -22847,6 +26671,43 @@ void EngineWgpu::PushRenderParams()
     // untouched daylight ramp, so the ablation takes it too.
     const float fDuskCurve = foliageAblate ? 1.0f : Poseidon::FoliageDuskCurve();
 
+    // SEASON-LEAVES (owner, 2026-11-05): fewer leaves on the generated trees in autumn and winter,
+    // from the mission date. Sent every frame (two floats), so a renderer rebuilt mid-mission or a
+    // date changed by script or skipTime picks it up without a dirty-tracking path to get wrong.
+    {
+        static const char* seasonOverride = std::getenv("OP_TREE_SEASON");
+        Poseidon::SeasonFoliage::Season season =
+            Poseidon::SeasonFoliage::SeasonFor(Glob.clock.GetTimeInYear(), seasonOverride);
+        // GROVE-SEASONS (OP_GROVE_SEASONS, default on): the realistic year for the Grove and generated trees, from
+        // the date (or the dev panel's preview day) and the world's latitude.
+        float seasonDay = Glob.clock.GetTimeInYear() * 365.0f;
+        float seasonLat = Poseidon::SeasonFoliage::GroveRefLatitude;
+        const bool groveSeasons = Poseidon::SeasonFoliage::GroveSeasonsEnabled();
+        if (groveSeasons)
+        {
+            const float preview = Poseidon::SeasonFoliage::SeasonPreviewDay();
+            if (preview >= 0.0f)
+                seasonDay = preview;
+            // BI convention: negative world latitude is NORTH (Ephemeris GeographicLatitudeFromWorld).
+            if (GWorld)
+                seasonLat = Poseidon::SeasonFoliage::GeoLatitudeDeg(GWorld->GetLatitude());
+            season = Poseidon::SeasonFoliage::GroveSeasonOnDay(seasonDay, seasonLat);
+        }
+        static float loggedLoss = -1.0f, loggedTurn = -1.0f;
+        if (std::fabs(season.loss - loggedLoss) >= 0.05f || std::fabs(season.turn - loggedTurn) >= 0.1f)
+        {
+            loggedLoss = season.loss;
+            loggedTurn = season.turn;
+            LOG_INFO(Graphics,
+                     "SEASON-LEAVES{}: trees keep {:.0f} % of their leaves, turn {:.2f} (day {:.0f}, lat {:.1f}{})",
+                     groveSeasons ? " (GROVE-SEASONS)" : "", 100.0f * (1.0f - season.loss), season.turn, seasonDay,
+                     seasonLat, seasonOverride && seasonOverride[0] ? ", OP_TREE_SEASON" : "");
+        }
+        _pendingSet.leafLoss = season.loss;
+        _pendingSet.leafTurn = season.turn;
+        _pendingSet.leafLossDirty = true;
+    }
+
     // Foliage lighting (emulated leaf SSS for alpha-tested vegetation); rides the Frame UBO.
     p.foliage = {
         fTrans,                _foliage.distortion,  _foliage.transPower,   fWrap,
@@ -22875,6 +26736,22 @@ void EngineWgpu::PushRenderParams()
         uint32_t(_ao.maxMip < 0 ? 0 : _ao.maxMip),
     };
 
+    // RFG-INT: on a native Reforger world the enclosed-room ambient floor is scaled down (default 0.30 of
+    // the OFP 0.32, i.e. ~0.10): at 0.32 an attic or garage with one small window read evenly lit wall
+    // to wall (interior-sky debug view: the whole shell sat at the floor, no falloff from the window).
+    // WGR_NATIVE_INTERIOR_FLOOR=<scale> (1 = the OFP floor); WGR_INTERIOR_SKY_FLOOR=<abs> overrides everywhere.
+    float interiorFloor = _interiorSky.floorLevel;
+    if (const char* fl = std::getenv("WGR_INTERIOR_SKY_FLOOR"); fl != nullptr && *fl)
+        interiorFloor = std::max(0.0f, static_cast<float>(std::atof(fl)));
+    else if (HasEnfusionSurfaces())
+    {
+        static const float nativeScale = []
+        {
+            const char* v = std::getenv("WGR_NATIVE_INTERIOR_FLOOR");
+            return v != nullptr && *v ? std::max(0.0f, static_cast<float>(std::atof(v))) : 0.30f;
+        }();
+        interiorFloor *= nativeScale;
+    }
     p.interior_sky = {
         _interiorSky.enabled ? 1u : 0u,
         // Debug only means anything while the map exists, so gate it on `enabled` — otherwise
@@ -22884,7 +26761,7 @@ void EngineWgpu::PushRenderParams()
         _interiorSky.extent,
         _interiorSky.height,
         _interiorSky.strength,
-        _interiorSky.floorLevel,
+        interiorFloor,
         _interiorSky.kernel,
         _interiorSky.bias,
         _interiorSky.directional,

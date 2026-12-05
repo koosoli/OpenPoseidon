@@ -1,0 +1,49 @@
+; SMOKE-COAST / GHOST-SCATTER / MARCH-SKIP A/B in ONE launch (scripts/Capture-FireBarrage.ps1 -Mission explosion-ab):
+; three arms of the same four 120 mm shells into Everon's field at 5092,3995, each arm with its levers set by
+; triSetEnv (the renderer polls them every frame), seen from 150 m and once from 40 m, then left to clear.
+;   old  -- WGR_FIRE_COAST=0, WGR_FIRE_GHOST_SCATTER=0, WGR_FIRE_MARCH_SKIP=0: the freeze, as before
+;   fix  -- coast and scatter on, march skip off: the look of the fix
+;   new  -- everything on: must look like "fix", and cost less in the march
+; Screenshots: <arm>_far03 / _far06 / _far10 / _far16 / _far24 / _far34 (seconds after the first shell), all from the
+; --test-world-freefly pose (-Camera). Do NOT call triFreeFlyPose here: on 2026-11-29 it dropped every shot to the
+; player's eye in the grass (the trace stayed valid, the pictures did not). A close pose is a second run with -Camera.
+; freefly grounds the player under the camera: keep him well away from the blasts
+player setPos [5300, 4300, 0]
+_o = [[0,0],[12,6],[-10,8],[6,-12]]
+_arms = ["old", "fix", "new"]
+_coast = ["0", "1", "1"]
+_skip = ["0", "0", "1"]
+_a = 0
+~8
+~2
+triScreenshot "pre"
+#arm
+_name = _arms select _a
+triSetEnv ("WGR_FIRE_COAST=" + (_coast select _a))
+triSetEnv ("WGR_FIRE_GHOST_SCATTER=" + (_coast select _a))
+triSetEnv ("WGR_FIRE_MARCH_SKIP=" + (_skip select _a))
+~1
+_i = 0
+#salvo
+_s = "Shell120" camCreate [5092 + ((_o select _i) select 0), 3995 + ((_o select _i) select 1), 60]
+_s setVelocity [0, 0, -300]
+~0.5
+_i = _i + 1
+? _i < 4 : goto "salvo"
+~1
+triScreenshot (_name + "_far03")
+~3
+triScreenshot (_name + "_far06")
+~4
+triScreenshot (_name + "_far10")
+~6
+triScreenshot (_name + "_far16")
+~8
+triScreenshot (_name + "_far24")
+~10
+triScreenshot (_name + "_far34")
+; the rest of the dust's 45 s linger, so the next arm starts on a clear field
+~26
+_a = _a + 1
+? _a < 3 : goto "arm"
+triEndTest

@@ -261,4 +261,14 @@ inline std::string GuidToText(const uint8_t* eight)
 //! multi-million-node tree in memory when the caller wants a scene, not an editor.
 EbinWorld ReadEbin(const void* data, size_t size);
 
+//! RFG-WST (Reforger update of 2026-11-05): Everon's 1.11 M trees, bushes and rocks left the
+//! `.ent` for a sibling `<world>.wst` -- IFF FORM/WSTR: VERS (1), PREF (length-prefixed
+//! "{GUID}path" prefab names), HEAD (bounds, instance total, 350 m cells: key, groups, count,
+//! file offset), GRID (per cell: (cumulative end, prefab) groups, then 36-byte instances of
+//! position, scale, quaternion, flags). Without it a native load placed 123,234 of the
+//! 1,233,078 placements the same world had before the update: no forests at all.
+//! Appends them to `world` as ordinary placements (angles from the quaternion, absolute Y);
+//! returns how many, 0 with `error` set when the file is not understood.
+size_t AppendWorldStatics(const void* data, size_t size, EbinWorld& world, std::string& error);
+
 } // namespace Poseidon::Asset::Formats::Enfusion

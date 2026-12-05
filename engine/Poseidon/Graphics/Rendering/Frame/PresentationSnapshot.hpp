@@ -65,6 +65,8 @@ struct PresentationSnapshot
     float fogMaxRange = 0.0f;
     float objectDrawDistance = 0.0f;
     float lodInvWidth = 0.0f;
+    // ARMA-GREY-BOXES: Scene::GetVisibilityInvWidth(), the sub-pixel test's inverse width.
+    float visibilityInvWidth = 0.0f;
 
     // GScene->GetCamera(): the pose the environment passes key off (sky raymarch
     // origin, sun-glare focus). The pushed per-camera matrices are untouched.
@@ -116,6 +118,7 @@ struct PresentationSnapshot
     bool hasInteractor = false;
     Vector3 interactorPos = VZero;
     float interactorVisibleSize = 0.0f;
+    uintptr_t interactorId = 0;         // GRASS-TRACKS: matches GroundVehicle::id when it drives one
     bool interactorRotor = false;       // the occupied vehicle is a helicopter with blades turning
     float interactorRotorSpeed = 0.0f;  // 0..1
 
@@ -132,6 +135,21 @@ struct PresentationSnapshot
     static constexpr int kMaxRotorSources = 8;
     int rotorSourceCount = 0;
     RotorSource rotorSources[kMaxRotorSources] = {};
+
+    // GRASS-TRACKS: the tanks and cars on the ground near the camera, nearest first, AI ones
+    // included. Each presses two lines into the grass (its tracks, or its wheels) where it drives;
+    // the renderer stamps them by distance moved. Track layout from the shape's bounding box.
+    struct GroundVehicle
+    {
+        uintptr_t id = 0;
+        float x = 0.0f, z = 0.0f;       // centre (world)
+        float fwdX = 0.0f, fwdZ = 1.0f; // heading (unit, world XZ)
+        float trackOffset = 1.0f;       // each line's distance from the centre line (m)
+        float trackRadius = 0.6f;       // imprint radius of one line (m)
+    };
+    static constexpr int kMaxGroundVehicles = 24;
+    int groundVehicleCount = 0;
+    GroundVehicle groundVehicles[kMaxGroundVehicles] = {};
 
     // TW-WATER W6: the boats nearest the camera, for the Tidewater wake simulation (one
     // simulated wake per boat; the renderer keeps the ids stable across frames). Hull size from
@@ -197,6 +215,8 @@ struct PresentationSnapshot
         //! is why a lamp with a deliberately small core used to fall out of the light budget
         //! at a distance as well as fading out of the shader.
         float endAttenScale = 10.0f;
+        bool ueFalloff = false; //!< TUNNEL-LIGHT, see LightDescription::ueFalloff
+        float sourceRadius = 0.0f; //!< LAMP-CORE, see LightDescription::sourceRadius
     };
     static constexpr int kMaxLights = 256;
     int lightCount = 0;

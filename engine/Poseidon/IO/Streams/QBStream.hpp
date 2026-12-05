@@ -11,6 +11,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <optional>
 #include <utility>
@@ -96,6 +97,10 @@ public:
 };
 
 class QFBank;
+
+//! LOAD-PREPARSE v2: read a QFBank::CaptureEncodedReadRequest capture and decode it (Cprs: the bank's own
+//! SSCompress, the decoder the file server runs). Thread-safe: the request owns its handle and cursor.
+bool DecodeBankMember(const BankReadRequest& encoded, uint32_t decodedBytes, std::vector<char>& out);
 
 //! tests whether a bank/file is accessible in a given context
 class IQFBankContext
@@ -279,6 +284,12 @@ class QFBank
 #if MT_SAFE
     mutable CriticalSection _lock;
 #endif
+    // FOREST-LOAD-VARIANCE (2026-11-18): the raw handle's seek position is shared state, and MT_SAFE is 0, so
+    // nothing serialised it. LOAD-PREPARSE reads models on a task pool; two workers reading members of the same
+    // bank moved each other's file pointer ("Data file seek error", "Cache failure loading"), and the Grove
+    // forest trees that lost the race were simply missing: 85-108 clustered models and 0.7-5.1 M triangles at
+    // one pose from launch to launch. Shared by copies (the bank relocates by copy and keeps its handle).
+    std::shared_ptr<std::mutex> _ioLock = std::make_shared<std::mutex>();
 #if !_RELASE
     mutable bool _serialize; // help finding bugs
 #endif
@@ -389,6 +400,11 @@ class QFBank
     // Model-page preparation only: exact Cprs member, bounded encoded/decoded
     // sizes and mandatory Windows physical archive lease. Existing raw API is
     // deliberately unchanged and continues to refuse compressed members.
+    // LOAD-PREPARSE v2 (world-load model pre-pass, MAIN THREAD ONLY): the member's physical range with
+    // a Windows archive lease like CaptureReadRequest(member, true), for an uncompressed OR a Cprs member
+    // of any size; `decodedBytes` = 0 for an uncompressed one. DecodeBankMember turns it into the bytes
+    // the file server would hand out, on any thread. Patched (loose-file) members are refused.
+    std::optional<BankReadRequest> CaptureEncodedReadRequest(const char* member, uint32_t& decodedBytes) const;
     std::optional<BankCompressedReadRequest> CaptureCompressedReadRequest(
         const char* member, uint32_t maxEncodedBytes = BankCompressedReadRequest::MaxEncodedBytes,
         uint32_t maxDecodedBytes = BankCompressedReadRequest::MaxDecodedBytes) const;
@@ -400,6 +416,15 @@ class QFBank
     // low level access to bank
     void Read(char* buf, long size, const char* name) const; // read raw bytes from bank
     void Seek(long pos) const;
+    // Seek + read under ONE hold of the bank lock. Seek() and Read() each lock on their own, so two threads
+    // reading the same bank (LOAD-PREPARSE's task pool) could interleave between them and read each other's
+    // offsets: "Data file seek error", a failed member, and a model silently missing from the world.
+    void ReadAt(long pos, char* buf, long size, const char* name) const;
+
+private:
+    void ReadLocked(char* buf, long size, const char* name) const;
+
+public:
 
     //! read file - uncompress if necessary
     Ref<IFileBuffer> Read(const char* file) const;

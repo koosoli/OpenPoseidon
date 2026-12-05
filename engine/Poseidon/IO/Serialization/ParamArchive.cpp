@@ -114,7 +114,8 @@ bool ParamArchive::OpenSubclass(const RStringB& name, ParamArchive& ar, bool gua
 
     if (_saving)
     {
-        ar._entry = _entry->AddClass(name, guaranteedUnique);
+        ParamClass* cls = _appendItems ? _entry->GetClassInterface() : nullptr;
+        ar._entry = cls ? cls->AppendClassUnchecked(name) : _entry->AddClass(name, guaranteedUnique);
     }
     else
     {

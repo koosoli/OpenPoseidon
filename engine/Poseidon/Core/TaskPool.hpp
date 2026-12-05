@@ -30,6 +30,47 @@ class TaskScheduler;
 namespace Poseidon
 {
 
+class TaskPool;
+
+namespace Detail
+{
+struct SubmittedTask;
+}
+
+// Handle to a Submit()ted job (VBS1 Remastered c600e3d, "TaskPool handles"). Copyable; an
+// empty handle counts as done, and so does a job the serial mode already ran inline.
+// Dropping every handle is fire-and-forget, exactly as before handles existed.
+class TaskHandle
+{
+  public:
+    TaskHandle() = default;
+    bool Valid() const { return _task != nullptr; }
+    bool IsDone() const;
+    // Block until the job has run. From the pool's own threads (the constructing thread or a
+    // worker) the wait runs other queued jobs meanwhile; from any other thread it yields.
+    void Wait() const;
+
+  private:
+    friend class TaskPool;
+    std::shared_ptr<Detail::SubmittedTask> _task;
+};
+
+// Debug modes of a pool (VBS1 Remastered c600e3d, VBS1R_JOBS=0 / VBS1R_JOBS_STRESS=1).
+//   serial: POSEIDON_JOBS=0. ParallelFor runs the whole range on the caller, Submit runs the
+//           job inline before returning. The same code with no other thread: the rollback
+//           switch for "is this a threading bug?".
+//   stress: POSEIDON_JOBS_STRESS=1. ParallelFor splits into up to 64 chunks run in a shuffled
+//           order with random yields and short sleeps; Submit delays each job a little. Shakes
+//           out order dependence and missing synchronisation. Slower; never a default.
+struct TaskPoolModes
+{
+    bool serial = false;
+    bool stress = false;
+};
+
+// Parse the two switches (null = unset). Pure, so it is unit-tested directly.
+TaskPoolModes ParseTaskPoolModes(const char* jobs, const char* stress);
+
 class TaskPool
 {
   public:
@@ -72,7 +113,19 @@ class TaskPool
     //
     // Submit may be called only from the thread that constructed the
     // TaskPool — same constraint as ParallelFor.
-    void Submit(std::function<void()> work);
+    //
+    // Returns a handle that may be waited on; ignoring it keeps the old fire-and-forget use.
+    TaskHandle Submit(std::function<void()> work);
+
+    // Debug modes (see TaskPoolModes). Set before the pool is used, from the dispatch thread.
+    void SetModes(const TaskPoolModes& modes) { _modes = modes; }
+    const TaskPoolModes& Modes() const { return _modes; }
+
+    // Block until every submitted task has finished.  The calling (constructing)
+    // thread helps run queued tasks, so this also returns with zero worker
+    // threads.  Main thread only, never from inside a task.  Used before the
+    // audio system is destroyed (VBS1 Remastered 6300f26).
+    void WaitIdle();
 
     // Number of worker threads in the underlying scheduler.  Always
     // >= 1 (enkiTS guarantees at least one worker on single-core hosts).
@@ -95,8 +148,13 @@ class TaskPool
     // task until enki reports it complete; GC happens lazily.  Stored
     // as void* to keep enkiTS out of the public header — actual type
     // is `Detail::FireAndForgetTask*` (see TaskPool.cpp).
-    std::vector<void*>                   _pending;
+    std::vector<std::shared_ptr<Detail::SubmittedTask>> _pending;
     void                                 GcCompletedPending();
+    void                                 StressParallelFor(uint32_t count,
+                                                           const std::function<void(uint32_t, uint32_t)>& work);
+    bool                                 CallerIsPoolThread() const;
+    TaskPoolModes                        _modes;
+    friend class TaskHandle;
 };
 
 // Default cap on the auto-sized pool, so a very wide machine does not spawn a worker per

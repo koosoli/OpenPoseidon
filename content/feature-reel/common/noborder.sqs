@@ -1,0 +1,7 @@
+; The showcase full frame: no cutscene letterbox. The mission's display turns the cinema border back on when it opens
+; (DisplayMission, after init.sqs has run), and on a wide screen that border is a 4:3 frame with pillarbox bars (owner,
+; 2026-11-01: "they are 4:3 and not full screen"). Kept off, every second, for the whole scene.
+#off
+showCinemaBorder false
+~1
+goto "off"

@@ -1,3 +1,5 @@
+#include <Poseidon/World/Scene/ForestTreeDestruct.hpp> // FOREST-DESTRUCT
+#include <Poseidon/World/Entities/Vehicles/CrashLog.hpp> // VEH-CRASH diagnostic
 #include <Poseidon/Core/Global.hpp>
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/Input/InputSubsystem.hpp>
@@ -64,11 +66,14 @@ void CarType::Load(const ParamEntry& par)
     if (_hasTurret)
     {
         _turret.Load(par >> "Turret");
+        _turret.ArmaServoSound(par);
     }
 
     _wheelCircumference = par >> "wheelCircumference";
     _turnCoef = par >> "turnCoef";
     _terrainCoef = par >> "terrainCoef";
+    if (const ParamEntry* e = par.FindEntry("opAISpeedCoef"); e && !e->IsClass() && !e->IsArray())
+        _aiSpeedCoef = std::clamp(float(*e), 0.3f, 1.5f);
 
     _damperSize = par >> "damperSize";
     _damperForce = par >> "damperForce";
@@ -139,6 +144,12 @@ void CarType::InitShape()
     _backLeftWheel.Init(_shape, "levy zadni", "levy zadni tlumic", nullptr);
     _backRightWheel.Init(_shape, "pravy zadni", "pravy zadni tlumic", nullptr);
     }
+    // WHEEL-AXLE (POSEIDON_WHEEL_BOX_CENTER=1): roll / steer each wheel about its axle (box centre)
+    for (AnimationWithCenter* w : {&_frontLeftWheel, &_frontRightWheel, &_front2LeftWheel, &_front2RightWheel,
+                                   &_midLeftWheel, &_midRightWheel, &_backLeftWheel, &_backRightWheel})
+    {
+        w->UseBoxCenter(_shape, _shape->Name());
+    }
 
     _drivingWheel.Init(_shape, "volant", nullptr, "osaVolantKon");
 
@@ -205,7 +216,9 @@ void CarType::InitShape()
     DEF_HIT(_shape, _wheelLFHit, "Levy predni tlumic", nullptr, GetArmor() * (float)(par >> "armorWheels"));
     DEF_HIT(_shape, _wheelRFHit, "Pravy predni tlumic", nullptr, GetArmor() * (float)(par >> "armorWheels"));
 
-    DEF_HIT(_shape, _wheelLF2Hit, "Levy zadni tlumic", nullptr, GetArmor() * (float)(par >> "armorWheels"));
+    // The second axle's left wheel: was "Levy zadni tlumic" (the rear wheel's selection, twice), so
+    // it had no hit point of its own. Ported from VBS1 Remastered (GPLv3) e7202e9.
+    DEF_HIT(_shape, _wheelLF2Hit, "Levy dalsi tlumic", nullptr, GetArmor() * (float)(par >> "armorWheels"));
     DEF_HIT(_shape, _wheelRF2Hit, "Pravy dalsi tlumic", nullptr, GetArmor() * (float)(par >> "armorWheels"));
 
     DEF_HIT(_shape, _wheelLMHit, "Levy prostredni tlumic", nullptr, GetArmor() * (float)(par >> "armorWheels"));
@@ -703,6 +716,12 @@ void Car::Simulate(float deltaT, SimulationImportance prec)
     // Startup overrides set to0 retain the old behavior; MP scope is unchanged.
     const bool mudPrototype = IsLocal() && mudProfile.enabled &&
                               GMud().ContactActive() && DirectionUp().Y() >= 0.3f;
+    // VBS1R-RUTS: dry soil takes shallow dust ruts from the same wheels (MudField::DustDepth). Visual
+    // only (no grip or resistance change); in MP only vehicles this machine owns leave them.
+    const auto dustProfile = SelectMudWheelProfile(_mudFamily, _mudWheelCount, true, true);
+    const bool dustRuts = !mudPrototype && dustProfile.enabled && (singlePlayer || IsLocal()) &&
+                          GMud().DustActive() && DirectionUp().Y() >= 0.3f;
+    const bool mudStamp = mudPrototype || dustRuts;
     // Grip / wheelspin / digging (MudTraction.hpp). Same SP-only scope as the
     // rolling resistance it extends; POSEIDON_MUD_TRACTION_PROTOTYPE=0 turns it off.
     const bool mudTraction = mudPrototype && mudTractionEnabled && singlePlayer;
@@ -797,6 +816,7 @@ void Car::Simulate(float deltaT, SimulationImportance prec)
         {
             // set some explosion
             _explosionTime = Glob.time + GRandGen.Gauss(2, 5, 20);
+            CrashLog::ExplosionArmed(*this, GetHit(Type()->_fuelHit), GetHit(Type()->_engineHit), 0.0f, _explosionTime - Glob.time);
         }
     }
 
@@ -894,6 +914,7 @@ void Car::Simulate(float deltaT, SimulationImportance prec)
             {
                 float radius = GetRadius();
                 LocalDammage(nullptr, this, VZero, contact * 0.1, radius * 0.3f);
+                CrashLog::Crash("impulse", *this, contact * 0.1f, _speed.Size(), nullptr, 0.0f);
             }
         }
     }
@@ -1111,6 +1132,7 @@ void Car::Simulate(float deltaT, SimulationImportance prec)
             _objectContact = false;
             float maxColSpeed2 = 0;
             float maxCFactor = 0;
+            const Object* crashObject = nullptr; // VEH-CRASH: the object of the fastest contact
             if (prec <= SimulateVisibleFar && IsLocal())
             {
 #define MAX_IN 0.2
@@ -1142,11 +1164,13 @@ void Car::Simulate(float deltaT, SimulationImportance prec)
                         float dFactor = GetMass() * obj->InvMass();
                         float dSpeed = _speed.SquareSize() + _angVelocity.SquareSize();
                         float dammage = dSpeed * obj->GetInvArmor() * dFactor * 0.2;
-                        if (dammage > 0.01)
+                        // FOREST-DESTRUCT: a forest block's struck trunk takes it, as a single tree would
+                        const bool forestTree = ForestDestruct::VehicleContact(obj, this, info.pos, GetMass(), dSpeed);
+                        if (!forestTree && dammage > 0.01)
                         {
                             obj->LocalDammage(nullptr, this, VZero, dammage, obj->GetShape()->GeometrySphere());
                         }
-                        if (obj->GetDestructType() == DestructTree || obj->GetDestructType() == DestructTent ||
+                        if (forestTree || obj->GetDestructType() == DestructTree || obj->GetDestructType() == DestructTent ||
                             obj->GetDestructType() == DestructMan)
                         {
                             saturate(cFactor, 0.001, 0.5);
@@ -1202,6 +1226,8 @@ void Car::Simulate(float deltaT, SimulationImportance prec)
                         }
                     }
 
+                    if (colSpeed.SquareSize() >= maxColSpeed2)
+                        crashObject = obj;
                     saturateMax(maxColSpeed2, colSpeed.SquareSize());
                     saturateMax(maxCFactor, cFactor);
 
@@ -1413,7 +1439,7 @@ void Car::Simulate(float deltaT, SimulationImportance prec)
                         if (wheel < MaxWheels)
                         {
                             saturateMax(damperForces[wheel], info.under * adaptDamper);
-                            if (mudPrototype && info.obj == nullptr &&
+                            if (mudStamp && info.obj == nullptr &&
                                 (!mudGrounded[wheel] || info.under > mudUnder[wheel]))
                             {
                                 mudGrounded[wheel] = true;
@@ -1429,6 +1455,15 @@ void Car::Simulate(float deltaT, SimulationImportance prec)
                             soft = info.texture->Roughness() * 2.5f;
                             dust = info.texture->Dustness() * 2.5f;
                             saturateMin(dust, 1);
+                            // ROAD-WAYS check: POSEIDON_SURFACE_TRACE=1 logs the contact texture under each car
+                            // about once a second (road ways must report the donor's roadway skin, not grass).
+                            static const bool surfaceTrace = std::getenv("POSEIDON_SURFACE_TRACE") != nullptr;
+                            if (surfaceTrace && i == 0 && std::fmod(Glob.time.toFloat(), 1.0f) < std::max(deltaT, 0.02f))
+                            {
+                                LOG_INFO(Physics, "[surface-trace] {} t={:.1f} pos=({:.1f}, {:.1f}) tex={} soft={:.2f} dust={:.2f}",
+                                         (const char*)GetDebugName(), Glob.time.toFloat(), Position().X(), Position().Z(),
+                                         info.texture->Name(), soft, dust);
+                            }
                         }
 
                         // one is ground "pushing" everything out - causing some momentum
@@ -1615,6 +1650,9 @@ void Car::Simulate(float deltaT, SimulationImportance prec)
                         crash *= floatMin(1, maxCFactor);
                         CrashDammage(crash); // 1g -> 5 mm dammage
                         DammageCrew(Driver(), crash * 0.03f, "");
+                        // (_objectContact is cleared before the ground pass, so the object comes from the contacts)
+                        CrashLog::Crash(_waterContact ? "water" : crashObject ? "object" : "land", *this, crash,
+                                        _speed.Size(), crashObject, sqrt(maxColSpeed2));
                         /*
                         LOG_DEBUG(Physics,
                             "Crash %g, speed %g, factor %g",
@@ -1671,8 +1709,15 @@ void Car::Simulate(float deltaT, SimulationImportance prec)
         }
         // Mud caked on the wheels and body (drawn by the renderer, MudCoat.hpp).
         AdvanceMudCoat(_mudCoat, deltaT, mudTraction ? _mudSoft : 0.0f, speed.Z(), mudTraction ? _mudSpin : 0.0f,
-                       _waterContact ? _waterDepth : 0.0f, GLandscape ? GLandscape->GetRainDensity() : 0.0f,
+                       _waterContact ? _waterDepth : 0.0f, GLandscape ? GLandscape->GetLiquidRainDensity() : 0.0f,
                        mudProfile.coatRate);
+        // VBS1R-RUTS: the dust film (MudCoat::dust): dry dusty ground and speed lay it on, water and rain take it off.
+        {
+            AdvanceDustCoat(_mudCoat, deltaT, _landContact && !_waterContact ? std::max(dust, 0.1f) : 0.0f,
+                            GMud().Dryness(), speed.Z(),
+                            _waterContact ? _waterDepth : 0.0f, GLandscape ? GLandscape->GetLiquidRainDensity() : 0.0f,
+                            DustCoatRate());
+        }
         ApplyForces(deltaT, force, torque, friction, torqueFriction);
 
         bool stopCondition = false;
@@ -1713,10 +1758,16 @@ void Car::Simulate(float deltaT, SimulationImportance prec)
             }
             if (_landContact)
             {
-                Vector3 lcPos = (_track.BackLeftPos() + _track.FrontLeftPos()) * 0.5;
-                Vector3 rcPos = (_track.BackRightPos() + _track.FrontRightPos()) * 0.5f;
-                Vector3 lPos = PositionModelToWorld(lcPos + Vector3(-0.2f, 0.1f, 0));
-                Vector3 rPos = PositionModelToWorld(rcPos + Vector3(+0.2f, 0.1f, 0));
+                // DUST-TRAIL (owner 2026-11-19: dust piled up in FRONT of a moving jeep and blocked the
+                // driver's view): the dust rises where the rear tyres leave the ground and is dropped
+                // there, at half the car's speed, so it falls behind. The 2001 source dropped it from the
+                // middle of the wheelbase PLUS 0.2 s of travel ahead (_speed * 0.2): at 20 m/s that is
+                // 4 m forward of the axle midpoint, a puff born ahead of the bumper that the car then
+                // drove through.
+                Vector3 lcPos = _track.BackLeftPos();
+                Vector3 rcPos = _track.BackRightPos();
+                Vector3 lPos = PositionModelToWorld(lcPos + Vector3(-0.2f, 0.1f, -0.3f));
+                Vector3 rPos = PositionModelToWorld(rcPos + Vector3(+0.2f, 0.1f, -0.3f));
                 float dSoft = floatMax(dust, 0.0025f);
                 float density = speedSize * (1.0f / 10) * dSoft;
                 saturate(density, 0, 1.0);
@@ -1727,8 +1778,8 @@ void Car::Simulate(float deltaT, SimulationImportance prec)
                 density *= 1.0f - _mudSoft;
                 _leftDust.SetColor(color);
                 _rightDust.SetColor(color);
-                _leftDust.Simulate(lPos + _speed * 0.2f, _speed * 0.5f, density, deltaT);
-                _rightDust.Simulate(rPos + _speed * 0.2f, _speed * 0.5f, density, deltaT);
+                _leftDust.Simulate(lPos, _speed * 0.5f, density, deltaT);
+                _rightDust.Simulate(rPos, _speed * 0.5f, density, deltaT);
                 // Wet mud is thrown off the tyres per wheel as real clods (MudClods),
                 // see the wheel loop at the end of Simulate.
             }
@@ -1767,7 +1818,7 @@ void Car::Simulate(float deltaT, SimulationImportance prec)
     // stamp airborne wheels. No contacts during stopped simulation means no dig.
     for (int wheel = 0; wheel < MaxWheels; ++wheel)
     {
-        if (!mudPrototype || !mudGrounded[wheel] || _waterContact)
+        if (!mudStamp || !mudGrounded[wheel] || _waterContact)
         {
             _mudWheels[wheel].Reset();
             continue;
@@ -1798,7 +1849,7 @@ void Car::Simulate(float deltaT, SimulationImportance prec)
         _mudWheels[wheel].Update(point.X(), point.Y(), point.Z(),
             true,
             [&](float x, float y, float z) {
-                return StampMudWheelContact(*GLOB_LAND, *this, Vector3(x, y, z), mudProfile);
+                return StampMudWheelContact(*GLOB_LAND, *this, Vector3(x, y, z), mudPrototype ? mudProfile : dustProfile);
             });
         // A spinning wheel keeps digging where it stands, so flooring it in a
         // bog buries the truck deeper; easing off or rocking is the way out.
@@ -2058,10 +2109,14 @@ void Car::AIPilot(AIUnit* unit, float deltaT)
     {
         LeaderPilot(speedWanted, headChange, turnPredict);
     }
+    const float pilotWanted = speedWanted;
+    if (Type()->_aiSpeedCoef != 1.0f && speedWanted > 0)
+        speedWanted = floatMin(speedWanted * Type()->_aiSpeedCoef, GetType()->GetMaxSpeedMs());
 
     float aHC = fabs(headChange);
 
     bool disableForward = false;
+    Object* blocker = nullptr;
     if (ModelSpeed().Z() < 10)
     {
         if (aHC < (H_PI * 6 / 16))
@@ -2082,10 +2137,34 @@ void Car::AIPilot(AIUnit* unit, float deltaT)
         GLandscape->ObjectCollision(retVal, this, nullptr, Position(), Position() + CollisionSize() * 1.5 * Direction(),
                                     1.5, ObjIntersectGeom);
         disableForward = (retVal.Size() > 0);
+        if (disableForward)
+        {
+            blocker = retVal[0].object;
+        }
+    }
+
+    // Getting free of a wall (GroundUnstick.hpp). Below, a blocked front with no reverse already running
+    // backs off for one tick only and drives on into the same wall for 1 s, for ever: the jeeps nosed into
+    // Morton's houses in Conquest. A car pushing against what blocks it now backs off for real first.
+    if (GroundUnstick::Enabled())
+    {
+        GroundUnstick::Inputs in;
+        in.speedWanted = speedWanted;
+        in.forwardSpeed = ModelSpeed().Z();
+        in.blockedAhead = disableForward;
+        in.objectContact = _objectContact;
+        in.yielding = Glob.time < _avoidSpeedTime && _avoidSpeed < 1.0f;
+        in.swimming = _waterContact && !_landContact;
+        in.rotating = fabs(_angVelocity.Y()) > 0.15f;
+        _unstick.Update(*this, deltaT, in, blocker, _forwardTimeLeft, _reverseTimeLeft);
     }
 
     bool reverse = false;
-    if (_forwardTimeLeft > 0)
+    if (_unstick.Drive(*this, deltaT, speedWanted, headChange, reverse))
+    {
+        // the back-off steers
+    }
+    else if (_forwardTimeLeft > 0)
     {
         _forwardTimeLeft -= deltaT;
     }
@@ -2125,6 +2204,7 @@ void Car::AIPilot(AIUnit* unit, float deltaT)
 #endif
 
     AvoidCollision(deltaT, speedWanted, headChange);
+    const float avoidWanted = speedWanted;
 
 #if DIAG_SPEED
     if (this == GWorld->CameraOn())
@@ -2222,6 +2302,32 @@ void Car::AIPilot(AIUnit* unit, float deltaT)
     }
 
     _pilotBrake = fabs(speedWanted) < 0.1 || fabs(speedWanted) < fabs(speed[2]) - 5;
+
+    // OP_A2_DRIVELOG=1: an Arma class's AI driver about once a second (speed1: BRDM-2, BTR-90
+    // and Vodnik swing 17-50 km/h -- the path's speed, collision avoidance, the turn limit or
+    // the brake?).
+    static const bool driveLog = [] {
+        const char* e = std::getenv("OP_A2_DRIVELOG");
+        return e && *e == '1';
+    }();
+    if (driveLog && _strnicmp(Type()->GetName(), "A1x_", 4) == 0 &&
+        std::fmod(Glob.time.toFloat(), 1.0f) < std::max(deltaT, 0.02f))
+        LOG_INFO(AI, "A2 drive {} t={:.1f} pilot={:.1f} avoid={:.1f} final={:.1f} speed={:.1f} max={:.1f} "
+                     "turnPredict={:.3f} headChange={:.3f} thrust={:.2f} brake={} reverse={} blocked={} land={} obj={} water={}",
+                 (const char*)Type()->GetName(), Glob.time.toFloat(), pilotWanted * 3.6f, avoidWanted * 3.6f,
+                 speedWanted * 3.6f, speed.Z() * 3.6f, GetType()->GetMaxSpeed(), turnPredict, headChange, _thrustWanted,
+                 _pilotBrake, reverse, disableForward, _landContact, _objectContact, _waterContact);
+    if (GroundUnstick::PilotLog() && std::fmod(Glob.time.toFloat(), 1.0f) < std::max(deltaT, 0.02f))
+    {
+        LOG_INFO(AI, "CarPilot {} t={:.1f} pos=[{:.1f}, {:.1f}] hdg={:.0f} speed={:.1f} pilot={:.1f} final={:.1f} "
+                     "headChange={:.2f} reverse={} blocked={} obj={} RF={:.1f},{:.1f} unstick={:.1f},{:.1f},{} "
+                     "cycles={} abandoned={} state={} leader={} path={}",
+                 (const char*)GetDebugName(), Glob.time.toFloat(), Position().X(), Position().Z(),
+                 atan2(Direction()[0], Direction()[2]) * (180 / H_PI), speed.Z(), pilotWanted, speedWanted, headChange,
+                 reverse, disableForward, _objectContact, _reverseTimeLeft, _forwardTimeLeft, _unstick.reverseLeft,
+                 _unstick.turnLeft, _unstick.steer, _unstick.cycles, _unstick.abandoned, (int)unit->GetState(), isLeader,
+                 unit->GetPath().Size());
+    }
 }
 
 const float RoadFaster = 2.0;
@@ -2355,6 +2461,35 @@ bool Car::FireWeapon(int weapon, TargetType* target)
                 Matrix4Val shootTrans = GunTurretTransform();
                 fired = FireMGun(weapon, shootTrans.FastTransform(Type()->_turret._pos),
                                  shootTrans.Rotate(Type()->_turret._dir), target);
+            }
+            break;
+            // An Arma 1/2 car's own gunner weapon can be a grenade launcher (MK19, AGS-30: shells)
+            // or an anti-tank launcher (the BRDM-2 ATGM, the Avenger, a TOW HMMWV); CWA's cars
+            // only ever carried machine guns, so these failed "Unknown ammo used" (Arma 2
+            // vehicle test, SP_BenchmarkBattle: 207 times). They leave the gun like a tank's.
+            case AmmoShotShell:
+            {
+                Matrix4Val shootTrans = GunTurretTransform();
+                fired = FireShell(weapon, shootTrans.FastTransform(Type()->_turret._pos),
+                                  shootTrans.Rotate(Type()->_turret._dir), target);
+            }
+            break;
+            case AmmoShotMissile:
+            {
+                Matrix4Val shootTrans = GunTurretTransform();
+                fired = FireMissile(weapon, shootTrans.FastTransform(Type()->_turret._pos),
+                                    shootTrans.Rotate(Type()->_turret._dir), shootTrans.Rotate(Vector3(0, 1, 20)),
+                                    target);
+            }
+            break;
+            case AmmoShotRocket:
+            {
+                // unguided: leaves along the barrel at the magazine's muzzle velocity
+                Matrix4Val shootTrans = GunTurretTransform();
+                const MagazineType* mType = GetMagazineSlot(weapon)._magazine->_type;
+                const Vector3 dir = shootTrans.Rotate(Type()->_turret._dir);
+                fired = FireMissile(weapon, shootTrans.FastTransform(Type()->_turret._pos), dir,
+                                    dir * (mType ? mType->_initSpeed : 20.0f), target);
             }
             break;
             case AmmoNone:
@@ -2626,6 +2761,11 @@ bool Car::IsAbleToMove() const
     {
         return false;
     }
+    if (_unstick.Wedged(*this, QIsManual()))
+    {
+        // wedged where every back-off failed (GroundUnstick): the group's crews get out, as from a wrecked car
+        return false;
+    }
     return base::IsAbleToMove();
 }
 
@@ -2819,8 +2959,12 @@ bool Car::GetOpticsCamera(Matrix4& transf, CameraType camType) const
         return true;
     const Vector3 rest = memory->Pos(memory->NamedSel(index)[0]);
     const bool unmoved = transf.Position().Distance2(rest) < 1e-6f && transf.Direction().Distance2(VForward) < 1e-6f;
+    // the turret's own angles about its axes ("osaveze"/"osahlavne"): the gun selection is
+    // the model.cfg skeleton's too, so its memory-LOD transform is the identity as well
+    // (the Datsun's DShKM turned while the view stood still -- owner, 2026-10-27)
     if (unmoved)
-        transf = GunTurretTransform() * Matrix4(MTranslation, rest);
+        transf = _turret.TurretTransform(Type()->_turret) * _turret.GunTransform(Type()->_turret) *
+                 Matrix4(MTranslation, rest);
     return true;
 }
 
@@ -3106,10 +3250,18 @@ TMError Car::TransferMsg(NetworkMessageContext& ctx)
                     static_cast<const IndicesUpdatePositionCar*>(ctx.GetIndices());
 
             Matrix3 oldTrans = Orientation();
+            // MP: a copy's first update places it (it was made facing north): no stabilisation
+            // over that jump; the hull's real movement is stabilised BEFORE the owner's turret
+            // angles, which are relative to the new hull (VBS1 Remastered 4e4ca8c)
+            const bool legacyTurret = NetLegacyTurrets();
+            const bool placement = !ctx.IsSending() && NetAwaitingPlacement() && !legacyTurret;
             TMCHECK(base::TransferMsg(ctx))
+            if (!legacyTurret && !ctx.IsSending() && !placement)
+                _turret.Stabilize(this, Type()->_turret, oldTrans, Orientation());
             if (ctx.IsSending() || !(GunnerUnit() && GunnerUnit()->GetPerson()->IsLocal()))
                 TMCHECK(ctx.IdxTransferObject(indices->turret, _turret))
-            _turret.Stabilize(this, Type()->_turret, oldTrans, Orientation());
+            if (legacyTurret)
+                _turret.Stabilize(this, Type()->_turret, oldTrans, Orientation());
             ITRANSF(rpmWanted)
             ITRANSF(thrustWanted)
             ITRANSF(turnWanted)

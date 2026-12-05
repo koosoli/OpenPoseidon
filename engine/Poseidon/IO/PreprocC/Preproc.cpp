@@ -206,6 +206,8 @@ void Preproc::DefineSymb::AddParam(const char* name, int poradi)
     por.SetValue(name);
     params.Add(parm);
     params.Add(por);
+    if (poradi + 1 > paramCount)
+        paramCount = poradi + 1;
 }
 
 bool Preproc::DefineSymb::SetParam(int poradi, const char* text, MacroParams& parlist)
@@ -481,6 +483,7 @@ bool Preproc::DoDefineBlock(QIStream& in)
     ReadNext(in);
     if (item == lxLeft)
     {
+        ddf.functionLike = true;
         ReadDefineParams(in, ddf);
         if (item != lxRight)
         {
@@ -509,13 +512,30 @@ Preproc::DefineSymb* Preproc::CreateExpandMacro(QIStream& in, MacTableList** par
     }
     ReadNext(in);
     *params = nullptr;
-    if (item == lxLeft)
+    if (item == lxLeft && smb.functionLike)
     {
         int p = 0;
         *params = new MacTableList();
         ReadNext(in);
         RString g;
         bool end;
+        if (smb.paramCount == 0)
+        {
+            // NAME(): the one "argument" of a macro without parameters is empty (Old Man's
+            // QINIT(), GET_REPUTATION_VALUE()); it was taken for one too many and dropped the call
+            end = !LoadMacroParam(g, in);
+            const char* rest = g.Data();
+            while (rest && (*rest == ' ' || *rest == '\t' || *rest == '\r' || *rest == '\n'))
+                rest++;
+            if (!end || (rest && *rest))
+            {
+                error = prToManyParameters;
+                delete *params;
+                *params = nullptr;
+                return nullptr;
+            }
+            return &smb;
+        }
         do
         {
             end = !LoadMacroParam(g, in);

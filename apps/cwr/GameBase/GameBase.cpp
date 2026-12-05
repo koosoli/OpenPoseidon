@@ -1,4 +1,6 @@
 #include <Poseidon/Foundation/Platform/VersionNo.h>
+#include <Poseidon/Foundation/Threads/ThreadRole.hpp> // thread-role checks (VBS1R c600e3d)
+#include <Poseidon/Core/BuildInfo.hpp>
 #include "GameBase.hpp"
 #include <Poseidon/Foundation/Platform/InitBridge.hpp>
 #include <Poseidon/Foundation/Platform/PoseidonInit.hpp>
@@ -119,6 +121,9 @@ bool GameBase::ParseCommandLine(const char* commandLine)
         return false;
     }
 
+    // Thread-role checks (ThreadRole.hpp): on in non-release builds, POSEIDON_THREAD_ASSERTS=0 off.
+    Poseidon::Threads::InitThreadChecks(Poseidon::BuildInfo::ReleaseBuild);
+
     // Process-wide TaskPool — owned for the whole process. Audio decode and parallel
     // terrain segment generation both submit to this single instance. Auto-capped at
     // kDefaultMaxTaskThreads (see there for why 16, measured); --max-threads
@@ -127,8 +132,10 @@ bool GameBase::ParseCommandLine(const char* commandLine)
                                                                       std::thread::hardware_concurrency()));
     if (auto* pool = Poseidon::GetGlobalTaskPool())
     {
-        LOG_INFO(Core, "TaskPool initialised: {} task threads ({} logical cores)", pool->ThreadCount(),
-                 std::thread::hardware_concurrency());
+        LOG_INFO(Core, "TaskPool initialised: {} task threads ({} logical cores){}{}", pool->ThreadCount(),
+                 std::thread::hardware_concurrency(),
+                 pool->Modes().serial ? " - SERIAL (POSEIDON_JOBS=0: every job on the caller)" : "",
+                 pool->Modes().stress ? " - STRESS (POSEIDON_JOBS_STRESS=1)" : "");
     }
 
     if (const auto& perfTrace = AppConfig::Instance().GetPerfTracePath(); !perfTrace.empty())

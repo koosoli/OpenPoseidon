@@ -51,7 +51,7 @@ fn probe_source(terrain: bool) -> String {
         let craters = TERRAIN.find("const CRATER_NEAR").expect("crater constants");
         let crater_fns = TERRAIN[craters..].find("fn crater_view(").unwrap() + craters;
         source.push_str(&TERRAIN[craters..crater_fns]);
-        for name in ["crater_view", "crater_active", "crater_height_offset", "crater_height_gradient"] {
+        for name in ["crater_view", "crater_active", "crater_near", "crater_height_offset", "crater_height_gradient"] {
             source.push_str(declaration(TERRAIN, &format!("fn {name}(")));
             source.push('\n');
         }
@@ -165,9 +165,9 @@ fn sand_geometry_actual_helpers_match_and_compose_in_real_terrain() {
     assert!(TERRAIN.contains("let height_fine = sample_height(world_xz_fine)"));
     let colour = declaration(TERRAIN, "fn fs_terrain(");
     let prepass = declaration(TERRAIN, "fn fs_terrain_prepass(");
-    assert!(colour.contains("let ground_normals = sample_mud_normals(in.world_xz, tp.terrain_grid,"));
+    assert!(colour.contains("let ground_normals = ts_ground_normals(sample_mud_normals(in.world_xz, tp.terrain_grid,"));
     assert!(colour.contains("let geometric_n = ground_normals.fine;"));
-    assert!(prepass.contains("sample_mud_normal(in.world_xz, tp.terrain_grid,"));
+    assert!(prepass.contains("ts_ground_normals(sample_mud_normals(in.world_xz, tp.terrain_grid,"));
     assert!(declaration(TERRAIN, "fn sample_mud_normal(")
         .contains("return sample_mud_normals(world_xz, step, footprint).fine;"));
     assert_eq!(
@@ -238,7 +238,7 @@ fn snapshot(case: usize) -> Vec<f32> {
 }
 
 fn uniform(terrain: bool) -> Vec<u8> {
-    let mut bytes = vec![0_u8; if terrain { 96 } else { 48 }];
+    let mut bytes = vec![0_u8; if terrain { 104 } else { 48 }];
     for (offset, value) in [
         (0, 1000.0_f32),
         (4, 2000.0),

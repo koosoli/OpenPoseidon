@@ -1,6 +1,6 @@
 #define_import_path lighting
 
-#import frame::{frame, lights, shadow_map, shadow_samp}
+#import frame::{frame, lights, Light, shadow_map, shadow_samp}
 #import color::srgb_to_linear
 
 // Sun lighting matching GL33's lit path: diffuse * N.L + ambient (eye
@@ -24,6 +24,36 @@ fn sun_light(normal_ws: vec3<f32>, linear: f32) -> vec3<f32> {
         return diffuse * cos_fi + ambient;
     }
     return min(diffuse * cos_fi + ambient, vec3<f32>(1.0));
+}
+
+// EON rough diffuse (Portsmouth, d'Eon et al., "EON: A practical energy-preserving rough diffuse
+// BRDF", 2025 -- the model OpenPBR and three.js r187 adopted). Returns f_EON * PI / rho per channel:
+// the factor that turns the renderer's Lambert N.L sun term into EON's, exactly 1 at r = 0. Rough
+// surfaces read flatter (less darkening towards the terminator) and brighter when lit from behind
+// the viewer; the multiple-scattering term keeps the energy a Lambert surface of this albedo has.
+// Compiled under EON_DIFFUSE: on by default since the owner signed it off (2026-10-31); WGR_EON=0 = Lambert.
+const EON_C1: f32 = 0.5 - 2.0 / (3.0 * 3.14159265);
+const EON_C2: f32 = 2.0 / 3.0 - 28.0 / (15.0 * 3.14159265);
+fn eon_albedo_approx(mu: f32, r: f32) -> f32 {
+    let mc = 1.0 - mu;
+    let g = mc * (0.0571085289 + mc * (0.491881867 + mc * (-0.332181442 + mc * 0.0714429953)));
+    return (1.0 + r * g) / (1.0 + EON_C1 * r);
+}
+// rho = diffuse albedo (linear), r = roughness 0..1, mu_i = N.L, mu_o = N.V, cos_io = L.V.
+fn eon_lambert_scale(rho: vec3<f32>, r: f32, mu_i: f32, mu_o: f32, cos_io: f32) -> vec3<f32> {
+    let mi = clamp(mu_i, 1e-4, 1.0);
+    let mo = clamp(mu_o, 1e-4, 1.0);
+    let s = cos_io - mi * mo;
+    let s_over_t = select(s, s / max(mi, mo), s > 0.0);
+    let af = 1.0 / (1.0 + EON_C1 * r);
+    let single = af * (1.0 + r * s_over_t);
+    let avg_e = af * (1.0 + EON_C2 * r);
+    let a = clamp(rho, vec3<f32>(0.0), vec3<f32>(0.999));
+    // f_ms * PI / rho = rho * avg_e / (1 - rho (1 - avg_e)) * (1 - E(mu_o)) (1 - E(mu_i)) / (1 - avg_e)
+    let ms = a * avg_e / (vec3<f32>(1.0) - a * (1.0 - avg_e)) *
+        (max(1e-7, 1.0 - eon_albedo_approx(mo, r)) * max(1e-7, 1.0 - eon_albedo_approx(mi, r)) /
+         max(1e-7, 1.0 - avg_e));
+    return max(vec3<f32>(single) + ms, vec3<f32>(0.0));
 }
 
 // Cone falloff band for spotlights: full inside cos(8deg), zero outside cos(12deg)
@@ -58,6 +88,82 @@ const LOCAL_MAX_INSIDE2: f32 = 0.98063081; // (cos 8deg)^2
 // off the surface that is shadowing itself without moving the shadow's edge.
 const LOCAL_ATLAS_GRID: f32 = 8.0;
 
+
+// TUNNEL-LIGHT: per-light reach and falloff without growing the 64-byte light record.
+//   reach multiplier: a POINT carries it in dir.x (LGT-014); a SPOT in the length of its axis
+//   (1 = the historical 10x, anything above 1.01 is the multiplier). light_axis() normalises.
+//   falloff: a NEGATIVE ambient.w asks for Unreal's window, inverse square times
+//   (1-(d/reach)^4)^2 over the whole reach, so a lamp pool fades from half its radius like the
+//   Unreal original instead of staying bright to 85 % of it. abs(ambient.w) is the beam shape.
+fn light_end_mult(light: Light) -> f32 {
+    if (light.dir.w > 0.5) {
+        let len = length(light.dir.xyz);
+        return select(10.0, len, len > 1.01);
+    }
+    return select(10.0, light.dir.x, light.dir.x > 0.0);
+}
+fn light_axis(light: Light) -> vec3<f32> {
+    return light.dir.xyz / max(length(light.dir.xyz), 1e-6);
+}
+fn light_shape(light: Light) -> f32 {
+    let w = abs(light.ambient.w);
+    return select(1.0, w, w > 0.0);
+}
+fn light_fade(light: Light, d_frac: f32) -> f32 {
+    if (light.ambient.w < 0.0) {
+        let x = clamp(d_frac, 0.0, 1.0);
+        let x2 = x * x;
+        let w = clamp(1.0 - x2 * x2, 0.0, 1.0);
+        return w * w;
+    }
+    return 1.0 - smoothstep(0.85, 1.0, d_frac);
+}
+
+// LAMP-CORE: the emitter's radius as a fraction q of the core (pos.w), in (0, 1]. It rides in the
+// fraction of dir.w, taken away from zero (EngineWgpu light upload): f = 0.5 * (1 - q), so every
+// integer kind code still decodes as before (sign, > 0.5, > 1.5, i32 truncation). An integer
+// dir.w -- every light that sets no source radius -- gives q = 1 exactly, which is today's light.
+// The falloff: irradiance core^2 / d^2 outside the source (the INTENSITY is still core^2), flat
+// 1 / q^2 inside it. q = 1 is the old flat-core-to-pos.w curve bit for bit.
+fn light_flat_ratio(light: Light) -> f32 {
+    return 1.0 - 2.0 * fract(abs(light.dir.w));
+}
+// base attenuation (before the reach window) for size2 = d^2 and start_atten2 = core^2.
+fn light_core_atten(light: Light, size2: f32, start_atten2: f32) -> f32 {
+    let q2 = light_flat_ratio(light);
+    let qq = q2 * q2;
+    return select(1.0 / qq, start_atten2 / size2, size2 >= start_atten2 * qq);
+}
+
+// LIGHT-HERO: view `slot`'s tile in the local atlas layer as (origin uv, size uv). Mirrors
+// gfx3d/mod.rs local_tile_rect exactly (integer tile sizes, so the shader reads the texels the
+// depth pass wrote). The hero layout -- a 6x6 grid in which view 0, the torch in the player's
+// hand, owns a 3x3 block -- is flagged by the C++ side in the fraction of local_ctl.w.
+fn local_hero_layout() -> bool {
+    return fract(frame.shadow.local_ctl.w) > 0.1;
+}
+fn local_tile_rect(slot: i32, texel: f32) -> vec3<f32> {
+    if (!local_hero_layout()) {
+        let tile = 1.0 / LOCAL_ATLAS_GRID;
+        return vec3<f32>(f32(slot % 8) * tile, f32(slot / 8) * tile, tile);
+    }
+    let tile = floor(1.0 / (6.0 * texel) + 1e-3) * texel;
+    if (slot == 0) {
+        return vec3<f32>(0.0, 0.0, 3.0 * tile);
+    }
+    let c = slot - 1;
+    var cx = 0;
+    var cy = 0;
+    if (c < 9) {
+        cx = 3 + c % 3;
+        cy = c / 3;
+    } else {
+        cx = (c - 9) % 6;
+        cy = 3 + (c - 9) / 6;
+    }
+    return vec3<f32>(f32(cx) * tile, f32(cy) * tile, tile);
+}
+
 // LGT-015: which face of a point light's cube a fragment falls in, in the same order the CPU
 // builds the six matrices: +X, -X, +Y, -Y, +Z, -Z. `from_light` points light -> fragment.
 fn cube_face_of(from_light: vec3<f32>) -> i32 {
@@ -71,8 +177,48 @@ fn cube_face_of(from_light: vec3<f32>) -> i32 {
     return select(5, 4, from_light.z > 0.0);
 }
 
+// LIGHT-SOFT (2026-11-04): the emitter's radius in metres. The data carries no physical lamp
+// size, only its start-attenuation distance (SetBrightness: 50 m per unit of brightness, or
+// setLightRange), so the size follows that: a torch or headlight is a few centimetres, a
+// floodlight or a big lamp tens of centimetres. Bigger source -> wider penumbra (PCSS below).
+const LOCAL_SOURCE_PER_METRE: f32 = 0.01;
+const LOCAL_SOURCE_MIN: f32 = 0.03;
+const LOCAL_SOURCE_MAX: f32 = 0.35;
+fn local_source_radius(start_atten: f32) -> f32 {
+    return clamp(start_atten * LOCAL_SOURCE_PER_METRE, LOCAL_SOURCE_MIN, LOCAL_SOURCE_MAX);
+}
+// LAMP-CORE: a light that states its emitter radius (q < 1) gets that radius as its PCSS source
+// (clamped to 1 cm .. LOCAL_SOURCE_MAX); every other light keeps the size derived from its core.
+// WGR_LOCAL_PCSS=0 still means no PCSS at all (local_source_radius returns 0 then).
+const LOCAL_SOURCE_EXPLICIT_MIN: f32 = 0.01;
+fn light_source_radius(light: Light) -> f32 {
+    let derived = local_source_radius(light.pos.w);
+    let q = light_flat_ratio(light);
+    let own = clamp(light.pos.w * q, LOCAL_SOURCE_EXPLICIT_MIN, LOCAL_SOURCE_MAX);
+    return select(derived, select(0.0, own, derived > 0.0), q < 1.0);
+}
+
+// Fixed 12-point disk for the local-light blocker search and filter (no per-pixel noise).
+fn local_disk(i: u32) -> vec2<f32> {
+    let points = array<vec2<f32>, 12>(
+        vec2<f32>(0.2041241, 0.0000000),
+        vec2<f32>(-0.2612073, 0.2392862),
+        vec2<f32>(0.0399903, -0.4556602),
+        vec2<f32>(0.3292961, 0.4295045),
+        vec2<f32>(-0.6043082, -0.1068918),
+        vec2<f32>(0.5724478, -0.3641458),
+        vec2<f32>(-0.1914701, 0.7122637),
+        vec2<f32>(-0.3651554, -0.7030866),
+        vec2<f32>(0.7922428, 0.2893236),
+        vec2<f32>(-0.8242156, 0.3402279),
+        vec2<f32>(0.3973190, -0.8490478),
+        vec2<f32>(0.2936113, 0.9360956)
+    );
+    return points[i];
+}
+
 fn local_shadow_lit(world_rel: vec3<f32>, normal_ws: vec3<f32>, to_light_dir: vec3<f32>,
-                    to_light_dist: f32, tan_outer: f32, slot: i32) -> f32 {
+                    to_light_dist: f32, tan_outer: f32, slot: i32, source_radius: f32) -> f32 {
     let n_local = i32(frame.shadow.local_ctl.x);
     if (slot < 0 || slot >= n_local) {
         return 1.0;
@@ -81,8 +227,11 @@ fn local_shadow_lit(world_rel: vec3<f32>, normal_ws: vec3<f32>, to_light_dir: ve
     // local_ctl.z is one ATLAS texel; a tile is 1/GRID of the atlas, so a TILE texel covers
     // GRID times as much world. Getting this wrong under-offsets by 4x and the surface
     // shadows itself in stripes.
-    let texel_world =
-        2.0 * tan_outer * 1.15 * max(to_light_dist, 0.1) * frame.shadow.local_ctl.z * LOCAL_ATLAS_GRID;
+    let texel = frame.shadow.local_ctl.z;
+    let rect = local_tile_rect(slot, texel);
+    // One tile texel as a fraction of the tile (1/256 for the 8x8 grid at 2048).
+    let tile_frac = texel / rect.z;
+    let texel_world = 2.0 * tan_outer * 1.15 * max(to_light_dist, 0.1) * tile_frac;
     // Obliquely lit surfaces need more of it: across one texel their depth changes by
     // texel * tan(angle to the light), so the offset is scaled by sin over cos of that
     // angle -- the same shape the cascades' ShadowBias uses, clamped so a surface seen
@@ -103,9 +252,8 @@ fn local_shadow_lit(world_rel: vec3<f32>, normal_ws: vec3<f32>, to_light_dir: ve
     // own [0,1] uv is mapped into its cell, and the PCF taps are clamped a half-texel inside
     // it -- without that clamp a tap at the rim reads the neighbouring light's depth, which
     // shows up as a hard rectangle of false shadow rather than as noise.
-    let grid = LOCAL_ATLAS_GRID;
-    let tile = 1.0 / grid;
-    let cell = vec2<f32>(f32(slot % i32(grid)), f32(slot / i32(grid))) * tile;
+    let tile = rect.z;
+    let cell = rect.xy;
     let uv_tile = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let layer = i32(frame.shadow.local_ctl.w);
     // Constant depth bias. A perspective map's texel footprint grows with distance from the
@@ -115,26 +263,117 @@ fn local_shadow_lit(world_rel: vec3<f32>, normal_ws: vec3<f32>, to_light_dir: ve
     // Small now, and only there to absorb depth quantisation: the normal offset above is
     // what keeps a surface from shadowing itself.
     let bias = 0.0004;
-    let texel = frame.shadow.local_ctl.z;
     let lo = cell + vec2<f32>(texel * 0.5);
     let hi = cell + vec2<f32>(tile - texel * 0.5);
-    var lit = 0.0;
-    for (var y = -1; y <= 1; y = y + 1) {
-        for (var x = -1; x <= 1; x = x + 1) {
-            let off = vec2<f32>(f32(x), f32(y)) * texel;
-            let uv = clamp(cell + uv_tile * tile + off, lo, hi);
-            lit = lit + textureSampleCompareLevel(shadow_map, shadow_samp, uv, layer, ndc.z - bias);
+    let centre_uv = cell + uv_tile * tile;
+    let reference = ndc.z - bias;
+    // LIGHT-SOFT: percentage-closer SOFT shadows for the perspective local maps. The penumbra
+    // a source of radius R casts behind a blocker at light distance w_b onto a receiver at w_r is
+    // R * (w_r - w_b) / w_b. Distances come from the map's own projection: along the light axis
+    // clip.z = A * clip.w + B (both affine in view depth), B is clip.z at the light itself
+    // (clip.w = 0 there) and A follows from the receiver, so a stored depth d unprojects to
+    // w = B / (d - A) without knowing near/far.
+    let w_r = clip.w;
+    let lc = frame.shadow.local_vp[slot] * vec4<f32>(world_rel + to_light_dir * to_light_dist, 1.0);
+    let pb = lc.z;
+    let pa = (clip.z - pb) / max(w_r, 1e-4);
+    // World metres per tile texel at the receiver (the same geometry texel_world uses).
+    let texel_here = 2.0 * tan_outer * 1.15 * max(w_r, 0.1) * tile_frac;
+    var soft_texels = 0.0;
+    var blockers = 0.0;
+    // Search the area a blocker can shade from: two source radii at the receiver, 1..4 texels.
+    // The PCSS limits were tuned in texels of the 256^2 tile; the hero tile (1023^2) has 4x the
+    // texels over the same cone, so keep the limits' WORLD size by scaling them with the density.
+    let tile_scale = max(1.0, (1.0 / tile_frac) / 256.0);
+    let search = clamp(2.0 * source_radius / max(texel_here, 1e-6), 1.0, 4.0 * tile_scale) * texel;
+    // (review 05.11.) Cheap probe first: the centre and four taps at the search radius, each a
+    // hardware-filtered compare. All lit = no blocker can reach this receiver, all shadowed =
+    // umbra; only the partial cases (the actual penumbra band) pay the search and the disk.
+    var probe = textureSampleCompareLevel(shadow_map, shadow_samp, clamp(centre_uv, lo, hi), layer, reference);
+    for (var i = 0u; i < 4u; i = i + 1u) {
+        let dir = vec2<f32>(select(-0.7071, 0.7071, (i & 1u) == 1u), select(-0.7071, 0.7071, (i & 2u) == 2u));
+        probe = probe + textureSampleCompareLevel(shadow_map, shadow_samp, clamp(centre_uv + dir * search, lo, hi),
+                                                  layer, reference);
+    }
+    if (probe >= 4.999 || probe <= 0.001) {
+        return mix(1.0, probe * 0.2, frame.shadow.local_ctl.y);
+    }
+    if (source_radius > 0.0 && texel_here > 0.0) {
+        let atlas = vec2<f32>(textureDimensions(shadow_map));
+        var w_sum = 0.0;
+        for (var i = 0u; i < 12u; i = i + 1u) {
+            let uv = clamp(centre_uv + local_disk(i) * search, lo, hi);
+            let d = textureLoad(shadow_map, vec2<i32>(uv * atlas), layer, 0);
+            if (d < reference) {
+                let denom = d - pa;
+                if (abs(denom) > 1e-7) {
+                    let w_b = pb / denom;
+                    // 0.95: the receiver's own surface, read a texel off its depth, is not a
+                    // blocker (it would pull the mean toward w_r and narrow the penumbra).
+                    if (w_b > 0.0 && w_b < 0.95 * w_r) {
+                        w_sum = w_sum + w_b;
+                        blockers = blockers + 1.0;
+                    }
+                }
+            }
+        }
+        if (blockers > 0.0) {
+            let w_b = w_sum / blockers;
+            // Capped at 4 texels (review 05.11.): a 13-tap disk wider than that bands, and with
+            // only a constant depth bias its outer taps start shadowing grazing receivers.
+            soft_texels = min(source_radius * (w_r - w_b) / max(w_b, 0.05) / texel_here, 4.0 * tile_scale);
         }
     }
-    lit = lit * (1.0 / 9.0);
+    var lit = 0.0;
+    if (soft_texels > 1.0) {
+        // Penumbra wider than the old kernel: a disk of that radius (12 taps plus the centre).
+        let r = soft_texels * texel;
+        lit = textureSampleCompareLevel(shadow_map, shadow_samp, clamp(centre_uv, lo, hi), layer, reference);
+        for (var i = 0u; i < 12u; i = i + 1u) {
+            let uv = clamp(centre_uv + local_disk(i) * r, lo, hi);
+            lit = lit + textureSampleCompareLevel(shadow_map, shadow_samp, uv, layer, reference);
+        }
+        lit = lit * (1.0 / 13.0);
+    } else {
+        // Contact or no blocker found by the sparse search: the original 3x3 PCF (a thin
+        // blocker the search skipped must still shadow).
+        for (var y = -1; y <= 1; y = y + 1) {
+            for (var x = -1; x <= 1; x = x + 1) {
+                let off = vec2<f32>(f32(x), f32(y)) * texel;
+                let uv = clamp(centre_uv + off, lo, hi);
+                lit = lit + textureSampleCompareLevel(shadow_map, shadow_samp, uv, layer, reference);
+            }
+        }
+        lit = lit * (1.0 / 9.0);
+    }
     // `darkness` scales how much occlusion is applied, so 0 restores the unshadowed look
     // exactly for an A/B without a rebuild.
     return mix(1.0, lit, frame.shadow.local_ctl.y);
 }
 
+// LIGHT-LIN: the light buffer holds the lights twice -- as sent (gamma-space colours), then from
+// LIGHTS_LINEAR_BASE the same lights with diffuse/ambient already decoded to linear light
+// (gfx3d/mod.rs upload_lights; LIGHTS_LINEAR_BASE = MAX_LIGHTS there).
+const LIGHTS_LINEAR_BASE: u32 = 256u;
+fn light_rgb_diffuse(i: u32, linear: f32) -> vec3<f32> {
+    if (linear > 0.5) {
+        return lights[i + LIGHTS_LINEAR_BASE].diffuse.rgb;
+    }
+    return lights[i].diffuse.rgb;
+}
+fn light_rgb_ambient(i: u32, linear: f32) -> vec3<f32> {
+    if (linear > 0.5) {
+        return lights[i + LIGHTS_LINEAR_BASE].ambient.rgb;
+    }
+    return lights[i].ambient.rgb;
+}
+
 struct LocalLighting {
     diffuse: vec3<f32>,
     specular: vec3<f32>,
+    // TUNNEL-OPTIK A3: the underground per-lamp fill (frame.cave.x), unshadowed and ambient-like,
+    // kept apart so shade() can put GTAO on it. Zero above ground and by default.
+    fill: vec3<f32>,
 };
 
 fn lights_material_contrib(world_rel: vec3<f32>, normal_ws: vec3<f32>, mat_diffuse: vec3<f32>, mat_ambient: vec3<f32>, mat_specular: vec3<f32>, spec_power: f32, linear: f32) -> LocalLighting {
@@ -142,15 +381,6 @@ fn lights_material_contrib(world_rel: vec3<f32>, normal_ws: vec3<f32>, mat_diffu
     let count = u32(max(frame.cam_pos.w, 0.0));
     for (var i = 0u; i < count; i = i + 1u) {
         let light = lights[i];
-        // Per-light gamma-space colours decoded to linear for the HDR path (the
-        // caller passes already-linearized mat_diffuse/mat_ambient). The night
-        // dimming factor folded into these on the CPU stays as a linear scalar.
-        var l_diffuse = light.diffuse.rgb;
-        var l_ambient = light.ambient.rgb;
-        if (linear > 0.5) {
-            l_diffuse = srgb_to_linear(l_diffuse);
-            l_ambient = srgb_to_linear(l_ambient);
-        }
         // Camera-relative light position, then the fragment-to-light vector.
         let to_light = (light.pos.xyz - frame.cam_pos.xyz) - world_rel;
         let size2 = dot(to_light, to_light);
@@ -160,11 +390,27 @@ fn lights_material_contrib(world_rel: vec3<f32>, normal_ws: vec3<f32>, mat_diffu
         // floodlight and the lamp also stops existing 90 m away. A point light carries its
         // own multiplier in dir.x (its dir.xyz is otherwise unused here); anything that does
         // not, spots included, keeps the 10.
-        var end_mult = 10.0;
-        if (light.dir.w < 0.5 && light.dir.x > 0.0) {
-            end_mult = light.dir.x;
-        }
+        let end_mult = light_end_mult(light);
         let end_atten2 = start_atten2 * end_mult * end_mult;
+        // TUNNEL-OPTIK A3: underground, every lamp also lifts the space around it a little --
+        // the bounce off a tunnel's walls, floor and ceiling that the direct term (cone, shadow,
+        // inverse square) never gives. Unshadowed, wrapped N.L, the lamp's linear colour times a
+        // gain, windowed smoothly to zero at the lamp's reach * frame.cave.y. Before the cone
+        // test on purpose: a downlight lights the wall BESIDE it too, by bounce. frame.cave.x is
+        // 0 above ground and by default, which makes fill_end2 0 and this the old code exactly.
+        let fill_gain = frame.cave.x;
+        let fill_end2 = select(0.0, end_atten2 * frame.cave.y * frame.cave.y, fill_gain > 0.0);
+        if (size2 >= max(end_atten2, fill_end2)) {
+            continue;
+        }
+        if (size2 < fill_end2) {
+            let fx = sqrt(size2 / fill_end2);
+            let fx2 = fx * fx;
+            let fw = clamp(1.0 - fx2 * fx2, 0.0, 1.0);
+            let f_nl = dot(to_light, normal_ws) * inverseSqrt(max(size2, 1e-8));
+            let f_wrap = clamp((f_nl + 0.5) / 1.5, 0.0, 1.0);
+            acc.fill += light_rgb_diffuse(i, linear) * mat_ambient * (fill_gain * f_wrap * fw * fw);
+        }
         if (size2 >= end_atten2) {
             continue;
         }
@@ -186,7 +432,7 @@ fn lights_material_contrib(world_rel: vec3<f32>, normal_ws: vec3<f32>, mat_diffu
         }
         if (light.dir.w > 0.5) {
             // inside = (light -> fragment) . beam axis; cos^2 = inside^2 / size2.
-            let inside = -dot(to_light, light.dir.xyz);
+            let inside = -dot(to_light, light_axis(light));
             if (inside <= 0.0) {
                 continue;
             }
@@ -226,7 +472,7 @@ fn lights_material_contrib(world_rel: vec3<f32>, normal_ws: vec3<f32>, mat_diffu
             let s = t * t * (3.0 - 2.0 * t);
             // ambient.w is the beam's shaping exponent (LGT-017); below 1 keeps a hot
             // centre. Zero means an old light that never said: fall back to a plain ramp.
-            cone = pow(s, select(1.0, light.ambient.w, light.ambient.w > 0.0));
+            cone = pow(s, light_shape(light));
         }
         // GL33's flat-core / inverse-square attenuation, but with the tail smoothly
         // windowed to zero at end_atten2. GL33 cuts the tail hard — invisible in its
@@ -246,9 +492,11 @@ fn lights_material_contrib(world_rel: vec3<f32>, normal_ws: vec3<f32>, mat_diffu
         // The window's only job is to stop the hard cut at end_atten showing as a ring in HDR,
         // so it now bites over the last 15% of the range and nothing before it. Inverse square
         // holds across the whole useful field.
-        let base_atten = select(1.0, start_atten2 / size2, size2 >= start_atten2);
+        // LAMP-CORE: the flat part ends at the emitter's radius (q * core), not at the core; with
+        // no radius set (q = 1) this is exactly select(1.0, start_atten2 / size2, size2 >= start_atten2).
+        let base_atten = light_core_atten(light, size2, start_atten2);
         let d_frac = sqrt(size2 / max(end_atten2, 1e-6));
-        let fade = 1.0 - smoothstep(0.85, 1.0, d_frac);
+        let fade = light_fade(light, d_frac);
         let atten = base_atten * fade;
         // The occlusion term local lights never had. Applied to the cone factor so it scales
         // the diffuse AND the ambient this light adds -- an unshadowed ambient term is what
@@ -261,7 +509,7 @@ fn lights_material_contrib(world_rel: vec3<f32>, normal_ws: vec3<f32>, mat_diffu
             let tan_outer = sqrt(max(1.0 - c2, 0.0) / c2);
             let dist_l = sqrt(size2);
             cone = cone * local_shadow_lit(world_rel, normal_ws, to_light / max(dist_l, 1e-4), dist_l,
-                                           tan_outer, shadow_slot);
+                                           tan_outer, shadow_slot, light_source_radius(light));
             if (cone <= 0.0) {
                 continue;
             }
@@ -274,12 +522,18 @@ fn lights_material_contrib(world_rel: vec3<f32>, normal_ws: vec3<f32>, mat_diffu
             let dist_p = sqrt(size2);
             let face = cube_face_of(-to_light);
             point_occl = local_shadow_lit(world_rel, normal_ws, to_light / max(dist_p, 1e-4), dist_p,
-                                          1.0, cube_first + face);
+                                          1.0, cube_first + face, light_source_radius(light));
             if (point_occl <= 0.0) {
                 continue;
             }
             cone = cone * point_occl;
         }
+        // Per-light gamma-space colours, in linear light for the HDR path (the caller passes
+        // already-linearized mat_diffuse/mat_ambient). LIGHT-LIN: decoded once per frame on the
+        // CPU into the buffer's second half, read only for a light that survived reach, cone
+        // and shadow -- it used to be six pow() per light per pixel before any of them.
+        let l_diffuse = light_rgb_diffuse(i, linear);
+        let l_ambient = light_rgb_ambient(i, linear);
         let cos_fi = dot(to_light, normal_ws);
         if (cos_fi > 0.0) {
             let ndotl = cos_fi * inverseSqrt(size2);
@@ -306,6 +560,12 @@ fn lights_material_contrib(world_rel: vec3<f32>, normal_ws: vec3<f32>, mat_diffu
 }
 
 fn lights_contrib(world_rel: vec3<f32>, normal_ws: vec3<f32>, mat_diffuse: vec3<f32>, mat_ambient: vec3<f32>, linear: f32) -> vec3<f32> {
-    return lights_material_contrib(world_rel, normal_ws, mat_diffuse, mat_ambient,
-                                  vec3<f32>(0.0), 0.0, linear).diffuse;
+    // TUNNEL-OPTIK A3: the fill joins the plain sum here (terrain, legacy per-draw light); it is
+    // zero above ground and by default.
+    let ll = lights_material_contrib(world_rel, normal_ws, mat_diffuse, mat_ambient,
+                                    vec3<f32>(0.0), 0.0, linear);
+    if (frame.cave.x > 0.0) {
+        return ll.diffuse + ll.fill;
+    }
+    return ll.diffuse;
 }

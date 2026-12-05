@@ -1,5 +1,6 @@
 
 #include <Poseidon/Core/Config/EngineConfig.hpp>
+#include <Poseidon/Game/Scripting/ScriptGame.hpp>
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
 #include <Poseidon/Core/Config/UserConfig.hpp>
 #include <Poseidon/Core/Version.hpp>
@@ -232,7 +233,7 @@ static EntityAI* CreateUnitImpl(AIGroup* group, RString type, Vector3Par positio
         GetNetworkManager().CreateObject(group->MainSubgroup());
     }
     GetNetworkManager().CreateObject(unit);
-    if (!group->Leader())
+    if (!group->HasLeader())
     {
         center->SelectLeader(group);
     }
@@ -248,10 +249,12 @@ void CreateUnit(AIGroup* group, RString type, Vector3Par position, RString init,
 // BIS_functions_mainscope. A full group passes its units on to an overflow group of its
 // side (one per full group, by the group's id; ids are not reused within a mission).
 // Logic groups do no group AI, so their number is not capped.
+// Arma 2 neither: ALICE creates a town's whole population (14 in C4's Khelm, more in Arrowhead's
+// towns) into the town's one civilian group, and the 13th createUnit gave objNull.
 static AIGroup* A3GroupWithRoom(AIGroup* grp)
 {
     static std::map<std::pair<int, int>, OLink<AIGroup>> overflows;
-    while (grp && grp->NUnits() >= MAX_UNITS_PER_GROUP && Poseidon::Arma1Compat::Generation() >= 3)
+    while (grp && grp->NUnits() >= MAX_UNITS_PER_GROUP && ScriptDialectGame() >= 2)
     {
         AICenter* center = grp->GetCenter();
         if (!center)
@@ -411,6 +414,38 @@ void DeleteVehicle(Entity* veh)
             if (unit->IsAnyPlayer())
             {
                 return;
+            }
+            // Arma 2: "deleteVehicle driver this" takes the man out of his seat. Here he stayed
+            // in it as a body without a brain, so the vehicle counted as unable to move and its
+            // other crew were ordered out -- the co-pilot of CE2_Pathfinder's landing C-130 got
+            // out at 490 m. Take him out quietly (no GetOut event, no door sound) before he goes.
+            if (ScriptDialectGame() >= 2)
+            {
+                if (Transport* in = unit->GetVehicleIn())
+                {
+                    Vector3 pos = in->GetUnitGetOutPos(unit);
+                    Matrix4 transform;
+                    transform.SetPosition(pos);
+                    transform.SetUpAndDirection(VUp, pos - in->Position());
+                    in->GetOutFinished(unit);
+                    if (in->DriverBrain() == unit)
+                    {
+                        in->GetOutDriver(transform, false);
+                    }
+                    else if (in->GunnerBrain() == unit)
+                    {
+                        in->GetOutGunner(transform, false);
+                    }
+                    else if (in->CommanderBrain() == unit)
+                    {
+                        in->GetOutCommander(transform, false);
+                    }
+                    else
+                    {
+                        in->GetOutCargo(man, transform, false);
+                    }
+                    GetNetworkManager().UpdateObject(in);
+                }
             }
             Transport* transport = unit->VehicleAssigned();
             if (transport)
@@ -754,11 +789,29 @@ GameValue RequiredVersion(const GameState* state, GameValuePar oper1)
     return true;
 }
 
+GameValue GameTime(const GameState* state);
+
+// Arma 2/3: estimatedEndServerTime answers where estimatedTimeLeft put the end, in the mission time serverTime
+// counts (0 while no mission set one). Kept per mission: a value set at a later time than now is a previous
+// mission's and is dropped.
+static float s_estimatedEnd = 0.0f;
+static float s_estimatedSetAt = 0.0f;
+
 GameValue EstimatedTimeLeft(const GameState* state, GameValuePar oper1)
 {
     float t = oper1;
     GetNetworkManager().SetEstimatedEndTime((t <= 7200) ? (Glob.time + t) : TIME_MIN);
+    const float now = static_cast<float>(GameTime(state));
+    s_estimatedSetAt = now;
+    s_estimatedEnd = now + t;
     return NOTHING;
+}
+
+GameValue EstimatedEndServerTime(const GameState* state)
+{
+    if (static_cast<float>(GameTime(state)) < s_estimatedSetAt)
+        s_estimatedEnd = s_estimatedSetAt = 0.0f;
+    return GameValue(s_estimatedEnd);
 }
 
 GameValue StrFormat(const GameState* state, GameValuePar oper1)
@@ -793,10 +846,14 @@ GameValue StrFormat(const GameState* state, GameValuePar oper1)
             }
             const GameValue& value = array[index];
             RString text;
-            if ((value.GetNil() || !value.GetData()) && Poseidon::Arma1Compat::Active())
+            if (dynamic_cast<const GameDataNull*>(value.GetData()))
+                text = value.GetText(); // Arma 2's getVariable of a variable never set: "<null>"
+            else if ((value.GetNil() || !value.GetData()) && Poseidon::Arma1Compat::Active())
                 text = "any"; // Arma 1/2 format a nil value as "any"
             else
-                text = (value.GetType() == GameString) ? value.GetData()->GetString() : value.GetText();
+                // a string as is; code ({...}, Arma 3) keeps its braces as Arma 3 formats it
+                text = (value.GetType() == GameString && !value.GetData()->IsCode()) ? value.GetData()->GetString()
+                                                                                      : value.GetText();
             result.append(static_cast<const char*>(text), text.GetLength());
         }
         else
@@ -823,8 +880,7 @@ GameValue TextLog(const GameState* state, GameValuePar oper1)
 #if _ENABLE_CHEATS
     DebugConsoleLog.Add(oper1.GetText());
 #endif
-    if (AppConfig::Instance().IsSimulateMode())
-        LOG_INFO(Mission, "[diagLog] {}", (const char*)oper1.GetText());
+    LOG_INFO(Mission, "[diagLog] {}", (const char*)oper1.GetText());
     return NOTHING;
 }
 

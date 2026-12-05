@@ -1,0 +1,17 @@
+# Standard fuer jeden Auftrag (request.txt-Zeilen ueberschreiben diese Werte).
+MODE=messung
+DEPLOY=0
+ZIP=OpenPoseidon-Windows-MrDudeX-gesamt-*.zip
+ZIPDIRS=incoming;H:\Downloads II
+EXE=bin
+GRAPHICS=spieler
+RES=1920x1080,2560x1080,5120x1440
+REPS=2
+SECONDS=30
+SZENEN=horizont,schatten,nacht
+ARMS=alt,neu
+REFONLY=nacht
+WAIT=7200
+QUIET=60
+# request.running/auftrag.running anderer Waechter, die aelter sind, gelten als liegen geblieben
+STALE=8

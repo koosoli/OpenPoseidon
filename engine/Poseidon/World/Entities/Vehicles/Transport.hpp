@@ -7,6 +7,7 @@
 
 #include <Poseidon/AI/Path/PathPlanner.hpp>
 #include <Poseidon/World/Entities/Vehicles/CargoWeaponSeats.hpp>
+#include <Poseidon/World/Entities/Vehicles/Ground/VehicleSmoke.hpp>
 
 namespace Poseidon
 {
@@ -44,6 +45,13 @@ class TurretType
 	float _neutralXRot; // initial turret position (in model)
 	float _neutralYRot; // initial turret position (in model)
 	Animation _body,_gun;
+	// An Arma model's parts below the turret and the gun in its skeleton (ModelBoneParents.hpp):
+	// they ride with them. The M163's Gatling, ammunition box and belt hang under otochlaven and
+	// stood still while the turret turned (owner, 2026-10-27).
+	std::vector<Animation> _bodyKids, _gunKids;
+	// every bone below the turret / the gun, other turrets included (lower case): a commander's
+	// cupola ("otocvelitele" under "otocvez") turns with the main turret (Turret::AnimateMatrix)
+	std::vector<std::string> _bodyBones, _gunBones;
 
 	TurretType();
 	void Load(const ParamEntry &cfg);
@@ -53,6 +61,8 @@ class TurretType
 	//! memoryPointGun, where rounds leave). Each one the model has replaces CWA's; returns
 	//! whether any did. Nothing changes for a class without them.
 	bool ArmaGunPoints(const ParamEntry &vehicle, LODShape *shape);
+	//! the turret servo sound an Arma 1 class names (a1TurretSoundServo[]), else CWA's
+	void ArmaServoSound(const ParamEntry &vehicle);
 
 	int GetBodySelection(int level) const {return _body.GetSelection(level);}
 	int GetGunSelection(int level) const {return _gun.GetSelection(level);}
@@ -61,6 +71,9 @@ class TurretType
 //! The memory point the vehicle class names with `key` (an Arma 1 memoryPointLRocket ...)
 //! when the model has it, else the model's `fallback` point
 Vector3 ConfigMemoryPoint(const ParamEntry &vehicle, LODShape *shape, const char *key, const char *fallback);
+
+// POSEIDON_NET_LEGACY_TURRETS=1: the old multiplayer turret behaviour on a client (TankTurret.cpp)
+bool NetLegacyTurrets();
 
 class Turret
 {
@@ -72,6 +85,9 @@ class Turret
 	Ref<IWave> _servoSound;
 	float _servoVol;
 	bool _gunStabilized; // compensate any orientation changes
+	// MP: a unit on this machine moves the turret (MoveWeapons); an undriven turret takes the
+	// owner's actual angles as they are (TransferMsg, VBS1 Remastered 4e4ca8c)
+	bool _netDriven = false;
 
 	Turret();
 
@@ -512,6 +528,9 @@ class TransportType: public VehicleType
 {
 	friend class Transport;
 
+	// smoke launchers and flare dispensers the class declares (VehicleSmoke.hpp)
+	CountermeasureType _countermeasures;
+
 	typedef VehicleType base;
 
 	LevelProxies _proxies[MAX_LOD_LEVELS];
@@ -562,6 +581,11 @@ class TransportType: public VehicleType
 	bool _forceHideGunner;
 	bool _forceHideDriver;
 	bool _forceHideCommander;
+	// Arma 1 driverForceOptics / gunnerForceOptics: turned in, his first-person view IS the
+	// optic (a tank has no interior to look at -- owner, 2026-10-27: "keine Innenansicht")
+	bool _a1DriverForceOptics = false;
+	bool _a1GunnerForceOptics = false;
+	bool _a1CommanderForceOptics = false;
 
 	bool _outGunnerMayFire;
 	bool _viewGunnerInExternal;
@@ -602,6 +626,7 @@ class TransportType: public VehicleType
 
 public:
 	TransportType( const ParamEntry *param );
+	const CountermeasureType &GetCountermeasures() const {return _countermeasures;}
 	void Load(const ParamEntry &par) override;
 	void InitShape() override;
 	void DeinitShape() override; // before shape is unloaded
@@ -766,6 +791,7 @@ protected:
 
 	RadioChannel _radio;
 
+	std::unique_ptr<VehicleSmoke> _countermeasures; // VehicleSmoke.hpp
 	RefArray<LightPointOnVehicle> _markers;
 	RefArray<LightPointOnVehicle> _markersBlink;
 	Foundation::Time _markersOn;
@@ -776,6 +802,9 @@ protected:
 
 	public:
 	Transport(VehicleType *name, Person *driver, bool fullCreate=true);
+	~Transport() override;
+	//! smoke launchers / flare dispenser (null when the class has none)
+	VehicleSmoke *CountermeasureKit() const {return _countermeasures.get();}
 
 	const TransportType *Type() const
 	{

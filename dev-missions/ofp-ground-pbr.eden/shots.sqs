@@ -1,0 +1,17 @@
+; OFP-GROUND-PBR A/B poses on Everon (scripts/Capture-GroundGloss.ps1 -Mission ofp-ground-pbr), 17:30 low sun in the
+; west (mission.sqm). Field (tn grass), dirt path, rock (st summit) and gravel (sz), near and mid, sun in front and
+; behind. [name, x, z, height above ground, azimuth, elevation]
+player setPos [4700, 3700, 0]
+_poses = [["field_near_front", 3500, 4000, 3, 262, -25], ["field_near_back", 3500, 4000, 3, 82, -25], ["field_mid_front", 3500, 4000, 14, 262, -7], ["field_mid_back", 3500, 4000, 14, 82, -7], ["dirt_near_front", 9000, 2500, 3, 262, -28], ["dirt_near_back", 9000, 2500, 3, 82, -28], ["dirt_mid_front", 7500, 2000, 12, 262, -7], ["dirt_mid_back", 7500, 2000, 12, 82, -7], ["rock_near_front", 8125, 2725, 3, 262, -25], ["rock_near_back", 8125, 2725, 3, 82, -25], ["rock_mid_front", 8125, 2725, 15, 262, -8], ["rock_mid_back", 8125, 2725, 15, 82, -8], ["gravel_near_front", 9675, 4525, 3, 262, -25], ["gravel_near_back", 9675, 4525, 3, 82, -25]]
+~8
+_i = 0
+#pose
+_p = _poses select _i
+_h = (triTerrainHeight [_p select 1, _p select 2]) + (_p select 3)
+_c = triFreeFlyPose format ["[%1,%2,%3] az %4 el %5", _p select 1, _p select 2, _h, _p select 4, _p select 5]
+~6
+triScreenshot format ["sun_%1", _p select 0]
+~0.6
+_i = _i + 1
+? _i < count _poses : goto "pose"
+triEndTest

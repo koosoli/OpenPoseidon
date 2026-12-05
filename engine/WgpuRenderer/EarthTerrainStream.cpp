@@ -2,6 +2,7 @@
 #include "EarthLandCover.hpp"
 #include "EarthImageryTiles.hpp"
 #include "EarthIslands.hpp"
+#include <Poseidon/Foundation/Framework/Log.hpp>
 #include <Poseidon/World/Terrain/EarthStreamingMode.hpp>
 
 #include <curl/curl.h>
@@ -90,7 +91,10 @@ void EarthTerrainStream::Request(float x, float z, float altitude, const EarthSt
     std::lock_guard lock(_mutex);
     const auto detail = Earth::SelectNearDetail(altitude, _requestDetail);
     const float stride = Earth::NearRecenter(Earth::NearGrid(detail));
-    const int cx = Earth::CenterCell(x, stride), cz = Earth::CenterCell(z, stride);
+    // hysteresis only within one window size and origin; otherwise the plain cell
+    const bool keep = _requested && detail == _requestDetail && origin.revision == _requestOrigin.revision;
+    const int cx = keep ? Earth::StickyCell(x, stride, _requestX) : Earth::CenterCell(x, stride);
+    const int cz = keep ? Earth::StickyCell(z, stride, _requestZ) : Earth::CenterCell(z, stride);
     if (_requested && cx == _requestX && cz == _requestZ && radius == _requestRadius && detail == _requestDetail &&
         origin.revision==_requestOrigin.revision) return;
     _requestX = cx; _requestZ = cz; _requestRadius = radius; _requested = true;
@@ -326,6 +330,38 @@ float EarthTerrainStream::WithSeaDepth(const Earth::Coordinate& c, int zoom, flo
     }
 }
 
+float EarthTerrainStream::DemShore(const Earth::Coordinate& c, float height, bool fill, bool shore)
+{
+    // WithSeaDepth's rule, the depth already in `height`: near the camera WorldCover's land stays a metre above the sea
+    const float source = fill ? 0.0f : height;
+    if (!shore || (!fill && (source > ShoreBand || source < PolderDepth)))
+        return height;
+    if (EarthLandCover* cover = EarthLandCover::Get())
+    {
+        const auto landClass = cover->Peek(c.latitude, c.longitude);
+        if (landClass != EarthLandCover::Unknown && landClass != EarthLandCover::Water)
+            return std::max(source, ShoreBand);
+    }
+    return height;
+}
+
+float EarthTerrainStream::Ground(const Earth::Coordinate& c, int zoom, bool shore, int coarsest)
+{
+    if (_dem)
+    {
+        const int level = EarthDem::LevelFor(EarthDem::ZoomSpacing(zoom, c.latitude));
+        float height;
+        bool fill;
+        if (level >= 0 && _dem->Height(c.latitude, c.longitude, level, height, fill) == EarthDem::Result::Ok)
+            return DemShore(c, height, fill, shore);
+        // NoData (land GLO-30 does not publish) or a block the network did not deliver: Terrarium
+    }
+    if (coarsest >= 0)
+        return WithSeaDepth(c, zoom, SampleFallback(c, zoom, coarsest), shore);
+    const auto p = Earth::ToPixel(c, zoom);
+    return WithSeaDepth(c, zoom, Sample(p.x, p.y, zoom), shore);
+}
+
 float EarthTerrainStream::Sample(double x, double y, int zoom)
 {
     // Pixel centres are half a pixel from tile borders; fetching both adjacent
@@ -422,6 +458,9 @@ void EarthTerrainStream::TrimDisk()
 void EarthTerrainStream::Run()
 {
     uint64_t handled = 0;
+    EarthDem* dem = EarthDem::Get();
+    if (dem)
+        _dem = std::make_unique<EarthDem::Sampler>(*dem);
     while (!_stop.load())
     {
         int cx, cz;
@@ -463,8 +502,15 @@ void EarthTerrainStream::Run()
                 // below: one at a time, each paying its own handshake, a fresh place took ~10 s of
                 // elevation before any satellite imagery could even be requested for it.
                 std::set<std::tuple<int,int,int>> keys;
+                std::vector<std::pair<double, double>> demPoints[EarthDem::Etopo + 1];
                 const auto addTiles = [&](const Earth::Coordinate& c, int zoom)
                 {
+                    if (_dem)
+                        if (const int level = EarthDem::LevelFor(EarthDem::ZoomSpacing(zoom, c.latitude)); level >= 0)
+                        {
+                            demPoints[level].push_back({c.latitude, c.longitude});
+                            return; // Terrarium only where the DEM has no data (fetched when sampled)
+                        }
                     if (zoom > BathymetryZoom) // the sea's depth (WithSeaDepth)
                     {
                         const auto b = Earth::ToPixel(c, BathymetryZoom);
@@ -500,6 +546,30 @@ void EarthTerrainStream::Run()
                         addTiles(g, Earth::SpacingZoom(g.latitude, spacing, horizonZoom, std::min(patch->sourceZoom, 12)));
                     }
                 if (keys.size() <= 256) Prefetch(keys);
+                if (dem)
+                {
+                    const auto demStart = std::chrono::steady_clock::now();
+                    const auto before = dem->Totals();
+                    const std::function<bool()> cancelled = [this] { return _stop.load() || _epoch.load() != _activeEpoch; };
+                    // a block the network dropped is asked for again before the patch settles for Terrarium there
+                    // the levels side by side: the patch waits for the slowest, not for their sum
+                    std::vector<std::future<void>> levels;
+                    for (int level = 0; level <= EarthDem::Etopo; ++level)
+                        if (!demPoints[level].empty())
+                            levels.push_back(std::async(std::launch::async, [&, level] {
+                                for (int attempt = 0; attempt < 3 && !dem->Prepare(demPoints[level], level, true, cancelled) &&
+                                                      !cancelled();
+                                     ++attempt)
+                                    LOG_WARN(Graphics, "Earth DEM: patch level {} incomplete, attempt {}", level, attempt + 1);
+                            }));
+                    for (auto& f : levels)
+                        f.get();
+                    const auto after = dem->Totals();
+                    if (after.requests != before.requests)
+                        LOG_INFO(Graphics, "Earth DEM: patch at {:.4f} {:.4f}: {} requests, {:.1f} MB in {:.2f} s", centre.latitude,
+                                 centre.longitude, after.requests - before.requests, double(after.bytes - before.bytes) / 1048576.0,
+                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - demStart).count());
+                }
             }
             for (int z = 0; z < Earth::GridSamples; ++z)
             {
@@ -512,8 +582,9 @@ void EarthTerrainStream::Run()
                     const auto position = Earth::ToPixel(geographic,patch->sourceZoom);
                     const double wx = patch->x + x * patch->gridMetres;
                     const double wz = patch->z + z * patch->gridMetres;
+                    (void)position;
                     patch->heights[z * Earth::GridSamples + x] = EarthIslands::Height(geographic.latitude, geographic.longitude,
-                        WithSeaDepth(geographic, patch->sourceZoom, Sample(position.x, position.y,patch->sourceZoom), true))
+                        Ground(geographic, patch->sourceZoom, true))
                         - float(Earth::CurvatureDrop(wx,wz));
                 }
             }
@@ -548,7 +619,7 @@ void EarthTerrainStream::Run()
                     const int zoom = Earth::SpacingZoom(geographic.latitude, spacing, patch->horizonZoom,
                                                         std::min(patch->sourceZoom, 12));
                     const bool shore = std::max(std::abs(ox), std::abs(oz)) < 30000.0f; // land cover: the near horizon only
-                    float height = WithSeaDepth(geographic, zoom, SampleFallback(geographic, zoom, patch->horizonZoom), shore);
+                    float height = Ground(geographic, zoom, shore, patch->horizonZoom);
                     // The inner near square is not drawn by this mesh. Its edge
                     // shares the selected near source; blend resolutions outside
                     // it instead of making an elevation cliff at the join.
@@ -556,10 +627,8 @@ void EarthTerrainStream::Run()
                     const float blendWidth = Earth::NearBlendWidth(patch->gridMetres);
                     if (edge < blendWidth)
                     {
-                        const auto fine = Earth::ToPixel(geographic,patch->sourceZoom);
                         const float weight = std::clamp(edge / blendWidth,0.0f,1.0f);
-                        height = WithSeaDepth(geographic, patch->sourceZoom, Sample(fine.x,fine.y,patch->sourceZoom), true) * (1-weight)
-                               + height * weight;
+                        height = Ground(geographic, patch->sourceZoom, true) * (1-weight) + height * weight;
                     }
                     height = EarthIslands::Height(geographic.latitude, geographic.longitude, height);
                     patch->horizonHeights[index] = height - float(Earth::CurvatureDrop(wx,wz));

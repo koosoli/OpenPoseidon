@@ -1,0 +1,6 @@
+; TERRAIN-SMOOTH look capture (docs/handover/TERRAIN-SMOOTH.md): freefly grounds the player under
+; the first camera pose; move it off the slope so it is in no shot. "slopeman" stands still on the
+; coastal slope for the feet-contact shot.
+~2
+player setPos [9200, 1760, 0]
+slopeman setDir 313

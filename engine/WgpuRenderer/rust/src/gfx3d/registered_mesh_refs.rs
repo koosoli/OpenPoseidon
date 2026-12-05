@@ -88,7 +88,7 @@ mod tests {
     use super::*;
     use slotmap::{new_key_type, Key, KeyData, SlotMap};
     new_key_type! { struct TestKey; }
-    fn model(base:u32,count:u32)->ModelGpu { ModelGpu { lod_base:base,lod_count:count,bounding_sphere:1.0,_pad:0 } }
+    fn model(base:u32,count:u32)->ModelGpu { ModelGpu { lod_base:base,lod_count:count,bounding_sphere:1.0,_pad:0,impostor:0 } }
     fn lod(base:u32,count:u32)->LodGpu { LodGpu { resolution:1.0,section_base:base,section_count:count,is_decal:0 } }
 
     #[test]

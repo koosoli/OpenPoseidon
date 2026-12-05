@@ -1,0 +1,43 @@
+; Manueller Tunnel-Test (Tunnel-Kit v2 + Build MrDudeX-Tunnel). Erzeugt von make_manual_mission.py.
+; Netz: Einfahrt (Rampe nach Sueden) -> gerades Stueck -> Kreuzung -> Seitengang West und Rundgang ueber die
+; Ecke im Sueden. Deckenleuchten aus dem Paket (lights.sqs), offene Enden mit Abschlusswaenden.
+{_x setCaptive true} forEach [player, a1, a2, a3]
+tkPr = "HeliHEmpty" createVehicle [4870, 11305, 0]
+tkPr setPos [4870, 11305, 0]
+tkH = (getPosASL tkPr) select 2
+deleteVehicle tkPr
+tkE = "OP_TunnelEntrance" createVehicle [4870, 11305, 0]
+tkE setDir 0
+tkE setPosASL [4870, 11305, tkH]
+tkP1 = "OP_TunnelStraight" createVehicle [4870, 11293, 0]
+tkP1 setDir 180
+tkP1 setPosASL [4870, 11293, tkH]
+tkP2 = "OP_TunnelCross" createVehicle [4870, 11281, 0]
+tkP2 setDir 180
+tkP2 setPosASL [4870, 11281, tkH]
+tkP3 = "OP_TunnelStraight" createVehicle [4858, 11281, 0]
+tkP3 setDir 270
+tkP3 setPosASL [4858, 11281, tkH]
+tkP4 = "OP_TunnelStraight" createVehicle [4870, 11269, 0]
+tkP4 setDir 180
+tkP4 setPosASL [4870, 11269, tkH]
+tkP5 = "OP_TunnelCorner" createVehicle [4870, 11257, 0]
+tkP5 setDir 180
+tkP5 setPosASL [4870, 11257, tkH]
+tkP6 = "OP_TunnelStraight" createVehicle [4858, 11257, 0]
+tkP6 setDir 270
+tkP6 setPosASL [4858, 11257, tkH]
+tkC1 = "OP_TunnelCap" createVehicle [4876, 11281, 0]
+tkC1 setDir 90
+tkC1 setPosASL [4876, 11281, tkH]
+tkC2 = "OP_TunnelCap" createVehicle [4852, 11281, 0]
+tkC2 setDir 270
+tkC2 setPosASL [4852, 11281, tkH]
+tkC3 = "OP_TunnelCap" createVehicle [4852, 11257, 0]
+tkC3 setDir 270
+tkC3 setPosASL [4852, 11257, tkH]
+[tkE, tkP1, tkP2, tkP3, tkP4, tkP5, tkP6] exec "\op_tunnelkit\lights.sqs"
+showCinemaBorder false
+hint "Tunnel steht (Einfahrt suedlich von dir, Leuchten an). Funk 0-0-: 1 KI in den Tunnel, 2 Kreuzung, 3 Seitengang, 4 hinaus, 5 oben ueber den Tunnel, 6 Leuchten an/aus, 7 du in den Tunnel, 8 du nach oben, 9 KI zu dir, 0 KI in den hinteren Gang (ueber die Ecke)"
+tkLampsOn = true
+exit

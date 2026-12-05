@@ -15,10 +15,16 @@ use std::cell::{Cell, RefCell};
 const INSTANCE_MAIN_CAMERA_ONLY: u32 = 32; // WGR_INSTANCE_MAIN_CAMERA_ONLY
 const INSTANCE_OTHER_VIEWS_ONLY: u32 = 64; // WGR_INSTANCE_OTHER_VIEWS_ONLY
 const CULL_VIEW_MAIN_CAMERA: u32 = 2; // positive authority, never inferred from an unknown view
+// FOREST-TREES: shadow cascades and local shadow views; cull.wgsl steps a `shadowcoarser` LOD (is_decal
+// bit 3) to the next coarser level in them.
+const CULL_VIEW_SHADOW: u32 = 16;
+// SOLSTICE-PORT-2 (b): this shadow view carries up to four more culling planes in the columns of
+// `view_proj` (unused by every view without occlusion). See shadow_receiver.rs.
+pub const CULL_VIEW_RECEIVER: u32 = 32;
 
 // --- GPU buffer layouts (the CPU side of the structs in cull.wgsl) ---
 
-// Per-frame cull parameters (one uniform). 240 bytes, 16-aligned. The occlusion tail
+// Per-frame cull parameters (one uniform). 272 bytes, 16-aligned. The occlusion tail
 // (view_proj/viewport/hiz_mips/occlusion) is read only by main_occlude; the plain `main`
 // entry ignores it, so main/shadow views leave it zeroed.
 #[repr(C)]
@@ -49,8 +55,26 @@ pub struct CullParamsGpu {
     // view whose texels are coarser than the main view's pixels never needs a finer LOD than
     // the main view would pick at the distance where its pixel matches one texel. 0 = off.
     pub lod_floor_dist2: f32,
+    // FAR-FOREST-SI: the main views' impostor pixel scale as f32 bits (set_si_impostor_scale).
     pub _target_pad: u32,
+    // CLUSTER-LOD: projected pixels of one metre at one metre over the error budget; 0 = this
+    // view never takes the per-cluster cut. Only the main prepass and colour views set it.
+    pub cluster_px_scale: f32,
+    // LOD-TIMED-FADE (cull.wgsl lod_timed): this frame's clock in ms, the same for every view of the
+    // frame (prepare() stamps it), and the cross-fade length in ms; 0 = off (distance-band dither).
+    pub fade_now_ms: u32,
+    pub fade_ms: u32,
+    // GROVE-INVISIBLE: wind margin of the tight Hi-Z test (sway_pad_bits; cull.wgsl sway_pad).
+    pub sway_pad: u32,
+    // SHADOW-CACHE (MrDudeX): instances at or past this index are the per-frame dynamic tail
+    // (set_dynamic: vehicles, units). The STATIC partition never takes them. Written by prepare().
+    // Its own word: _target_pad already carries the FAR-FOREST-SI impostor scale.
+    pub static_count: u32,
+    pub _tail_pad: [u32; 3],
 }
+
+// The WGSL CullParams rounds up to 16 bytes; a binding smaller than that is a validation error.
+const _: () = assert!(std::mem::size_of::<CullParamsGpu>() == 272);
 
 /// Collision-free identity of the inputs that can change a plain COUNT's
 /// target-model zero/nonzero result. LOD section choice, Hi-Z and variant
@@ -72,7 +96,8 @@ impl CountCullInputKey {
         bits[28] = p.lod_scale.to_bits();
         bits[29] = p.lod_inv_width.to_bits();
         bits[30] = p.pixel_limit.to_bits();
-        bits[31] = p.debug_flags & 3;
+        // The SHADOW-CACHE partitions change which instances classify, exactly as bits 0/1 do.
+        bits[31] = p.debug_flags & (3 | CULL_PART_STATIC | CULL_PART_DYNAMIC);
         Self(bits)
     }
 }
@@ -111,6 +136,14 @@ pub(crate) enum InstanceCpuLookup {
 }
 
 // One model = a range of drawable LOD levels + its bounding radius at scale 1.
+/// FOREST-VOX: SectionMaterialGpu::flags bit set (Rust-side only, never over the C ABI) on the
+/// sections of a model's voxel-replaced levels; gpu_driven.wgsl SECTION_VOX_FADE mirrors it.
+pub const SECTION_VOX_FADE: u32 = 1 << 20;
+/// TREE-LOD-FADE: the sections of a `lodfade` model's LOD 0 / LOD 1 (LodGpu::is_decal bit 4 on LOD 0); they
+/// dither into each other across the switch distance (gpu_driven.wgsl lod_fade_rejected, cull.wgsl classify).
+pub const SECTION_LOD_FADE_OUT: u32 = 1 << 21;
+pub const SECTION_LOD_FADE_IN: u32 = 1 << 22;
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ModelGpu {
@@ -118,6 +151,16 @@ pub struct ModelGpu {
     pub lod_count: u32,
     pub bounding_sphere: f32,
     pub _pad: u32,
+    /// FAR-FOREST-SI (si_impostor.rs): the model's SmartImposter impostor, 0 = none. Low 24 bits = the
+    /// impostor section's global id + 1, high 8 bits = the first LOD level it may replace
+    /// (cull.wgsl IMPOSTOR_LEVEL). A field of its own: `_pad` is the cluster DAG header.
+    pub impostor: u32,
+}
+
+/// FAR-FOREST-SI: pack an impostor reference for `ModelGpu::impostor`.
+pub fn pack_impostor(section: u32, from_level: u32) -> u32 {
+    debug_assert!(section + 1 < (1 << 24), "impostor section id does not fit 24 bits");
+    (from_level.min(0xFE) << 24) | ((section + 1) & 0x00FF_FFFF)
 }
 
 // One LOD level = a resolution threshold + a range of sections.
@@ -262,6 +305,8 @@ pub struct SectionMaterialGpu {
     pub detail_normal_strength: [f32; 4],
     // (linear descriptor slot bitcast, black power, white power, enabled).
     pub global_overlay: [f32; 4],
+    // OFP-MATERIALS: [0..2] = WgrModelMaterial::ofp_pbr, [2..4] reserved. Zero = no OFP material.
+    pub ofp_pbr: [u32; 4],
 }
 
 // Resource lookup resolves stale/invalid source handles to slot zero. Never
@@ -333,8 +378,13 @@ pub fn frustum_planes(view_proj: Mat4) -> [[f32; 4]; 6] {
 
 // Pipeline-variant buckets: which opaque variants the cull's compaction groups sections
 // into (one indirect batch + one multi_draw per variant). The opaque set is small; solid
-// vs alpha-cutout is the split that matters. Grown as needed.
-pub const CULL_VARIANT_COUNT: u32 = 2;
+// vs alpha-cutout is the split that matters. Grown as needed. 0 solid, 1 cutout (double-sided
+// pipeline, RFG-188), 2 PAIRED cutout (FOREST-TREES: every face has its reverse twin, so it is drawn
+// back-face culled in every pass, shadows included -- the C++ registration sets it for LODs that say
+// `facepairs`). The counters' word 3 (records cursor) still sits below STAT_BASE_WORD.
+pub const CULL_VARIANT_COUNT: u32 = 3;
+/// The paired-cutout variant (see CULL_VARIANT_COUNT).
+pub const CULL_VARIANT_PAIRED: u32 = 2;
 
 // Marks a removed static instance slot (a free-list hole); the compute skips it.
 pub const INVALID_MODEL: u32 = u32::MAX;
@@ -365,9 +415,17 @@ const ARG_WORDS: u64 = super::INDIRECT_ARG_SIZE / 4;
 const STAT_BASE_WORD: u64 = 4;
 /// STREAM-UPLOAD: instance slots per dirty page (256 x 176 B = 44 KB).
 const DIRTY_PAGE: u32 = 256;
+/// LOD-STATE-KEEP: at most this many exact runs per upload before take_dirty falls back to whole pages.
+const LOD_STATE_KEEP_MAX_RUNS: usize = 4096;
+/// LOD-STATE-KEEP (default on): upload only the changed instance rows, so an unchanged neighbour keeps the
+/// LOD-TIMED-FADE state the cull keeps in its row. `WGR_LOD_STATE_KEEP=0` = whole 256-slot pages, as before.
+fn lod_state_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WGR_LOD_STATE_KEEP").map_or(true, |v| v.trim() != "0"))
+}
 // Spare stats word +20; a future per-view async copy uses this byte offset.
 pub const TARGET_MODEL_COUNT_BYTE_OFFSET: u64 = (STAT_BASE_WORD + 20) * 4;
-pub const STATS_WORDS: usize = 24; // +16..+19 what-if triangles (see cull.wgsl word map)
+pub const STATS_WORDS: usize = 26; // +16..+19 what-if triangles, +24/+25 CULL-CELLS verify (see cull.wgsl word map)
 const COUNTER_WORDS: u64 = STAT_BASE_WORD + STATS_WORDS as u64;
 fn counter_words_for(feedback: bool) -> u64 { COUNTER_WORDS + if feedback { super::lod_feedback::WORDS } else { 0 } }
 fn counter_words() -> u64 { counter_words_for(super::lod_feedback::enabled()) }
@@ -381,7 +439,11 @@ pub const STATS_VIEW_REFLECTION: usize = 2;
 pub const STATS_VIEW_SHADOW0: usize = 3;
 pub const STATS_MAX_CASCADES: usize = 4;
 pub const STATS_VIEW_SKY_SCRATCH: usize = STATS_VIEW_SHADOW0 + STATS_MAX_CASCADES;
-pub const STATS_VIEW_COUNT: usize = STATS_VIEW_SKY_SCRATCH + 1;
+/// GROVE-P0 census: the interior sky views (0..DIRECTION_COUNT-1 directions, the last one the GI
+/// RSM sky) each get their own slot so their triangles can be counted (they were a shared scratch).
+pub const STATS_SKY_SLOTS: usize = super::sky_vis::DIRECTION_COUNT + 1;
+pub const STATS_VIEW_SKY0: usize = STATS_VIEW_SKY_SCRATCH + 1;
+pub const STATS_VIEW_COUNT: usize = STATS_VIEW_SKY0 + STATS_SKY_SLOTS;
 // Word map — must stay in lockstep with the atomicAdd indices in cull.wgsl.
 pub const STAT_INSTANCES: usize = 0;
 pub const STAT_RECORDS: usize = 1;
@@ -394,6 +456,16 @@ pub const STAT_LOD_BUCKETS: usize = 8;
 pub const STAT_WHATIF: usize = 16;
 pub const STAT_WHATIF_COUNT: usize = 4;
 pub const STAT_TARGET_MODEL: usize = 20;
+/// SOLSTICE-PORT-2 (d): records the cull wanted but found no room for (cull.wgsl word map +21).
+pub const STAT_DROPPED: usize = 21;
+/// LOD-TIMED-FADE / TREE-LOD-FADE: surviving instances drawn at TWO levels this frame (cull.wgsl +22).
+pub const STAT_EXTRA: usize = 22;
+/// LOD-TIMED-FADE: level switches started this frame (cull.wgsl +23).
+pub const STAT_SWITCHES: usize = 23;
+/// CULL-CELLS verify (WGR_CULL_CELLS_VERIFY=1): instances a cell skipped in COUNT, and how many of them classify()
+/// would have kept -- must stay 0 (cull.wgsl +24 / +25).
+pub const STAT_CELL_SKIPPED: usize = 24;
+pub const STAT_CELL_VIOLATIONS: usize = 25;
 /// The detail-multiplier scales the what-if words were computed for, in word order.
 pub const WHATIF_SCALES: [f32; STAT_WHATIF_COUNT] = [0.5, 0.70710678, 1.41421356, 2.0];
 /// Bytes gathered per view into a readback slot (the accounting tail of its counters buffer).
@@ -416,6 +488,16 @@ pub struct ViewStats {
     /// Opt-in target COUNT from this sampled view. Diagnostic only: no pass or
     /// target generation accompanies the existing aggregate-stats readback.
     pub target_model_count: u32,
+    /// Instance-section records dropped because out_records or the arg list was full. Nonzero
+    /// means geometry (or a cascade's shadows) went missing this frame.
+    pub dropped: u32,
+    /// Surviving instances drawn at two levels (a LOD hand-over in progress).
+    pub extra: u32,
+    /// LOD-TIMED-FADE level switches started.
+    pub switches: u32,
+    /// CULL-CELLS verify: instances skipped by their cell / of those, ones classify would have kept.
+    pub cell_skipped: u32,
+    pub cell_violations: u32,
 }
 
 /// The whole frame's object accounting, one entry per cull view.
@@ -448,6 +530,14 @@ struct ShadowCullView {
     // (STATS_VIEW_*). Assigned by the owner right after construction; defaults to the sky
     // scratch slot so an unassigned view can never silently pollute the main-view numbers.
     stats_view: usize,
+    // SHADOW-CACHE: OR'd into this view's debug_flags (CULL_PART_*), and a second params block +
+    // bind over the SAME outputs carrying `alt_part`, so one cascade can be culled twice in a frame
+    // (its static layer, then its dynamic casters) with no second set of args/records. The alt
+    // buffers exist only while a cascade is cached (alt_part != None).
+    part: u32,
+    alt_part: Option<u32>,
+    alt_params_buf: Option<wgpu::Buffer>,
+    alt_bind: Option<wgpu::BindGroup>,
 }
 
 impl ShadowCullView {
@@ -479,9 +569,20 @@ impl ShadowCullView {
             bind: None,
             params: CullParamsGpu::zeroed(),
             stats_view: STATS_VIEW_SKY_SCRATCH,
+            part: 0,
+            alt_part: None,
+            alt_params_buf: None,
+            alt_bind: None,
         }
     }
 }
+
+/// SHADOW-CACHE cull partitions (CullParams.debug_flags bits 9/10, cull.wgsl CULL_PART_*; 4/5/6 are CULL_VIEW_SHADOW/RECEIVER/SHADOW_CUT_ALL). A cached
+/// sun cascade draws its STATIC layer from the retained set without its canopies (bush, tree and
+/// forest instances, the only retained casters that sway or shed leaves), and its DYNAMIC casters
+/// each frame from the canopies alone; together they are exactly the unpartitioned set.
+pub const CULL_PART_STATIC: u32 = 512;
+pub const CULL_PART_DYNAMIC: u32 = 1024;
 
 /// The retained static-instance table: slots, the free list that recycles them, and the
 /// per-slot generation that makes a recycled slot distinguishable from the one it replaced
@@ -517,6 +618,14 @@ pub(crate) struct InstanceTable {
     /// the range spanned half of it and every streaming frame re-sent ~12 MB (12-18 ms of the
     /// render thread, measured on a 15 m/s Everon flight at 3440x1440).
     dirty_pages: Vec<u64>,
+    /// FOREST-SHADOW-BAND / LOD-STATE-KEEP: the same changes, one bit per SLOT. take_dirty uploads only the
+    /// changed rows of a dirty page: a whole-page upload wrote the CPU's row over up to 255 unchanged
+    /// neighbours, and with it their LOD-TIMED-FADE state (cull.wgsl keeps it in world[0..2].w, which the CPU
+    /// holds at 0) -- every streaming frame dropped the latch, hysteresis and cross-fade of hundreds of
+    /// instances, and a lone tree near its switch distance flipped level with the framerate governor.
+    dirty_slots: Vec<u64>,
+    /// Rows that really changed in the last take_dirty (the LOD-STATE trace compares it with the rows sent).
+    last_changed_rows: u32,
     dirty_any: bool,
     /// Retained scene-content change counter: add/update/remove, and drawable model
     /// retirement even when its instance remains. Cached images must observe both kinds.
@@ -535,7 +644,21 @@ pub(crate) struct InstanceTable {
     /// retained-static table mutations; dynamic, material, texture and pose
     /// changes are outside this witness and still forbid image reuse.
     static_noop_epoch: Option<Box<StaticNoopEpochWitness>>,
+    /// GROVE-PERF sky box (WGR_SKY_CACHE_BOX): the rows whose retained content changed since the
+    /// interior-sky cache last drained them (old and new row of an update). Off until the cache
+    /// first drains; `sky_overflow` stands for "anything may have changed" once the log is full.
+    sky_changes: Vec<SkyChange>,
+    sky_log: bool,
+    sky_overflow: bool,
 }
+
+/// One logged retained-content change for the interior-sky layer cache (see `sky_changes`).
+#[derive(Clone, Copy)]
+pub(crate) enum SkyChange {
+    Row { center: [f32; 4], model: u32, cull_radius: u32 },
+    Global,
+}
+const SKY_CHANGE_CAP: usize = 1 << 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StaticEpochOrigin {
@@ -772,14 +895,49 @@ impl InstanceTable {
         }
     }
 
+    fn log_sky(&mut self, change: SkyChange) {
+        if !self.sky_log || self.sky_overflow { return; }
+        if let SkyChange::Row { model, .. } = change { if model == INVALID_MODEL { return; } }
+        if self.sky_changes.len() >= SKY_CHANGE_CAP || matches!(change, SkyChange::Global) {
+            self.sky_changes.clear();
+            self.sky_overflow = true;
+            return;
+        }
+        self.sky_changes.push(change);
+    }
+
+    fn log_sky_row(&mut self, row: &InstanceGpu) {
+        self.log_sky(SkyChange::Row { center: row.center, model: row.model, cull_radius: row.cull_radius });
+    }
+
+    /// Hand every logged change to `f` and clear the log; arms the log on first use.
+    /// `SkyChange::Global` (at most once) when the log overflowed or a model retired.
+    fn drain_sky(&mut self, mut f: impl FnMut(SkyChange)) -> usize {
+        self.sky_log = true;
+        let n = self.sky_changes.len();
+        if std::mem::take(&mut self.sky_overflow) { f(SkyChange::Global); }
+        for c in self.sky_changes.drain(..) { f(c); }
+        n
+    }
+
     fn mark_dirty(&mut self, slot: u32, origin: StaticEpochOrigin) {
         self.invalidate_retained_content(origin);
+        self.mark_upload(slot);
+    }
+
+    /// Queue one slot's row for upload (its page bit for the scan, its own bit for the exact run).
+    fn mark_upload(&mut self, slot: u32) {
         let page = (slot / DIRTY_PAGE) as usize;
         let word = page / 64;
         if self.dirty_pages.len() <= word {
             self.dirty_pages.resize(word + 1, 0);
         }
         self.dirty_pages[word] |= 1u64 << (page % 64);
+        let sw = (slot / 64) as usize;
+        if self.dirty_slots.len() <= sw {
+            self.dirty_slots.resize(sw + 1, 0);
+        }
+        self.dirty_slots[sw] |= 1u64 << (slot % 64);
         self.dirty_any = true;
     }
 
@@ -797,6 +955,7 @@ impl InstanceTable {
             (self.slots.len() - 1) as u32
         };
         self.mark_dirty(slot, StaticEpochOrigin::ChangedOrUnknown);
+        self.log_sky_row(&inst);
         self.changed_target_model(new_model, INVALID_MODEL);
         Self::handle(slot, self.generations[slot as usize])
     }
@@ -810,14 +969,28 @@ impl InstanceTable {
         if let Some(e) = self.slots.get_mut(slot as usize) {
             let old_model = e.model;
             let new_model = inst.model;
+            // RFG-LIGHT 2: the host lane is the renderer's, not the caller's (it always sends 0).
+            let mut inst = inst;
+            inst._pad = e._pad;
             let origin = if self.static_noop_epoch.is_some() &&
                 bytemuck::bytes_of(e) == bytemuck::bytes_of(&inst) {
                 StaticEpochOrigin::BitIdenticalUpdate
             } else {
                 StaticEpochOrigin::ChangedOrUnknown
             };
+            let old = *e;
             *e = inst;
-            self.mark_dirty(slot, origin);
+            if bytemuck::bytes_of(&old) != bytemuck::bytes_of(&inst) {
+                self.log_sky_row(&old);
+                self.log_sky_row(&inst);
+            }
+            if origin == StaticEpochOrigin::BitIdenticalUpdate || bytemuck::bytes_of(&old) == bytemuck::bytes_of(&inst) {
+                // LOD-STATE-KEEP: the GPU row already holds these bytes; re-sending it would only reset the row's
+                // LOD-TIMED-FADE state. The content epoch still advances (cached images keep their own rule).
+                self.invalidate_retained_content(origin);
+            } else {
+                self.mark_dirty(slot, origin);
+            }
             self.changed_target_model(old_model, new_model);
         }
     }
@@ -830,11 +1003,13 @@ impl InstanceTable {
             return;
         };
         if let Some(e) = self.slots.get_mut(slot as usize) {
+            let old = *e;
             let old_model = e.model;
             e.model = INVALID_MODEL;
             self.generations[slot as usize] = self.generations[slot as usize].wrapping_add(1);
             self.free_slots.push(slot);
             self.mark_dirty(slot, StaticEpochOrigin::ChangedOrUnknown);
+            self.log_sky_row(&old);
             self.changed_target_model(old_model, INVALID_MODEL);
         }
     }
@@ -847,29 +1022,91 @@ impl InstanceTable {
         &self.slots
     }
 
-    /// The dirty slots as inclusive (lo, hi) runs of whole pages, clamped to the table; clears them.
+    /// RFG-LIGHT 2: the sky-volume HOST lane (`_pad`, slot + 1 of the enclosing baked model, 0 = none).
+    /// Shading-only, so it marks the row for upload without advancing the retained epoch: no cached
+    /// COUNT, shadow or sky image depends on it.
+    fn set_host(&mut self, slot: u32, host: u32) {
+        let Some(e) = self.slots.get_mut(slot as usize) else { return; };
+        if e._pad == host {
+            return;
+        }
+        e._pad = host;
+        self.mark_upload(slot);
+    }
+
+    /// The dirty slots as inclusive (lo, hi) runs of exactly the changed slots, clamped to the table; clears
+    /// them. Past LOD_STATE_KEEP_MAX_RUNS runs (a mass re-stream) it falls back to whole pages, as before, so the
+    /// upload never turns into tens of thousands of tiny writes. WGR_LOD_STATE_KEEP=0: always whole pages.
     fn take_dirty(&mut self) -> Vec<(u32, u32)> {
         let mut runs: Vec<(u32, u32)> = Vec::new();
         if !self.dirty_any {
+            self.last_changed_rows = 0;
             return runs;
         }
         let len = self.slots.len() as u32;
+        let mut pages: Vec<u32> = Vec::new();
         for (w, bits) in self.dirty_pages.iter_mut().enumerate() {
             let mut b = std::mem::take(bits);
             while b != 0 {
                 let page = (w * 64) as u32 + b.trailing_zeros();
                 b &= b - 1;
-                let lo = page * DIRTY_PAGE;
-                if lo >= len {
-                    continue;
+                if page * DIRTY_PAGE < len {
+                    pages.push(page);
                 }
+            }
+        }
+        let exact = lod_state_keep();
+        for &page in &pages {
+            let lo = page * DIRTY_PAGE;
+            let hi = (lo + DIRTY_PAGE - 1).min(len - 1);
+            if exact && runs.len() <= LOD_STATE_KEEP_MAX_RUNS {
+                // The page's slot words: DIRTY_PAGE is a multiple of 64, so they are whole words.
+                for sw in (lo / 64) as usize..=(hi / 64) as usize {
+                    let mut b = self.dirty_slots.get(sw).copied().unwrap_or(0);
+                    while b != 0 {
+                        let slot = (sw * 64) as u32 + b.trailing_zeros();
+                        b &= b - 1;
+                        if slot > hi {
+                            break;
+                        }
+                        match runs.last_mut() {
+                            Some(last) if last.1 + 1 == slot => last.1 = slot,
+                            _ => runs.push((slot, slot)),
+                        }
+                    }
+                }
+            } else {
+                runs.push((lo, hi));
+            }
+        }
+        if exact && runs.len() > LOD_STATE_KEEP_MAX_RUNS {
+            // too scattered: whole pages for this upload (the LOD state of their neighbours resets once)
+            runs.clear();
+            for &page in &pages {
+                let lo = page * DIRTY_PAGE;
                 let hi = (lo + DIRTY_PAGE - 1).min(len - 1);
                 match runs.last_mut() {
                     Some(last) if last.1 + 1 == lo => last.1 = hi,
                     _ => runs.push((lo, hi)),
                 }
             }
+        } else if !exact {
+            runs.sort_unstable();
+            let mut merged: Vec<(u32, u32)> = Vec::with_capacity(runs.len());
+            for r in runs {
+                match merged.last_mut() {
+                    Some(last) if last.1 + 1 == r.0 => last.1 = r.1,
+                    _ => merged.push(r),
+                }
+            }
+            runs = merged;
         }
+        let mut changed = 0u32;
+        for w in self.dirty_slots.iter_mut() {
+            changed += w.count_ones();
+            *w = 0;
+        }
+        self.last_changed_rows = changed;
         self.dirty_any = false;
         runs
     }
@@ -1072,6 +1309,10 @@ pub struct CullState {
     color_sec_count_cap: u64,
     color_params: CullParamsGpu,
     color_bind: Option<wgpu::BindGroup>,
+    // PREPASS-OCCL: the main (prepass) view's outputs bound to the occlude layout, so the prepass
+    // cull can test against LAST frame's Hi-Z (still in the pyramid when the main cull runs).
+    // Used only while `params.occlusion != 0` (set_main_occlusion).
+    main_occl_bind: Option<wgpu::BindGroup>,
     // Full-chain Hi-Z view the color bind samples (cloned from Gfx3d's HiZ when it (re)allocs).
     // The color view is only prepared when this is Some.
     hiz_view: Option<wgpu::TextureView>,
@@ -1081,6 +1322,22 @@ pub struct CullState {
     // frame and change the very timings this instrumentation exists to measure.
     stats_readback: Vec<(wgpu::Buffer, StatsSlot)>,
     stats_latest: CullStats,
+
+    // CLUSTER-LOD (cluster_lod.rs): the DAG metadata texture (binding 13 of both cull layouts),
+    // each model's global section base (to place its cluster run), and this frame's
+    // cluster_px_scale for the main prepass + colour views.
+    cluster_table: super::cluster_lod::ClusterLodTable,
+    model_section_base: rustc_hash::FxHashMap<u32, (u32, u32)>,
+    cluster_px_scale: f32,
+    // FAR-FOREST-SI: this frame's impostor pixel scale for the main prepass + colour views (CullParamsGpu
+    // _target_pad as f32 bits; 0 = no view draws impostors). See set_si_impostor_scale.
+    si_px_scale: f32,
+    // CULL-ARGS-NOCLEAR: this frame's views may skip zeroing out_args (set per frame by prepare_cull).
+    args_clear_skip: Cell<bool>,
+    // CULL-CELLS (WGR_CULL_CELLS=1, cull_cells.rs): per-cell boxes at binding 14 of every cull bind group, and
+    // the debug_flags bit this frame's views carry (CULL_CELLS while the boxes describe the uploaded rows).
+    cells: super::cull_cells::CellBounds,
+    cells_bit: u32,
 }
 
 // Readback slot state, mirroring gpu_timers.rs's ring so the two behave identically under
@@ -1398,6 +1655,7 @@ fn retire_model_content(models: &[ModelGpu], lods: &mut [LodGpu], id: u32,
     if !retire_model_lods(models, lods, id) { return false; }
     instances.invalidate_retained_content(StaticEpochOrigin::ChangedOrUnknown);
     instances.changed_target_model(id, INVALID_MODEL);
+    instances.log_sky(SkyChange::Global);
     uploads.mark(TableDomain::Lod);
     true
 }
@@ -1414,9 +1672,10 @@ fn retire_model_to_sentinel(models: &mut [ModelGpu], lods: &mut [LodGpu], id: u3
     let valid = birth_span == Some(span) && span.base != 0 && span.count <= 4096 && span.base.checked_add(span.count)
         .is_some_and(|end| end <= lods.len());
     if valid { for lod in &mut lods[span.base..span.base + span.count] { lod.section_count = 0; } }
-    model.lod_base = 0; model.lod_count = 0; model._pad = 0;
+    model.lod_base = 0; model.lod_count = 0; model._pad = 0; model.impostor = 0;
     instances.invalidate_retained_content(StaticEpochOrigin::ChangedOrUnknown);
     instances.changed_target_model(id, INVALID_MODEL);
+    instances.log_sky(SkyChange::Global);
     uploads.mark(TableDomain::Model); uploads.mark(TableDomain::Lod);
     (true, valid.then_some(span))
 }
@@ -1516,10 +1775,22 @@ impl CullState {
     const PARAMS_SIZE: u64 = std::mem::size_of::<CullParamsGpu>() as u64;
 
     pub fn new(device: &wgpu::Device) -> Self {
+        let source = super::lod_feedback::shader_source(
+            include_str!("cull.wgsl"), super::lod_feedback::enabled()).expect("checked LOD feedback shader source");
+        // OFP-PERF-REGRESS: without FAR-FOREST-SI no view ever draws an impostor (set_si_impostor_scale is
+        // 0 unless the baker exists), so si_scale() is a constant 0 and the compiler drops the impostor
+        // routing from classify / walk_span / vox_select.
+        let source = si_scale_source(source, si_cull_kept());
+        // CLUSTER-LOD: the colour-occlusion pipelines get the per-cluster Hi-Z test; the plain
+        // module keeps the stub, because its layout has no Hi-Z binding (cluster_hidden).
+        let occlude_source = cluster_occlude_source(&source);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("wgr_cull"),
-            source: wgpu::ShaderSource::Wgsl(super::lod_feedback::shader_source(
-                include_str!("cull.wgsl"), super::lod_feedback::enabled()).expect("checked LOD feedback shader source")),
+            source: wgpu::ShaderSource::Wgsl(source),
+        });
+        let occlude_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("wgr_cull_occlude"),
+            source: wgpu::ShaderSource::Wgsl(occlude_source.into()),
         });
 
         // Bindings 0..=6, matching cull.wgsl. 0 uniform, 1..=4 read-only storage,
@@ -1547,7 +1818,7 @@ impl CullState {
                     },
                     count: None,
                 },
-                storage(1, true),
+                storage(1, false), // LOD-TIMED-FADE: classify keeps per-instance LOD state (cull.wgsl)
                 storage(2, true),
                 storage(3, true),
                 storage(4, true),
@@ -1557,6 +1828,28 @@ impl CullState {
                 // Binding 9 = the per-section instancing-collapse scratch (binding 8 is the
                 // Hi-Z, present only in the occlude layout; layouts may be sparse).
                 storage(9, false),
+                // CLUSTER-LOD metadata (cluster_lod.rs), in both layouts.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 13,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                // CULL-CELLS boxes (cull_cells.rs), in both layouts.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 14,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -1568,16 +1861,18 @@ impl CullState {
         // Instancing collapse (§3.6): the cull is three dispatches (COUNT -> EMIT -> SCATTER)
         // sharing one bind group. `emit_args` is layout-agnostic (no Hi-Z) so both the main and
         // occlude pipeline layouts reuse the same entry.
-        let make_pl = |label: &str, pl_layout: &wgpu::PipelineLayout, entry: &str| {
+        let make_pl_in = |module: &wgpu::ShaderModule, label: &str, pl_layout: &wgpu::PipelineLayout, entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
                 layout: Some(pl_layout),
-                module: &module,
+                module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
                 cache: crate::pipeline_cache::get(&device),
             })
         };
+        let make_pl = |label: &str, pl_layout: &wgpu::PipelineLayout, entry: &str| make_pl_in(&module, label, pl_layout, entry);
+        let make_occlude_pl = |label: &str, pl_layout: &wgpu::PipelineLayout, entry: &str| make_pl_in(&occlude_module, label, pl_layout, entry);
         let count_pipeline = make_pl("wgr_cull_count", &pipeline_layout, "count");
         let emit_pipeline = make_pl("wgr_cull_emit", &pipeline_layout, "emit_args");
         let scatter_pipeline = make_pl("wgr_cull_scatter", &pipeline_layout, "scatter");
@@ -1597,7 +1892,7 @@ impl CullState {
                     },
                     count: None,
                 },
-                storage(1, true),
+                storage(1, false), // LOD-TIMED-FADE: classify keeps per-instance LOD state (cull.wgsl)
                 storage(2, true),
                 storage(3, true),
                 storage(4, true),
@@ -1615,6 +1910,27 @@ impl CullState {
                     count: None,
                 },
                 storage(9, false), // instancing-collapse scratch (see main layout)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 13,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                // CULL-CELLS boxes (cull_cells.rs), in both layouts.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 14,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let occlude_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1622,14 +1938,14 @@ impl CullState {
             bind_group_layouts: &[Some(&occlude_layout)],
             immediate_size: 0,
         });
-        let occlude_count_pipeline = make_pl(
+        let occlude_count_pipeline = make_occlude_pl(
             "wgr_cull_occlude_count",
             &occlude_pl_layout,
             "count_occlude",
         );
         let occlude_emit_pipeline =
-            make_pl("wgr_cull_occlude_emit", &occlude_pl_layout, "emit_args");
-        let occlude_scatter_pipeline = make_pl(
+            make_occlude_pl("wgr_cull_occlude_emit", &occlude_pl_layout, "emit_args");
+        let occlude_scatter_pipeline = make_occlude_pl(
             "wgr_cull_occlude_scatter",
             &occlude_pl_layout,
             "scatter_occlude",
@@ -1777,12 +2093,20 @@ impl CullState {
             color_sec_count_cap: 0,
             color_params: CullParamsGpu::zeroed(),
             color_bind: None,
+            main_occl_bind: None,
             hiz_view: None,
             stats_readback,
             stats_latest: CullStats::default(),
             lod_feedback: None,
             lod_usage: super::lod_usage::enabled().then(|| RefCell::new(super::lod_usage::LodUsage::new())),
             last_upload_summary: String::new(),
+            cluster_table: super::cluster_lod::ClusterLodTable::new(device),
+            model_section_base: Default::default(),
+            cluster_px_scale: 0.0,
+            si_px_scale: 0.0,
+            args_clear_skip: Cell::new(false),
+            cells: super::cull_cells::CellBounds::new(device),
+            cells_bit: 0,
         }
     }
 
@@ -2833,8 +3157,13 @@ impl CullState {
         for sv in &self.shadow_views {
             v.push((sv.stats_view, &sv.counter_buf));
         }
-        // Sky views all carry STATS_VIEW_SKY_SCRATCH and would overwrite each other in the
-        // gather; they are deliberately excluded rather than reported as a meaningless sum.
+        // Sky views past STATS_SKY_SLOTS would share the scratch slot and overwrite each other;
+        // they are excluded. The first STATS_SKY_SLOTS own a slot each (GROVE-P0 census).
+        for sv in &self.sky_views {
+            if sv.stats_view != STATS_VIEW_SKY_SCRATCH {
+                v.push((sv.stats_view, &sv.counter_buf));
+            }
+        }
         v
     }
 
@@ -2908,6 +3237,11 @@ impl CullState {
                                 lod_hist: [0; STAT_LOD_BUCKETS],
                                 whatif_tris: [0; STAT_WHATIF_COUNT],
                                 target_model_count: word(b + STAT_TARGET_MODEL),
+                                dropped: word(b + STAT_DROPPED),
+                                extra: word(b + STAT_EXTRA),
+                                switches: word(b + STAT_SWITCHES),
+                                cell_skipped: word(b + STAT_CELL_SKIPPED),
+                                cell_violations: word(b + STAT_CELL_VIOLATIONS),
                             };
                             for (k, h) in st.lod_hist.iter_mut().enumerate() {
                                 *h = word(b + STAT_LOD_HIST + k);
@@ -2918,6 +3252,9 @@ impl CullState {
                             self.stats_latest.views[v] = st;
                         }
                         self.stats_latest.valid = true;
+                        report_dropped(&self.stats_latest);
+                        super::cull_cells::report_verify(&self.stats_latest);
+                        tree_census(&self.stats_latest);
                     }
                     buf.unmap();
                     *state = StatsSlot::Idle;
@@ -2988,6 +3325,18 @@ impl CullState {
             if lod_span.base == lod_append { self.lods.push(l); }
             else { self.lods[lod_span.base + i] = l; }
         }
+        // TREE-LOD-FADE: LOD 0 fades out and LOD 1 in at LOD 1's resolution (_pad_np[1] = gpu_driven _pad_np2).
+        if lods.len() >= 2 && lods[0].is_decal & 16 != 0 {
+            let r1 = lods[1].resolution.to_bits();
+            for (level, bit) in [(0usize, SECTION_LOD_FADE_OUT), (1usize, SECTION_LOD_FADE_IN)] {
+                let lo = (lods[level].section_base + section_offset) as usize;
+                let hi = lo + lods[level].section_count as usize;
+                for row in self.section_materials.get_mut(lo..hi).into_iter().flatten() {
+                    row.flags |= bit;
+                    row._pad_np[1] = r1;
+                }
+            }
+        }
         let model_id = self.models.len() as u32;
         self.models.push(ModelGpu {
             // ON empty inputs are safe births, not aliases of a future append at vector end.
@@ -2995,8 +3344,12 @@ impl CullState {
             lod_count: lods.len() as u32,
             bounding_sphere,
             _pad: 0,
+            impostor: 0,
         });
         if let Some(rows) = &mut self.model_row_uploads { rows.mark(model_id as usize); }
+        if super::cluster_lod::enabled() {
+            self.model_section_base.insert(model_id, (span.base as u32, sections.len() as u32));
+        }
         // Model registration changes these four tables, never the crown centres.
         // Preserve any earlier Crown dirtiness in this batch; prepare still bootstraps
         // ALL when any backing buffer is absent, including the empty crown buffer.
@@ -3007,10 +3360,72 @@ impl CullState {
         (model_id, span)
     }
 
+    /// FOREST-VOX: hand every drawable level of `model` from `far_level` up to the main view's
+    /// voxel volume (LodGpu::is_decal bit 2, read by cull.wgsl classify/vox_select). Only called
+    /// once the model's brick is resident, so a flagged level always has something to draw.
+    pub fn set_vox_levels(&mut self, model: u32, far_level: u32) -> Option<f32> {
+        let m = self.models.get(model as usize).copied()?;
+        if m.lod_count == 0 || far_level >= m.lod_count {
+            return None;
+        }
+        let r_far = self.lods.get((m.lod_base + far_level) as usize)?.resolution;
+        let mut changed = false;
+        let mut materials = false;
+        for level in far_level..m.lod_count {
+            if let Some(lod) = self.lods.get_mut((m.lod_base + level) as usize) {
+                if lod.is_decal & 4 == 0 {
+                    lod.is_decal |= 4;
+                    changed = true;
+                }
+                // The same levels' sections dither out across the hand-over band in the main
+                // view's colour and prepass shaders (gpu_driven.wgsl vox_fade_rejected).
+                let (lo, hi) = (lod.section_base as usize, (lod.section_base + lod.section_count) as usize);
+                for row in self.section_materials.get_mut(lo..hi).into_iter().flatten() {
+                    // _pad_np[0] carries the band's start resolution (gpu_driven.wgsl _pad_np1).
+                    if row.flags & SECTION_VOX_FADE == 0 || row._pad_np[0] != r_far.to_bits() {
+                        row.flags |= SECTION_VOX_FADE;
+                        row._pad_np[0] = r_far.to_bits();
+                        materials = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.table_uploads.mark(TableDomain::Lod);
+        }
+        if materials {
+            self.table_uploads.mark(TableDomain::Material);
+        }
+        let _ = changed;
+        Some(r_far)
+    }
+
+    /// FOREST-VOX: the main view's cull inputs (params uniform, instances, models, lods) and its
+    /// instance count, for vox_select's own bind group. None until prepare() has run.
+    pub(super) fn vox_inputs(&self) -> Option<(&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer, u32)> {
+        Some((
+            &self.params_buf,
+            self.instance_buf.buf.as_ref()?,
+            self.model_buf.buf.as_ref()?,
+            self.lod_buf.buf.as_ref()?,
+            self.params.instance_count,
+        ))
+    }
+
     // Keep append-only model IDs valid for stale instances. OFF keeps zero-count
     // historical LOD rows; ON redirects to the permanent sentinel before payload reuse.
     // The mesh ranges have their own retirement fence.
     pub fn retire_model(&mut self, id: u32) {
+        // CLUSTER-LOD: a retired model's cluster sections may be reused; never walk them again.
+        if self.model_section_base.remove(&id).is_some() {
+            if let Some(row) = self.models.get_mut(id as usize) {
+                if row._pad != 0 && !super::lod_feedback::enabled() {
+                    row._pad = 0;
+                    if let Some(rows) = &mut self.model_row_uploads { rows.mark(id as usize); }
+                    self.table_uploads.mark(TableDomain::Model);
+                }
+            }
+        }
         if let Some(feedback) = &self.lod_feedback { feedback.borrow_mut().retire(id); }
         if let Some(pool) = &mut self.section_spans { pool.retire(id as usize); }
         if self.lod_spans.is_some() {
@@ -3245,6 +3660,24 @@ impl CullState {
         self.instances.remove(handle);
     }
 
+    /// GROVE-PERF sky box: every retained row changed since the last call, as the world sphere the
+    /// cull's frustum test uses (centre, max of model radius * scale and the conform cull radius);
+    /// None = unknown reach (log overflow, model retirement, unknown model). Returns the row count.
+    pub(crate) fn drain_sky_changes(&mut self, mut f: impl FnMut(Option<(Vec3, f32)>)) -> usize {
+        let models = &self.models;
+        self.instances.drain_sky(|c| match c {
+            SkyChange::Global => f(None),
+            SkyChange::Row { center, model, cull_radius } => match models.get(model as usize) {
+                Some(m) => {
+                    let r = (m.bounding_sphere * center[3]).abs();
+                    let r = if cull_radius != 0 { r.max(f32::from_bits(cull_radius)) } else { r };
+                    f(Some((Vec3::new(center[0], center[1], center[2]), r)))
+                }
+                None => f(None),
+            },
+        })
+    }
+
     /// Private opt-in witness for one model's static and dynamic instance rows.
     /// Geometry edits also advance it conservatively. COUNT facts bind to this
     /// revision in addition to the global epoch; neither permits Fine release.
@@ -3350,10 +3783,30 @@ impl CullState {
         replace_dynamic_instances(&mut self.dynamic, instances, &mut self.instances);
     }
 
+    /// PERF-EARTH-SNOW: the dynamic rows whose sphere reaches the absolute box `[min xyz, max xyz]`, as content
+    /// (whole rows, in order): the weather cover maps draw them, and keep an image only while this is unchanged.
+    pub(crate) fn dynamic_hash_in(&self, b: [f32; 6]) -> u64 {
+        use std::hash::Hasher;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for row in &self.dynamic {
+            let r = match self.models.get(row.model as usize) {
+                Some(m) => (m.bounding_sphere * row.center[3]).abs().max(f32::from_bits(row.cull_radius)),
+                None => f32::INFINITY,
+            };
+            let c = row.center;
+            let inside = !(c[0] + r < b[0] || c[1] + r < b[1] || c[2] + r < b[2]
+                || c[0] - r > b[3] || c[1] - r > b[4] || c[2] - r > b[5]);
+            if inside { h.write(bytemuck::bytes_of(row)); }
+        }
+        h.finish()
+    }
+
     // Set this frame's cull params (frustum/cam/objectsZ/lod knobs). instance_count and the
     // variant fields are filled by prepare().
     pub fn set_params(&mut self, mut params: CullParamsGpu) {
         params.debug_flags = self.debug_flags | CULL_VIEW_MAIN_CAMERA;
+        params.cluster_px_scale = self.cluster_px_scale;
+        params._target_pad = self.si_px_scale.to_bits();
         self.params = params;
     }
 
@@ -3361,7 +3814,99 @@ impl CullState {
     // when occlusion is active; instance_count/variant fields are filled by prepare().
     pub fn set_color_params(&mut self, mut params: CullParamsGpu) {
         params.debug_flags = self.debug_flags | CULL_VIEW_MAIN_CAMERA;
+        params.cluster_px_scale = self.cluster_px_scale;
+        params._target_pad = self.si_px_scale.to_bits();
         self.color_params = params;
+    }
+
+    /// FAR-FOREST-SI: this frame's impostor rule for the main prepass + colour views (set before
+    /// set_params / set_color_params). `scale` = (render height / 2 * |proj[1][1]|) / frame texels: an
+    /// instance whose model carries an impostor draws it once `2 * radius * scale < distance` (its
+    /// sphere projects under the frame's texels) at its coarsest LOD, and always where its forest
+    /// block's voxel volume would have taken over (cull.wgsl classify). 0 = off. Every other view
+    /// (cascades, reflections, sky/GI) keeps the meshes.
+    pub fn set_si_impostor_scale(&mut self, scale: f32) {
+        self.si_px_scale = if scale.is_finite() && scale > 0.0 { scale } else { 0.0 };
+    }
+
+    /// FAR-FOREST-SI: append ONE section (+ its material) outside every model's LOD ranges and return
+    /// its global id. A model's impostor quad lives here; the cull reaches it only through
+    /// ModelGpu::impostor. The caller appends the matching GpuSectionSrc in the same order.
+    pub fn append_section(&mut self, section: SectionGpu, material: SectionMaterialGpu) -> u32 {
+        if self.section_spans.is_some() {
+            self.disable_section_reuse();
+        }
+        let id = self.sections.len() as u32;
+        self.sections.push(section);
+        self.section_materials.push(material);
+        self.table_uploads.mark(TableDomain::Section);
+        self.table_uploads.mark(TableDomain::Material);
+        id
+    }
+
+    /// FAR-FOREST-SI: route `model`'s levels >= `from_level` (and its forest hand-over) to the
+    /// impostor `section`.
+    pub fn set_model_impostor(&mut self, model: u32, section: u32, from_level: u32) {
+        if let Some(m) = self.models.get_mut(model as usize) {
+            m.impostor = pack_impostor(section, from_level);
+            if let Some(rows) = &mut self.model_row_uploads { rows.mark(model as usize); }
+            self.table_uploads.mark(TableDomain::Model);
+        }
+    }
+
+    pub fn model_row(&self, model: u32) -> Option<ModelGpu> {
+        self.models.get(model as usize).copied()
+    }
+
+    pub fn lod_row(&self, index: u32) -> Option<LodGpu> {
+        self.lods.get(index as usize).copied()
+    }
+
+    pub fn section_row(&self, index: u32) -> Option<SectionGpu> {
+        self.sections.get(index as usize).copied()
+    }
+
+    pub fn section_material_row(&self, index: u32) -> Option<&SectionMaterialGpu> {
+        self.section_materials.get(index as usize)
+    }
+
+    /// CLUSTER-LOD: this frame's error scale for the main prepass + colour views (set before
+    /// set_params / set_color_params; 0 = no view takes the per-cluster cut).
+    /// CULL-ARGS-NOCLEAR: whether this frame's cull views skip the out_args clear. Only ever true when every
+    /// GPU-driven draw of those args reads its count from the GPU (multi_draw_count_enabled).
+    pub fn set_args_clear_skip(&self, skip: bool) {
+        self.args_clear_skip.set(skip);
+    }
+
+    pub fn set_cluster_px_scale(&mut self, scale: f32) {
+        // ModelGpu::_pad is the LOD-feedback diagnostic's demand slot while that is on.
+        let usable = scale.is_finite() && scale > 0.0 && !super::lod_feedback::enabled();
+        self.cluster_px_scale = if usable { scale } else { 0.0 };
+    }
+
+    /// CLUSTER-LOD: (models, clusters) carrying a DAG.
+    pub fn cluster_lod_counts(&self) -> (u32, u64) {
+        (self.cluster_table.models, self.cluster_table.clusters)
+    }
+
+    /// CLUSTER-LOD: attach `model`'s cluster DAG (cluster_lod.rs). Refused (0) when the feature
+    /// is off, the LOD-feedback diagnostic owns ModelGpu::_pad, the model is unknown/retired or
+    /// already has one, or the clusters are malformed.
+    pub fn set_model_clusters(&mut self, model: u32, clusters: &[crate::ffi::WgrModelCluster]) -> u32 {
+        if !super::cluster_lod::enabled() || super::lod_feedback::enabled() {
+            return 0;
+        }
+        let Some(&(section_base, section_count)) = self.model_section_base.get(&model) else { return 0 };
+        let Some(row) = self.models.get(model as usize) else { return 0 };
+        if row._pad != 0 || row.lod_count == 0 {
+            return 0;
+        }
+        let Some(texels) = super::cluster_lod::model_texels(section_base, section_count, clusters) else { return 0 };
+        let Some(pad) = self.cluster_table.add(texels) else { return 0 };
+        self.models[model as usize]._pad = pad;
+        if let Some(rows) = &mut self.model_row_uploads { rows.mark(model as usize); }
+        self.table_uploads.mark(TableDomain::Model);
+        clusters.len() as u32
     }
 
     // Point the color view's occlusion bind at the current Hi-Z pyramid (cloned full-chain
@@ -3370,6 +3915,60 @@ impl CullState {
     pub fn set_hiz(&mut self, view: Option<wgpu::TextureView>) {
         self.hiz_view = view;
         self.color_bind = None;
+        self.main_occl_bind = None;
+    }
+
+    /// PREPASS-OCCL: let the main (prepass) cull reject instances and clusters hidden in LAST
+    /// frame's Hi-Z. `view_proj` maps a point relative to THIS frame's camera to last frame's clip
+    /// space (last frame's camera-relative proj*view times the camera's move), so the test asks
+    /// "was it behind last frame's depth, seen from last frame's eye": exact for static geometry,
+    /// and anything it wrongly keeps out of the prepass is still drawn by the colour pass, which
+    /// re-culls against this frame's pyramid. Call after set_params; None leaves it off.
+    /// GROVE-INVISIBLE: this frame's wind margin for the main (prepass) view's tight Hi-Z test.
+    pub fn set_sway_pad(&mut self, bits: u32) {
+        self.params.sway_pad = bits;
+    }
+
+    /// OBJ-DEPTH-EQUAL: whether this frame's main (prepass) cull tests last frame's Hi-Z, i.e. may leave out
+    /// instances the colour cull admits (otherwise the prepass draws the whole frustum set, a superset).
+    pub fn main_occlusion_armed(&self) -> bool {
+        self.params.occlusion != 0 && self.main_occl_bind.is_some()
+    }
+
+    pub fn set_main_occlusion(&mut self, occl: Option<(Mat4, [f32; 2], u32)>) {
+        match occl {
+            Some((view_proj, viewport, mips)) if self.hiz_view.is_some() => {
+                self.params.view_proj = view_proj.to_cols_array_2d();
+                self.params.viewport = viewport;
+                self.params.hiz_mips = mips;
+                // REFILL-MARK (bit 16, cull.wgsl OCCL_REFILL_MARK): with OBJ-DEPTH-EQUAL the main view marks
+                // the instances it leaves out of the prepass, for the depth refill's vs_gpu.
+                // Bit 17 (WGR_DEPTH_EQUAL_MAIN_CLUSTERS=0): the main view also leaves the per-cluster Hi-Z test to the
+                // colour view, so a marked instance is one the prepass skipped WHOLE (cull.wgsl OCCL_MAIN_NO_CLUSTERS).
+                let mark = if super::object_depth_equal() {
+                    (1 << 16) | if super::depth_equal_main_clusters() { 0 } else { 1 << 17 }
+                } else {
+                    0
+                };
+                self.params.occlusion = 1 | (hiz_tight_prepass() << 8) | mark;
+                // REFILL-SPLIT (bit 18, cull.wgsl OCCL_REFILL_SPLIT): the colour cull files the marked instances'
+                // records first and emits the refill's args over them (set_color_params ran earlier this frame).
+                if mark != 0 && self.color_params.occlusion != 0 {
+                    self.color_params.occlusion |= 1 << 18;
+                }
+            }
+            _ => self.params.occlusion = 0,
+        }
+    }
+
+    /// REFILL-SPLIT: byte offset of the refill's args (the second half of the colour view's out_args).
+    pub fn refill_args_offset(&self) -> u64 {
+        CULL_VARIANT_COUNT as u64 * self.variant_capacity as u64 * super::INDIRECT_ARG_SIZE
+    }
+
+    /// REFILL-SPLIT: whether this frame's colour cull emits the refill's args.
+    pub fn refill_split_armed(&self) -> bool {
+        self.color_params.occlusion & (1 << 18) != 0 && self.main_occlusion_armed()
     }
 
     // Grow/shrink the shadow-cascade view set to `n` (0 = no GPU shadow culling this frame).
@@ -3399,9 +3998,40 @@ impl CullState {
     // Set cascade `i`'s cull params (frustum from its light-VP; typically objects_z2 disabled).
     // No-op if `i` is out of range (view count not yet set).
     pub fn set_shadow_params(&mut self, i: usize, mut params: CullParamsGpu) {
+        // GROVE-OPAQUE: mirrors CULL_SHADOW_CUT_ALL in cull.wgsl.
+        const CULL_SHADOW_CUT_ALL: u32 = 64;
         if let Some(v) = self.shadow_views.get_mut(i) {
-            params.debug_flags = self.debug_flags;
+            // CULL_VIEW_SHADOW: a `shadowcoarser` LOD casts from the next coarser level here.
+            params.debug_flags = self.debug_flags | CULL_VIEW_SHADOW | (params.debug_flags & CULL_VIEW_RECEIVER) | v.part;
+            // GROVE-OPAQUE: sun cascades may take the cluster cut, measured from the eye
+            // (WGR_CLUSTER_LOD_SHADOW_PX; 0/unset = LOD 0 whole as before).
+            params.cluster_px_scale = self.cluster_px_scale * super::cluster_lod::shadow_factor();
+            if params.cluster_px_scale > 0.0 && super::cluster_lod::shadow_all() {
+                params.debug_flags |= CULL_SHADOW_CUT_ALL;
+            }
             v.params = params;
+        }
+    }
+
+    /// GROVE-CASCADE: divide sun cascade `i`'s cluster error scale by `div` (>= 1 = coarser cut).
+    pub fn coarsen_shadow_cut(&mut self, i: usize, div: f32) {
+        if let Some(v) = self.shadow_views.get_mut(i) {
+            if div > 1.0 && div.is_finite() {
+                v.params.cluster_px_scale /= div;
+            }
+        }
+    }
+
+    /// SHADOW-CACHE: view `i`'s partition (`part`, CULL_PART_* or 0) and, for a cached cascade, the
+    /// second partition its alt dispatch culls (`dispatch_shadow_alt`). Call before
+    /// `set_shadow_params` for the frame; the alt params are the main ones with `alt` instead.
+    pub fn set_shadow_partition(&mut self, i: usize, part: u32, alt: Option<u32>) {
+        if let Some(v) = self.shadow_views.get_mut(i) {
+            v.part = part;
+            if v.alt_part != alt {
+                v.alt_part = alt;
+                v.alt_bind = None;
+            }
         }
     }
 
@@ -3411,6 +4041,8 @@ impl CullState {
 
     pub fn set_reflection_params(&mut self, device: &wgpu::Device, mut params: CullParamsGpu) {
         params.debug_flags = self.debug_flags;
+        // GROVE-OPAQUE: foliage DAGs are cut here too (from the eye), as in the sun cascades
+        params.cluster_px_scale = self.cluster_px_scale * super::cluster_lod::shadow_factor();
         let view = self.reflection_view.get_or_insert_with(|| {
             let mut v = ShadowCullView::new(device);
             v.stats_view = STATS_VIEW_REFLECTION;
@@ -3428,7 +4060,12 @@ impl CullState {
     // them with it.
     pub fn set_sky_view_count(&mut self, device: &wgpu::Device, n: usize) {
         while self.sky_views.len() < n {
-            self.sky_views.push(ShadowCullView::new(device));
+            let mut v = ShadowCullView::new(device);
+            let i = self.sky_views.len();
+            if i < STATS_SKY_SLOTS {
+                v.stats_view = STATS_VIEW_SKY0 + i;
+            }
+            self.sky_views.push(v);
         }
         self.sky_views.truncate(n);
     }
@@ -3441,6 +4078,9 @@ impl CullState {
     pub fn set_sky_params(&mut self, i: usize, mut params: CullParamsGpu) {
         if let Some(v) = self.sky_views.get_mut(i) {
             params.debug_flags = self.debug_flags;
+            // GROVE-OPAQUE: the interior sky depth maps drew every opaque Grove tree's LOD 0 whole
+            // (73 ms at "inside", 2026-11-09); foliage DAGs are cut from the eye here too
+            params.cluster_px_scale = self.cluster_px_scale * super::cluster_lod::shadow_factor();
             v.params = params;
         }
     }
@@ -3521,6 +4161,8 @@ impl CullState {
             }
         }
         self.uploaded_static_len = static_len;
+        lod_state_trace(&dirty, self.instances.last_changed_rows, &self.stats_latest.views[STATS_VIEW_MAIN],
+                        &self.stats_latest.views[STATS_VIEW_COLOR]);
         self.last_upload_summary = format!("tables 0x{:x} {:.1} ms, instances {} new_buf={} dirty_runs={} slots={}",
             uploads_before, upload_t0.elapsed().as_secs_f32() * 1e3, total, instance_buf_new, dirty.len(),
             dirty.iter().map(|(lo, hi)| hi - lo + 1).sum::<u32>());
@@ -3528,6 +4170,15 @@ impl CullState {
         // Shared-buffer growth (tables + instances) forces a rebuild of EVERY view's bind
         // group (all views reference these read-only buffers); a per-view output realloc only
         // rebuilds that view's bind.
+        // CLUSTER-LOD: a recreated metadata texture is bound by every view.
+        grew |= self.cluster_table.prepare(device, queue);
+        // CULL-CELLS: the boxes follow the rows just uploaded (same dirty runs); a recreated texture is bound
+        // by every view too.
+        let (cells_grew, cells_bit) = self.cells.prepare(device, queue, super::cull_cells::enabled(),
+            self.instances.as_slice(), total as usize, &dirty, &self.models,
+            (uploads_before & TableDomain::Model.bit()) != 0);
+        grew |= cells_grew;
+        self.cells_bit = cells_bit;
         let shared_grew = grew;
 
         // Main-view outputs (out_args = variant_count * capacity; flat records; per-section
@@ -3542,6 +4193,7 @@ impl CullState {
             &mut self.out_args_cap,
             &mut self.sec_count,
             &mut self.sec_count_cap,
+            false,
         );
         grew |= args_grew;
 
@@ -3550,18 +4202,34 @@ impl CullState {
         // as locals so the closure doesn't borrow self (rebuild_bind below needs &mut self).
         let variant_capacity = self.variant_capacity;
         let target_model_id = self.target_model_id;
+        // LOD-TIMED-FADE: one clock value for the prepass AND the colour view of this frame, so both
+        // pick the same fade progress (their dithers must agree pixel for pixel under depth-equal).
+        let fade_ms = lod_timed_fade_ms();
+        let fade_now_ms = lod_fade_clock_ms();
+        let cells_bit = self.cells_bit;
         let finalize = |p: &mut CullParamsGpu| {
+            p.debug_flags = (p.debug_flags & !(super::cull_cells::CULL_CELLS | super::cull_cells::CULL_CELLS_VERIFY)) | cells_bit;
+            p.fade_ms = fade_ms;
+            p.fade_now_ms = fade_now_ms;
             p.instance_count = total as u32;
             p.variant_capacity = variant_capacity;
             p.variant_count = CULL_VARIANT_COUNT;
             p.target_model_id = target_model_id.unwrap_or(0);
             p.target_count_enabled = u32::from(target_model_id.is_some());
+            p.static_count = static_len; // SHADOW-CACHE: first dynamic-tail instance
         };
         finalize(&mut self.params);
         queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&self.params));
 
         if shared_grew || args_grew || self.bind.is_none() {
             self.rebuild_bind(device);
+            self.main_occl_bind = None;
+        }
+        if self.params.occlusion != 0 && self.main_occl_bind.is_none() {
+            self.main_occl_bind = match (self.out_args.as_ref(), self.out_records.as_ref(), self.sec_count.as_ref()) {
+                (Some(a), Some(r), Some(sc)) => self.build_occlude_bind(device, &self.params_buf, a, &self.counter_buf, r, sc),
+                _ => None,
+            };
         }
 
         // Shadow-cascade views: same outputs + params machinery, this cascade's frustum.
@@ -3577,6 +4245,7 @@ impl CullState {
                     &mut v.out_args_cap,
                     &mut v.sec_count,
                     &mut v.sec_count_cap,
+                    false,
                 );
                 finalize(&mut v.params);
                 queue.write_buffer(&v.params_buf, 0, bytemuck::bytes_of(&v.params));
@@ -3604,6 +4273,36 @@ impl CullState {
                     }
                 };
                 self.shadow_views[i].bind = bind;
+            }
+            // SHADOW-CACHE: the alt partition's params block and bind, over the same outputs.
+            if let Some(alt) = self.shadow_views[i].alt_part {
+                let v = &mut self.shadow_views[i];
+                let buf = v.alt_params_buf.get_or_insert_with(|| {
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("wgr_cull_shadow_alt_params"),
+                        size: std::mem::size_of::<CullParamsGpu>() as u64,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    })
+                });
+                let mut p = v.params;
+                p.debug_flags = (p.debug_flags & !(CULL_PART_STATIC | CULL_PART_DYNAMIC)) | alt;
+                queue.write_buffer(buf, 0, bytemuck::bytes_of(&p));
+                if shared_grew || view_grew || self.shadow_views[i].alt_bind.is_none() {
+                    let v = &self.shadow_views[i];
+                    let bind = match (
+                        v.alt_params_buf.as_ref(),
+                        v.out_args.as_ref(),
+                        v.out_records.as_ref(),
+                        v.sec_count.as_ref(),
+                    ) {
+                        (Some(pb), Some(a), Some(r), Some(sc)) => {
+                            self.build_view_bind(device, pb, a, &v.counter_buf, r, sc, v.stats_view)
+                        }
+                        _ => None,
+                    };
+                    self.shadow_views[i].alt_bind = bind;
+                }
             }
         }
 
@@ -3636,6 +4335,7 @@ impl CullState {
                 &mut self.color_out_args_cap,
                 &mut self.color_sec_count,
                 &mut self.color_sec_count_cap,
+                super::object_depth_equal(),
             );
             grew |= color_grew;
             finalize(&mut self.color_params);
@@ -3675,8 +4375,10 @@ impl CullState {
             &mut view.out_args_cap,
             &mut view.sec_count,
             &mut view.sec_count_cap,
+            false,
         );
         view.params.instance_count = instance_count as u32;
+        view.params.debug_flags = (view.params.debug_flags & !(super::cull_cells::CULL_CELLS | super::cull_cells::CULL_CELLS_VERIFY)) | self.cells_bit;
         view.params.variant_capacity = self.variant_capacity;
         view.params.variant_count = CULL_VARIANT_COUNT;
         // Standalone reflection/sky/GI views must use the same opt-in target as
@@ -3729,19 +4431,29 @@ impl CullState {
     // Build the color-occlusion bind (occlude_layout): the color view's own params/args/
     // counters/records + the SHARED retained tables + the Hi-Z pyramid at binding 8.
     fn rebuild_color_bind(&mut self, device: &wgpu::Device) {
-        let (
-            Some(args),
-            Some(records),
-            Some(sec),
-            Some(hiz),
-            Some(inst),
-            Some(models),
-            Some(lods),
-            Some(sections),
-        ) = (
+        self.color_bind = match (
             self.color_out_args.as_ref(),
             self.color_out_records.as_ref(),
             self.color_sec_count.as_ref(),
+        ) {
+            (Some(a), Some(r), Some(sc)) => {
+                self.build_occlude_bind(device, &self.color_params_buf, a, &self.color_counter_buf, r, sc)
+            }
+            _ => None,
+        };
+    }
+
+    // One view's outputs + the shared tables + the Hi-Z pyramid, on the occlude layout.
+    fn build_occlude_bind(
+        &self,
+        device: &wgpu::Device,
+        params_buf: &wgpu::Buffer,
+        args: &wgpu::Buffer,
+        counters: &wgpu::Buffer,
+        records: &wgpu::Buffer,
+        sec: &wgpu::Buffer,
+    ) -> Option<wgpu::BindGroup> {
+        let (Some(hiz), Some(inst), Some(models), Some(lods), Some(sections)) = (
             self.hiz_view.as_ref(),
             self.instance_buf.buf.as_ref(),
             self.model_buf.buf.as_ref(),
@@ -3749,16 +4461,15 @@ impl CullState {
             self.section_buf.buf.as_ref(),
         )
         else {
-            self.color_bind = None;
-            return;
+            return None;
         };
-        self.color_bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("wgr_cull_color_bind"),
+        Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("wgr_cull_occlude_bind"),
             layout: &self.occlude_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.color_params_buf.as_entire_binding(),
+                    resource: params_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -3782,7 +4493,7 @@ impl CullState {
                 },
                 wgpu::BindGroupEntry {
                     binding: 6,
-                    resource: self.color_counter_buf.as_entire_binding(),
+                    resource: counters.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 7,
@@ -3796,8 +4507,16 @@ impl CullState {
                     binding: 9,
                     resource: sec.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: wgpu::BindingResource::TextureView(self.cluster_table.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: wgpu::BindingResource::TextureView(self.cells.view()),
+                },
             ],
-        }));
+        }))
     }
 
     // Record one view's instancing-collapse cull (§3.6): clear the scratch, then COUNT (1 thread/
@@ -3823,7 +4542,14 @@ impl CullState {
         // out_args zeroed so unfilled arg slots stay instance_count = 0 no-op draws. Records need
         // no clear — only slots a live arg points at (filled by SCATTER) are ever read.
         encoder.clear_buffer(counters, 0, None);
-        encoder.clear_buffer(args, 0, None);
+        // CULL-ARGS-NOCLEAR: EMIT writes every arg it counts densely (out_args[v * cap + slot] with slot from
+        // the per-variant cursor, all five words, and the REFILL-SPLIT twin under the same slot), so with
+        // multi_draw_indexed_indirect_count no draw reads a slot at or past counters[v]. Then the zeroing of
+        // the whole buffer (3 variants x 256 K args x 20 B = 15.7 MB per view, twice that for the colour view)
+        // is dead work. The non-count fallback draws `cap` sub-draws and keeps the clear.
+        if !self.args_clear_skip.get() {
+            encoder.clear_buffer(args, 0, None);
+        }
         encoder.clear_buffer(sec_count, 0, None);
         // PERF-005 note: this view's stats slice is NOT cleared here. begin_frame_stats() zeroes
         // the WHOLE buffer once per frame instead, so a view that does not dispatch at all this
@@ -3874,6 +4600,13 @@ impl CullState {
         if self.params.instance_count == 0 {
             return;
         }
+        // PREPASS-OCCL: last frame's Hi-Z, when set_main_occlusion armed it.
+        let (bind, count_pl, emit_pl, scatter_pl) = match self.main_occl_bind.as_ref() {
+            Some(b) if self.params.occlusion != 0 => {
+                (b, &self.occlude_count_pipeline, &self.occlude_emit_pipeline, &self.occlude_scatter_pipeline)
+            }
+            _ => (bind, &self.count_pipeline, &self.emit_pipeline, &self.scatter_pipeline),
+        };
         self.record_collapse(
             encoder,
             "wgr_cull",
@@ -3881,9 +4614,9 @@ impl CullState {
             args,
             &self.counter_buf,
             sec,
-            &self.count_pipeline,
-            &self.emit_pipeline,
-            &self.scatter_pipeline,
+            count_pl,
+            emit_pl,
+            scatter_pl,
             STATS_VIEW_MAIN,
         );
         if self.main_count_armed.is_some() {
@@ -3904,6 +4637,37 @@ impl CullState {
         };
         let (Some(bind), Some(args), Some(sec)) = (
             view.bind.as_ref(),
+            view.out_args.as_ref(),
+            view.sec_count.as_ref(),
+        ) else {
+            return false;
+        };
+        self.record_collapse(
+            encoder,
+            "wgr_cull_shadow",
+            bind,
+            args,
+            &view.counter_buf,
+            sec,
+            &self.count_pipeline,
+            &self.emit_pipeline,
+            &self.scatter_pipeline,
+            view.stats_view,
+        );
+        true
+    }
+
+    /// SHADOW-CACHE: cascade `i`'s cull under its ALT partition (set_shadow_partition), into the
+    /// same args/records `dispatch_shadow` fills. The caller consumes them before re-dispatching.
+    pub fn dispatch_shadow_alt(&self, encoder: &mut wgpu::CommandEncoder, i: usize) -> bool {
+        if self.params.instance_count == 0 {
+            return false;
+        }
+        let Some(view) = self.shadow_views.get(i) else {
+            return false;
+        };
+        let (Some(bind), Some(args), Some(sec)) = (
+            view.alt_bind.as_ref(),
             view.out_args.as_ref(),
             view.sec_count.as_ref(),
         ) else {
@@ -4153,6 +4917,14 @@ impl CullState {
                     binding: 9,
                     resource: sec_count.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: wgpu::BindingResource::TextureView(self.cluster_table.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: wgpu::BindingResource::TextureView(self.cells.view()),
+                },
             ],
         }))
     }
@@ -4203,6 +4975,16 @@ impl CullState {
     /// Name retained for API compatibility; not a full geometry-content revision.
     pub fn instance_epoch(&self) -> u64 {
         self.instances.epoch
+    }
+
+    /// RFG-LIGHT 2: the static retained rows (slot order), for the sky-volume host pass.
+    pub(crate) fn instance_rows(&self) -> &[InstanceGpu] {
+        self.instances.as_slice()
+    }
+
+    /// RFG-LIGHT 2: set a row's sky-volume host lane (see InstanceTable::set_host).
+    pub(crate) fn set_instance_host(&mut self, slot: u32, host: u32) {
+        self.instances.set_host(slot, host);
     }
 
     pub(crate) fn instance_cpu_lookup(&self, handle: u32) -> (u64, InstanceCpuLookup) {
@@ -4363,6 +5145,33 @@ impl CullInputs {
     }
 }
 
+/// OFP-PERF-REGRESS: `si_scale()` (cull.wgsl) with a constant-0 body when FAR-FOREST-SI is off, which it
+/// then is in every view (the scale is set from the impostor baker, which exists only with the switch).
+pub(crate) const SI_SCALE_SOURCE: &str = "    return max(bitcast<f32>(cull._target_pad), 0.0);";
+/// The impostor routing stays compiled in: FAR-FOREST-SI on, or WGR_SI_CULL_STUB=0 (the A/B arm).
+pub(crate) fn si_cull_kept() -> bool {
+    super::si_impostor::enabled_from_env() || std::env::var("WGR_SI_CULL_STUB").is_ok_and(|v| v.trim() == "0")
+}
+pub(crate) fn si_scale_source(src: std::borrow::Cow<'static, str>, si_on: bool) -> std::borrow::Cow<'static, str> {
+    if si_on {
+        return src;
+    }
+    assert_eq!(src.matches(SI_SCALE_SOURCE).count(), 1, "cull.wgsl si_scale body moved");
+    std::borrow::Cow::Owned(src.replacen(SI_SCALE_SOURCE, "    return 0.0;", 1))
+}
+
+/// CLUSTER-LOD: the colour-occlusion module's source -- cull.wgsl with cluster_hidden's stub
+/// replaced by the real Hi-Z test (only the occlude layout has binding 8).
+pub(super) fn cluster_occlude_source(base: &str) -> String {
+    const STUB: &str = "return false; // CLUSTER_HIZ_STUB";
+    assert_eq!(base.matches(STUB).count(), 1, "cull.wgsl cluster_hidden stub must occur exactly once");
+    let src = base.replacen(STUB, "return cull.occlusion != 0u && occluded(center, radius);", 1);
+    // OBJ-DEPTH-EQUAL's REFILL-MARK / REFILL-SPLIT code is compiled into this module only when it is on.
+    const REFILL: &str = "const REFILL_COMPILED: bool = false; // REFILL_COMPILED_STUB";
+    assert_eq!(src.matches(REFILL).count(), 1, "cull.wgsl REFILL_COMPILED stub must occur exactly once");
+    if super::object_depth_equal() { src.replacen(REFILL, "const REFILL_COMPILED: bool = true;", 1) } else { src }
+}
+
 // Build this frame's cull params from the main camera + the engine's LOD inputs. `view` must be
 // the engine's camera-relative view (translation zeroed, as PushSceneCamera hands over); all six
 // frustum planes are then extracted directly from `proj * view` (see frustum_planes).
@@ -4387,6 +5196,79 @@ pub fn params_from_camera(
 // proj*view (projects a camera-relative bound to clip), the Hi-Z size/mip count, and the enable
 // flag. `viewport` is the Hi-Z mip0 size in texels (= render target size).
 #[allow(clippy::too_many_arguments)]
+/// GROVE-PERF Hi-Z tight: how many mips finer than the bound's rect the occlusion test reads, sampling
+/// every covered texel (cull.wgsl occluded(), occlusion bits 8..10). Conservative at any level: the
+/// test is a min over a superset of the rect's pixels either way. 0 = the old 2x2-corner test.
+/// WGR_HIZ_TIGHT_COLOR: the colour cull against this frame's pyramid; WGR_HIZ_TIGHT_PREPASS: the
+/// prepass cull against last frame's (PREPASS-OCCL).
+/// Default 0 (opt-in): the bounds are the STATIC cluster/instance spheres while the depth holds the
+/// wind-swayed canopy (veg_sway: metres at the crown). The 2x2 test almost never culled foliage, so the
+/// gap never showed; at level 2 a hidden cluster whose swayed leaves reach a canopy hole could be dropped.
+/// Exact at rest (frozen-wind A/B). With the provable wind margin (sway_pad_bits, cull.wgsl sway_pad) it is exact in
+/// wind too, but the margin is metres at the crown (branch sway alone 1.75 * amp * gust), so the test then culls
+/// LESS than the 2x2 test (Grove colour 10.3/13.2/11.9 M vs 8.7/9.7/10.4 M triangles at stand/inside/close,
+/// 2026-11-15): exact-in-wind and faster are not available together here. Note the 2x2 test has no margin either.
+fn hiz_tight_env(name: &'static str, default: u32) -> u32 {
+    let v = std::env::var(name).ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(default).min(3);
+    eprintln!("[wgr] Hi-Z tight test: {name}={v} (0 = 2x2 corners)");
+    v
+}
+pub(crate) fn hiz_tight_color() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| hiz_tight_env("WGR_HIZ_TIGHT_COLOR", 0))
+}
+pub(crate) fn hiz_tight_prepass() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| hiz_tight_env("WGR_HIZ_TIGHT_PREPASS", 0))
+}
+
+/// GROVE-INVISIBLE: an upper bound on how far wind moves any vertex of a canopy instance this frame, as
+/// A + B * (model-space height), packed for cull.wgsl sway_pad (A in cm, B in 1e-4 m per m, rounded up).
+/// From the same lanes the vertex shaders read (`sway` = frame.foliaged / frame.foliagee: strength, speed,
+/// wind dir xz / time, gust, leaf, stiffness) and veg_sway.wgsl's formulas, each term at its maximum:
+///   veg_sway_with bend   amp * gust * |dir| * hs, hs <= C0 + C1 * h (power law with h/12 <= 3, or the
+///                        coherent shear h/12 * 1.6/max(stiff, 0.25)); its leaf term <= sqrt2 |dir| 0.025 |leaf|
+///   branch_sway_at       1.75 |dir| amp gust (w <= 2) + 0.2 amp (lift) + 0.03 sqrt(|dir|^2 + 0.36) (ripple)
+///   leaf_flutter_at      TIP * k * wind * (sqrt2 |dir| + 0.33), wind <= clamp(amp/0.6, 0.6, 2.5)(1 + 0.65 gust)
+///   grove_branch_wind_at clamped in the shader to CAP * kb * clamp(amp/0.6, 0.6, 2.5)(1 + 0.65 gust) (world metres)
+/// with gust = 1 + 0.65 |gust_frac|. A stiffness <= 0 (pow undefined near 0) saturates the margin.
+pub fn sway_pad_bits(sway: [[f32; 4]; 2], flutter_k: f64, branch_k: f64) -> u32 {
+    const REF: f64 = 12.0; // VEG_SWAY_HEIGHT_REF
+    const TIP: f64 = 0.1; // LEAF_FLUTTER_TIP_M
+    let [d, e] = sway.map(|v| v.map(f64::from));
+    let amp = d[0].max(0.0);
+    let dir = (d[2] * d[2] + d[3] * d[3]).sqrt();
+    let gust_frac = e[1];
+    let gm = 1.0 + 0.65 * gust_frac.abs();
+    let stiff = e[3];
+    const GROVE_CAP: f64 = 0.6; // veg_sway.wgsl GROVE_WIND_CAP_M
+    let finite = sway.iter().flatten().all(|v| v.is_finite()) && flutter_k.is_finite() && branch_k.is_finite();
+    if !finite || (amp > 0.0 && stiff <= 0.0) {
+        return 0xFFFF_FFFF;
+    }
+    let (c0, c1_pow) = if stiff >= 1.0 { (0.0, 3f64.powf(stiff - 1.0) / REF) } else { (1.0, 1.0 / REF) };
+    let c1 = c1_pow.max(1.6 / (REF * stiff.max(0.25)));
+    let bend = amp * gm * dir;
+    let leaf = 2f64.sqrt() * dir * 0.025 * e[2].abs();
+    let branch = 1.75 * dir * amp * gm + 0.2 * amp + 0.03 * (dir * dir + 0.36).sqrt();
+    let flutter = if amp > 0.0 && flutter_k > 0.0 {
+        let wind = (amp / 0.6).clamp(0.6, 2.5) * (1.0 + 0.65 * gust_frac.max(0.0));
+        TIP * flutter_k * wind * (2f64.sqrt() * dir + 0.33)
+    } else {
+        0.0
+    };
+    let grove = if amp > 0.0 && branch_k > 0.0 && dir > 1e-5 {
+        GROVE_CAP * branch_k * (amp / 0.6).clamp(0.6, 2.5) * (1.0 + 0.65 * gust_frac.max(0.0))
+    } else {
+        0.0
+    };
+    let a = (bend * c0 + leaf + branch + flutter + grove) * 1.01 + 0.01;
+    let b = bend * c1 * 1.01;
+    let a_cm = (a * 100.0).ceil().clamp(0.0, 65535.0) as u32;
+    let b_q = (b * 1.0e4).ceil().clamp(0.0, 65535.0) as u32;
+    a_cm | (b_q << 16)
+}
+
 pub fn params_from_camera_occlude(
     view: Mat4,
     proj: Mat4,
@@ -4400,9 +5282,12 @@ pub fn params_from_camera_occlude(
     p.view_proj = (proj * view).to_cols_array_2d();
     p.viewport = viewport;
     p.hiz_mips = hiz_mips;
-    p.occlusion = u32::from(occlusion);
+    p.occlusion = if occlusion { 1 | (hiz_tight_color() << 8) } else { 0 };
     p
 }
+
+/// The engine's legacy sub-pixel threshold (Scene::LevelFromDistance2's 0.125); see params_from_shadow_cascade.
+const LEGACY_PIXEL_LIMIT: f32 = 0.125;
 
 // Build one shadow CASCADE's cull params (§6 multi-view). The frustum is extracted from the
 // cascade's CAMERA-RELATIVE light view-projection `light_vp` (Gribb–Hartmann, exactly as the
@@ -4425,7 +5310,242 @@ pub fn params_from_shadow_cascade(
     p.objects_z2 = 1.0e30; // distance cull disabled for shadow views (finite, fast-math-safe)
     p.lod_scale = inputs.lod_scale;
     p.lod_inv_width = inputs.lod_inv_width;
-    p.pixel_limit = inputs.pixel_limit;
+    // ARMA-GREY-BOXES: the engine lowers pixel_limit below the legacy 0.125 so the MAIN view's
+    // sub-pixel test no longer follows the LOD governor (that is what put far-tier boxes where real
+    // models belonged). Shadow cascades keep the legacy governed threshold: a caster too small to
+    // see casts a shadow too small to see, and paying for it is cost with no picture.
+    p.pixel_limit = if inputs.pixel_limit > 0.0 {
+        inputs.pixel_limit.max(LEGACY_PIXEL_LIMIT)
+    } else {
+        inputs.pixel_limit
+    };
+    p
+}
+
+/// LOCAL-DEPTH-PLANES (2026-11-22, `WGR_LOCAL_DEPTH_PLANES=0` = before, polled per frame): a local light view's cull
+/// also tests the view's own depth range. frustum_planes keeps only the four side planes and w >= 0, which for a
+/// sun cascade's ortho box is what it wants, but for a PERSPECTIVE light view (a spot, a point light's cube face) it
+/// leaves an infinite pyramid: a muzzle flash with an 8.4 m reach drew everything in a 90 degree pyramid out to the
+/// view distance into each of its six faces, ~2 ms a face in the firefight. The view's projection clips to
+/// 0 <= z <= w (no depth clamp in the shadow pipelines), so an instance wholly outside it rasterises nothing there:
+/// culling it is exact. `margin` metres of extra slack on both planes.
+pub fn with_view_depth_planes(mut p: CullParamsGpu, view_proj: Mat4, margin: f32) -> CullParamsGpu {
+    let r2 = view_proj.row(2);
+    let r3 = view_proj.row(3);
+    let norm = |v: Vec4| -> Option<[f32; 4]> {
+        let len = Vec3::new(v.x, v.y, v.z).length();
+        (len.is_finite() && len > 1e-6).then(|| [v.x / len, v.y / len, v.z / len, v.w / len + margin])
+    };
+    if let (Some(near), Some(far)) = (norm(r2), norm(r3 - r2)) {
+        p.frustum[4] = near;
+        p.frustum[5] = far;
+    }
+    p
+}
+
+pub fn local_depth_planes_on() -> bool {
+    !std::env::var("WGR_LOCAL_DEPTH_PLANES").is_ok_and(|v| v.trim() == "0")
+}
+
+/// SOLSTICE-PORT-2 (d): say so when a cull list overflowed. The first overflow is logged at once,
+/// then at most one line per 600 harvests while it persists. Views: 0 main, 1 colour,
+/// 2 reflection, 3..6 sun cascades (the sky-visibility scratch slot is a sum and is skipped).
+fn report_dropped(stats: &CullStats) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SINCE: AtomicU32 = AtomicU32::new(u32::MAX);
+    let worst = stats.views[..STATS_VIEW_SKY_SCRATCH]
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.dropped > 0)
+        .max_by_key(|(_, v)| v.dropped);
+    let Some((view, v)) = worst else {
+        return;
+    };
+    let since = SINCE.load(Ordering::Relaxed);
+    if since != u32::MAX && since < 600 {
+        SINCE.store(since + 1, Ordering::Relaxed);
+        return;
+    }
+    SINCE.store(0, Ordering::Relaxed);
+    eprintln!(
+        "[wgr] WARNING cull list full: view {view} dropped {} instance-section records ({} kept); geometry or shadows are missing this frame (out_records / variant_capacity)",
+        v.dropped, v.records
+    );
+}
+
+/// LOD-TIMED-FADE (cull.wgsl lod_timed): a latched level + hysteresis + a timed cross-fade instead of the
+/// distance-band LOD dither, for EVERY model with two or more levels, not only the `lodfade` forest blocks.
+/// VBS1R-LOD-DITHER (after VBS1 Remastered 4e38344, grass and bushes no longer flip mesh in view): on by
+/// default since 2026-11-29 -- it only removes the pop, and it is cheaper than the band (fewer double-drawn
+/// instances, docs/handover/LOD-TIMED-FADE.md). `WGR_LOD_DITHER=0` switches it off, live (triRenderTune);
+/// the older `WGR_LOD_TIMED_FADE=0|1` still wins when set. WGR_LOD_FADE_MS sets the fade (250 ms).
+pub fn lod_timed_fade_ms() -> u32 {
+    static MS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let forced = *FORCED.get_or_init(|| std::env::var("WGR_LOD_TIMED_FADE").ok().map(|v| v.trim() == "1"));
+    if !forced.unwrap_or_else(|| crate::tunables::tune_flag("WGR_LOD_DITHER", true)) {
+        return 0;
+    }
+    *MS.get_or_init(|| {
+        std::env::var("WGR_LOD_FADE_MS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(250).clamp(1, 4000)
+    })
+}
+
+/// LOD-STATE trace, WGR_LOD_STATE_TRACE=1 (default off): one `[lod-state]` line per frame -- the instance rows
+/// sent this frame, how many of them really changed, the rest (`wiped`: unchanged rows whose LOD-TIMED-FADE
+/// latch the upload reset), and the latest harvested main/colour view LOD histogram, timed switches started and
+/// double-drawn instances (2-3 frames behind). A lone tree flickering on approach shows as `wiped` > 0 frame after
+/// frame while the histogram's near levels trade counts back and forth.
+fn lod_state_trace(runs: &[(u32, u32)], changed: u32, main: &ViewStats, colour: &ViewStats) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("WGR_LOD_STATE_TRACE").map_or(false, |v| v.trim() == "1")) {
+        return;
+    }
+    let sent: u64 = runs.iter().map(|(lo, hi)| u64::from(hi - lo + 1)).sum();
+    let v = if colour.instances > 0 { colour } else { main };
+    eprintln!(
+        "[lod-state] t={:.3} sent={} changed={} wiped={} runs={} | hist={:?} switches={} extra={}",
+        lod_fade_census_clock(), sent, changed, sent.saturating_sub(u64::from(changed)), runs.len(),
+        v.lod_hist, v.switches, v.extra
+    );
+}
+
+/// Milliseconds since the first call (wraps after ~49 days; the shader only uses the low 16 bits).
+/// WGR_LOD_FADE_CLOCK=frames: a frame clock (60 per second, one tick per prepare) instead, so a capture whose
+/// screenshots stall the wall clock still shows a fade over its frames (harness only).
+fn lod_fade_clock_ms() -> u32 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static FRAMES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if *FRAMES.get_or_init(|| std::env::var("WGR_LOD_FADE_CLOCK").map_or(false, |v| v == "frames")) {
+        let n = TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return (u64::from(n) * 1000 / 60) as u32;
+    }
+    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u32
+}
+
+/// Wall-clock seconds of the day (UTC), so census lines can be matched to the log's pose changes.
+fn lod_fade_census_clock() -> f64 {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    t % 86400.0
+}
+
+/// GROVE-P0 census, WGR_TREE_CENSUS=1 (default off). Averages the harvested PERF-005 counters over
+/// one second and prints one `[tree-census]` line. The counts are all retained objects, not only
+/// trees; on the forest poses trees are the bulk. Any dropped record in any view (main, colour,
+/// reflection, cascades, sky layers) makes the second, and the run, VOID. Counters lag the
+/// displayed frame by 2-3 frames; the average is over harvested samples, not frames.
+fn tree_census(stats: &CullStats) {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("WGR_TREE_CENSUS").map_or(false, |v| v == "1")) {
+        return;
+    }
+    struct Acc {
+        t0: Instant,
+        n: u64,
+        inst: [u64; 2],
+        tris: [u64; 2],
+        extra: [u64; 2],
+        switches: u64,
+        shadow_inst: [u64; STATS_MAX_CASCADES],
+        shadow_tris: [u64; STATS_MAX_CASCADES],
+        sky_inst: u64,
+        sky_tris: u64,
+        sky_layers: u64,
+        dropped: u64,
+        dropped_total: u64,
+    }
+    static ACC: Mutex<Option<Acc>> = Mutex::new(None);
+    let mut g = ACC.lock().unwrap();
+    let a = g.get_or_insert_with(|| Acc {
+        t0: Instant::now(), n: 0, inst: [0; 2], tris: [0; 2], extra: [0; 2], switches: 0,
+        shadow_inst: [0; STATS_MAX_CASCADES], shadow_tris: [0; STATS_MAX_CASCADES],
+        sky_inst: 0, sky_tris: 0, sky_layers: 0, dropped: 0, dropped_total: 0,
+    });
+    a.n += 1;
+    for (k, v) in [STATS_VIEW_MAIN, STATS_VIEW_COLOR].iter().enumerate() {
+        a.inst[k] += stats.views[*v].instances as u64;
+        a.tris[k] += stats.views[*v].tris as u64;
+        a.extra[k] += stats.views[*v].extra as u64;
+        // main and colour both count; one of them is empty when occlusion is on / off
+        a.switches += stats.views[*v].switches as u64;
+    }
+    for c in 0..STATS_MAX_CASCADES {
+        let v = stats.views[STATS_VIEW_SHADOW0 + c];
+        a.shadow_inst[c] += v.instances as u64;
+        a.shadow_tris[c] += v.tris as u64;
+    }
+    let mut layers = 0u64;
+    for i in 0..STATS_SKY_SLOTS {
+        let v = stats.views[STATS_VIEW_SKY0 + i];
+        a.sky_inst += v.instances as u64;
+        a.sky_tris += v.tris as u64;
+        if v.records > 0 {
+            layers += 1;
+        }
+    }
+    a.sky_layers += layers;
+    for v in stats.views[..STATS_VIEW_SKY_SCRATCH].iter().chain(&stats.views[STATS_VIEW_SKY0..]) {
+        a.dropped += v.dropped as u64;
+    }
+    if a.t0.elapsed() < Duration::from_secs(1) {
+        return;
+    }
+    let n = a.n.max(1);
+    let avg = |x: u64| x / n;
+    let st = |x: &[u64; STATS_MAX_CASCADES]| {
+        x.iter().map(|v| avg(*v).to_string()).collect::<Vec<_>>().join("/")
+    };
+    a.dropped_total += a.dropped;
+    // main = the prepass/occluder set (frustum + LOD); colour = after Hi-Z occlusion (zero when
+    // occlusion is off, then main is the truth). sky layers = interior sky views drawing > 0 records.
+    eprintln!(
+        "[tree-census] t={:.1} n={} main inst={} tris={} extra={} switches_sum={} | colour inst={} tris={} extra={} | shadow inst={} tris={} | sky inst={} tris={} layers_avg_x100={} | dropped={}{}",
+        lod_fade_census_clock(), n, avg(a.inst[0]), avg(a.tris[0]), avg(a.extra[0]), a.switches, avg(a.inst[1]), avg(a.tris[1]), avg(a.extra[1]),
+        st(&a.shadow_inst), st(&a.shadow_tris), avg(a.sky_inst), avg(a.sky_tris),
+        avg(a.sky_layers * 100), a.dropped,
+        if a.dropped > 0 { " VOID: clusters/records were dropped, discard this run" } else { "" }
+    );
+    let total = a.dropped_total;
+    *a = Acc {
+        t0: Instant::now(), n: 0, inst: [0; 2], tris: [0; 2], extra: [0; 2], switches: 0,
+        shadow_inst: [0; STATS_MAX_CASCADES], shadow_tris: [0; STATS_MAX_CASCADES],
+        sky_inst: 0, sky_tris: 0, sky_layers: 0, dropped: 0, dropped_total: total,
+    };
+}
+
+/// SOLSTICE-PORT-2 (b): add culling planes (inward, camera-relative to the view's `cam_pos`) to a
+/// shadow cascade's params. They fill the frustum slots an orthographic light matrix leaves as
+/// no-ops (xyz = 0) first, then the four columns of `view_proj` (a shadow view never runs the
+/// occlusion test that reads it) under CULL_VIEW_RECEIVER. Planes beyond that are dropped, which
+/// only ever culls less.
+pub fn with_extra_planes(mut p: CullParamsGpu, planes: &[[f32; 4]]) -> CullParamsGpu {
+    let mut it = planes.iter();
+    for slot in p.frustum.iter_mut() {
+        if slot[0] == 0.0 && slot[1] == 0.0 && slot[2] == 0.0 {
+            match it.next() {
+                Some(q) => *slot = *q,
+                None => return p,
+            }
+        }
+    }
+    let mut cols = [NO_OP_PLANE; 4];
+    let mut any = false;
+    for c in cols.iter_mut() {
+        match it.next() {
+            Some(q) => {
+                *c = *q;
+                any = true;
+            }
+            None => break,
+        }
+    }
+    if any && p.occlusion == 0 {
+        p.view_proj = cols;
+        p.debug_flags |= CULL_VIEW_RECEIVER;
+    }
     p
 }
 
@@ -4527,6 +5647,38 @@ pub fn gpu_group1_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
 ///
 /// Resolved ONCE (build_gpu_pipeline runs twice — main + mirrored reflection) so both pipelines
 /// are specialised identically and the log carries one line, like the other WGR_* gates.
+/// LEAF-FLUTTER (veg_sway.wgsl `leaf_flutter_at`, override `leaf_flutter` in gpu_driven.wgsl and
+/// gpu_driven_shadow.wgsl): per-leaf flutter of Grove near-level leaf pieces. `WGR_LEAF_FLUTTER=0` turns it
+/// off; `WGR_LEAF_FLUTTER_STRENGTH` (default 1, 0..8) scales the tip travel (1 = 10 cm at the reference
+/// wind). Read once; the colour, prepass, velocity and cascade pipelines all take the same value, so a
+/// leaf, its depth, its motion vector and its shadow cannot disagree.
+pub fn leaf_flutter() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        if std::env::var("WGR_LEAF_FLUTTER").is_ok_and(|v| v.trim() == "0") {
+            return 0.0;
+        }
+        std::env::var("WGR_LEAF_FLUTTER_STRENGTH").ok().and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.min(8.0)).unwrap_or(1.0)
+    })
+}
+
+/// BRANCH-WIND on Grove trees (veg_sway.wgsl `grove_branch_wind_at`, override `branch_wind` in gpu_driven.wgsl
+/// and gpu_driven_shadow.wgsl): every branch of a Grove tree swings on its own spring about its joint, from the
+/// chain the Grove P3D writer puts in uv1 (grove-studio src/branch_wind.rs). `WGR_BRANCH_WIND=0` turns it off;
+/// `WGR_BRANCH_WIND_STRENGTH` (default 1, 0..4) scales the angle (1 = Grove Studio's 0.045 rad per unit wind).
+/// Read once; colour, prepass, velocity and cascades take the same value.
+pub fn branch_wind() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        if std::env::var("WGR_BRANCH_WIND").is_ok_and(|v| v.trim() == "0") {
+            return 0.0;
+        }
+        std::env::var("WGR_BRANCH_WIND_STRENGTH").ok().and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.min(4.0)).unwrap_or(1.0)
+    })
+}
+
 fn prepass_match_from_env() -> f64 {
     static MATCH: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *MATCH.get_or_init(|| {
@@ -4602,6 +5754,12 @@ pub fn build_gpu_velocity_pipeline(
             offset: 32,
             shader_location: 5,
         },
+        // BRANCH-WIND: uv1 carries a generated tree's per-limb phase/weight (frame.wgsl branch_sway_at).
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x2,
+            offset: 60,
+            shader_location: 7,
+        },
     ];
     let vbuf_layout = Some(wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<crate::ffi::WgrMeshVertex>() as u64,
@@ -4615,7 +5773,10 @@ pub fn build_gpu_velocity_pipeline(
             module: &module,
             entry_point: Some("vs_gpu_velocity"),
             buffers: &[vbuf_layout],
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[("leaf_flutter", leaf_flutter()), ("branch_wind", branch_wind())],
+                ..Default::default()
+            },
         },
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
@@ -4661,6 +5822,29 @@ pub fn build_gpu_pipeline(
     // variant's double-sided twin -- Reforger draws a crown's cards from both sides (see
     // gpu_driven.wgsl cutout_back_face_rejected).
     cull: Option<wgpu::Face>,
+) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+    build_gpu_pipeline_with(device, composer, camera_layout, group1_layout, bindless_layout, sampler_layout,
+        conform_layout, surface_format, sample_count, foliage_a2c, front_face, early_z, cull, super::object_depth_equal())
+}
+
+/// build_gpu_pipeline with the early_z colour pipeline's depth test chosen: EQUAL (`depth_equal`, OBJ-DEPTH-EQUAL)
+/// or GreaterEqual (the SPLIT-DRAW pipeline for the instances the prepass cull left out).
+#[allow(clippy::too_many_arguments)]
+pub fn build_gpu_pipeline_with(
+    device: &wgpu::Device,
+    composer: &mut naga_oil::compose::Composer,
+    camera_layout: &wgpu::BindGroupLayout,
+    group1_layout: &wgpu::BindGroupLayout,
+    bindless_layout: &wgpu::BindGroupLayout,
+    sampler_layout: &wgpu::BindGroupLayout,
+    conform_layout: &wgpu::BindGroupLayout,
+    surface_format: wgpu::TextureFormat,
+    sample_count: u32,
+    foliage_a2c: bool,
+    front_face: wgpu::FrontFace,
+    early_z: bool,
+    cull: Option<wgpu::Face>,
+    depth_equal: bool,
 ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
     let module = crate::shaders::make_module(
         device,
@@ -4766,7 +5950,51 @@ pub fn build_gpu_pipeline(
             .and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(0.1))
     }
+    // OFP-TREES (gpu_driven.wgsl `ofp_leaf_transmission`): RFG-189's through-crown sun for OFP
+    // foliage. WGR_OFP_LEAF_TRANSMISSION, default 0.15 since 2026-11-04 (owner: backlit crowns glow); 0 = off.
+    // OFP-CROWN-AO (gpu_driven.wgsl `ofp_crown_ao`): sky occlusion deep inside OFP crowns.
+    // WGR_OFP_CROWN_AO, default 0 = off (stock look).
+    fn ofp_crown_ao_from_env() -> f64 {
+        static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("WGR_OFP_CROWN_AO").ok()
+            .and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0))
+    }
+    fn ofp_leaf_transmission_from_env() -> f64 {
+        static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var("WGR_OFP_LEAF_TRANSMISSION").ok()
+            .and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.15))
+    }
+    // GROVE-LOOK2 round 5 (gpu_driven.wgsl `grove_leaf_palette_*`): WGR_GROVE_LEAF_PALETTE="r,g,b" linear gains
+    // on green Grove leaf / twig-card texels; "0" = off. Default 0.33,0.55,0.38.
+    let leaf_palette: [f64; 4] = {
+        let v = std::env::var("WGR_GROVE_LEAF_PALETTE").unwrap_or_default();
+        let parts: Vec<f64> = v.split(',').filter_map(|p| p.trim().parse::<f64>().ok())
+            .filter(|p| p.is_finite() && *p >= 0.0).map(|p| p.min(2.0)).collect();
+        if v.trim() == "0" { [0.0, 1.0, 1.0, 1.0] }
+        else if parts.len() == 3 { [1.0, parts[0], parts[1], parts[2]] }
+        else { [1.0, 0.33, 0.55, 0.38] }
+    };
+    // GROVE-FROM-MEGAPLANTS S4 (gpu_driven.wgsl `grove_trans_tint_*`): WGR_GROVE_TRANS_TINT="r,g,b", normalised to
+    // luminance 1; unset / "0" = off.
+    let trans_tint: [f64; 3] = {
+        let v = std::env::var("WGR_GROVE_TRANS_TINT").unwrap_or_default();
+        let parts: Vec<f64> = v.split(',').filter_map(|p| p.trim().parse::<f64>().ok())
+            .filter(|p| p.is_finite() && *p >= 0.0).map(|p| p.min(4.0)).collect();
+        let lum = if parts.len() == 3 { 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2] } else { 0.0 };
+        if lum > 1e-3 { [parts[0] / lum, parts[1] / lum, parts[2] / lum] } else { [1.0, 1.0, 1.0] }
+    };
     let constants = [
+        ("grove_trans_tint_r", trans_tint[0]),
+        ("grove_trans_tint_g", trans_tint[1]),
+        ("grove_trans_tint_b", trans_tint[2]),
+        ("grove_leaf_thickness", std::env::var("WGR_GROVE_LEAF_THICKNESS").ok().and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.min(1.0)).unwrap_or(0.0)),
+        ("grove_leaf_palette_on", leaf_palette[0]),
+        ("grove_leaf_palette_r", leaf_palette[1]),
+        ("grove_leaf_palette_g", leaf_palette[2]),
+        ("grove_leaf_palette_b", leaf_palette[3]),
         ("linear", linear),
         ("a2c", if foliage_a2c { 1.0 } else { 0.0 }),
         ("prepass_match", prepass_match),
@@ -4782,7 +6010,65 @@ pub fn build_gpu_pipeline(
         ("count_fragments", super::count_fragments() as f64),
         ("crown_ao_ambient", crown_ao_ambient_from_env()),
         ("native_leaf_transmission", leaf_transmission_from_env()),
+        ("ofp_leaf_transmission", ofp_leaf_transmission_from_env()),
+        ("ofp_crown_ao", ofp_crown_ao_from_env()),
+        // GROVE-LOOK2 round 4 (gpu_driven.wgsl `grove_twig_depth`): share of the light a Grove twig card's
+        // baked inner depth (`_nohq` R) takes. WGR_GROVE_TWIG_DEPTH, default 0.9 (round 6; was 0.6); 0 = off.
+        ("grove_twig_depth", std::env::var("WGR_GROVE_TWIG_DEPTH").ok().and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.min(1.0)).unwrap_or(0.9)),
+        // GROVE-LOOK2 round 4 (gpu_driven.wgsl `grove_twig_bend`): share of the crown normal bend a Grove
+        // twig card keeps. WGR_GROVE_TWIG_BEND, default 0; 1 = the old bend.
+        ("grove_twig_bend", std::env::var("WGR_GROVE_TWIG_BEND").ok().and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.min(1.0)).unwrap_or(0.0)),
+        // GROVE-LOOK2 round 4 (gpu_driven.wgsl `grove_twig_crown_sun`): k of a Grove twig card's sun
+        // transmittance through its own crown. WGR_GROVE_TWIG_CROWN_SUN, default 2.5 (round 6; was 1.4); 0 = off.
+        ("grove_twig_crown_sun", std::env::var("WGR_GROVE_TWIG_CROWN_SUN").ok().and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.min(8.0)).unwrap_or(2.5)),
+        // GROVE-LOOK2 round 7 (gpu_driven.wgsl `grove_twig_shell`): the sun path of a Grove twig card starts this
+        // share of the crown radius inside the crown (the mean leaf depth a card stands for), faded in 25-55 m.
+        // WGR_GROVE_TWIG_SHELL, default 0.6; 0 = off (round 6).
+        ("grove_twig_shell", std::env::var("WGR_GROVE_TWIG_SHELL").ok().and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.min(0.9)).unwrap_or(0.6)),
+        // GROVE-LOOK2 round 6 (gpu_driven.wgsl `grove_crown_depth`): crown core/underside ambient on Grove leaves
+        // and twig cards past ~22 m. WGR_GROVE_CROWN_DEPTH, default 0.8; 0 = off; 2 = debug view.
+        ("grove_crown_depth", std::env::var("WGR_GROVE_CROWN_DEPTH").ok().and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.min(2.0)).unwrap_or(0.8)),
+        // GROVE-BAKED-VIS (gpu_driven.wgsl `grove_baked_vis`): exponent on a baked Grove card's crown visibility
+        // (grove-gen --baked-vis, on every forest tree in content/grove/recipes/trees.json since 2026-11-18). WGR_GROVE_BAKED_VIS,
+        // default 2 (owner 2026-11-18); 0 = off (the analytic crown terms); 1 = as baked; 8 = debug view.
+        ("grove_baked_vis", std::env::var("WGR_GROVE_BAKED_VIS").ok().and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.min(8.0)).unwrap_or(2.0)),
+        // GROVE-LOOK2 round 4 (gpu_driven.wgsl `grove_bark_canopy_ao`): Grove bark loses the canopy-hidden sky
+        // near the camera too. WGR_GROVE_BARK_CANOPY_AO=0 = off.
+        // FAR-FOREST-SI (gpu_driven.wgsl `si_debug`): WGR_SI_DEBUG=1 tints impostor pixels magenta, 2 = the atlas
+        // albedo unlit, 3 = coverage; 0 (default) = the impostor as lit.
+        ("grove_bark_canopy_ao", if std::env::var("WGR_GROVE_BARK_CANOPY_AO").is_ok_and(|v| v.trim() == "0") { 0.0 } else { 1.0 }),
+        // FAR-FOREST-NTC: WGR_GROVE_FAR_NORMALS = 0..1 (default 0), Reforger NormalsToCamera on Grove cards past 90 m.
+        ("grove_far_card_normals", std::env::var("WGR_GROVE_FAR_NORMALS").ok()
+            .and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0)).unwrap_or(0.0)),
+        // LEAF-SHADE: on by default since 2026-11-04 (owner); WGR_LEAF_SHADE=0 = off.
+        ("leaf_flutter", leaf_flutter()),
+        ("branch_wind", branch_wind()),
+        ("leaf_shade", if std::env::var("WGR_LEAF_SHADE").is_ok_and(|v| v.trim() == "0") { 0.0 } else { 1.0 }),
+        // PREPASS-ALPHA-FIRST (gpu_driven.wgsl fs_gpu_prepass): WGR_PREPASS_ALPHA_FIRST=1 runs the cutout discard
+        // before the prepass normal work. Default 0.
+        ("prepass_alpha_first", if std::env::var("WGR_PREPASS_ALPHA_FIRST").is_ok_and(|v| v.trim() == "1") { 1.0 } else { 0.0 }),
     ];
+    // FAR-FOREST-SI: its overrides exist in the module only with the FAR_FOREST_SI define (naga drops an unused
+    // override, and wgpu refuses a constant the shader does not declare), so they are passed only then.
+    let mut constants = constants.to_vec();
+    if super::si_impostor::enabled_from_env() {
+        constants.extend([
+            ("si_mip_bias", std::env::var("WGR_SI_MIP_BIAS").ok().and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite()).unwrap_or(-0.75)),
+            ("si_fog", if std::env::var("WGR_SI_FOG").is_ok_and(|v| v.trim() == "0") { 0.0 } else { 1.0 }),
+            // WGR_SI_DEBUG: 1 impostor pixels magenta, 2 the atlas albedo unlit, 3 coverage; WGR_SI_FOG=0 drops our fog
+            // over impostors (their forest haze only); WGR_SI_MIP_BIAS (theirs -0.75).
+            ("si_debug", std::env::var("WGR_SI_DEBUG").ok().and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite()).unwrap_or(0.0)),
+        ]);
+    }
     let depth_stencil = wgpu::DepthStencilState {
         format: super::depth_format(device),
         depth_write_enabled: Some(true),
@@ -4818,6 +6104,15 @@ pub fn build_gpu_pipeline(
         primitive,
         depth_stencil: Some(wgpu::DepthStencilState {
             depth_write_enabled: Some(!early_z), // REN-OBJ-004: the prepass already wrote it
+            // OBJ-DEPTH-EQUAL: the prepassed colour pass shades only the fragments whose depth IS the
+            // prepass's, so an alpha-tested card's transparent texels (nearer than what is behind them)
+            // are rejected before the shader instead of shaded and discarded. Exact only while every
+            // colour-drawn instance was prepassed: see super::object_depth_equal().
+            depth_compare: Some(if early_z && depth_equal {
+                wgpu::CompareFunction::Equal
+            } else {
+                wgpu::CompareFunction::GreaterEqual
+            }),
             ..depth_stencil.clone()
         }),
         multisample: wgpu::MultisampleState {
@@ -4855,7 +6150,14 @@ pub fn build_gpu_pipeline(
             buffers: &vbuffers,
         },
         primitive,
-        depth_stencil: Some(depth_stencil),
+        // OBJ-DEPTH-EQUAL: the early_z build's prepass twin is the DEPTH REFILL (mod.rs
+        // draw_gpu_driven_refill): the colour args drawn through the prepass shader with depth
+        // compare Greater, so only fragments NEARER than the prepass depth (the colour-only
+        // instances PREPASS-OCCL kept out) write depth + normal; prepassed ones are equal and fail.
+        depth_stencil: Some(wgpu::DepthStencilState {
+            depth_compare: Some(if early_z { wgpu::CompareFunction::Greater } else { wgpu::CompareFunction::GreaterEqual }),
+            ..depth_stencil
+        }),
         multisample: wgpu::MultisampleState {
             count: sample_count,
             alpha_to_coverage_enabled: foliage_a2c,
@@ -4895,6 +6197,17 @@ pub fn build_gpu_pipeline(
 // alpha_ref = 0 and never discard). Groups: 0 = the shadow pass UBO (light-VP, dynamic offset
 // per cascade), 1 = instances/records/materials (shared with the colour path), 2/3 = bindless
 // textures + sampler array, 4 = the terrain-conform heightmap.
+// The retained casters' vertex inputs: position, normal, uv, the conform selector and (at offset
+// 60, as in the colour pass) the second UV set, which carries BRANCH-WIND -- the shadow sways with
+// the tree (VEG-SWAY-SHADOW, gpu_driven_shadow.wgsl).
+const SHADOW_VERTEX_ATTRS: [wgpu::VertexAttribute; 5] = [
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 12, shader_location: 1 },
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 24, shader_location: 2 },
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint32, offset: 32, shader_location: 5 },
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 60, shader_location: 7 },
+];
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_gpu_shadow_pipeline(
     device: &wgpu::Device,
@@ -4904,6 +6217,73 @@ pub fn build_gpu_shadow_pipeline(
     bindless_layout: &wgpu::BindGroupLayout,
     sampler_layout: &wgpu::BindGroupLayout,
     conform_layout: &wgpu::BindGroupLayout,
+) -> wgpu::RenderPipeline {
+    build_gpu_shadow_pipeline_cull(device, composer, shadow_pass_layout, group1_layout, bindless_layout,
+        sampler_layout, conform_layout, None)
+}
+
+/// The GPU-driven shadow pipeline with a chosen cull mode: None for every variant but the paired
+/// cutouts (CULL_VARIANT_PAIRED), whose twin culls back faces -- each face of a pair casts the same
+/// depth, so one of them is enough.
+#[allow(clippy::too_many_arguments)]
+pub fn build_gpu_shadow_pipeline_cull(
+    device: &wgpu::Device,
+    composer: &mut naga_oil::compose::Composer,
+    shadow_pass_layout: &wgpu::BindGroupLayout,
+    group1_layout: &wgpu::BindGroupLayout,
+    bindless_layout: &wgpu::BindGroupLayout,
+    sampler_layout: &wgpu::BindGroupLayout,
+    conform_layout: &wgpu::BindGroupLayout,
+    cull: Option<wgpu::Face>,
+) -> wgpu::RenderPipeline {
+    build_gpu_shadow_pipeline_full(device, composer, shadow_pass_layout, group1_layout, bindless_layout,
+        sampler_layout, conform_layout, cull, true)
+}
+
+/// SHADOW-SOLID-DEPTH-ONLY: the shadow pipeline WITHOUT a fragment stage, for variant 0 (solid sections,
+/// alpha_ref == 0 by construction: EngineWgpu / PreparedGpuSectionClassification set variant = alphaRef > 0).
+/// fs_gpu_shadow never discards for those, so the depth it writes is the vertex stage's alone; without the
+/// stage no fragment shader runs and the depth write is no longer held behind a possible discard. Same
+/// vertex stage, raster state, bias and layout, so the depth map is the same.
+#[allow(clippy::too_many_arguments)]
+pub fn build_gpu_shadow_pipeline_depth_only(
+    device: &wgpu::Device,
+    composer: &mut naga_oil::compose::Composer,
+    shadow_pass_layout: &wgpu::BindGroupLayout,
+    group1_layout: &wgpu::BindGroupLayout,
+    bindless_layout: &wgpu::BindGroupLayout,
+    sampler_layout: &wgpu::BindGroupLayout,
+    conform_layout: &wgpu::BindGroupLayout,
+) -> wgpu::RenderPipeline {
+    build_gpu_shadow_pipeline_full(device, composer, shadow_pass_layout, group1_layout, bindless_layout,
+        sampler_layout, conform_layout, None, false)
+}
+
+/// SHADOW-SOLID-DEPTH-ONLY: whether the GPU-driven depth views (sun cascades, local shadow tiles, interior
+/// sky maps) draw variant 0 with the fragment-less twin. WGR_SHADOW_SOLID_DEPTH_ONLY (1 = on); polled per
+/// frame so POSEIDON_SHOT_SETENV can flip it inside one launch.
+pub fn shadow_solid_depth_only() -> bool {
+    std::env::var("WGR_SHADOW_SOLID_DEPTH_ONLY").map(|v| v.trim() == "1").unwrap_or(false)
+}
+
+/// CULL-ARGS-NOCLEAR (record_collapse): DEFAULT ON since 2026-11-18 (exact by construction, -0.2 ms cull at 12 poses);
+/// WGR_CULL_ARGS_NOCLEAR=0 zeroes each cull view's indirect args again. Skips only when the draws read a GPU count.
+/// Polled per frame (POSEIDON_SHOT_SETENV can flip it inside one launch).
+pub fn cull_args_noclear() -> bool {
+    std::env::var("WGR_CULL_ARGS_NOCLEAR").map(|v| v.trim() != "0").unwrap_or(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_gpu_shadow_pipeline_full(
+    device: &wgpu::Device,
+    composer: &mut naga_oil::compose::Composer,
+    shadow_pass_layout: &wgpu::BindGroupLayout,
+    group1_layout: &wgpu::BindGroupLayout,
+    bindless_layout: &wgpu::BindGroupLayout,
+    sampler_layout: &wgpu::BindGroupLayout,
+    conform_layout: &wgpu::BindGroupLayout,
+    cull: Option<wgpu::Face>,
+    with_fragment: bool,
 ) -> wgpu::RenderPipeline {
     let module = crate::shaders::make_module(
         device,
@@ -4923,27 +6303,30 @@ pub fn build_gpu_shadow_pipeline(
         ],
         immediate_size: 0,
     });
-    let vbuf_attrs =
-        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Uint32];
+    let vbuf_attrs = SHADOW_VERTEX_ATTRS;
     let vbuf_layout = Some(wgpu::VertexBufferLayout {
         array_stride: super::BAKED_VERT_SIZE,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &vbuf_attrs,
     });
     let vbuffers = [vbuf_layout];
+    let shadow_consts = [("shadow_mip_alpha", shadow_mip_alpha())];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("wgr_gpu_driven_shadow_pipeline"),
+        label: Some(if with_fragment { "wgr_gpu_driven_shadow_pipeline" } else { "wgr_gpu_driven_shadow_depth_only_pipeline" }),
         layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState {
             module: &module,
             entry_point: Some("vs_gpu_shadow"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[("leaf_flutter", leaf_flutter()), ("branch_wind", branch_wind())],
+                ..Default::default()
+            },
             buffers: &vbuffers,
         },
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
             front_face: wgpu::FrontFace::Cw,
-            cull_mode: None, // single-sided walls/roofs must still cast
+            cull_mode: cull, // None: single-sided walls/roofs must still cast
             ..Default::default()
         },
         depth_stencil: Some(wgpu::DepthStencilState {
@@ -4958,15 +6341,29 @@ pub fn build_gpu_shadow_pipeline(
             },
         }),
         multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &module,
-            entry_point: Some("fs_gpu_shadow"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            targets: &[],
-        }),
+        fragment: if with_fragment {
+            Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_gpu_shadow"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    // WGR_SHADOW_MIP_ALPHA = the per-mip alpha gain of the shadow cutout test (default 0 = off)
+                    constants: &shadow_consts,
+                    ..Default::default()
+                },
+                targets: &[],
+            })
+        } else {
+            None
+        },
         multiview_mask: None,
         cache: crate::pipeline_cache::get(&device),
     })
+}
+
+/// WGR_SHADOW_MIP_ALPHA: gain per mip of the alpha lift in the cutout shadow test (0..4, default 0 = off). The colour
+/// pass's own is WGR_CUTOUT_MIP_ALPHA (default 0.5); the same number makes the two passes cover alike.
+pub(crate) fn shadow_mip_alpha() -> f64 {
+    std::env::var("WGR_SHADOW_MIP_ALPHA").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).map_or(0.0, |v| v.clamp(0.0, 4.0))
 }
 
 // Group-1 layout for the cull-sphere DEBUG pass: the retained instance buffer + the model
@@ -5001,8 +6398,7 @@ pub fn build_gpu_rsm_pipeline(
         ],
         immediate_size: 0,
     });
-    let vbuf_attrs =
-        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Uint32];
+    let vbuf_attrs = SHADOW_VERTEX_ATTRS;
     let vbuf_layout = Some(wgpu::VertexBufferLayout {
         array_stride: super::BAKED_VERT_SIZE,
         step_mode: wgpu::VertexStepMode::Vertex,
@@ -5151,10 +6547,14 @@ fn ensure_view_outputs(
     out_args_cap: &mut u64,
     sec_count: &mut Option<wgpu::Buffer>,
     sec_count_cap: &mut u64,
+    // REFILL-SPLIT (colour view under OBJ-DEPTH-EQUAL): a second args set and a second per-section
+    // cursor array behind the first (cull.wgsl emit_args / sec_slot).
+    split: bool,
 ) -> bool {
     let mut grew = false;
+    let halves: u64 = if split { 2 } else { 1 };
 
-    let args_bytes = CULL_VARIANT_COUNT as u64 * variant_capacity as u64 * super::INDIRECT_ARG_SIZE;
+    let args_bytes = halves * CULL_VARIANT_COUNT as u64 * variant_capacity as u64 * super::INDIRECT_ARG_SIZE;
     if *out_args_cap < args_bytes || out_args.is_none() {
         *out_args = Some(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wgr_cull_out_args"),
@@ -5180,8 +6580,9 @@ fn ensure_view_outputs(
     }
 
     // Per-section scratch, sized to the section table. COPY_DST so it can be cleared each frame.
-    let sec_bytes = sections_len.max(1) * 4;
-    if *sec_count_cap < sec_bytes || sec_count.is_none() {
+    let sec_bytes = halves * sections_len.max(1) * 4;
+    // REFILL-SPLIT reads its half at arrayLength / 2, so the split buffer must be EXACTLY two halves.
+    if *sec_count_cap < sec_bytes || sec_count.is_none() || (split && *sec_count_cap != sec_bytes) {
         *sec_count = Some(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("wgr_cull_sec_count"),
             size: sec_bytes,
@@ -5236,8 +6637,8 @@ pub(crate) mod tests {
     #[test]
     fn palette_independent_target_requires_current_bounded_model_sections() {
         let models = [
-            ModelGpu { lod_base: 0, lod_count: 1, bounding_sphere: 1.0, _pad: 0 },
-            ModelGpu { lod_base: 1, lod_count: 1, bounding_sphere: 1.0, _pad: 0 },
+            ModelGpu { lod_base: 0, lod_count: 1, bounding_sphere: 1.0, _pad: 0, impostor: 0 },
+            ModelGpu { lod_base: 1, lod_count: 1, bounding_sphere: 1.0, _pad: 0, impostor: 0 },
         ];
         let lods = [
             LodGpu { resolution: 1.0, section_base: 0, section_count: 1, is_decal: 0 },
@@ -5414,6 +6815,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn cull_wgsl_validates_with_si_scale_stubbed() {
+        let source = si_scale_source(std::borrow::Cow::Borrowed(include_str!("cull.wgsl")), false);
+        assert!(!source.contains(SI_SCALE_SOURCE));
+        for src in [source.to_string(), cluster_occlude_source(&source)] {
+            let module = naga::front::wgsl::parse_str(&src).expect("stubbed cull.wgsl parse");
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .expect("stubbed cull.wgsl validate");
+        }
+        assert_eq!(si_scale_source(std::borrow::Cow::Borrowed(include_str!("cull.wgsl")), true), include_str!("cull.wgsl"));
+    }
+
+    #[test]
+    fn local_view_depth_planes_bound_a_perspective_face() {
+        // a point light's +Z-looking face at the origin, 90 degrees, near 0.35 m, reach 8.4 m (wgpu 0..1 depth)
+        #[allow(deprecated)]
+        let vp = glam::Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1.0, 0.35, 8.4)
+            * glam::Mat4::look_to_rh(Vec3::ZERO, Vec3::Z, Vec3::Y);
+        let base = params_from_shadow_cascade(vp, Vec3::ZERO, CullInputs::default());
+        let p = with_view_depth_planes(base, vp, 1.0);
+        let outside = |p: &CullParamsGpu, c: Vec3, r: f32| p.frustum.iter().any(|f| Vec3::new(f[0], f[1], f[2]).dot(c) + f[3] < -r);
+        // 50 m down the axis: inside the side planes, past the light's reach
+        assert!(!outside(&base, Vec3::new(0.0, 0.0, 50.0), 1.0), "before: the pyramid has no far end");
+        assert!(outside(&p, Vec3::new(0.0, 0.0, 50.0), 1.0));
+        // within reach, and straddling the far plane: kept (with the margin)
+        assert!(!outside(&p, Vec3::new(0.0, 0.0, 4.0), 0.5));
+        assert!(!outside(&p, Vec3::new(0.0, 0.0, 9.0), 0.5));
+        // behind the light: out by the near plane, as before by w >= 0
+        assert!(outside(&p, Vec3::new(0.0, 0.0, -5.0), 0.5));
+    }
+
+    #[test]
     fn cull_wgsl_validates() {
         for feedback in [false, true] {
         let source = super::super::lod_feedback::shader_source(include_str!("cull.wgsl"), feedback).unwrap();
@@ -5424,9 +6857,25 @@ pub(crate) mod tests {
         )
         .validate(&module)
         .expect("cull.wgsl validate");
-        assert_eq!(module.global_variables.iter().filter(|(_, v)| v.binding.is_some()).count(), 10);
+        // Ten bindings for the cull's own layout, plus FOREST-VOX's three (10/11/12), which only
+        // vox_select uses through its own automatic layout (forest_vox/mod.rs) and which never
+        // enter the 8-storage-buffer cull layout.
+        let bound: Vec<u32> =
+            module.global_variables.iter().filter_map(|(_, v)| v.binding.as_ref().map(|b| b.binding)).collect();
+        assert_eq!(bound.iter().filter(|b| **b < 10).count(), 10);
+        // ... and CLUSTER-LOD's metadata texture at 13 and CULL-CELLS' boxes at 14, in both cull layouts, and VOX-SORT's
+        // keys and buckets at 15/16 (vox_select only, like 10..12).
+        let mut vox: Vec<u32> = bound.iter().copied().filter(|b| *b >= 10).collect();
+        vox.sort_unstable();
+        assert_eq!(vox, vec![10, 11, 12, 13, 14, 15, 16]);
         let ir = format!("{:?}", module.functions);
-        assert_eq!(ir.contains("InclusiveOr"), feedback); // optional injection leaves OFF source unchanged
+        // optional injection leaves OFF source unchanged (its atomicOr; LOD-TIMED-FADE uses plain bitwise ors)
+        assert_eq!(ir.contains("fun: InclusiveOr"), feedback);
+        // The colour-occlusion module (cluster_hidden calls the real Hi-Z test) validates too.
+        let occlude = naga::front::wgsl::parse_str(&cluster_occlude_source(&source)).expect("occlude parse");
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&occlude)
+            .expect("cull.wgsl occlude variant validate");
         }
         assert_eq!(counter_words_for(false), COUNTER_WORDS);
         assert_eq!(counter_words_for(true), COUNTER_WORDS + 8);
@@ -5646,10 +7095,14 @@ pub(crate) mod tests {
         }))
         .ok()?;
         // Actual object shaders include conform resources in group 4, matching
-        // the production device's five-group requirement.
+        // the production device's five-group requirement; sampled textures as the
+        // production device asks for them too (lib.rs: the fire march binds 26).
+        let sampled = adapter.limits().max_sampled_textures_per_shader_stage.clamp(16, 64);
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_limits: wgpu::Limits {
-                max_bind_groups: 5,
+                // UMBAU-B1: six with WGR_OBJ_GROUP_LAST=1 (per-draw object group at 5), as lib.rs.
+                max_bind_groups: if crate::shaders::obj_group_last() { 6 } else { 5 },
+                max_sampled_textures_per_shader_stage: sampled,
                 ..wgpu::Limits::default()
             },
             ..Default::default()
@@ -5759,6 +7212,48 @@ pub(crate) mod tests {
             conform1: [0.0; 4],
             conform2: [0.0; 4],
         }
+    }
+
+    // GROVE-INVISIBLE: the wind margin bounds a brute-force sample of veg_sway's bend at the margin's own lanes.
+    #[test]
+    fn sway_pad_bounds_the_bend_and_saturates_on_bad_stiffness() {
+        let calm = sway_pad_bits([[0.0, 1.0, 1.0, 0.0], [0.0, 0.0, 1.0, 1.0]], 0.0, 1.0);
+        assert!(calm & 0xFFFF <= 3 && calm >> 16 == 0, "no wind: only the ripple floor");
+        let sway = [[0.6f32, 1.0, 0.8, 0.6], [3.0, 0.5, 1.0, 1.5]];
+        let bits = sway_pad_bits(sway, 1.0, 0.0);
+        let (a, b) = ((bits & 0xFFFF) as f64 * 0.01, (bits >> 16) as f64 * 1.0e-4);
+        for h in [0.0f64, 1.0, 6.0, 12.0, 24.0, 36.0, 60.0] {
+            let hn = (h / 12.0).clamp(0.0, 3.0);
+            let hs = hn.powf(1.5).max(h / 12.0 * 1.6 / 1.5);
+            let bend = 0.6 * hs * 1.325; // amp * hs * gust, |dir| = 1, |s| <= 1
+            assert!(bend <= a + b * h, "h={h}: bend {bend} > margin {}", a + b * h);
+        }
+        assert_eq!(sway_pad_bits([[0.6, 1.0, 1.0, 0.0], [0.0, 0.0, 0.0, 0.0]], 1.0, 1.0), 0xFFFF_FFFF);
+    }
+
+    // GROVE-PERF sky box: the interior-sky change log sees exactly the rows whose content changed.
+    #[test]
+    fn sky_change_log_records_changed_rows_only() {
+        let mut t = InstanceTable::default();
+        let count = |t: &mut InstanceTable| { let (mut rows, mut global) = (0, 0);
+            t.drain_sky(|c| match c { SkyChange::Row { .. } => rows += 1, SkyChange::Global => global += 1 });
+            (rows, global) };
+        let h0 = t.add(inst(1));
+        assert_eq!(count(&mut t), (0, 0), "nothing is logged before the cache first drains");
+        let h = t.add(inst(2));
+        assert_eq!(count(&mut t), (1, 0));
+        t.update(h, inst(2));
+        assert_eq!(count(&mut t), (0, 0), "a bit-identical update changes no picture");
+        let mut moved = inst(2); moved.center = [5.0, 0.0, 0.0, 1.0];
+        t.update(h, moved);
+        assert_eq!(count(&mut t), (2, 0), "old and new row");
+        t.remove(h0);
+        assert_eq!(count(&mut t), (1, 0));
+        t.log_sky(SkyChange::Global);
+        t.add(inst(3));
+        assert_eq!(count(&mut t), (0, 1), "a global change swallows the rest");
+        for _ in 0..SKY_CHANGE_CAP + 1 { t.update(h, inst(4)); t.update(h, inst(5)); }
+        assert_eq!(count(&mut t), (0, 1), "overflow is a global change, never a silent drop");
     }
 
     #[test]
@@ -5977,43 +7472,83 @@ pub(crate) mod tests {
 
     }
 
+    // FAR-FOREST-SI: an instance at its model's coarsest level whose sphere projects under the frame's
+    // texels draws the impostor section INSTEAD of its mesh, in the main views only and only while the
+    // impostor scale is on; a near one keeps its mesh. Both arms on one cull state, so the off arm
+    // proves the gate rather than a different setup.
     #[test]
-    fn authored_far_lod_uses_coarse_mesh_skips_decals_and_retires() {
-        let Some((device, queue)) = headless() else { return; };
-        let mut cull = CullState::new(&device);
-        let sections: Vec<_> = (0..3).map(|i| SectionGpu {
-            first_index: i * 6, index_count: 3, base_vertex: 0, variant: 0,
-        }).collect();
-        let lods: Vec<_> = (0..3).map(|i| LodGpu {
-            resolution: i as f32 * 100.0, section_base: i, section_count: 1,
-            is_decal: u32::from(i == 2),
-        }).collect();
-        let model = cull.register_model(1.0, &lods, &sections, &[SectionMaterialGpu::zeroed(); 3]);
-        let mk = |flags| InstanceGpu {
-            world: Mat4::IDENTITY.to_cols_array(), center: [0.0, 0.0, 10.0, 1.0],
-            model, flags, cull_radius: 0, _pad: 0,
-            conform0: [0.0; 4], conform1: [0.0; 4], conform2: [0.0; 4],
+    #[allow(deprecated)] // glam look_at_rh / perspective_infinite_reverse_rh, test-only
+    fn si_impostor_replaces_the_far_level_only_where_allowed() {
+        let Some((device, queue)) = headless() else {
+            return;
         };
-        cull.instance_add(mk(0));
-        let far = cull.instance_add(mk(16));
+        let mut cull = CullState::new(&device);
+        let sec = |first_index: u32| SectionGpu { first_index, index_count: 3, base_vertex: 0, variant: 1 };
+        let lods = [
+            LodGpu { resolution: 0.0, section_base: 0, section_count: 1, is_decal: 0 },
+            LodGpu { resolution: 10.0, section_base: 1, section_count: 1, is_decal: 0 },
+        ];
+        let materials = [SectionMaterialGpu::zeroed(); 2];
+        let model = cull.register_model(1.0, &lods, &[sec(0), sec(3)], &materials);
+        let impostor = cull.append_section(sec(6), SectionMaterialGpu::zeroed());
+        assert_eq!(impostor, 2, "the impostor lands after the model's own sections");
+        cull.set_model_impostor(model, impostor, 1);
+        let mk = |z: f32| InstanceGpu {
+            world: Mat4::IDENTITY.to_cols_array(),
+            center: [0.0, 0.0, z, 1.0],
+            model,
+            flags: 0,
+            cull_radius: 0,
+            _pad: 0,
+            conform0: [0.0; 4],
+            conform1: [0.0; 4],
+            conform2: [0.0; 4],
+        };
+        let far = cull.instance_add(mk(-40.0)); // distance 50 -> level 1
+        let near = cull.instance_add(mk(5.0)); // distance 5 -> level 0
+        let eye = Vec3::new(0.0, 0.0, 10.0);
+        let mut view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
+        view.w_axis = Vec4::new(0.0, 0.0, 0.0, 1.0);
+        let proj = Mat4::perspective_infinite_reverse_rh(60f32.to_radians(), 1.0, 0.1);
         let mut params = CullParamsGpu::zeroed();
-        params.objects_z2 = 10000.0;
-        params.lod_inv_width = 0.001;
+        params.frustum = frustum_planes(proj * view);
+        params.cam_pos = [eye.x, eye.y, eye.z, 0.0];
+        params.objects_z2 = 1000.0 * 1000.0;
         params.lod_scale = 1.0;
-        cull.set_params(params);
-        for expected in [vec![0, 6], vec![0]] {
+        params.lod_inv_width = 1.0;
+        params.pixel_limit = 0.0;
+        // (first_index, the instance slot drawing it) for every live arg of the main view
+        let run = |cull: &mut CullState| -> Vec<(u32, u32)> {
+            cull.set_params(params);
             cull.prepare(&device, &queue);
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-            cull.dispatch(&mut encoder);
-            queue.submit([encoder.finish()]);
-            let count = CULL_VARIANT_COUNT as u64 * cull.variant_capacity() as u64 * ARG_WORDS;
-            let words = read_u32s(&device, &queue, cull.out_args().unwrap(), count);
-            let mut first_indices: Vec<_> = words.chunks_exact(ARG_WORDS as usize)
-                .filter(|arg| arg[1] > 0).map(|arg| { assert_eq!(arg[1], 1); arg[2] }).collect();
-            first_indices.sort_unstable();
-            assert_eq!(first_indices, expected);
-            if expected.len() == 2 { cull.instance_remove(far); }
-        }
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            cull.dispatch(&mut enc);
+            queue.submit(std::iter::once(enc.finish()));
+            let words = super::ARG_WORDS;
+            let total = CULL_VARIANT_COUNT as u64 * cull.variant_capacity() as u64 * words;
+            let raw = read_u32s(&device, &queue, cull.out_args().unwrap(), total);
+            let slots = CULL_VARIANT_COUNT as u64 * cull.variant_capacity() as u64;
+            let recs = read_u32s(&device, &queue, cull.out_records().unwrap(), slots * 2);
+            let mut out: Vec<(u32, u32)> = Vec::new();
+            for a in raw.chunks_exact(words as usize).filter(|a| a[1] != 0) {
+                for k in 0..a[1] {
+                    out.push((a[2], recs[(a[4] + k) as usize * 2] & 0xFF_FFFF));
+                }
+            }
+            out.sort();
+            out
+        };
+        // scale 10: the impostor once 2 * radius(1) * 10 < distance -- far (50) yes, near (5) no
+        cull.set_si_impostor_scale(10.0);
+        assert_eq!(run(&mut cull), vec![(0, raw_slot(near)), (6, raw_slot(far))],
+                   "impostors on: near keeps LOD 0, far draws the impostor section");
+        cull.set_si_impostor_scale(0.0);
+        assert_eq!(run(&mut cull), vec![(0, raw_slot(near)), (3, raw_slot(far))],
+                   "impostors off: far falls back to its mesh LOD 1");
+        // the pixel rule: scale 30 -> 2 * 1 * 30 = 60 > 50, the far tree is still too big on screen
+        cull.set_si_impostor_scale(30.0);
+        assert_eq!(run(&mut cull), vec![(0, raw_slot(near)), (3, raw_slot(far))],
+                   "pixel rule: a sphere over the frame's texels keeps its mesh");
     }
 
     // Multi-view (§6): a shadow-cascade view culls the SAME retained scene against its own
@@ -6614,6 +8149,73 @@ pub(crate) mod tests {
     // So: 8 survivors, LOD histogram {3 at lod0, 5 at lod1}, 2 draw args, 8 records, 8 triangles.
     // A vacuous readback (all zeros) and a double-counted one (SCATTER re-recording what COUNT
     // already did, which would give 16) both fail this.
+    #[test]
+    fn cluster_lod_cut_follows_projected_error_in_main_views_only() {
+        // CLUSTER-LOD on a real device: LOD 0 = one 100-triangle section; its DAG = two leaves
+        // (60 + 40 triangles, group sphere r=1 at the origin, replaced at error 0.1) and their
+        // terminal parent (30 triangles). The main view draws leaves near and the parent far; the
+        // shadow view always draws LOD 0 whole; a cluster off-screen is culled.
+        let Some((device, queue)) = headless() else { return; };
+        // SAFETY: test-only, before any cluster_lod::enabled() read in this process that matters.
+        unsafe { std::env::set_var("WGR_CLUSTER_LOD", "1"); }
+        if !super::super::cluster_lod::enabled() || super::super::lod_feedback::enabled() {
+            eprintln!("SKIP cluster_lod_cut: switch read earlier in this process"); return;
+        }
+        let run = |dist: f32, scale: f32, offscreen_leaf: bool| -> (u32, u32, u32) {
+            let mut cull = CullState::new(&device);
+            let sec = |first: u32, tris: u32| SectionGpu { first_index: first, index_count: tris * 3, base_vertex: 0, variant: 0 };
+            let sections = [sec(0, 100), sec(300, 60), sec(480, 40), sec(600, 30)];
+            let lods = [LodGpu { resolution: 0.0, section_base: 0, section_count: 1, is_decal: 0 }];
+            let model = cull.register_model(1.0, &lods, &sections, &[SectionMaterialGpu::zeroed(); 4]);
+            let c = |section: u32, sphere: [f32; 4], self_e: f32, parent_e: f32, self_b: [f32; 4]| crate::ffi::WgrModelCluster {
+                section, flags: 0, _pad: [0; 2], sphere, self_bounds: self_b, parent_bounds: [0.0, 0.0, 0.0, 1.0],
+                self_error: self_e, parent_error: parent_e, _pad1: [0.0; 2] };
+            let leaf_b = if offscreen_leaf { [0.0, 0.0, 500.0, 0.5] } else { [0.0, 0.0, 0.5, 0.5] };
+            let clusters = [
+                c(1, leaf_b, 0.0, 0.1, [0.0, 0.0, 0.0, 1.0]),
+                c(2, [0.0, 0.0, -0.5, 0.5], 0.0, 0.1, [0.0, 0.0, 0.0, 1.0]),
+                c(3, [0.0, 0.0, 0.0, 1.0], 0.1, 1.0e30, [0.0, 0.0, 0.0, 1.0]),
+            ];
+            assert_eq!(cull.set_model_clusters(model, &clusters), 3);
+            cull.instance_add(InstanceGpu { world: Mat4::IDENTITY.to_cols_array(), center: [0.0, 0.0, 0.0, 1.0],
+                model, flags: 0, cull_radius: 0, _pad: 0, conform0: [0.0; 4], conform1: [0.0; 4], conform2: [0.0; 4] });
+            let eye = Vec3::new(0.0, 0.0, dist);
+            let mut view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
+            view.w_axis = Vec4::new(0.0, 0.0, 0.0, 1.0);
+            let proj = Mat4::perspective_infinite_reverse_rh(60f32.to_radians(), 1.0, 0.1);
+            let mut params = CullParamsGpu::zeroed();
+            params.frustum = frustum_planes(proj * view);
+            params.cam_pos = [eye.x, eye.y, eye.z, 0.0];
+            params.objects_z2 = 1.0e9;
+            params.lod_scale = 1.0;
+            params.lod_inv_width = 0.0; // always LOD 0
+            cull.set_cluster_px_scale(scale);
+            cull.set_params(params);
+            cull.set_shadow_view_count(&device, 1);
+            cull.set_shadow_params(0, params);
+            cull.prepare(&device, &queue);
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            cull.begin_frame_stats(&mut enc);
+            cull.dispatch(&mut enc);
+            assert!(cull.dispatch_shadow(&mut enc, 0));
+            cull.resolve_stats(&mut enc);
+            queue.submit(std::iter::once(enc.finish()));
+            for _ in 0..64 {
+                cull.harvest_stats(&device);
+                if cull.stats().valid { break; }
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            }
+            let st = cull.stats();
+            assert!(st.valid);
+            (st.views[STATS_VIEW_MAIN].tris, st.views[STATS_VIEW_SHADOW0].tris, st.views[STATS_VIEW_MAIN].draws)
+        };
+        // scale 100: leaves while 0.1 * 100 / (d - 1) > 1, i.e. d < 11.
+        assert_eq!(run(5.0, 100.0, false), (100, 100, 2), "near: both leaves, shadow LOD 0");
+        assert_eq!(run(50.0, 100.0, false), (30, 100, 1), "far: the parent alone");
+        assert_eq!(run(5.0, 0.0, false), (100, 100, 1), "switch off: LOD 0 section");
+        assert_eq!(run(5.0, 100.0, true).0, 40, "a leaf outside the frustum is culled");
+    }
+
     #[test]
     fn object_stats_count_survivors_lods_and_triangles() {
         let Some((device, queue)) = headless() else {
@@ -7277,8 +8879,8 @@ pub(crate) mod tests {
         verts[2].pos = Vec3::new(0.0, 0.5, 0.0);
         let insert = |pool: &mut GeometryPool, meshes: &mut SlotMap<MeshKey, Mesh>| {
             let alloc = pool.alloc(&device, &queue, &verts, &[0, 1, 2]).unwrap();
-            meshes.insert(Mesh { alloc, index_count: 3, vert_count: 3, skin: None,
-                                 aabb_min: [-0.5, 0.0, 0.0], aabb_max: [0.5, 0.5, 0.0] })
+            meshes.insert(Mesh { alloc, index_count: 3, vert_count: 3, skin: None, skin_rigid: false, si_key: 0,
+                                 aabb_min: [-0.5, 0.0, 0.0], aabb_max: [0.5, 0.5, 0.0], reach_xz: 0.5 })
         };
         let a_mesh = insert(&mut pool, &mut meshes);
         let b_mesh = insert(&mut pool, &mut meshes);
@@ -7395,8 +8997,8 @@ pub(crate) mod tests {
         verts[2].pos = Vec3::new(0.0, 0.5, 0.0);
         let insert = |pool: &mut GeometryPool, meshes: &mut SlotMap<MeshKey, Mesh>| {
             let alloc = pool.alloc(&device, &queue, &verts, &[0, 1, 2]).unwrap();
-            meshes.insert(Mesh { alloc, index_count: 3, vert_count: 3, skin: None,
-                                 aabb_min: [-0.5, 0.0, 0.0], aabb_max: [0.5, 0.5, 0.0] })
+            meshes.insert(Mesh { alloc, index_count: 3, vert_count: 3, skin: None, skin_rigid: false, si_key: 0,
+                                 aabb_min: [-0.5, 0.0, 0.0], aabb_max: [0.5, 0.5, 0.0], reach_xz: 0.5 })
         };
         let a_mesh = insert(&mut pool, &mut meshes);
         let b_mesh = insert(&mut pool, &mut meshes);
@@ -7544,8 +9146,8 @@ pub(crate) mod tests {
         verts[2].pos = Vec3::new(0.0, 0.5, 0.0);
         let insert = |pool: &mut GeometryPool, meshes: &mut SlotMap<MeshKey, Mesh>| {
             let alloc = pool.alloc(&device, &queue, &verts, &[0, 1, 2]).unwrap();
-            meshes.insert(Mesh { alloc, index_count: 3, vert_count: 3, skin: None,
-                                 aabb_min: [-0.5, 0.0, 0.0], aabb_max: [0.5, 0.5, 0.0] })
+            meshes.insert(Mesh { alloc, index_count: 3, vert_count: 3, skin: None, skin_rigid: false, si_key: 0,
+                                 aabb_min: [-0.5, 0.0, 0.0], aabb_max: [0.5, 0.5, 0.0], reach_xz: 0.5 })
         };
         let a_mesh = insert(&mut pool, &mut meshes);
         let b_mesh = insert(&mut pool, &mut meshes);
@@ -7788,8 +9390,8 @@ pub(crate) mod tests {
     fn lod_sentinel_retirement_transaction_marks_both_domains_and_never_realiases_old_birth() {
         let lod=|count|LodGpu {resolution:1.0,section_base:0,section_count:count,is_decal:0};
         let mut lods=[LodGpu::zeroed(),lod(1),lod(2),lod(3)];
-        let mut models=[ModelGpu{lod_base:1,lod_count:2,bounding_sphere:1.0,_pad:7},
-                        ModelGpu{lod_base:3,lod_count:1,bounding_sphere:2.0,_pad:0}];
+        let mut models=[ModelGpu{lod_base:1,lod_count:2,bounding_sphere:1.0,_pad:7,impostor:0},
+                        ModelGpu{lod_base:3,lod_count:1,bounding_sphere:2.0,_pad:0,impostor:0}];
         let before_b=bytemuck::bytes_of(&models[1]).to_vec();let before_lod_b=bytemuck::bytes_of(&lods[3]).to_vec();
         let mut instances=InstanceTable::default();let mut uploads=TableUploads::NONE;let epoch=instances.epoch;
         let birth=Some(super::super::section_span_pool::Span{base:1,count:2});
@@ -7813,8 +9415,8 @@ pub(crate) mod tests {
         let lod=LodGpu{resolution:1.0,section_base:0,section_count:1,is_decal:0};
         for witness in [pool.birth_span(0),None] {
             let mut lods=[LodGpu::zeroed(),lod,lod];
-            let mut models=[ModelGpu{lod_base:2,lod_count:1,bounding_sphere:1.0,_pad:0},
-                            ModelGpu{lod_base:2,lod_count:1,bounding_sphere:2.0,_pad:0}];
+            let mut models=[ModelGpu{lod_base:2,lod_count:1,bounding_sphere:1.0,_pad:0,impostor:0},
+                            ModelGpu{lod_base:2,lod_count:1,bounding_sphere:2.0,_pad:0,impostor:0}];
             let before=bytemuck::cast_slice::<LodGpu,u8>(&lods).to_vec();
             let mut instances=InstanceTable::default();let mut uploads=TableUploads::NONE;
             let (changed,freed)=retire_model_to_sentinel(&mut models,&mut lods,0,witness,&mut instances,&mut uploads);
@@ -7827,8 +9429,8 @@ pub(crate) mod tests {
 
     #[test]
     fn model_retirement_invalidates_retained_content_only_for_actual_change() {
-        let models = [ModelGpu { lod_base: 0, lod_count: 2, bounding_sphere: 1.0, _pad: 0 },
-                      ModelGpu { lod_base: 2, lod_count: 1, bounding_sphere: 2.0, _pad: 0 }];
+        let models = [ModelGpu { lod_base: 0, lod_count: 2, bounding_sphere: 1.0, _pad: 0, impostor: 0 },
+                      ModelGpu { lod_base: 2, lod_count: 1, bounding_sphere: 2.0, _pad: 0, impostor: 0 }];
         let mut lods = [LodGpu { resolution: 1.0, section_base: 0, section_count: 0, is_decal: 0 },
                         LodGpu { resolution: 2.0, section_base: 0, section_count: 3, is_decal: 0 },
                         LodGpu { resolution: 1.0, section_base: 3, section_count: 1, is_decal: 0 }];
@@ -7903,6 +9505,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn lod_state_keep_uploads_only_changed_rows() {
+        // LOD-STATE-KEEP: a change to one slot must not re-send its 255 page neighbours (their GPU rows carry
+        // the LOD-TIMED-FADE latch in world[0..2].w, which the CPU copy holds at 0).
+        let mut table = InstanceTable::default();
+        let handles: Vec<u32> = (0..600).map(|i| table.add(inst(i % 5))).collect();
+        let first = table.take_dirty();
+        assert_eq!(first, vec![(0, 599)], "a fresh table goes up in one run");
+        assert_eq!(table.last_changed_rows, 600);
+        assert!(table.take_dirty().is_empty());
+
+        table.update(handles[10], inst(9));
+        table.update(handles[11], inst(9));
+        table.update(handles[300], inst(9));
+        table.remove(handles[599]);
+        assert_eq!(table.take_dirty(), vec![(10, 11), (300, 300), (599, 599)]);
+        assert_eq!(table.last_changed_rows, 4);
+
+        // a recycled slot is sent, its neighbours are not
+        let h = table.add(inst(2));
+        assert_eq!(table.slot_of(h), Some(599));
+        assert_eq!(table.take_dirty(), vec![(599, 599)]);
+
+        // a bit-identical update sends nothing (and still advances the content epoch)
+        let epoch = table.epoch;
+        table.update(handles[10], inst(9));
+        assert_eq!(table.epoch, epoch + 1);
+        assert!(table.take_dirty().is_empty(), "the GPU row already holds these bytes");
+
+        // the host lane alone is a real change of the row
+        table.set_host(42, 7);
+        assert_eq!(table.take_dirty(), vec![(42, 42)]);
+    }
+
+    #[test]
+    fn lod_state_keep_falls_back_to_pages_when_scattered() {
+        let mut table = InstanceTable::default();
+        let n = (LOD_STATE_KEEP_MAX_RUNS as u32 + 8) * 2;
+        let handles: Vec<u32> = (0..n).map(|_| table.add(inst(1))).collect();
+        table.take_dirty();
+        for h in handles.iter().step_by(2) {
+            table.update(*h, inst(3));
+        }
+        let runs = table.take_dirty();
+        assert_eq!(runs, vec![(0, n - 1)], "past the run cap: whole pages, merged");
+        assert_eq!(table.last_changed_rows, n / 2);
+    }
+
+    #[test]
     fn static_noop_epoch_witness_only_accepts_bit_identical_valid_updates() {
         let mut table = InstanceTable::default();
         let original = inst(7);
@@ -7950,7 +9600,7 @@ pub(crate) mod tests {
         let live = table.add(inst(7));
         let start = table.arm_static_noop_epoch();
         let models = [ModelGpu { lod_base: 0, lod_count: 1,
-            bounding_sphere: 1.0, _pad: 0 }];
+            bounding_sphere: 1.0, _pad: 0, impostor: 0 }];
         let mut lods = [LodGpu { resolution: 1.0, section_base: 0,
             section_count: 1, is_decal: 0 }];
         let mut uploads = TableUploads::NONE;
@@ -7969,8 +9619,8 @@ pub(crate) mod tests {
     #[test]
     fn retained_target_revision_covers_both_retirement_paths_and_fails_closed_on_wrap() {
         let lod = LodGpu { resolution: 1.0, section_base: 0, section_count: 1, is_decal: 0 };
-        let models = [ModelGpu { lod_base: 0, lod_count: 1, bounding_sphere: 1.0, _pad: 0 },
-                      ModelGpu { lod_base: 1, lod_count: 1, bounding_sphere: 1.0, _pad: 0 }];
+        let models = [ModelGpu { lod_base: 0, lod_count: 1, bounding_sphere: 1.0, _pad: 0, impostor: 0 },
+                      ModelGpu { lod_base: 1, lod_count: 1, bounding_sphere: 1.0, _pad: 0, impostor: 0 }];
         let mut lods = [lod, lod];
         let mut table = InstanceTable::default();
         let mut uploads = TableUploads::NONE;
@@ -7982,7 +9632,7 @@ pub(crate) mod tests {
         assert!(!retire_model_content(&models, &mut lods, 0, &mut table, &mut uploads));
         assert_eq!(table.target_revision(), Some((0, 2)), "repeat retirement is inert");
 
-        let mut sentinel_models = [ModelGpu { lod_base: 1, lod_count: 1, bounding_sphere: 1.0, _pad: 0 }];
+        let mut sentinel_models = [ModelGpu { lod_base: 1, lod_count: 1, bounding_sphere: 1.0, _pad: 0, impostor: 0 }];
         let mut sentinel_lods = [LodGpu::zeroed(), lod];
         let mut sentinel_table = InstanceTable::default();
         assert_eq!(sentinel_table.arm_target_revision(0), Some(1));
@@ -8210,7 +9860,7 @@ pub(crate) mod tests {
         assert_eq!(baseline, bytemuck::cast_slice::<ModelGpu,u32>(&cull.models));
         // Seed a deliberately different GPU-only neighbor. Partial update must leave it;
         // the legacy full write would erase it. This proves actual write selection.
-        let sentinel = ModelGpu { lod_base: 0, lod_count: 0, bounding_sphere: 987.0, _pad: 73 };
+        let sentinel = ModelGpu { lod_base: 0, lod_count: 0, bounding_sphere: 987.0, _pad: 73, impostor: 0 };
         queue.write_buffer(cull.model_buf.buf.as_ref().unwrap(), 0, bytemuck::bytes_of(&sentinel));
         cull.set_feedback_tag(100, 7);
         assert_eq!(cull.model_row_uploads.unwrap().range(128, false), 100..101);

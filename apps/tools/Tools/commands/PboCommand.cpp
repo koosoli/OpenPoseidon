@@ -330,8 +330,22 @@ int PboCommand::List(const std::string& pboPath, bool verbose)
     return 0;
 }
 
+// A licence-restricted pack (rule 1g, prefix op_fab_*) is never unpacked: Fab's EULA 4(c) requires that end users be
+// kept from extracting it. Listing it stays allowed.
+static bool RefuseRestricted(const std::string& pboPath)
+{
+    const auto info = Poseidon::InspectPbo(pboPath);
+    if (!info.valid || !Poseidon::IsLicenceRestrictedPrefix(info.prefix))
+        return false;
+    std::cerr << "Error: " << pboPath << " (prefix " << info.prefix << ") cannot be unpacked. "
+              << Poseidon::LicenceRestrictedMessage << std::endl;
+    return true;
+}
+
 int PboCommand::Show(const std::string& pboPath, const std::string& filePath)
 {
+    if (RefuseRestricted(pboPath))
+        return 3;
     std::string bankName = StripPboExtension(pboPath);
     QFBank bank;
     if (!bank.open(RString(bankName.c_str())))
@@ -375,6 +389,8 @@ int PboCommand::Extract(const std::string& pboPath, const std::string& outputDir
         std::cerr << "Error: File not found: " << pboPath << std::endl;
         return 1;
     }
+    if (RefuseRestricted(pboPath))
+        return 3;
 
     std::string bankName = StripPboExtension(pboPath);
     QFBank bank;

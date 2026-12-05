@@ -46,6 +46,7 @@ TEST_CASE("GameSettingsConfig: defaults follow detected language", "[Settings][G
     CHECK(cfg.blood == true);
     CHECK(cfg.preferredViewDistance == GameSettingsConfig::kDefaultViewDistance);
     CHECK(cfg.respectMissionViewDistance == false);
+    CHECK(cfg.editorStyle == 1); // the VBS1R (Extended) mission editor stays the default
 }
 
 TEST_CASE("GameSettingsConfig: defaults normalize unsupported detected language", "[Settings][GameSettings]")
@@ -129,6 +130,7 @@ TEST_CASE("GameSettingsConfig: save and load round-trip every field", "[Settings
     src.blood = false;
     src.preferredViewDistance = 1700.0f;
     src.respectMissionViewDistance = false;
+    src.editorStyle = 1;
     REQUIRE(src.Save(path));
 
     GameSettingsConfig dst;
@@ -139,6 +141,7 @@ TEST_CASE("GameSettingsConfig: save and load round-trip every field", "[Settings
     CHECK(dst.blood == src.blood);
     CHECK(dst.preferredViewDistance == src.preferredViewDistance);
     CHECK(dst.respectMissionViewDistance == src.respectMissionViewDistance);
+    CHECK(dst.editorStyle == src.editorStyle);
 }
 
 TEST_CASE("GameSettingsConfig: saves under a UTF-8 user directory", "[Settings][GameSettings][utf8]")

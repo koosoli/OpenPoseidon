@@ -1,0 +1,66 @@
+version=11;
+class Mission
+{
+    randomSeed=1234;
+    class Intel { year=1985; month=12; day=15; hour=11; minute=0; startWeather=0; forecastWeather=0; startFog=0; forecastFog=0; };
+    class Groups
+    {
+        items=5;
+        class Item0
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=1;
+                class Item0 { position[]={5300,0,4300}; azimut=180; id=0; side="WEST"; vehicle="SoldierWB"; player="PLAYER COMMANDER"; leader=1; skill=1; init="this allowDamage false;0 setOvercast 0;0 setRain 0;0 setFog 0;[] exec ""scene.sqs"""; };
+            };
+        };
+        class Item1
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=3;
+                class Item0 { position[]={5088.5,0,3973.6}; azimut=20; id=1; side="WEST"; vehicle="SoldierWB"; leader=1; skill=0.2; init="this allowDamage false;this setUnitPos ""UP"""; };
+                class Item1 { position[]={5086.5,0,3973.3}; azimut=40; id=2; side="WEST"; vehicle="SoldierWMG"; skill=0.2; init="this allowDamage false"; };
+                class Item2 { position[]={5085.7,0,3975.2}; azimut=0; id=3; side="WEST"; vehicle="SoldierWB"; skill=0.2; init="this allowDamage false"; };
+            };
+        };
+        class Item2
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=1;
+                class Item0 { position[]={5076.3,0,3969.7}; azimut=30; id=4; side="WEST"; vehicle="Jeep"; leader=1; skill=0.2; init="this allowDamage false;this engineOn true"; };
+            };
+        };
+        class Item3
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=1;
+                class Item0 { position[]={5086.5,0,3957.2}; azimut=60; id=5; side="WEST"; vehicle="M113"; leader=1; skill=0.2; init="this allowDamage false;this engineOn true"; };
+            };
+        };
+        class Item4
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=1;
+                class Item0 { position[]={5082.7,0,3978.0}; azimut=90; id=8; side="WEST"; vehicle="SoldierWB"; leader=1; skill=0.2; init="this setDammage 1"; };
+            };
+        };
+    };
+    class Vehicles
+    {
+        items=2;
+        class Item0 { position[]={5067.4,0,3968.8}; azimut=110; id=6; side="EMPTY"; vehicle="T72"; skill=0.2; };
+        class Item1 { position[]={5071.1,0,3944.9}; azimut=200; id=7; side="EMPTY"; vehicle="BMP"; skill=0.2; init="this setDammage 1"; };
+    };
+};
+class Intro { randomSeed=1; class Intel {}; };
+class OutroWin { randomSeed=2; class Intel {}; };
+class OutroLoose { randomSeed=3; class Intel {}; };

@@ -1101,11 +1101,27 @@ void QFBank::Seek(long pos) const
     _wantPos = pos;
 }
 
+void QFBank::ReadAt(long pos, char* buf, long size, const char* name) const
+{
+    EXCLUSIVE();
+    std::lock_guard<std::mutex> io(*_ioLock);
+    _wantPos = pos;
+    ReadLocked(buf, size, name);
+}
+
 void QFBank::Read(char* buf, long size, const char* name) const
+{
+    EXCLUSIVE();
+    std::lock_guard<std::mutex> io(*_ioLock);
+    ReadLocked(buf, size, name);
+}
+
+// The bank lock is held by the caller (Read / ReadAt).
+void QFBank::ReadLocked(char* buf, long size, const char* name) const
 {
     PoseidonAssert(!_error);
     BEG_SERIALIZE
-    EXCLUSIVE(); // seek to wanted position
+    // seek to wanted position
     if (_pos != _wantPos)
     {
         DWORD nPos = SetFilePointer(_handle, _wantPos, nullptr, FILE_BEGIN);
@@ -1347,6 +1363,57 @@ bool BankCompressedReadRequest::ReadDecoded(std::vector<char>& out, std::string&
         std::string hash = Foundation::Sha256::Of(decoded.data(), decoded.size());
         out = std::move(decoded);
         decodedSha256 = std::move(hash);
+        return true;
+    }
+    catch (...) { return false; }
+}
+
+std::optional<BankReadRequest> QFBank::CaptureEncodedReadRequest(const char* member, uint32_t& decodedBytes) const
+{
+    decodedBytes = 0;
+    if (!Foundation::IsMainThread() || !member || !Load()) return std::nullopt;
+    const auto& info = FindFileInfo(member);
+    if (IsNull(info) || info.startOffset < 0 || info.length <= 0) return std::nullopt;
+    if (info.compressedMagic != 0 && (info.compressedMagic != CompMagic || info.uncompressedSize <= 0))
+        return std::nullopt;
+#if _ENABLE_PATCHING
+    if (info.loadFromFile) return std::nullopt;
+#endif
+#ifdef _WIN32
+    BankReadRequest encoded{std::string(static_cast<const char*>(_openName)),
+                            static_cast<uint64_t>(info.startOffset), static_cast<uint64_t>(info.length)};
+    OwnedArchiveHandle held(static_cast<HANDLE>(OpenFileForRead(encoded.archive.c_str())));
+    ArchiveIdentity mounted, fresh;
+    if (!mounted.Capture(static_cast<HANDLE>(_handle)) || !fresh.Capture(held.Get()) ||
+        !mounted.Same(fresh) || encoded.offset > fresh.size ||
+        encoded.bytes > fresh.size - encoded.offset) return std::nullopt;
+    try
+    {
+        encoded.archiveLease = std::make_shared<const BankArchiveReadLease>(held.Get(), fresh, encoded);
+        held.Release();
+    }
+    catch (...) { return std::nullopt; }
+    decodedBytes = info.compressedMagic == CompMagic ? static_cast<uint32_t>(info.uncompressedSize) : 0u;
+    return encoded;
+#else
+    return std::nullopt;
+#endif
+}
+
+bool DecodeBankMember(const BankReadRequest& encoded, uint32_t decodedBytes, std::vector<char>& out)
+{
+    try
+    {
+        if (decodedBytes == 0)
+            return encoded.Read(out) && out.size() == encoded.bytes;
+        std::vector<char> raw;
+        if (!encoded.Read(raw) || raw.size() != encoded.bytes) return false;
+        std::vector<char> decoded(decodedBytes);
+        QIStream input(raw.data(), static_cast<int>(raw.size()));
+        SSCompress compressor;
+        if (!compressor.Decode(decoded.data(), static_cast<long>(decoded.size()), input) || input.fail())
+            return false;
+        out = std::move(decoded);
         return true;
     }
     catch (...) { return false; }
@@ -1916,12 +1983,11 @@ Ref<IFileBuffer> QFBank::Read(const char* name) const
                     coldSource=CaptureCompressedReadRequest(name);
             }catch(...){} // Optional provenance cannot change ordinary reads.
         }
-        Seek(info.startOffset);
         QIStream inBuf;
-        // read compressed data into temporary buffer
+        // read compressed data into temporary buffer (seek + read atomically: worker threads share the bank)
         Temp<char> cData(info.length);
         inBuf.init(cData, info.length);
-        Read(cData.Data(), info.length, name);
+        ReadAt(info.startOffset, cData.Data(), info.length, name);
         // uncompress
         Ref<FileBufferMemory> data = new FileBufferMemory(info.uncompressedSize);
         SSCompress ss;
@@ -1945,12 +2011,11 @@ Ref<IFileBuffer> QFBank::Read(const char* name) const
     else if (info.compressedMagic == EncrMagic)
     {
         reason("encryptedMember", false);
-        Seek(info.startOffset);
         QIStream inBuf;
-        // read compressed data into temporary buffer
+        // read compressed data into temporary buffer (seek + read atomically)
         Temp<char> cData(info.length);
         inBuf.init(cData, info.length);
-        Read(cData.Data(), info.length, name);
+        ReadAt(info.startOffset, cData.Data(), info.length, name);
         // ask compression manager to create encryptor/decryptor
         // uncompress
         Ref<FileBufferMemory> data = new FileBufferMemory(info.uncompressedSize);
@@ -2099,10 +2164,9 @@ Ref<IFileBuffer> QFBank::Read(const char* name) const
             return bind(data);
         }
 #endif
-        Seek(info.startOffset);
-        // read directly from file
+        // read directly from file (seek + read atomically)
         Ref<FileBufferMemory> data = new FileBufferMemory(info.length);
-        Read(data->GetWritableData(), info.length, name);
+        ReadAt(info.startOffset, data->GetWritableData(), info.length, name);
         reason("unmappedCopied", false);
         return data.GetRef(); // Copied IO lacks a full-read witness; provenance remains Unknown.
     }

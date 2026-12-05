@@ -180,7 +180,7 @@ def visual_mesh(spec, b, sp, share, scale, texture):
     return pts, nrm, faces
 
 
-def leaf_atlas(ez_tree_leaves, out_png):
+def leaf_atlas(ez_tree_leaves, out_png, tile=512, rim=(0.3, 0.4), leaf_edges=0.0):
     """oak | ash from ez-tree's leaf sheets (MIT), each 512 px, colour dilated into the clear texels so
     the mips do not pull the leaf edges toward the sheet's background. Alpha keeps a narrow soft rim
     (DXT5): a 1-bit edge drew every leaf's contour hard (owner: "cartoony because the leaf contours are
@@ -188,12 +188,12 @@ def leaf_atlas(ez_tree_leaves, out_png):
     texture classifies as an anti-aliased cutout (TextureWgpu.cpp), not a blend."""
     from PIL import Image, ImageFilter
 
-    atlas = Image.new("RGBA", (1024, 1024))
+    atlas = Image.new("RGBA", (2 * tile, 2 * tile))
     for i, name in enumerate(("oak", "ash")):
-        im = Image.open(Path(ez_tree_leaves) / f"{name}.png").convert("RGBA").resize((512, 512), Image.LANCZOS)
+        im = Image.open(Path(ez_tree_leaves) / f"{name}.png").convert("RGBA").resize((tile, tile), Image.LANCZOS)
         a = np.asarray(im).astype(np.float32)
         alpha = a[..., 3] >= 128
-        t = np.clip((a[..., 3] / 255.0 - 0.3) / 0.4, 0.0, 1.0)
+        t = np.clip((a[..., 3] / 255.0 - rim[0]) / rim[1], 0.0, 1.0)
         soft = t * t * (3 - 2 * t)
         rgb = a[..., :3] * alpha[..., None]
         w = alpha.astype(np.float32)
@@ -204,11 +204,20 @@ def leaf_atlas(ez_tree_leaves, out_png):
             fill = (w < 0.5) & (wb > 0.01)
             rgb[fill] = (cb[fill] / np.maximum(wb[fill, None], 1e-3)).clip(0, 255)
             w = np.maximum(w, (wb > 0.01).astype(np.float32))
+        if leaf_edges > 0.0:
+            # separable leaves (the trees; the hedges pass 0 and are unchanged): local contrast lifted, and
+            # a darker band where one leaf's outline crosses another's, so overlapping leaves read as
+            # separate leaves rather than one green sheet
+            sharp = np.asarray(Image.fromarray(rgb.clip(0, 255).astype(np.uint8)).filter(
+                ImageFilter.UnsharpMask(radius=max(2, tile // 256), percent=140, threshold=2))).astype(np.float32)
+            dark = np.asarray(Image.fromarray((a[..., 3]).astype(np.uint8)).filter(ImageFilter.FIND_EDGES)
+                              .filter(ImageFilter.GaussianBlur(max(1, tile // 512)))).astype(np.float32) / 255.0
+            rgb = sharp * (1.0 - leaf_edges * np.clip(dark * 2.0, 0.0, 1.0))[..., None]
         lum = rgb @ np.array([0.2126, 0.7152, 0.0722])
         rgb = (lum[..., None] + (rgb - lum[..., None]) * LEAF_SATURATION) * LEAF_GAIN * np.array(LEAF_TINT)
         for row, gain in ((0, 1.0), (1, SHADED_GAIN)):
-            tile = np.dstack([(rgb * gain).clip(0, 255), soft * 255.0]).astype(np.uint8)
-            atlas.paste(Image.fromarray(tile), (512 * i, 512 * row))
+            tile_px = np.dstack([(rgb * gain).clip(0, 255), soft * 255.0]).astype(np.uint8)
+            atlas.paste(Image.fromarray(tile_px), (tile * i, tile * row))
     atlas.save(out_png)
 
 

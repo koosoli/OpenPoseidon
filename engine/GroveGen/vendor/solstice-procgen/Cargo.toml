@@ -1,0 +1,15 @@
+[package]
+name = "solstice-procgen"
+description = "Generates content from seeds: noise fields and seamless surface textures. Runs natively and in the browser."
+# Grove Studio's vendored copy (Solstice MIT, with Grove's terminal/twigs ports; see engine/GroveGen/README.md).
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+solstice-asset = { path = "../solstice-asset" }
+solstice-builder = { path = "../solstice-builder" }
+glam = { version = "0.30", features = ["libm"] }
+libm = "0.2"
+rayon = "1"

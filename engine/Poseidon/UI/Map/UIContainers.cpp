@@ -1,5 +1,7 @@
 
 #include <Poseidon/Game/Compat/ArmaOriginalUi.hpp>
+#include <Poseidon/Game/Compat/Arma1Compat.hpp>
+#include <Poseidon/UI/Arma3Menu.hpp>
 #include <Poseidon/UI/Controls/UIControls.hpp>
 #include <Poseidon/UI/Controls/CursorLayout.hpp>
 #include <Poseidon/Input/ControllerUiLayout.hpp>
@@ -18,6 +20,8 @@
 #include <Poseidon/Foundation/Algorithms/Qsort.hpp>
 #include <cmath>
 #include <mutex>
+#include <set>
+#include <string>
 #include <Poseidon/Foundation/Common/FltOpts.hpp>
 #include <Poseidon/Foundation/Containers/Array.hpp>
 #include <Poseidon/Foundation/Framework/DebugLog.hpp>
@@ -34,6 +38,18 @@ using Poseidon::Foundation::UITime;
 #include <Poseidon/Foundation/Strings/Mbcs.hpp>
 
 using namespace Poseidon;
+namespace FocusNav = Poseidon::FocusNavigation;
+
+namespace
+{
+// The arrow keys pass over static text, even the multi-line kind that takes focus to
+// scroll, which Tab still reaches.
+bool IsArrowTarget(IControl* ctrl)
+{
+    return ctrl && ctrl->IsVisible() && ctrl->IsEnabled() && ctrl->GetType() != CT_STATIC;
+}
+} // namespace
+
 extern const float CameraZoom;
 extern const float InvCameraZoom;
 
@@ -270,11 +286,38 @@ void ControlsContainer::SetCursor(const char* name)
     }
 }
 
+
+// Arma 2 and later dialogs use control types this engine does not create (structured text 13,
+// controls group 15, shortcut button 16, list with columns 102 ...). Such a control is left
+// out silently; say so, once per class, so the logs show which screens lose what.
+static void ReportUncreatedControl(int type, const ParamEntry& ctrlCls)
+{
+    if (Poseidon::Arma1Compat::Generation() < 2)
+    {
+        return;
+    }
+    static std::mutex lock;
+    static std::set<std::string> seen;
+    const std::string key = std::string((const char*)ctrlCls.GetContext()) + "#" + std::to_string(type);
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        if (!seen.insert(key).second)
+        {
+            return;
+        }
+    }
+    LOG_INFO(UI, "Arma: control type {} not created: {}", type, (const char*)ctrlCls.GetContext());
+}
+
 void ControlsContainer::LoadControl(const ParamEntry& ctrlCls)
 {
     int type = ResolveLegacyControlInt(ctrlCls >> "type");
     int idc = ResolveLegacyControlInt(ctrlCls >> "idc");
     Control* ctrl = OnCreateCtrl(type, idc, ctrlCls);
+    if (ctrl == nullptr)
+    {
+        ReportUncreatedControl(type, ctrlCls);
+    }
     if (ctrl != nullptr)
     {
         int index = _controlsForeground.Add(ctrl);
@@ -309,6 +352,10 @@ void ControlsContainer::LoadControlBackground(const ParamEntry& ctrlCls)
     int type = ResolveLegacyControlInt(ctrlCls >> "type");
     int idc = ResolveLegacyControlInt(ctrlCls >> "idc");
     Control* ctrl = OnCreateCtrl(type, idc, ctrlCls);
+    if (ctrl == nullptr)
+    {
+        ReportUncreatedControl(type, ctrlCls);
+    }
     if (ctrl != nullptr)
     {
         int index = _controlsBackground.Add(ctrl);
@@ -595,6 +642,14 @@ Control* ControlsContainer::OnCreateCtrl(int type, int idc, const ParamEntry& cl
         case CT_MAP_MAIN:
         {
             return Poseidon::CreateStaticMapMain(this, idc, cls);
+        }
+        case 13: // Arma 2's structured text (RscStructuredText): drawn as plain, wrapped text
+        {
+            if (Poseidon::Arma1Compat::Generation() >= 2)
+            {
+                return Poseidon::Arma3Menu::CreateStructuredText(this, idc, cls);
+            }
+            break;
         }
     }
     return nullptr;
@@ -1007,21 +1062,21 @@ bool ControlsContainer::OnKeyDown(unsigned nChar, unsigned nRepCnt, unsigned nFl
                 ok = true;
                 break;
             case SDLK_LEFT:
-            case SDLK_UP:
-            case SDLK_PAGEUP:
-                if (!_indexFocused.IsNull() && GetFocused()->CanBeDefault())
-                {
-                    PrevDefaultCtrl();
-                }
+                MoveFocusInDirection(FocusNav::Direction::Left);
                 ok = true;
                 break;
             case SDLK_RIGHT:
+                MoveFocusInDirection(FocusNav::Direction::Right);
+                ok = true;
+                break;
+            case SDLK_UP:
+            case SDLK_PAGEUP:
+                MoveFocusInDirection(FocusNav::Direction::Up);
+                ok = true;
+                break;
             case SDLK_DOWN:
             case SDLK_PAGEDOWN:
-                if (!_indexFocused.IsNull() && GetFocused()->CanBeDefault())
-                {
-                    NextDefaultCtrl();
-                }
+                MoveFocusInDirection(FocusNav::Direction::Down);
                 ok = true;
                 break;
             case SDLK_ESCAPE:
@@ -1169,50 +1224,110 @@ void ControlsContainer::PrevCtrl()
     SetFocus(ci, false);
 }
 
-void ControlsContainer::NextDefaultCtrl()
+bool ControlsContainer::MoveFocusInDirection(FocusNav::Direction dir)
 {
-    int n = _controlsBackground.Size() + _objects.Size() + _controlsForeground.Size();
-    if (n == 0)
+    if (_indexFocused.IsNull())
     {
-        return;
+        return false;
     }
+    const bool forward = dir == FocusNav::Direction::Right || dir == FocusNav::Direction::Down;
 
+    FocusNav::Rect from;
+    if (!GetFocusNavRect(GetFocused(), from))
+    {
+        return MoveFocusByOrder(forward);
+    }
+    // A notebook page keeps to the controls that line up and steps on in its own
+    // order; a flat menu takes the nearest control that way and stops at the edge.
+    const bool inObject = dynamic_cast<ControlObjectContainer*>(Ctrl(_indexFocused)) != nullptr;
+    const FocusNav::Reach reach = inObject ? FocusNav::Reach::LinedUp : FocusNav::Reach::Nearest;
+
+    ControlId bestId = ControlId::Null();
+    ControlObjectContainer* bestOwner = nullptr;
+    int bestSub = -1;
+    FocusNav::Score bestScore;
+    const int n = _controlsBackground.Size() + _objects.Size() + _controlsForeground.Size();
     ControlId id = _indexFocused;
     for (int i = 0; i < n; i++)
     {
         id = Next(id);
         IControl* ctrl = Ctrl(id);
-        if (ctrl->IsVisible() && ctrl->IsEnabled() && ctrl->CanBeDefault())
+        if (!IsArrowTarget(ctrl))
         {
-            SetFocus(id, true, true);
-            return;
+            continue;
+        }
+        // An object container holds its own controls, so its sub-controls are the
+        // targets rather than the object itself.
+        ControlObjectContainer* owner = dynamic_cast<ControlObjectContainer*>(ctrl);
+        int sub = -1;
+        FocusNav::Score score;
+        if (owner)
+        {
+            sub = owner->FindFocusNavTarget(dir, from, score);
+            if (sub < 0)
+            {
+                continue;
+            }
+        }
+        else
+        {
+            FocusNav::Rect to;
+            if (!GetFocusNavRect(ctrl, to) || !FocusNav::ScoreCandidate(dir, from, to, score, reach))
+            {
+                continue;
+            }
+        }
+        if (bestId.IsNull() || FocusNav::IsCloser(score, bestScore))
+        {
+            bestId = id;
+            bestOwner = owner;
+            bestSub = sub;
+            bestScore = score;
         }
     }
-    ControlId ci = ControlId::Null();
-    SetFocus(ci, true, true);
+    if (bestId.IsNull())
+    {
+        if (inObject)
+        {
+            return MoveFocusByOrder(forward);
+        }
+        return false;
+    }
+    if (!SetFocus(bestId, forward))
+    {
+        return false;
+    }
+    if (bestOwner && bestSub >= 0)
+    {
+        bestOwner->FocusCtrlByIndex(bestSub);
+    }
+    return true;
 }
 
-void ControlsContainer::PrevDefaultCtrl()
+bool ControlsContainer::MoveFocusByOrder(bool forward)
 {
-    int n = _controlsBackground.Size() + _objects.Size() + _controlsForeground.Size();
-    if (n == 0)
+    // A list owns the vertical keys and a text field the horizontal ones, so a
+    // column of them has directions that reach nothing. The load order still
+    // does, which is what keeps every control reachable.
+    if (!_indexFocused.IsNull())
     {
-        return;
-    }
-
-    ControlId id = _indexFocused;
-    for (int i = 0; i < n; i++)
-    {
-        id = Prev(id);
-        IControl* ctrl = Ctrl(id);
-        if (ctrl->IsVisible() && ctrl->IsEnabled() && ctrl->CanBeDefault())
+        if (auto* owner = dynamic_cast<ControlObjectContainer*>(Ctrl(_indexFocused)))
         {
-            SetFocus(id, false, true);
-            return;
+            if (owner->FocusCtrlByOrder(forward))
+            {
+                return true;
+            }
         }
     }
-    ControlId ci = ControlId::Null();
-    SetFocus(ci, false, true);
+    if (forward)
+    {
+        NextCtrl();
+    }
+    else
+    {
+        PrevCtrl();
+    }
+    return true;
 }
 
 ControlObject* ControlsContainer::OnCreateObject(int type, int idc, const ParamEntry& cls)

@@ -7,6 +7,7 @@
 #include <Poseidon/Asset/Formats/P3D/Odol49.hpp>
 #include <Poseidon/Asset/Formats/RTM/RTMReader.hpp>
 #include <Poseidon/Asset/Formats/P3D/Odol73.hpp>
+#include <Poseidon/Asset/Formats/P3D/ModelBoneParents.hpp>
 #include <Poseidon/Asset/Formats/BISBinaryStream.hpp>
 #include <Poseidon/IO/Streams/QStream.hpp>
 #include <algorithm>
@@ -189,6 +190,48 @@ class ODOLLoader
         Model model;
         model.sourcePath    = sourcePath;
         model.sourceFormat  = "ODOL";
+        if (!source.directory.bones.empty())
+        {
+            // the hierarchy, for parts animated with their children (ModelBoneParents.hpp)
+            auto& parents = Poseidon::Asset::Formats::ModelBoneParents()[Poseidon::Asset::Formats::ModelBoneKey(sourcePath)];
+            for (const auto& bone : source.directory.bones)
+                parents[Poseidon::Asset::Formats::ModelBoneKey(bone.name)] = Poseidon::Asset::Formats::ModelBoneKey(bone.parent);
+        }
+        if (source.directory.hasAnimations && !source.directory.animations.classes.empty())
+        {
+            // the model.cfg animations, with the bone and axis each drives in the first LOD
+            const auto& tables = source.directory.animations;
+            auto& out = Poseidon::Asset::Formats::ModelAnimations()[Poseidon::Asset::Formats::ModelBoneKey(sourcePath)];
+            out.clear();
+            for (size_t i = 0; i < tables.classes.size(); ++i)
+            {
+                const auto& c = tables.classes[i];
+                Poseidon::Asset::Formats::ModelAnimation a;
+                a.name = Poseidon::Asset::Formats::ModelBoneKey(c.name);
+                a.source = Poseidon::Asset::Formats::ModelBoneKey(c.source);
+                a.type = c.type;
+                a.minValue = c.minValue;
+                a.maxValue = c.maxValue;
+                a.angle0 = c.angle0;
+                a.angle1 = c.angle1;
+                a.offset0 = c.offset0;
+                a.offset1 = c.offset1;
+                if (!tables.animationsToBones.empty() && i < tables.animationsToBones[0].size())
+                {
+                    const int32_t bone = tables.animationsToBones[0][i];
+                    if (bone >= 0 && static_cast<size_t>(bone) < source.directory.bones.size())
+                        a.bone = Poseidon::Asset::Formats::ModelBoneKey(source.directory.bones[static_cast<size_t>(bone)].name);
+                    if (i < tables.hasAxis[0].size() && tables.hasAxis[0][i])
+                    {
+                        a.hasAxis = true;
+                        const auto& ax = tables.axes[0][i];
+                        a.axisPos[0] = ax[0].x, a.axisPos[1] = ax[0].y, a.axisPos[2] = ax[0].z;
+                        a.axisDir[0] = ax[1].x, a.axisDir[1] = ax[1].y, a.axisDir[2] = ax[1].z;
+                    }
+                }
+                out.push_back(std::move(a));
+            }
+        }
         model.sourceVersion = sourceVersion;
         model.special       = static_cast<float>(info.special);
         model.boundingSphere.radius = info.boundingSphere;
@@ -234,6 +277,8 @@ class ODOLLoader
         }
 
         model.lodLevels.reserve(source.lods.size());
+        // whether any LOD of this model names a bone by an odd index byte: then none of its LODs is premultiplied
+        const bool modelOddIndex = modelIndexIsOdd(source.directory.bones, source.lods);
         for (size_t i = 0; i < source.lods.size(); ++i)
         {
             LODLevel lod;
@@ -298,7 +343,8 @@ class ODOLLoader
             // rotation, wheel spin, the static/blur rotor swap -- resolves
             // bone -> named selection -> vertices and finds nothing.
             synthesizeBoneSelections(source.directory.bones, source.lods[i], lod.mesh, sourcePath, i,
-                                     source.directory.skeletonName, source.directory.skeletonIsDiscrete);
+                                     source.directory.skeletonName, source.directory.skeletonIsDiscrete,
+                                     modelOddIndex);
             model.lodLevels.push_back(std::move(lod));
         }
 
@@ -655,7 +701,10 @@ class ODOLLoader
                 // a pack the upper back.
                 else if (model.find("\\proxies\\") != std::string::npos)
                 {
-                    if (leaf == "headgear" || leaf == "glasses" || leaf == "hair" || leaf == "hmd" || leaf == "nvg")
+                    // head_male / head_female (C_man_1's poloshirt: the head itself) follow the head too;
+                    // without a bone its two nearest LODs had no head point and the face was not drawn
+                    if (leaf == "headgear" || leaf == "glasses" || leaf == "hair" || leaf == "hmd" || leaf == "nvg" ||
+                        leaf.rfind("head_", 0) == 0)
                         bone = boneNamed("head");
                     else if (leaf == "equipment" || leaf.rfind("backpack", 0) == 0 || leaf == "radio")
                         bone = boneNamed("spine3");
@@ -692,9 +741,48 @@ class ODOLLoader
         return head && (hips || spine);
     }
 
+    // Whether any LOD of a model names a bone by an odd index byte in the layout its bytes fit (index-first or
+    // weight-first, as synthesizeBoneSelections decides it per LOD). Premultiplied bytes are always even.
+    static bool modelIndexIsOdd(const std::vector<P3D::Odol73Bone>& bones, const std::vector<P3D::Odol73StaticLod>& lods)
+    {
+        for (const auto& lod : lods)
+        {
+            const auto& refs  = lod.rest.vertexBoneRefs;
+            const auto& remap = lod.header.subSkeletonsToSkeleton;
+            const uint32_t limit = remap.empty() ? static_cast<uint32_t>(bones.size()) : static_cast<uint32_t>(remap.size());
+            if (refs.empty() || limit == 0)
+                continue;
+            for (const bool indexFirst : {true, false})
+            {
+                size_t total = 0, valid = 0, odd = 0;
+                for (const auto& r : refs)
+                {
+                    const int pairs = std::min<int>(r.count, 4);
+                    for (int p = 0; p < pairs; ++p)
+                    {
+                        const uint8_t index = r.data[static_cast<size_t>(p) * 2 + (indexFirst ? 0 : 1)];
+                        ++total;
+                        if (index < limit)
+                            ++valid;
+                        if (index & 1u)
+                            ++odd;
+                    }
+                }
+                if (total > 0 && static_cast<double>(valid) / static_cast<double>(total) >= 0.999)
+                {
+                    if (odd > 0)
+                        return true;
+                    break; // the layout this LOD fits: all even here
+                }
+            }
+        }
+        return false;
+    }
+
     static void synthesizeBoneSelections(const std::vector<P3D::Odol73Bone>& bones, const P3D::Odol73StaticLod& source,
                                          Mesh& mesh, const std::string& sourcePath, size_t lodIndex,
-                                         const std::string& skeletonName = std::string(), bool discrete = true)
+                                         const std::string& skeletonName = std::string(), bool discrete = true,
+                                         bool modelOddIndex = false)
     {
         const auto& refs  = source.rest.vertexBoneRefs;
         const auto& remap = source.header.subSkeletonsToSkeleton;
@@ -828,10 +916,17 @@ class ODOLLoader
                 maxIndexByte = std::max<uint32_t>(maxIndexByte, index);
             }
         }
-        const bool premultiplied = totalCount > 0 &&
+        // ... but a LOD that happens to use only even bones (a small vest LOD on spine2/spine3 or so) is not
+        // premultiplied when another LOD of the same model names an odd one: halved, Arma 3's press vest hung its
+        // chest on the pelvis and the right thigh and the ID vest burst into spikes (owner, 2026-12-03).
+        const bool premultiplied = totalCount > 0 && !modelOddIndex &&
                                    static_cast<double>(evenCount) / static_cast<double>(totalCount) >= 0.999 &&
                                    (maxIndexByte / 2) < indexLimit;
         const uint32_t indexShift = premultiplied ? 1u : 0u;
+        if (modelOddIndex && totalCount > 0 && evenCount == totalCount)
+            LOG_INFO(Graphics, "Bone-selection synthesis: {} lod {} names only even bones but is not halved (another "
+                               "LOD of the model names an odd one)",
+                     sourcePath, lodIndex);
 
         // Dominant model-skeleton bone -- computed per REFERENCE RECORD, then
         // spread to vertices. The records are parallel to the LOD's POINTS,

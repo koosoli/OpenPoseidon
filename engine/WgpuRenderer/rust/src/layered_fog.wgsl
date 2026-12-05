@@ -240,10 +240,17 @@ fn fog_local_visibility(rel:vec3<f32>, slot:i32)->f32 {
     if(any(abs(ndc.xy)>vec2<f32>(1.0)) || ndc.z<0.0 || ndc.z>1.0) {return 1.0;}
     let layer=i32(csm.local_ctl.w);
     if(layer<0 || layer>=i32(textureNumLayers(cascades))) {return 1.0;}
-    let cell=vec2<f32>(f32(slot%8),f32(slot/8))*0.125;
     let texel=min(csm.local_ctl.z,0.125);
+    // LIGHT-HERO: the tile layout of gfx3d/mod.rs local_tile_rect (shaders/lighting.wgsl has the same).
+    var cell=vec2<f32>(f32(slot%8),f32(slot/8))*0.125;var tile=0.125;
+    if(fract(csm.local_ctl.w)>0.1){
+        tile=floor(1.0/(6.0*texel)+1e-3)*texel;
+        if(slot==0){cell=vec2<f32>(0.0);tile=3.0*tile;}
+        else{let c=slot-1;var cx=0;var cy=0;if(c<9){cx=3+c%3;cy=c/3;}else{cx=(c-9)%6;cy=3+(c-9)/6;}
+             cell=vec2<f32>(f32(cx),f32(cy))*tile;}
+    }
     let uv_tile=ndc.xy*vec2<f32>(0.5,-0.5)+0.5;
-    let uv=clamp(cell+uv_tile*0.125,cell+texel*0.5,cell+vec2<f32>(0.125-texel*0.5));
+    let uv=clamp(cell+uv_tile*tile,cell+texel*0.5,cell+vec2<f32>(tile-texel*0.5));
     let visible=textureSampleCompareLevel(cascades,depth_samp,uv,layer,ndc.z-0.0004);
     return mix(1.0,visible,clamp(csm.local_ctl.y,0.0,1.0));
 }
@@ -275,13 +282,18 @@ fn fog_local_incident(p:vec3<f32>, rel:vec3<f32>, ray:vec3<f32>)->vec3<f32> {
     for(var i=0u;i<min(params.capacity.z,16u);i=i+1u) {
         let light=local_lights[i];let to_light=light.pos.xyz-p;
         let distance2=dot(to_light,to_light);let core2=light.pos.w*light.pos.w;
-        let reach_multiplier=select(10.0,light.dir.x,light.dir.w<0.5 && light.dir.x>0.0);
+        // TUNNEL-LIGHT encoding, decoded exactly as lighting.wgsl light_end_mult/light_axis/
+        // light_shape/light_fade do (TUNNEL-OPTIK fix): a spot's reach multiplier is the length
+        // of its axis when > 1.01 (else 10), a point's is dir.x when > 0 (else 10); the axis is
+        // normalised; a negative ambient.w asks for the Unreal window and abs() is the shape.
+        let axis_len=length(light.dir.xyz);
+        let reach_multiplier=select(select(10.0,light.dir.x,light.dir.x>0.0),select(10.0,axis_len,axis_len>1.01),light.dir.w>0.5);
         let end2=core2*reach_multiplier*reach_multiplier;
         if(distance2>=end2 || distance2<=1e-8 || core2<=0.0) {continue;}
         let direction=to_light*inverseSqrt(distance2);
         var cone=1.0;var slot=-1;
         if(light.dir.w>0.5) {
-            let inside=-dot(direction,light.dir.xyz);
+            let inside=-dot(direction,light.dir.xyz/max(axis_len,1e-6));
             if(inside<=0.0) {continue;}
             let cosine2=inside*inside;
             let outer2=select(0.95677279,light.diffuse.w,light.diffuse.w>0.0);
@@ -290,11 +302,22 @@ fn fog_local_incident(p:vec3<f32>, rel:vec3<f32>, ray:vec3<f32>)->vec3<f32> {
             let angle=acos(clamp(inside,0.0,1.0));
             let t=clamp((outer-angle)/max(outer,1e-4),0.0,1.0);
             // Match the existing surface reflector's hot-centre shape exactly.
-            cone=pow(t*t*(3.0-2.0*t),select(1.0,light.ambient.w,light.ambient.w>0.0));
+            let shape=abs(light.ambient.w);
+            cone=pow(t*t*(3.0-2.0*t),select(1.0,shape,shape>0.0));
             if(light.dir.w>1.5) {slot=i32(light.dir.w)-2;}
         } else if(light.dir.w< -0.5) {slot=i32(-light.dir.w)-1+fog_local_cube_face(-to_light);}
         if(cone<=0.0) {continue;}
-        let attenuation=min(1.0,core2/max(distance2,1e-8))*(1.0-smoothstep(0.85,1.0,sqrt(distance2/end2)));
+        let d_frac=sqrt(distance2/end2);
+        var fade=1.0-smoothstep(0.85,1.0,d_frac);
+        if(light.ambient.w<0.0) {
+            let x2=clamp(d_frac,0.0,1.0)*clamp(d_frac,0.0,1.0);
+            let w=clamp(1.0-x2*x2,0.0,1.0);
+            fade=w*w;
+        }
+        // LAMP-CORE: flat only inside the emitter's radius q*core (q from the fraction of dir.w,
+        // lighting::light_flat_ratio); q = 1, every light without a radius, is min(1.0, ...) as before.
+        let flat_q=1.0-2.0*fract(abs(light.dir.w));
+        let attenuation=min(1.0/(flat_q*flat_q),core2/max(distance2,1e-8))*fade;
         let visible=fog_local_visibility(rel,slot);
         if(visible<=0.0) {continue;}
         // WgrLight carries the same CPU legacy colour packet used by HDR surface

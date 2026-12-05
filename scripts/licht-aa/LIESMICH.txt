@@ -1,0 +1,40 @@
+LICHT-AA Testwaechter (_OpenPoseidon-LichtAA) - Prio 4 Licht & Kantenglaettung
+==============================================================================
+
+Einrichten (einmal):
+ 1. Diesen Ordner nach  H:\SteamLibrary\steamapps\common\ARMA Cold War Assault\_OpenPoseidon-LichtAA
+    legen (neben Remastered, wie _OpenPoseidon-ForestVox).
+ 2. "0 LichtAA-Testwaechter starten.cmd" doppelklicken. Das Fenster laeuft minimiert weiter.
+    Nach einem Neustart des PCs wieder doppelklicken.
+
+Build bereitlegen:
+ - Das Gesamt-CI-ZIP "OpenPoseidon-Windows-MrDudeX-gesamt-<commit>.zip" nach H:\Downloads II
+   (oder nach incoming\ hier). Ein Auftrag mit DEPLOY=1 entpackt das neueste davon nach bin\.
+
+Auftrag starten:
+ - "Messung anfordern.cmd" doppelklicken, oder eine Datei request.txt mit KEY=wert-Zeilen anlegen
+   (eine Claude-Sitzung mit Zugriff auf diesen Ordner tut genau das). Beispiel fuer einen kurzen Lauf:
+       DEPLOY=1
+       TAG=kurz
+       RES=1920x1080
+       REPS=1
+ - Weitere Auftraege als queue\<name>.txt, sie laufen der Reihe nach.
+
+Was gemessen wird (Freiflug auf Everon, im Fenster):
+ - horizont: Waldrand mit Fernblick unter Wolken (Treppen am Horizont mit MSAA)
+ - schatten: im Wald bei Bewoelkung 0,45 (weichere Schatten unter Wolken)
+ - nacht:    LKW mit Scheinwerfern (weiche Schatten lokaler Lichter), nur 1920x1080
+ Arme: "alt" schaltet die neuen Wege per Umgebungsvariable ab, "neu" ist der ausgelieferte Stand.
+
+Was der Waechter beachtet:
+ - Ein Spiel zur Zeit: er wartet, bis kein OpenPoseidon laeuft und kein anderer
+   _OpenPoseidon-*-Waechter mitten in einem Auftrag ist, und dann noch QUIET s.
+ - Startet waehrend eines Laufs ein zweites OpenPoseidon, wird der Lauf als kontaminiert markiert.
+ - Remastered\OpenPoseidon.exe und wgpu_renderer.dll werden nie angefasst. Getestet wird bin\.
+ - Eigenes Benutzerverzeichnis user\: vor jedem Auftrag wird die aktuelle
+   %APPDATA%\CWR\graphics.cfg dorthin kopiert (deine Einstellungen), dein Profil bleibt unberuehrt.
+
+Ergebnisse:  ergebnis\<TAG>\median.csv, summary.csv, fehler.txt, je Lauf metrics.json, regions.csv,
+             shot.png, game.log; konsole.txt.
+Status:      watch.status (Waechter), go.status (laufender Auftrag), request.done (letzter Auftrag).
+Beenden:     "LichtAA-Testwaechter beenden.cmd".

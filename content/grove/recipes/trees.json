@@ -1,0 +1,856 @@
+{
+ "comment": "GROVE-TREES: OFP's forest blocks as FOREST-PROXY blocks of Grove trees (pack g6cm + round 7 species, generator round 7). Built by Asset/Formats/Procedural/GrovePack.cpp (PoseidonTools grove build, the game's first start); was scripts/default-content/build_grove_trees.py --twig-cards --near-leaves 150000. Nogova (Resistance) blocks name their archive: o\\tree\\les_nw_* in AddOns\\O.pbo; les_nw_ctver_pruhozi/trojuhelnik are broadleaf (stock dd_lesd/akat textures), les_nw_jehl* conifer.",
+ "kind": "forest",
+ "folder": "@OP_GroveTrees",
+ "prefix": "op_grove_trees",
+ "archive": "op_grove_trees.pbo",
+ "optin": "OP_GROVE_TREES",
+ "mod": {
+  "name": "OpenPoseidon Grove Trees",
+  "version": "0.1.0",
+  "defaultContentApi": "1",
+  "description": "OFP's forest blocks as per-tree instances of Grove Studio trees (GROVE-TREES), baked twig-card ladder. Opt-in: OP_GROVE_TREES=1."
+ },
+ "readme": "# @OP_GroveTrees\n\nForest blocks rebuilt as FOREST-PROXY blocks of Grove Studio trees (https://github.com/koosoli/Grove-Studio, GPL-3.0-or-later; Solstice trees, leaves and barks, MIT).\nBuilt by scripts/default-content/build_grove_trees.py. Opt-in: OP_GROVE_TREES=1.\n",
+ "manifestIndent": 2,
+ "trees": [
+  {
+   "name": "beech_a",
+   "preset": "solstice-cwa-buk",
+   "species": "forest/forest-beech.species",
+   "seed": 5101,
+   "photoBark": "beech_bark",
+   "args": [
+    "--budgets",
+    "8000,3000,900,250",
+    "--twig-cards",
+    "--near-leaves",
+    "150000",
+    "--baked-vis"
+   ]
+  },
+  {
+   "name": "beech_b",
+   "preset": "solstice-cwa-buk",
+   "species": "forest/forest-beech.species",
+   "seed": 5102,
+   "photoBark": "beech_bark",
+   "args": [
+    "--budgets",
+    "8000,3000,900,250",
+    "--twig-cards",
+    "--near-leaves",
+    "150000",
+    "--baked-vis"
+   ]
+  },
+  {
+   "name": "birch_a",
+   "preset": "solstice-cwa-briza",
+   "species": "forest/forest-birch.species",
+   "seed": 5201,
+   "photoBark": "birch_bark",
+   "args": [
+    "--budgets",
+    "9000,3500,1000,270",
+    "--twig-cards",
+    "--near-leaves",
+    "150000",
+    "--baked-vis"
+   ]
+  },
+  {
+   "name": "lime_a",
+   "preset": "solstice-cwa-lipa",
+   "species": "forest/forest-lime.species",
+   "seed": 5401,
+   "photoBark": "oak_bark",
+   "args": [
+    "--budgets",
+    "8000,3000,900,250",
+    "--twig-cards",
+    "--near-leaves",
+    "150000",
+    "--baked-vis"
+   ]
+  },
+  {
+   "name": "oak_a",
+   "preset": "solstice-cwa-dub",
+   "species": "forest/forest-oak.species",
+   "seed": 5301,
+   "photoBark": "oak_bark",
+   "args": [
+    "--budgets",
+    "8000,3000,900,250",
+    "--twig-cards",
+    "--near-leaves",
+    "150000",
+    "--baked-vis"
+   ]
+  },
+  {
+   "name": "oak_b",
+   "preset": "solstice-cwa-dub",
+   "species": "forest/forest-oak.species",
+   "seed": 5302,
+   "photoBark": "oak_bark",
+   "args": [
+    "--budgets",
+    "8000,3000,900,250",
+    "--twig-cards",
+    "--near-leaves",
+    "150000",
+    "--baked-vis"
+   ]
+  },
+  {
+   "name": "pine_a",
+   "preset": "solstice-cwa-borovice",
+   "species": "forest/forest-pine.species",
+   "seed": 4404,
+   "photoBark": "pine_bark",
+   "args": [
+    "--budgets",
+    "6000,2000,400,200",
+    "--twig-cards",
+    "--near-leaves",
+    "150000",
+    "--baked-vis"
+   ]
+  },
+  {
+   "name": "spruce_a",
+   "preset": "solstice-cwa-smrk",
+   "species": "forest/forest-spruce.species",
+   "seed": 4101,
+   "photoBark": "fir_bark",
+   "args": [
+    "--budgets",
+    "6000,2000,400,200",
+    "--twig-cards",
+    "--near-leaves",
+    "150000",
+    "--baked-vis"
+   ]
+  },
+  {
+   "name": "spruce_b",
+   "preset": "solstice-cwa-smrk",
+   "species": "forest/forest-spruce.species",
+   "seed": 4202,
+   "photoBark": "fir_bark",
+   "args": [
+    "--budgets",
+    "6000,2000,400,200",
+    "--twig-cards",
+    "--near-leaves",
+    "150000",
+    "--baked-vis"
+   ]
+  },
+  {
+   "name": "birch_b",
+   "preset": "solstice-cwa-briza",
+   "species": "forest/forest-birch.species",
+   "seed": 5202,
+   "photoBark": "birch_bark",
+   "args": [
+    "--budgets",
+    "9000,3500,1000,270",
+    "--twig-cards",
+    "--near-leaves",
+    "150000"
+   ]
+  },
+  {
+   "name": "hornbeam_a",
+   "preset": "solstice-cwa-habr",
+   "species": "forest/forest-hornbeam.species",
+   "seed": 5501,
+   "photoBark": "hornbeam_bark",
+   "args": [
+    "--budgets",
+    "8000,3000,900,250",
+    "--twig-cards",
+    "--near-leaves",
+    "150000"
+   ]
+  },
+  {
+   "name": "maple_a",
+   "preset": "solstice-cwa-javor",
+   "species": "forest/forest-maple.species",
+   "seed": 5601,
+   "photoBark": "oak_bark",
+   "args": [
+    "--budgets",
+    "8000,3000,900,250",
+    "--twig-cards",
+    "--near-leaves",
+    "150000"
+   ]
+  },
+  {
+   "name": "pine_b",
+   "preset": "solstice-cwa-borovice",
+   "species": "forest/forest-pine.species",
+   "seed": 4405,
+   "photoBark": "pine_bark",
+   "args": [
+    "--budgets",
+    "6000,2000,400,200",
+    "--twig-cards",
+    "--near-leaves",
+    "150000"
+   ]
+  }
+ ],
+ "mixes": {
+  "everon": [
+   [
+    "spruce_a",
+    1.4
+   ],
+   [
+    "spruce_b",
+    1.3
+   ],
+   [
+    "pine_a",
+    1.4
+   ],
+   [
+    "beech_a",
+    2.0
+   ],
+   [
+    "beech_b",
+    1.7
+   ],
+   [
+    "oak_a",
+    1.5
+   ],
+   [
+    "oak_b",
+    1.1
+   ],
+   [
+    "birch_a",
+    1.7
+   ],
+   [
+    "lime_a",
+    0.9
+   ]
+  ],
+  "everon_edge": [
+   [
+    "spruce_a",
+    1.0
+   ],
+   [
+    "spruce_b",
+    0.6
+   ],
+   [
+    "pine_a",
+    1.3
+   ],
+   [
+    "beech_a",
+    1.6
+   ],
+   [
+    "beech_b",
+    1.2
+   ],
+   [
+    "oak_a",
+    1.4
+   ],
+   [
+    "oak_b",
+    1.0
+   ],
+   [
+    "birch_a",
+    2.4
+   ],
+   [
+    "lime_a",
+    0.8
+   ]
+  ],
+  "malden": [
+   [
+    "pine_a",
+    2.6
+   ],
+   [
+    "beech_a",
+    1.1
+   ],
+   [
+    "beech_b",
+    0.8
+   ],
+   [
+    "oak_a",
+    1.3
+   ],
+   [
+    "oak_b",
+    0.9
+   ],
+   [
+    "birch_a",
+    1.4
+   ],
+   [
+    "lime_a",
+    0.6
+   ]
+  ],
+  "everon_broadleaf": [
+   [
+    "oak_a",
+    1.4
+   ],
+   [
+    "oak_b",
+    1.0
+   ],
+   [
+    "hornbeam_a",
+    2.0
+   ],
+   [
+    "lime_a",
+    1.0
+   ],
+   [
+    "maple_a",
+    1.1
+   ],
+   [
+    "beech_a",
+    0.8
+   ],
+   [
+    "birch_a",
+    0.4
+   ],
+   [
+    "spruce_a",
+    1.3
+   ],
+   [
+    "spruce_b",
+    1.0
+   ],
+   [
+    "pine_a",
+    1.2
+   ]
+  ],
+  "everon_broadleaf_edge": [
+   [
+    "oak_a",
+    1.2
+   ],
+   [
+    "oak_b",
+    0.9
+   ],
+   [
+    "hornbeam_a",
+    1.6
+   ],
+   [
+    "lime_a",
+    0.7
+   ],
+   [
+    "maple_a",
+    1.0
+   ],
+   [
+    "birch_a",
+    1.3
+   ],
+   [
+    "birch_b",
+    0.9
+   ],
+   [
+    "spruce_a",
+    1.0
+   ],
+   [
+    "pine_a",
+    1.2
+   ],
+   [
+    "pine_b",
+    0.8
+   ]
+  ],
+  "everon_conifer": [
+   [
+    "spruce_a",
+    2.0
+   ],
+   [
+    "spruce_b",
+    1.6
+   ],
+   [
+    "pine_a",
+    1.2
+   ],
+   [
+    "pine_b",
+    0.8
+   ],
+   [
+    "birch_a",
+    0.7
+   ],
+   [
+    "beech_a",
+    0.5
+   ],
+   [
+    "maple_a",
+    0.3
+   ]
+  ],
+  "everon_conifer_edge": [
+   [
+    "spruce_a",
+    1.3
+   ],
+   [
+    "spruce_b",
+    1.0
+   ],
+   [
+    "pine_a",
+    1.2
+   ],
+   [
+    "pine_b",
+    0.9
+   ],
+   [
+    "birch_a",
+    1.5
+   ],
+   [
+    "birch_b",
+    1.1
+   ],
+   [
+    "maple_a",
+    0.3
+   ]
+  ],
+  "everon_spruce": [
+   [
+    "spruce_a",
+    3.0
+   ],
+   [
+    "spruce_b",
+    3.0
+   ],
+   [
+    "birch_a",
+    0.15
+   ]
+  ],
+  "everon_spruce_edge": [
+   [
+    "spruce_a",
+    2.0
+   ],
+   [
+    "spruce_b",
+    2.0
+   ],
+   [
+    "birch_a",
+    0.8
+   ],
+   [
+    "birch_b",
+    0.6
+   ]
+  ],
+  "everon_pine": [
+   [
+    "pine_a",
+    2.6
+   ],
+   [
+    "pine_b",
+    2.6
+   ],
+   [
+    "birch_a",
+    0.25
+   ],
+   [
+    "spruce_a",
+    0.1
+   ]
+  ],
+  "everon_pine_edge": [
+   [
+    "pine_a",
+    2.0
+   ],
+   [
+    "pine_b",
+    2.0
+   ],
+   [
+    "birch_a",
+    0.9
+   ],
+   [
+    "birch_b",
+    0.6
+   ]
+  ],
+  "everon_birch": [
+   [
+    "birch_a",
+    2.6
+   ],
+   [
+    "birch_b",
+    2.6
+   ],
+   [
+    "pine_a",
+    0.25
+   ],
+   [
+    "oak_a",
+    0.15
+   ]
+  ],
+  "everon_birch_edge": [
+   [
+    "birch_a",
+    2.6
+   ],
+   [
+    "birch_b",
+    2.6
+   ],
+   [
+    "pine_a",
+    0.3
+   ],
+   [
+    "hornbeam_a",
+    0.3
+   ]
+  ],
+  "nogova": [
+   [
+    "maple_a",
+    2.0
+   ],
+   [
+    "oak_a",
+    1.5
+   ],
+   [
+    "oak_b",
+    1.1
+   ],
+   [
+    "hornbeam_a",
+    1.4
+   ],
+   [
+    "lime_a",
+    0.9
+   ],
+   [
+    "beech_a",
+    1.0
+   ],
+   [
+    "birch_a",
+    0.6
+   ],
+   [
+    "spruce_a",
+    0.5
+   ]
+  ],
+  "nogova_edge": [
+   [
+    "maple_a",
+    1.6
+   ],
+   [
+    "oak_a",
+    1.3
+   ],
+   [
+    "oak_b",
+    1.0
+   ],
+   [
+    "hornbeam_a",
+    1.0
+   ],
+   [
+    "lime_a",
+    0.7
+   ],
+   [
+    "beech_a",
+    0.8
+   ],
+   [
+    "birch_a",
+    1.6
+   ],
+   [
+    "birch_b",
+    1.0
+   ]
+  ],
+  "nogova_conifer": [
+   [
+    "spruce_a",
+    3.0
+   ],
+   [
+    "spruce_b",
+    2.6
+   ],
+   [
+    "pine_a",
+    0.6
+   ],
+   [
+    "birch_a",
+    0.3
+   ],
+   [
+    "maple_a",
+    0.2
+   ]
+  ],
+  "nogova_conifer_edge": [
+   [
+    "spruce_a",
+    2.0
+   ],
+   [
+    "spruce_b",
+    1.8
+   ],
+   [
+    "pine_a",
+    0.6
+   ],
+   [
+    "birch_a",
+    1.0
+   ],
+   [
+    "birch_b",
+    0.7
+   ],
+   [
+    "maple_a",
+    0.3
+   ]
+  ]
+ },
+ "blocks": [
+  {
+   "name": "les ctverec pruchozi_t1",
+   "seed": 11,
+   "mix": "everon",
+   "stands": [
+    {
+     "mix": "everon_broadleaf",
+     "seed": 111
+    },
+    {
+     "mix": "everon_conifer",
+     "seed": 211
+    },
+    {
+     "mix": "everon_spruce",
+     "seed": 311
+    },
+    {
+     "mix": "everon_pine",
+     "seed": 411
+    },
+    {
+     "mix": "everon_birch",
+     "seed": 511
+    }
+   ]
+  },
+  {
+   "name": "les ctverec pruchozi_t2",
+   "seed": 12,
+   "mix": "everon",
+   "stands": [
+    {
+     "mix": "everon_broadleaf",
+     "seed": 112
+    },
+    {
+     "mix": "everon_conifer",
+     "seed": 212
+    },
+    {
+     "mix": "everon_spruce",
+     "seed": 312
+    },
+    {
+     "mix": "everon_pine",
+     "seed": 412
+    },
+    {
+     "mix": "everon_birch",
+     "seed": 512
+    }
+   ]
+  },
+  {
+   "name": "les trojuhelnik pruchozi",
+   "seed": 13,
+   "mix": "everon_edge",
+   "stands": [
+    {
+     "mix": "everon_broadleaf_edge",
+     "seed": 113
+    },
+    {
+     "mix": "everon_conifer_edge",
+     "seed": 213
+    },
+    {
+     "mix": "everon_spruce_edge",
+     "seed": 313
+    },
+    {
+     "mix": "everon_pine_edge",
+     "seed": 413
+    },
+    {
+     "mix": "everon_birch_edge",
+     "seed": 513
+    }
+   ]
+  },
+  {
+   "name": "les_su_ctver_pruhozi_t1",
+   "seed": 21,
+   "mix": "malden"
+  },
+  {
+   "name": "les_su_ctver_pruhozi_t2",
+   "seed": 22,
+   "mix": "malden"
+  },
+  {
+   "name": "les_su_trojuhelnik",
+   "seed": 23,
+   "mix": "malden"
+  },
+  {
+   "name": "o\\tree\\les_nw_ctver_pruhozi_t1",
+   "seed": 31,
+   "mix": "nogova"
+  },
+  {
+   "name": "o\\tree\\les_nw_ctver_pruhozi_t2",
+   "seed": 32,
+   "mix": "nogova"
+  },
+  {
+   "name": "o\\tree\\les_nw_trojuhelnik",
+   "seed": 33,
+   "mix": "nogova_edge"
+  },
+  {
+   "name": "o\\tree\\les_nw_jehl_t1",
+   "seed": 34,
+   "mix": "nogova_conifer"
+  },
+  {
+   "name": "o\\tree\\les_nw_jehl_t2",
+   "seed": 35,
+   "mix": "nogova_conifer"
+  },
+  {
+   "name": "o\\tree\\les_nw_jehl_trojuhelnik",
+   "seed": 36,
+   "mix": "nogova_conifer_edge"
+  }
+ ],
+ "forestBlock": {
+  "treeLods": [
+   0,
+   1,
+   2,
+   3
+  ],
+  "resolutions": [
+   0.2,
+   0.8,
+   2.0,
+   6.0
+  ],
+  "cluster": 12.0,
+  "clusterCohesion": 0.4,
+  "interior": 16.0,
+  "interiorFloor": 0.35,
+  "scaleMin": 0.75,
+  "scaleMax": 1.25,
+  "leanMax": 5.0,
+  "crownAsym": 0.2,
+  "shadowCoarser": 0,
+  "variants": 1
+ },
+ "stands": {
+  "comment": "FOREST-MIX: each Everon block's 'stands' are its variants k = 1..5 (gb_<block>_op<k>.p3d); a placement takes variant k with the share shares[k] of the island, in warped patches of about 'cell' metres shared by neighbouring blocks (ModelCache::VariantFor). k = 0 is the block as before. Opt-in: OP_GROVE_FOREST_MIX=1.",
+  "names": [
+   "as before (mixed, every species)",
+   "oak-hornbeam-maple with spruce/pine",
+   "spruce-pine with birch",
+   "spruce plantation",
+   "pine stand",
+   "birch grove"
+  ],
+  "shares": [
+   0.6,
+   0.17,
+   0.13,
+   0.04,
+   0.03,
+   0.03
+  ],
+  "cell": 300,
+  "warp": 80,
+  "seed": 1117,
+  "optin": "OP_GROVE_FOREST_MIX"
+ }
+}

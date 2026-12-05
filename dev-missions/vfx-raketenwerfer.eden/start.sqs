@@ -1,0 +1,13 @@
+; @OP_VFXWeapons: the rocket launcher at a house wall in Morton on Everon, at dusk like the RedefineFX clip,
+; with two breakable concrete pillars in front of the wall. 12 rockets a magazine, 8 magazines.
+_u = _this select 0
+removeAllWeapons _u
+_n = 0
+#mags
+_u addMagazine "OP_VFX_RocketLauncher"
+_n = _n + 1
+? _n < 8 : goto "mags"
+_u addWeapon "OP_VFX_RocketLauncher"
+_u selectWeapon "OP_VFX_RocketLauncher"
+op_breakablePillar [5068, 3996, 0]
+op_breakablePillar [5077, 3995, 15]

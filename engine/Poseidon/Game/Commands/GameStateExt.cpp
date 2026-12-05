@@ -1,6 +1,9 @@
 
 #include <algorithm>
+#include <Poseidon/Game/Scripting/ScriptGame.hpp>
+#include <cmath>
 #include <Poseidon/Core/Config/EngineConfig.hpp>
+#include <Poseidon/Graphics/Core/Engine.hpp>
 #include <Poseidon/Core/Config/UserConfig.hpp>
 #include <Poseidon/Core/Version.hpp>
 #include <Poseidon/World/Scene/Object.hpp>
@@ -9,6 +12,7 @@
 #include <Poseidon/World/Scene/Fireplace.hpp>
 
 #include <Poseidon/Game/Commands/GameStateExt.hpp>
+#include <Poseidon/Game/Commands/GameStateExtEvents.hpp>
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
 
 #include <Poseidon/World/World.hpp>
@@ -16,6 +20,7 @@
 #include <Poseidon/Core/Global.hpp>
 #include <Poseidon/AI/VehicleAI.hpp>
 #include <Poseidon/AI/AI.hpp>
+#include <Poseidon/World/Entities/Infantry/Person.hpp>
 #include <Poseidon/AI/AIRadio.hpp>
 #include <Poseidon/UI/Map/UIMap.hpp>
 #include <Poseidon/World/Entities/Infantry/SoldierOld.hpp>
@@ -72,7 +77,7 @@ RString GameDataObject::GetText() const
     }
     // Arma 3 writes a named object as its variable name (str, format "%1"), and missions
     // compile code from that: format ["%1 getVariable 'BIS_cleared'", _logic].
-    if (Poseidon::Arma1Compat::Active() && Poseidon::Arma1Compat::Generation() >= 3)
+    if (Poseidon::Arma1Compat::Active() && ScriptDialectGame() >= 3)
     {
         const RString name = _value->GetVarName();
         if (name.GetLength() > 0)
@@ -517,6 +522,10 @@ GameValue DeleteIdentity(const GameState* state, GameValuePar oper1);
 GameValue DeleteStatus(const GameState* state, GameValuePar oper1);
 GameValue DialogClose(const GameState* state, GameValuePar oper1);
 GameValue DialogCreate(const GameState* state, GameValuePar oper1);
+// Open Poseidon's own arsenal (UI/OPArsenal/OPArsenalDisplay.cpp)
+GameValue OpArsenalOpen(const GameState* state, GameValuePar oper1);
+GameValue OpArsenalIsOpen(const GameState* state);
+GameValue OpArsenalSelfTest(const GameState* state, GameValuePar oper1);
 GameValue A1FindDisplay(const GameState* state, GameValuePar oper1);
 GameValue A1DisplayCtrl(const GameState* state, GameValuePar oper1, GameValuePar oper2);
 GameValue A1DisplaySetEventHandler(const GameState* state, GameValuePar oper1, GameValuePar oper2);
@@ -743,6 +752,11 @@ GameValue CamSetFOV(const GameState* state, GameValuePar oper1, GameValuePar ope
 GameValue CamSetFOVRange(const GameState* state, GameValuePar oper1, GameValuePar oper2);
 GameValue CamSetPos(const GameState* state, GameValuePar oper1, GameValuePar oper2);
 GameValue CamSetRelPos(const GameState* state, GameValuePar oper1, GameValuePar oper2);
+GameValue CamAttach(const GameState* state, GameValuePar oper1, GameValuePar oper2);
+GameValue ObjPlaneRoll(const GameState* state, GameValuePar oper1, GameValuePar oper2);
+GameValue ObjPlaneCeiling(const GameState* state, GameValuePar oper1, GameValuePar oper2);
+GameValue ObjSetLean(const GameState* state, GameValuePar oper1, GameValuePar oper2);
+GameValue ObjJump(const GameState* state, GameValuePar oper1);
 GameValue CamSetTargetObj(const GameState* state, GameValuePar oper1, GameValuePar oper2);
 GameValue CamSetTargetVec(const GameState* state, GameValuePar oper1, GameValuePar oper2);
 GameValue CenterSetFriend(const GameState* state, GameValuePar oper1, GameValuePar oper2);
@@ -867,6 +881,7 @@ GameValue ObjSetUnitPos(const GameState* state, GameValuePar oper1, GameValuePar
 GameValue ObjSetVectorDir(const GameState* state, GameValuePar oper1, GameValuePar oper2);
 GameValue ObjSetVectorDirectionAndUp(const GameState* state, GameValuePar oper1, GameValuePar oper2);
 GameValue ObjSetVectorUp(const GameState* state, GameValuePar oper1, GameValuePar oper2);
+GameValue ObjShipBarrage(const GameState* state, GameValuePar oper1, GameValuePar oper2);
 GameValue ObjSetVelocity(const GameState* state, GameValuePar oper1, GameValuePar oper2);
 GameValue ObjSideChat(const GameState* state, GameValuePar oper1, GameValuePar oper2);
 GameValue ObjSideRadio(const GameState* state, GameValuePar oper1, GameValuePar oper2);
@@ -1030,7 +1045,14 @@ bool A1TypeIsKindOf(const RString& type, const RString& base, bool className)
 {
     if (type.GetLength() == 0 || base.GetLength() == 0)
         return false;
-    if (CfgDerived(Pars.FindEntry("CfgVehicles"), type, base))
+    // a class is of its own kind -- also one outside CfgVehicles: a trigger is CWA's
+    // CfgNonAIVehicles EmptyDetector (Zone Restriction keeps the synchronised objects that are
+    // isKindOf "EmptyDetector"; it found none and made every unit a deserter)
+    if (stricmp(type, base) == 0 ||
+        (_strnicmp(type, "A1x_", 4) == 0 && stricmp((const char*)type + 4, base) == 0))
+        return true;
+    if (CfgDerived(Pars.FindEntry("CfgVehicles"), type, base) ||
+        CfgDerived(Pars.FindEntry("CfgNonAIVehicles"), type, base))
         return true;
     if (Poseidon::Arma1Compat::Active())
     {
@@ -1253,6 +1275,8 @@ static GameValue A1SwitchDo(const GameState* state, GameValuePar oper1, GameValu
     return sw.result;
 }
 
+bool ArmaCreateAmmo(const GameState* state, const RString& armaClass, GameValuePar where, GameValue& result);
+
 // Arma 1 createVehicle(Local): "#lightpoint" makes a script light (LGT-SCRIPT-001,
 // World/Scene/ScriptLight.hpp). "#particlesource" has no counterpart yet: objNull, and its
 // set* commands are ignored.
@@ -1270,6 +1294,9 @@ static GameValue A1VehCreate(const GameState* state, GameValuePar oper1, GameVal
         }
         return GameValueExt((Object*)nullptr);
     }
+    // Arma 2/3: an ammunition class makes its round (GameStateExtA3World.cpp)
+    if (GameValue shot; ArmaCreateAmmo(state, type, oper2, shot))
+        return shot;
     return VehCreate(state, oper1, oper2);
 }
 
@@ -1387,7 +1414,118 @@ static GameValue ScriptLightAttach(const GameState* state, GameValuePar oper1, G
         state->TypeError(GameArray, a[1].GetType());
         return NOTHING;
     }
+    // TUNNEL-LIGHT: an optional third element gives the beam direction -- a memory point the
+    // beam points AT (its offset minus the light's), or a model-space vector. With setLightCone
+    // the light becomes a spot; without a cone it stays a point light.
+    if (a.Size() >= 3)
+    {
+        Vector3 dir = VZero;
+        if (a[2].GetType() == GameString)
+        {
+            const RString name = a[2];
+            LODShape* shape = target->GetShape();
+            Shape* memory = shape ? shape->MemoryLevel() : nullptr;
+            const int index = memory ? memory->PointIndex(name) : -1;
+            if (index < 0)
+            {
+                LOG_WARN(Script, "lightAttachObject: no memory point '{}' on {}", (const char*)name,
+                         shape ? (const char*)shape->GetName() : "<no shape>");
+            }
+            else
+            {
+                dir = memory->Pos(index) - offset;
+            }
+        }
+        else if (a[2].GetType() == GameArray)
+        {
+            const GameArrayType& d = a[2];
+            if (d.Size() >= 3 && d[0].GetType() == GameScalar && d[1].GetType() == GameScalar &&
+                d[2].GetType() == GameScalar)
+            {
+                dir = Vector3(static_cast<float>(d[0]), static_cast<float>(d[1]), static_cast<float>(d[2]));
+            }
+        }
+        light->AttachTo(target, offset, dir);
+        return NOTHING;
+    }
     light->AttachTo(target, offset);
+    return NOTHING;
+}
+
+// TUNNEL-LIGHT: light setLightCone halfAngleDeg -- outer half-angle of the beam (Unreal's
+// outer_cone_angle). Needs a direction from lightAttachObject's third element; 0 = point light.
+static GameValue ScriptLightSetCone(const GameState*, GameValuePar oper1, GameValuePar oper2)
+{
+    Poseidon::ScriptLight* light = ScriptLightOf(oper1);
+    if (light)
+        light->SetCone(static_cast<float>(oper2));
+    return NOTHING;
+}
+
+// LAMP-CORE: light setLightSourceRadius metres -- the emitter's radius (Unreal's source_radius),
+// i.e. the flat part of the falloff. setLightBrightness keeps setting the intensity (core^2);
+// only the flat cap near the lamp shrinks. 0 = today's light (flat out to the core).
+static GameValue ScriptLightSetSourceRadius(const GameState*, GameValuePar oper1, GameValuePar oper2)
+{
+    Poseidon::ScriptLight* light = ScriptLightOf(oper1);
+    if (light)
+        light->SetSourceRadius(static_cast<float>(oper2));
+    return NOTHING;
+}
+
+// TUNNEL-HAZE-OPTION (owner 12.11.): setTunnelHaze n -- haze below ground, 0 = off, 1 = the measured
+// Fab look, up to 3 (Engine::SetTunnelHazeStrength). tunnelHaze -> the current strength. Both are
+// ordinary commands (missions, radio triggers, the dev console), not test-only. Backends without the
+// haze (GL33) keep the value and ignore it.
+static GameValue ScriptSetTunnelHaze(const GameState*, GameValuePar oper1)
+{
+    if (GEngine)
+        GEngine->SetTunnelHazeStrength(static_cast<float>(oper1));
+    return NOTHING;
+}
+
+// VBS1R-THAW (GameStateExtThaw.cpp)
+GameValue ThawSetAirCmd(const GameState* state, GameValuePar oper1, GameValuePar oper2);
+GameValue ThawSetMeltCmd(const GameState* state, GameValuePar oper1, GameValuePar oper2);
+GameValue ThawStateCmd(const GameState* state);
+
+static GameValue ScriptTunnelHaze(const GameState*)
+{
+    return GameValue(GEngine ? GEngine->GetTunnelHazeStrength() : 0.0f);
+}
+
+// TUNNEL-GRADE (owner 18.11.): setTunnelGrade [lut, strength, biasEV, saturation, vignette] -- the Unreal
+// tunnel's post-process grade below the ground (Engine::SetTunnelGrade). lut: path of Unreal's 256x16 LUT
+// strip (TGA/PNG) or "" for none; strength 0..1 (default 1); biasEV exposure bias in EV (default 0);
+// saturation a number or [r, g, b] or Unreal's [r, g, b, a] (a multiplies r, g, b; default 1); vignette
+// Unreal's VignetteIntensity (default 0). Every element is optional; [] switches the grade off.
+// The Fab tunnel's values: setTunnelGrade ["ue-export\textures\T_LUT_Grading.tga", 0.96, -2.5, [0.59, 1, 1, 1], 0.53]
+static GameValue ScriptSetTunnelGrade(const GameState*, GameValuePar oper1)
+{
+    if (!GEngine)
+        return NOTHING;
+    const GameArrayType& a = oper1;
+    auto num = [&](int i, float d)
+    { return a.Size() > i && a[i].GetType() == GameScalar ? static_cast<float>(a[i]) : d; };
+    RString lut;
+    if (a.Size() > 0 && a[0].GetType() == GameString)
+        lut = a[0];
+    float sat[3] = {1.0f, 1.0f, 1.0f};
+    if (a.Size() > 3 && a[3].GetType() == GameScalar)
+    {
+        sat[0] = sat[1] = sat[2] = static_cast<float>(a[3]);
+    }
+    else if (a.Size() > 3 && a[3].GetType() == GameArray)
+    {
+        const GameArrayType& v = a[3];
+        for (int c = 0; c < 3 && c < v.Size(); ++c)
+            if (v[c].GetType() == GameScalar)
+                sat[c] = static_cast<float>(v[c]);
+        if (v.Size() > 3 && v[3].GetType() == GameScalar)
+            for (float& c : sat)
+                c *= static_cast<float>(v[3]);
+    }
+    GEngine->SetTunnelGrade(lut.Data(), num(1, 1.0f), num(2, 0.0f), sat, num(4, 0.0f));
     return NOTHING;
 }
 
@@ -1696,15 +1834,74 @@ static GameValue A1IgnoredUnary(const GameState*, GameValuePar)
     return NOTHING;
 }
 
+void Arma2SetCtrlHandler(int idc, const char* event, const char* code); // GameStateExtA2.cpp
+
+// control ctrlSetEventHandler [event, code]: kept for Arma 2's map and dialogs; ignored before
+static GameValue A1CtrlSetEventHandler(const GameState*, GameValuePar oper1, GameValuePar oper2)
+{
+    if (ScriptDialectGame() != 2)
+        return NOTHING;
+    const GameArrayType& a = oper2;
+    if (a.Size() == 2 && a[0].GetType() == GameString && a[1].GetType() == GameString)
+        Arma2SetCtrlHandler(toInt((float)oper1), RString(a[0]), RString(a[1]));
+    return NOTHING;
+}
+
+// VBS1R-THERMAL (GameStateExtThermal.cpp)
+GameValue ThermalSetView(const GameState* state, GameValuePar oper1);
+GameValue ThermalViewCmd(const GameState* state);
+
+// WASSER-ZONEN (GameStateExtWaterZones.cpp)
+GameValue WaterZoneAdd(const GameState* state, GameValuePar oper1);
+GameValue WaterZoneRemove(const GameState* state, GameValuePar oper1);
+GameValue WaterZoneSetLevel(const GameState* state, GameValuePar oper1, GameValuePar oper2);
+GameValue WaterZoneSetSealed(const GameState* state, GameValuePar oper1, GameValuePar oper2);
+GameValue WaterZoneSetGroup(const GameState* state, GameValuePar oper1, GameValuePar oper2);
+GameValue WaterZoneList(const GameState* state);
+GameValue WaterZonesEnabledCmd(const GameState* state);
+
+// (from Open Malprave: GameStateExtDebugTools.cpp - test and debug tools)
+GameValue TriConfigText(const GameState* state, GameValuePar oper1);
+GameValue TriConfigClasses(const GameState* state, GameValuePar oper1);
+GameValue TriAllUnits(const GameState* state);
+GameValue TriAllUnitsNear(const GameState* state, GameValuePar oper1);
+GameValue TriLog(const GameState* state, GameValuePar oper1);
+GameValue TriVars(const GameState* state, GameValuePar oper1);
+GameValue TriVarsDiff(const GameState* state);
+GameValue TriCamRecord(const GameState* state, GameValuePar oper1);
+GameValue TriWeaponDir(const GameState* state, GameValuePar oper1);
+GameValue TriGridPos(const GameState* state, GameValuePar oper1);
+GameValue TriConfigSource(const GameState* state, GameValuePar oper1);
+GameValue TriSelectionPos(const GameState* state, GameValuePar oper1);
+GameValue TriDropStats(const GameState* state);
+GameValue TriScriptStats(const GameState* state);
+GameValue TriWorldView(const GameState* state, GameValuePar arg);
+GameValue TriDevPanelSelectWorld(const GameState* state);
+GameValue TriSoundOverlay(const GameState* state, GameValuePar arg);
+GameValue TriCpuSample(const GameState* state, GameValuePar arg);
+
 static const GameNular* GetExtNular(int& count)
 {
     static const GameNular ExtNular[] = {
+        GameNular(GameBool, "opArsenalIsOpen", OpArsenalIsOpen),
+#if POSEIDON_DIAG // (integration) the Open Malprave test tools: dev builds only, refused in multiplayer
+        GameNular(GameArray, "triAllUnits", TriAllUnits),       // (from Open Malprave)
+        GameNular(GameArray, "triVarsDiff", TriVarsDiff),       // (from Open Malprave)
+        GameNular(GameArray, "triDropStats", TriDropStats),     // (from Open Malprave)
+        GameNular(GameArray, "triScriptStats", TriScriptStats), // (from Open Malprave)
+        GameNular(GameScalar, "triDevPanelSelectWorld", TriDevPanelSelectWorld), // (from Open Malprave)
+#endif
         GameNular(GameObject, "player", Player),
         GameNular(GameObject, "objNull", ObjNull),
         GameNular(GameGroup, "grpNull", GrpNull),
         GameNular(GameScalar, "time", GameTime),
         GameNular(GameScalar, "dayTime", DayTime),
+        GameNular(GameScalar, "tunnelHaze", ScriptTunnelHaze),
+        GameNular(GameScalar, "thermalView", ThermalViewCmd), // VBS1R-THERMAL
+        GameNular(GameArray, "waterZones", WaterZoneList), // WASSER-ZONEN
+        GameNular(GameBool, "waterZonesEnabled", WaterZonesEnabledCmd), // WASSER-ZONEN
         GameNular(GameArray, "date", A1Date),
+        GameNular(GameArray, "thawState", ThawStateCmd), // VBS1R-THAW
         GameNular(GameString, "lineBreak", A1LineBreak),
         GameNular(GameString, "configFile", A1ConfigFile),
         GameNular(GameString, "missionConfigFile", A1MissionConfigFile),
@@ -1777,10 +1974,56 @@ static const GameNular* GetExtNular(int& count)
     return ExtNular;
 }
 
+// getSuppression unit -> 0..1 / unit setSuppression level: the engine's own suppression measure
+// (AIUnit: near misses, decaying), readable and settable by script. The A3 compat table answered
+// a constant 0. Ported from VBS1 Remastered (GPLv3) commit 381ba48.
+static AIUnit* SuppressionUnit(GameValuePar oper)
+{
+    Object* obj = GetObject(oper);
+    Person* man = dyn_cast<Person>(obj);
+    return man ? man->Brain() : nullptr;
+}
+
+static GameValue ObjGetSuppression(const GameState* state, GameValuePar oper1)
+{
+    AIUnit* unit = SuppressionUnit(oper1);
+    return unit ? unit->GetSuppression() : 0.0f;
+}
+
+static GameValue ObjSetSuppression(const GameState* state, GameValuePar oper1, GameValuePar oper2)
+{
+    AIUnit* unit = SuppressionUnit(oper1);
+    if (unit)
+    {
+        float want = oper2;
+        unit->SetSuppressionLevel(std::isfinite(want) ? std::clamp(want, 0.0f, 1.0f) : 0.0f);
+    }
+    return GameValue();
+}
+
 static const GameFunction* GetExtUnary(int& count)
 {
     static const GameFunction ExtUnary[] = {
+#if POSEIDON_DIAG // (integration) dev builds only, refused in multiplayer (DiagToolsRefusedInMp)
+        // (from Open Malprave: GameStateExtDebugTools.cpp)
+        GameFunction(GameString, "triConfigText", TriConfigText, GameString),
+        GameFunction(GameArray, "triConfigClasses", TriConfigClasses, GameString),
+        GameFunction(GameArray, "triUnitsNear", TriAllUnitsNear, GameArray),
+        GameFunction(GameNothing, "triLog", TriLog, GameString),
+        GameFunction(GameArray, "triVars", TriVars, GameString),
+        GameFunction(GameString, "triCamRecord", TriCamRecord, GameString),
+        GameFunction(GameArray, "triWeaponDir", TriWeaponDir, GameObject),
+        GameFunction(GameString, "triGridPos", TriGridPos, GameArray),
+        GameFunction(GameArray, "triConfigSource", TriConfigSource, GameString),
+        GameFunction(GameArray, "triSelectionPos", TriSelectionPos, GameArray),
+        GameFunction(GameScalar, "triWorldView", TriWorldView, GameArray),
+        GameFunction(GameString, "triSoundOverlay", TriSoundOverlay, GameScalar),
+        GameFunction(GameString, "triCpuSample", TriCpuSample, GameScalar),
+#endif
         GameFunction(GameBool, "isNull", ObjIsNull, GameObject),
+        GameFunction(GameNothing, "setThermalView", ThermalSetView, GameScalar), // VBS1R-THERMAL
+        GameFunction(GameScalar, "addWaterZone", WaterZoneAdd, GameArray), // WASSER-ZONEN
+        GameFunction(GameBool, "removeWaterZone", WaterZoneRemove, GameScalar), // WASSER-ZONEN
         GameFunction(GameScalar, "execVM", ScriptExecVMUnary, GameString),
         GameFunction(GameBool, "camPreloaded", A1CamPreloaded, GameObject),
         GameFunction(GameBool, "preloadSound", A1PreloadSound, GameString),
@@ -1788,6 +2031,8 @@ static const GameFunction* GetExtUnary(int& count)
         GameFunction(GameString, "compile", A1Compile, GameString),
         GameFunction(GameBool, "isPlayer", A1IsPlayer, GameObject),
         GameFunction(GameNothing, "selectPlayer", A1SelectPlayer, GameObject),
+        GameFunction(GameNothing, "setTunnelHaze", ScriptSetTunnelHaze, GameScalar),
+        GameFunction(GameNothing, "setTunnelGrade", ScriptSetTunnelGrade, GameArray),
         GameFunction(GameNothing, "scopeName", A1ScopeName, GameString),
         GameFunction(GameNothing, "breakOut", A1BreakOut, GameString),
         GameFunction(GameNothing, "breakTo", A1BreakTo, GameString),
@@ -1824,6 +2069,7 @@ static const GameFunction* GetExtUnary(int& count)
         GameFunction(GameNothing, "enableEnvironment", A1IgnoredUnary, GameBool),
         GameFunction(GameNothing, "lightDetachObject", ScriptLightDetach, GameObject),
         GameFunction(GameNothing, "reload", A1Reload, GameObject),
+        GameFunction(GameBool, "jump", ObjJump, GameObject),
         GameFunction(GameNothing, "terminate", ScriptTerminate, GameScalar),
         GameFunction(GameBool, "scriptDone", ScriptIsDone, GameScalar),
         GameFunction(GameBool, "waitUntil", ScriptWaitUntilUnscheduled, GameString),
@@ -1843,6 +2089,7 @@ static const GameFunction* GetExtUnary(int& count)
         GameFunction(GameScalar, "direction", ObjGetDir, GameObject),
         GameFunction(GameArray, "velocity", ObjGetVelocity, GameObject),
         GameFunction(GameScalar, "getDammage", ObjGetDammage, GameObject),
+        GameFunction(GameScalar, "getSuppression", ObjGetSuppression, GameObject),
         GameFunction(GameScalar, "getDamage", ObjGetDammage, GameObject), // one-M alias (cf. setDammage/setDamage)
         GameFunction(GameScalar, "damage", ObjGetDammage, GameObject),
         GameFunction(GameScalar, "speed", ObjGetSpeed, GameObject),
@@ -1912,7 +2159,7 @@ static const GameFunction* GetExtUnary(int& count)
         GameFunction(GameNothing, "playMusic", PlayMusic, GameString),
         GameFunction(GameNothing, "playMusic", PlayMusic, GameArray),
 
-        GameFunction(GameBool, "locked", ObjLocked, GameObject),
+        GameFunction(GameBool | GameScalar, "locked", ObjLocked, GameObject), // a number under Arma 3
         GameFunction(GameBool, "stopped", ObjStopped, GameObject),
         GameFunction(GameBool, "captive", ObjCaptive, GameObject),
 
@@ -1939,6 +2186,14 @@ static const GameFunction* GetExtUnary(int& count)
         GameFunction(GameNothing, "loadMission", LoadMission, GameString),
         GameFunction(GameNothing, "onPlayerConnected", OnPlayerConnected, GameString),
         GameFunction(GameNothing, "onPlayerDisconnected", OnPlayerDisconnected, GameString),
+        GameFunction(GameBool, "opArsenal", OpArsenalOpen, GameObject),
+        GameFunction(GameArray, "opArsenalSelfTest", OpArsenalSelfTest, GameObject),
+        GameFunction(GameScalar, "opAddEventHandler", OpAddEventHandler, GameArray),
+        GameFunction(GameBool, "opRemoveEventHandler", OpRemoveEventHandler, GameArray),
+        GameFunction(GameBool, "opLocalEvent", OpLocalEvent, GameArray),
+        GameFunction(GameBool, "opGlobalEvent", OpGlobalEvent, GameArray),
+        GameFunction(GameBool, "opServerEvent", OpServerEvent, GameArray),
+        GameFunction(GameBool, "opTargetEvent", OpTargetEvent, GameArray),
         GameFunction(GameNothing, "publicVariable", PublicVariable, GameString),
         GameFunction(GameNothing, "saveMission", SaveMission, GameString),
         GameFunction(GameNothing, "publicVariableArray", PublicVariable, GameString),
@@ -2127,6 +2382,8 @@ static const GameOperator* GetExtBinary(int& count)
 {
     static const GameOperator ExtBinary[] = {
         GameOperator(GameNothing, "setCaptive", function, ObjSetCaptive, GameObject, GameBool),
+        GameOperator(GameNothing, "setThaw", function, ThawSetAirCmd, GameScalar, GameScalar),      // VBS1R-THAW
+        GameOperator(GameNothing, "setSnowMelt", function, ThawSetMeltCmd, GameScalar, GameScalar), // VBS1R-THAW
         GameOperator(GameNothing, "setIdentity", function, ObjSetIdentity, GameObject, GameString),
         GameOperator(GameNothing, "setSpeaker", function, ObjSetSpeaker, GameObject, GameString),
         GameOperator(GameNothing, "setPitch", function, ObjSetPitch, GameObject, GameScalar),
@@ -2159,6 +2416,7 @@ static const GameOperator* GetExtBinary(int& count)
         GameOperator(GameNothing, "setVelocity", function, ObjSetVelocity, GameObject, GameArray),
         GameOperator(GameNothing, "setFormDir", function, GrpSetFormDir, GameObjectOrGroup, GameScalar),
         GameOperator(GameNothing, "setDammage", function, ObjSetDammage, GameObject, GameScalar),
+        GameOperator(GameNothing, "setSuppression", function, ObjSetSuppression, GameObject, GameScalar),
         GameOperator(GameNothing, "setDamage", function, ObjSetDammage, GameObject, GameScalar),
         GameOperator(GameNothing, "allowDammage", function, ObjAllowDammage, GameObject, GameBool),
         // Grammatically-correct one-M alias resolves to the same handler (cf. setDammage/setDamage).
@@ -2264,8 +2522,10 @@ static const GameOperator* GetExtBinary(int& count)
         GameOperator(GameString, ">>", comparison, A1ConfigChild, GameString, GameString),
         GameOperator(GameNothing, "breakOut", function, A1BreakOutWith, GameAny, GameString),
         GameOperator(GameString, "select", function, A1ConfigSelect, GameString, GameScalar),
-        GameOperator(GameScalar, "min", function, A1Min, GameScalar, GameScalar),
-        GameOperator(GameScalar, "max", function, A1Max, GameScalar, GameScalar),
+        // min/max bind like + and - (Arma's precedence table): `_pos nearEntities a max b` is
+        // `_pos nearEntities (a max b)` (the Vanguard missions' vehicle areas)
+        GameOperator(GameScalar, "min", soucet, A1Min, GameScalar, GameScalar),
+        GameOperator(GameScalar, "max", soucet, A1Max, GameScalar, GameScalar),
         GameOperator(GameNothing, "lookAt", function, A1LookAt, GameObjectOrArray, GameObject | GameArray),
         GameOperator(GameNothing, "enableAttack", function, A1IgnoredBinary, GameObjectOrGroup, GameBool),
         GameOperator(GameNothing, "camPreparePos", function, CamSetPos, GameObject, GameArray),
@@ -2285,6 +2545,9 @@ static const GameOperator* GetExtBinary(int& count)
         GameOperator(GameNothing, "setOvercast", function, SetOvercast, GameScalar, GameScalar),
         GameOperator(GameNothing, "setFog", function, SetFog, GameScalar, GameScalar),
         GameOperator(GameNothing, "setRain", function, SetRain, GameScalar, GameScalar),
+        GameOperator(GameNothing, "setWaterZoneLevel", function, WaterZoneSetLevel, GameScalar, GameScalar), // WASSER-ZONEN
+        GameOperator(GameNothing, "setWaterZoneSealed", function, WaterZoneSetSealed, GameScalar, GameBool), // WASSER-ZONEN
+        GameOperator(GameNothing, "setWaterZoneGroup", function, WaterZoneSetGroup, GameScalar, GameScalar), // WASSER-ZONEN
 
         GameOperator(GameNothing, "setFuel", function, ObjSetFuel, GameObject, GameScalar),
         GameOperator(GameNothing, "setFuelCargo", function, ObjSetFuelCargo, GameObject, GameScalar),
@@ -2304,7 +2567,7 @@ static const GameOperator* GetExtBinary(int& count)
         GameOperator(GameArray, "modelToWorld", function, A1ModelToWorld, GameObject, GameArray),
         GameOperator(GameNothing, "addVehicle", function, A1AddVehicle, GameGroup, GameObject),
         GameOperator(GameNothing, "setCameraInterest", function, A1IgnoredBinary, GameObject, GameScalar),
-        GameOperator(GameNothing, "ctrlSetEventHandler", function, A1IgnoredBinary, GameScalar, GameArray),
+        GameOperator(GameNothing, "ctrlSetEventHandler", function, A1CtrlSetEventHandler, GameScalar, GameArray),
         GameOperator(GameNothing, "doFSM", function, A1IgnoredBinary, GameObjectOrArray, GameArray),
         // execFSM: GameStateExtA2's (it runs the FSM). An ignoring entry here was matched
         // first and every scripted FSM -- the animals' agent tasks among them -- did nothing.
@@ -2319,6 +2582,8 @@ static const GameOperator* GetExtBinary(int& count)
         GameOperator(GameNothing, "setLightIntensity", function, ScriptLightSetIntensity, GameObject, GameScalar),
         GameOperator(GameNothing, "setLightAttenuation", function, ScriptLightSetAttenuation, GameObject, GameArray),
         GameOperator(GameNothing, "setLightDayLight", function, ScriptLightSetDayLight, GameObject, GameBool),
+        GameOperator(GameNothing, "setLightCone", function, ScriptLightSetCone, GameObject, GameScalar),
+        GameOperator(GameNothing, "setLightSourceRadius", function, ScriptLightSetSourceRadius, GameObject, GameScalar),
         GameOperator(GameNothing, "createUnit", function, UnitCreate, GameString, GameArray),
         GameOperator(GameObject, "createUnit", function, A1UnitCreate, GameGroup, GameArray),
         GameOperator(GameNothing, "setVehicleVarName", function, A1IgnoredBinary, GameObject, GameString),
@@ -2331,6 +2596,10 @@ static const GameOperator* GetExtBinary(int& count)
         GameOperator(GameObject, "camCreate", function, CamCreate, GameString, GameArray),
         GameOperator(GameNothing, "camSetPos", function, CamSetPos, GameObject, GameArray),
         GameOperator(GameNothing, "camSetRelPos", function, CamSetRelPos, GameObject, GameArray),
+        GameOperator(GameNothing, "camAttach", function, CamAttach, GameObject, GameArray),
+        GameOperator(GameBool, "planeRoll", function, ObjPlaneRoll, GameObject, GameScalar),
+        GameOperator(GameBool, "planeCeiling", function, ObjPlaneCeiling, GameObject, GameScalar),
+        GameOperator(GameNothing, "setLean", function, ObjSetLean, GameObject, GameScalar),
         GameOperator(GameNothing, "camSetFov", function, CamSetFOV, GameObject, GameScalar),
         GameOperator(GameNothing, "camSetFovRange", function, CamSetFOVRange, GameObject, GameArray),
 
@@ -2430,7 +2699,7 @@ static const GameOperator* GetExtBinary(int& count)
         GameOperator(GameNothing, "setWaypointPosition", function, WaypointSetPosition, GameArray, GameArray),
         GameOperator(GameNothing, "setWaypointType", function, WaypointSetType, GameArray, GameString),
         GameOperator(GameNothing, "waypointAttachVehicle", function, WaypointAttachVehicle, GameArray, GameObject),
-        GameOperator(GameNothing, "waypointAttachObject", function, WaypointAttachObject, GameArray, GameScalar),
+        GameOperator(GameNothing, "waypointAttachObject", function, WaypointAttachObject, GameArray, GameScalar | GameObject),
         GameOperator(GameNothing, "setWaypointHousePosition", function, WaypointSetHousePos, GameArray, GameScalar),
         GameOperator(GameNothing, "setWaypointCombatMode", function, WaypointSetCombatMode, GameArray, GameString),
         GameOperator(GameNothing, "setWaypointFormation", function, WaypointSetFormation, GameArray, GameString),
@@ -2444,6 +2713,7 @@ static const GameOperator* GetExtBinary(int& count)
         GameOperator(GameNothing, "setWaypointTimeout", function, WaypointSetTimeout, GameArray, GameArray),
         GameOperator(GameNothing, "showWaypoint", function, WaypointShow, GameArray, GameString),
         GameOperator(GameNothing, "setVectorUp", function, ObjSetVectorUp, GameObject, GameArray),
+        GameOperator(GameBool, "shipBarrage", function, ObjShipBarrage, GameObject, GameArray),
         GameOperator(GameNothing, "setVectorDir", function, ObjSetVectorDir, GameObject, GameArray),
         GameOperator(GameNothing, "setVectorDirAndUp", function, ObjSetVectorDirectionAndUp, GameObject, GameArray),
 

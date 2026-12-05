@@ -2,6 +2,7 @@
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/World/Terrain/Landscape.hpp>
 #include <Poseidon/World/Terrain/Roads.hpp>
+#include <Poseidon/World/Scene/ObjectClasses.hpp> // GRoadDensifyStats (ROAD-LOAD)
 #include <float.h>
 #include <Poseidon/Foundation/Common/FltOpts.hpp>
 #include <Poseidon/Foundation/Containers/Array2D.hpp>
@@ -9,6 +10,9 @@
 #include <Poseidon/Foundation/Framework/Log.hpp>
 #include <Poseidon/Foundation/Math/MathOpt.hpp>
 #include <Poseidon/Foundation/Memory/MemAlloc.hpp>
+#include <algorithm>
+#include <cmath>
+#include <unordered_map>
 
 namespace Poseidon
 {
@@ -33,6 +37,8 @@ RoadLink::RoadLink(Object* object, Vector3* pos, int c) : _object(object), _lock
 
 bool RoadLink::IsInside(Vector3Val pos, float size) const
 {
+    if (_wayHalfWidth > 0)
+        return IsWayInside(pos, size);
     Object* obj = _object;
     if (!obj)
     {
@@ -62,7 +68,7 @@ bool RoadLink::IsInside(Vector3Val pos, float size) const
     return minDist2 < Square(size);
 }
 
-inline RoadList& RoadNet::SelectRoadList(float x, float z)
+RoadList& RoadNet::SelectRoadList(float x, float z)
 {
     int xx = toIntFloor(x * InvLandGrid);
     int zz = toIntFloor(z * InvLandGrid);
@@ -97,6 +103,10 @@ RoadNet::~RoadNet() = default;
 
 void RoadNet::Scan(Landscape* land)
 {
+    // Array2D::Dim preserves old elements when dimensions match! A rebuild
+    // otherwise keeps dead/duplicate SRef<RoadLink> objects and cross-links
+    // them to new ways, eventually corrupting AI road traversal.
+    _roads.Clear();
     _roads.Dim(LandRange, LandRange);
     // insert all road objects into the road list
     int x, z;
@@ -301,7 +311,11 @@ void RoadNet::Connect()
                                         for (int ii = 0; ii < sCon; ii++)
                                         {
                                             float dist2 = (sPos[ii] - val).SquareSizeXZ();
-                                            if (dist2 < Square(maxDistCon))
+                                            // Generated ways never steal an endpoint slot that is already taken
+                                            // (three way links can meet at one node; ConnectWayJunctions adds the
+                                            // extra branches). Legacy P3D pairs keep their original behaviour.
+                                            const bool keepTaken = road->IsWay() || sRoad->IsWay();
+                                            if ((!keepTaken || !sRoad->Connections()[ii]) && dist2 < Square(maxDistCon))
                                             {
 #if DIAGS
                                                 LOG_DEBUG(World, "Connect {:x}:{} - {:x}:{}", (uintptr_t)road, i,
@@ -347,6 +361,10 @@ void RoadNet::Connect()
             for (int i = 0; i < n; i++)
             {
                 RoadLink* item = list[i];
+                // OSM ways connect only through shared endpoints. Do not
+                // snap nearby parallel lanes or grade-separated crossings.
+                if (item->IsWay())
+                    continue;
                 for (int j = 0; j < item->NConnections(); j++)
                 {
                     if (!item->Connections()[j])
@@ -370,7 +388,7 @@ void RoadNet::Connect()
                                 {
                                     // check connection with all connection points of tItem
                                     RoadLink* tItem = tList[ii];
-                                    if (tItem == item)
+                                    if (tItem->IsWay() || tItem == item)
                                     {
                                         continue;
                                     }
@@ -487,25 +505,27 @@ bool operator<=(RoadNode& a, RoadNode& b)
 
 typedef HeapArray<RoadNode*, MemAllocSS> RoadOpenList;
 
+// Generated ways can create many thousands of road links. Previously every
+// A* successor scanned all visited nodes, giving O(N^2) path lookup cost.
+// AI preview starts navigation immediately, so this could stall badly.
 class RoadNodeContainer : public AutoArray<SRef<RoadNode>>
 {
-  public:
-    RoadNode* Find(RoadLink* link) const;
-};
+    std::unordered_map<RoadLink*, RoadNode*> _visited;
 
-RoadNode* RoadNodeContainer::Find(RoadLink* link) const
-{
-    int i, n = Size();
-    for (i = 0; i < n; i++)
+  public:
+    RoadNode* Find(RoadLink* link) const
     {
-        RoadNode* node = Get(i);
-        if (node->road == link)
-        {
-            return node;
-        }
+        auto it = _visited.find(link);
+        return it == _visited.end() ? nullptr : it->second;
     }
-    return nullptr;
-}
+
+    void AddNode(RoadNode* node)
+    {
+        PoseidonAssert(node && node->road);
+        _visited.emplace(node->road, node); // first wins, as the old linear Find did
+        Add(node);
+    }
+};
 
 inline float RoadCost(Vector3Par from, Vector3Par to)
 {
@@ -580,9 +600,9 @@ bool RoadNet::SearchPath(Vector3Par from, Vector3Par to, RoadPathArray& path, fl
                 if (item->IsInside(to, prec))
                 {
                     best = new RoadNode;
-                    container.Add(best);
                     best->parent = nullptr;
                     best->road = item;
+                    container.AddNode(best); // key must be initialized before insertion
                     best->pos = to;                                             // item->PosConnections()[jBest];
                     best->cost = item->GetCenter().Distance(to) * COST_NO_ROAD; // * sqrt(minDist2);
                     best->heur = RoadHeur(best->pos, from);
@@ -606,12 +626,20 @@ bool RoadNet::SearchPath(Vector3Par from, Vector3Par to, RoadPathArray& path, fl
     while (true) // search cycle
     {
         bool ok = openList.HeapRemoveFirst(best);
-        if (!ok || ++iter > MAX_ITER)
+        // A generated way can contain thousands of short segments. Keep the
+        // legacy cap for old maps, scale the budget for polyline networks.
+        const int maxIterations = _waySegments.empty() ? MAX_ITER
+            : std::min(200000, std::max(MAX_ITER, static_cast<int>(_waySegments.size()) * 2));
+        if (!ok || ++iter > maxIterations)
         {
             goto PathNotFound;
         }
 
-        if (best->road->IsInside(from, 0))
+        // Unlike P3D roadway polygons, generated ways represent a
+        // terrain strip. A car may begin just beside the strip; the
+        // caller's precision must apply at BOTH ends of the search.
+        const float startTolerance = best->road->IsWay() ? floatMax(prec, 0.f) : 0.f;
+        if (best->road->IsInside(from, startTolerance))
         {
             // best is the first node of result path
             goto PathFound;
@@ -659,9 +687,9 @@ bool RoadNet::SearchPath(Vector3Par from, Vector3Par to, RoadPathArray& path, fl
             else
             {
                 cur = new RoadNode;
-                container.Add(cur);
                 cur->parent = best;
                 cur->road = item;
+                container.AddNode(cur); // avoid indexing uninitialized road pointers
                 cur->pos = pos;
                 cur->cost = cost;
                 cur->heur = RoadHeur(pos, from);
@@ -706,6 +734,9 @@ PathNotFound:
 #if DIAGS
     LOG_DEBUG(World, "  path not found at {} iters", iter);
 #endif
+    if (!_waySegments.empty())
+        LOG_DEBUG(AI, "Generated road route unavailable from ({:.1f}, {:.1f}) to ({:.1f}, {:.1f}), precision {:.1f}, visited {} links",
+                  from.X(), from.Z(), to.X(), to.Z(), prec, container.Size());
     return false;
 
 PathFound:
@@ -850,9 +881,47 @@ bool RoadNet::IsLocked(Vector3Par pos, float size) const
 void RoadNet::Build(Landscape* land)
 {
     Scan(land);
+    LoadWays(land); // optional <world>.ways sidecar (RoadWays.cpp); no-op without one
     Connect();
+    ConnectWayJunctions();
     Optimize();
     Compact();
+    _builtForLandscape = land;
+    {
+        const char* name = land->GetName();
+        _builtForName = name ? name : "";
+    }
+    // How much road the AI's road paths (SearchPath) can use. On a world whose objects stream
+    // in around the camera the road pieces are not there yet when this runs (elek2: cars on
+    // Chernarus plan the operative path's half speed).
+    int links = 0, ends = 0, open = 0;
+    for (int x = 0; x < LandRange; x++)
+        for (int z = 0; z < LandRange; z++)
+        {
+            RoadList& list = _roads(x, z);
+            for (int o = 0; o < list.Size(); o++)
+            {
+                RoadLink* road = list[o];
+                ++links;
+                for (int i = 0; i < road->NConnections(); i++)
+                {
+                    ++ends;
+                    open += road->Connections()[i] ? 0 : 1;
+                }
+            }
+        }
+    LOG_INFO(World, "Road net: {} links, {} ends, {} unconnected", links, ends, open);
+    // ROAD-LOAD: did the road models get their model-space cut (RoadType), and at what grid? Absent
+    // grid = no road model was built under the GPU conform, which is not the same as "0 faces added".
+    if (GRoadDensifyStats.models > 0)
+    {
+        if (GRoadDensifyStats.gridMetres > 0.0f)
+            LOG_INFO(World, "Road models: {} cut to a {:.2f} m grid for the GPU conform, +{} faces (WGR_ROAD_DENSIFY_M=0 = off)",
+                     GRoadDensifyStats.models, GRoadDensifyStats.gridMetres, GRoadDensifyStats.addedFaces);
+        else
+            LOG_INFO(World, "Road models: {} not cut (GPU conform off, or WGR_ROAD_DENSIFY_M=0)", GRoadDensifyStats.models);
+        GRoadDensifyStats = {};
+    }
 }
 
 SRef<RoadNet> GRoadNet; // global instance

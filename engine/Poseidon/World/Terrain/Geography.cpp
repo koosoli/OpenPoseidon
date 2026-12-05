@@ -15,6 +15,7 @@
 #include <Poseidon/Foundation/Common/FltOpts.hpp>
 #include <Poseidon/Foundation/Containers/Array.hpp>
 #include <Poseidon/Foundation/Containers/Array2D.hpp>
+#include <Poseidon/Foundation/Framework/AppFrame.hpp>
 #include <Poseidon/Foundation/Framework/DebugLog.hpp>
 #include <Poseidon/Foundation/Framework/GlobalAlive.hpp>
 #include <Poseidon/Foundation/Math/Math3D.hpp>
@@ -256,14 +257,83 @@ void Landscape::AccumulateGeographyForObject(Object* obj)
     }
 }
 
+// Generated road ways (RoadWays.cpp, ported from svamp3717's CWR-CE branch): mark the same
+// geography road flag as legacy road objects. Used by AI terrain costs, vegetation and
+// terrain subdivision; existing WRP flags are preserved. No-op without a .ways sidecar.
+void Landscape::StampWayGeography()
+{
+    if (!GRoadNet || !GRoadNet->HasWays())
+        return;
+    const float tolerance = _landGrid * 0.707107f;
+    for (int z = 0; z < _landRange; ++z)
+        for (int x = 0; x < _landRange; ++x)
+        {
+            const float worldX = (x + 0.5f) * _landGrid;
+            const float worldZ = (z + 0.5f) * _landGrid;
+            if (!GRoadNet->WaySurface(worldX, worldZ, tolerance))
+                continue;
+            GeographyInfo& geog = _geography(x, z);
+            geog.u.road = true;
+            geog.u.full = false;
+            if (geog.u.gradient > 5)
+                geog.u.gradient = 5;
+            if (geog.u.howManyObjects > 2)
+                geog.u.howManyObjects = 2;
+        }
+}
+
+// Refresh generated road geometry after terrain height edits or resampling, rather than
+// leaving strips at obsolete elevations. The XY graph and geography footprint are unchanged.
+void Landscape::RefreshWayTerrain()
+{
+    _roadWayGeometryDirty = false;
+    if (!GRoadNet || !GRoadNet->HasWays())
+        return;
+    GRoadNet->RefreshWayHeights(this);
+}
+
 void Landscape::InitGeography()
 {
-    GRoadNet = new RoadNet;
-    GRoadNet->Build(this);
+    // Arma 2 worlds stream their objects in around the camera, long after this: the road net
+    // below found no road, so every AI car planned the operative path at the off-road price
+    // (elek2: HMMWV 44 of the original's 93 km/h on Chernarus; WGR_OBJECT_STREAMING=0, all
+    // objects made at load, 80-90). The world's own road pieces are made resident first,
+    // without drawing them (ResolvePlacement), so they stay for the road net and the operative
+    // map's road items wherever the camera is. OP_A2_ROADNET=0: as before.
+    static const bool roadObjects = [] {
+        const char* e = std::getenv("OP_A2_ROADNET");
+        return !(e && *e == '0');
+    }();
+    if (!_modernRoadPlacements.empty() && (!roadObjects || !_modernObjectStreaming))
+        LOG_INFO(World, "Arma 2 road net: {} road pieces not made resident (OP_A2_ROADNET {}, streaming {})",
+                 _modernRoadPlacements.size(), roadObjects ? "on" : "off", _modernObjectStreaming);
+    if (roadObjects && _modernObjectStreaming && !_modernRoadPlacements.empty())
+    {
+        const DWORD t0 = Poseidon::Foundation::GlobalTickCount();
+        int made = 0, network = 0;
+        for (uint32_t index : _modernRoadPlacements)
+            if (Object* o = ResolvePlacement(index, false))
+            {
+                ++made;
+                network += o->GetType() == Network ? 1 : 0;
+            }
+        LOG_INFO(World, "Arma 2 road net: {} of {} road pieces resident ({} of road class) in {} ms", made,
+                 _modernRoadPlacements.size(), network, Poseidon::Foundation::GlobalTickCount() - t0);
+    }
+    _roadWayGeometryDirty = false;
+    // Editor preview can invoke InitGeography again on the same world while AI is already
+    // present. Replacing a RoadNet that carries generated ways would invalidate the RoadLink
+    // pointers the AI holds. Worlds without a .ways sidecar rebuild every time, as before.
+    if (!GRoadNet || !(GRoadNet->HasWays() && GRoadNet->IsBuiltFor(this)))
+    {
+        GRoadNet = new RoadNet;
+        GRoadNet->Build(this);
+    }
 
     // check if randomization etc. is valid
     if (_mountains.Size() > 0)
     {
+        StampWayGeography();
         // all data loaded from file
         // no additional processing required
         return;
@@ -543,6 +613,7 @@ void Landscape::InitGeography()
         }
     }
 
+    StampWayGeography();
     ReplaceObjects(name);
 
     I_AM_ALIVE();
@@ -557,6 +628,11 @@ struct ReplaceObjectInfo
 {
     Ref<LODShapeWithShadow> replace;
     RefArray<LODShapeWithShadow> with;
+    // START-UP (owner 2026-11-10): the "with" shapes load only when the world really holds a "replace" object.
+    // CfgWorlds ReplaceObjects names the passable forests for EVERY world; loading them up front cost 4-6 s per
+    // world switch (the generated MLOD forest blocks), even on a world with no forest at all.
+    AutoArray<RString> withNames;
+    bool withLoaded = false;
     bool center;
 };
 
@@ -596,12 +672,11 @@ void Landscape::ReplaceObjects(RString name)
         RString value = cls >> "replace";
         info.replace = Shapes.New(value, false, true);
         int m = (cls >> "with").GetSize();
-        info.with.Realloc(m);
-        info.with.Resize(m);
+        info.withNames.Realloc(m);
+        info.withNames.Resize(m);
         for (int j = 0; j < m; j++)
         {
-            RString value = (cls >> "with")[j];
-            info.with[j] = Shapes.New(value, false, true);
+            info.withNames[j] = (cls >> "with")[j];
         }
         info.center = cls.FindEntry("center") ? cls >> "center" : false;
     }
@@ -635,6 +710,17 @@ void Landscape::ReplaceObjects(RString name)
                 {
                     if (replace[i].replace == shape)
                     {
+                        if (!replace[i].withLoaded)
+                        {
+                            ReplaceObjectInfo& info = replace[i];
+                            info.withLoaded = true;
+                            info.with.Realloc(info.withNames.Size());
+                            info.with.Resize(info.withNames.Size());
+                            for (int w = 0; w < info.withNames.Size(); w++)
+                            {
+                                info.with[w] = Shapes.New(info.withNames[w], false, true);
+                            }
+                        }
                         Matrix4 transform = obj->Transform();
                         int id = obj->ID();
                         bool idUsed = false;

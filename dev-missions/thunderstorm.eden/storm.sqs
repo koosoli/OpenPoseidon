@@ -1,0 +1,57 @@
+; LIGHTNING-002 capture harness: a thunderstorm on Everon, the camera on the field north of the
+; fire-barrage patch looking south. scripts/Capture-Thunderstorm.ps1 sets the hour and, for the new
+; storm, POSEIDON_LIGHTNING_TEST so a strike lands ~2 km in front of the camera at mission time 12 s
+; (and every 8 s after), slowed by POSEIDON_LIGHTNING_TIMESCALE so its phases span several frames.
+; The 2001 storm (POSEIDON_LIGHTNING=0 or an older build) cannot be aimed: its frames are whatever
+; strikes the random schedule puts near the camera.
+player setPos [5300, 4300, 0]
+~11.8
+triScreenshot "s00"
+~0.25
+triScreenshot "s01"
+~0.25
+triScreenshot "s02"
+~0.25
+triScreenshot "s03"
+~0.25
+triScreenshot "s04"
+~0.25
+triScreenshot "s05"
+~0.25
+triScreenshot "s06"
+~0.25
+triScreenshot "s07"
+~0.25
+triScreenshot "s08"
+~0.25
+triScreenshot "s09"
+~0.25
+triScreenshot "s10"
+~0.25
+triScreenshot "s11"
+~0.25
+triScreenshot "s12"
+~0.25
+triScreenshot "s13"
+~0.25
+triScreenshot "s14"
+~0.25
+triScreenshot "s15"
+~1
+triScreenshot "s16"
+~2
+triScreenshot "s17"
+~1
+triScreenshot "s18"
+~1
+triScreenshot "s19"
+~1
+triScreenshot "s20"
+~1
+triScreenshot "s21"
+~1
+triScreenshot "s22"
+~1
+triScreenshot "s23"
+~10
+triEndTest

@@ -1,0 +1,17 @@
+# GROVE-FROM-MEGAPLANTS S1 variant of ../forest/forest-lime.species (design notes section 5):
+# lime is distichous as the beech: the beech numbers, scaled to its own per_metre.
+# S1 only: flat sprays (level flatten=, leaves face_up=); growth as today.
+# Not used by any recipe of the default packs (default off until the owner has seen the sheets).
+# GROVE-LOOK2 round 8: level-1 length x0.87 and leaf clump +0.1 over round 7 (gaps between crowns: offline
+# lit floor of the Everon stand 0.195 -> 0.344, docs/handover/GROVE-LOOK2.md round 8).
+# Forest-grown small-leaved lime (Tilia cordata): the CWA linden (tree_str_lipa) at 22 m in a
+# stand, crown from 40 % of the height. Base species: solstice-cwa-lipa.
+height 22
+trunk radius=0.34 flare=0.45 gnarl=0.05
+crown round
+bark oak_bark
+level per_metre=2.4 span=0.40..0.97 angle=50..32 length=0.261 taper=0.3 radius=0.5 upturn=0.15 droop=0 gnarl=0.2 whorl=0
+level per_metre=2.6 span=0.2..0.97 angle=45..45 length=0.42 taper=0.3 radius=0.6 upturn=0 droop=0 gnarl=0.3 whorl=0 flatten=0.9
+level per_metre=6 span=0.2..1 angle=38..38 length=0.36 taper=0.3 radius=0.6 upturn=0 droop=0.2 gnarl=0.4 whorl=0 flatten=0.9
+terminal on
+leaves broadleaf_leaves per_metre=44 length=0.08..0.12 width=0.6 variants=0.5,0.3,0.15,0.05 normals=0.5 clump=0.60 clump_size=2 clump_vertical=8 clump_keep=0.4 face_up=0.7

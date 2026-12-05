@@ -53,6 +53,11 @@ struct KeyboardState
     // userInputEnabled: false suppresses all input (discards buffer)
     void Update(DWORD sysTime, DWORD timeDelta, bool userInputEnabled);
 
+    // A mission's own key handlers (Arma 2's (findDisplay 46) displayAddEventHandler
+    // ["KeyDown", ...]): asked for every buffered key event in Update, before the game sees
+    // it; a true answer keeps the key from the game. Null when nothing is installed.
+    static inline bool (*s_missionKeyHook)(int scancode, bool down, const KeyboardState& state) = nullptr;
+
     void ForgetKeys();
 
   private:

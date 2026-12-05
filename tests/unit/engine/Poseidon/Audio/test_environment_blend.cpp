@@ -310,7 +310,7 @@ TEST_CASE("EnvBlend: a zero-length frame moves nothing and does not divide",
     CHECK(std::isfinite(EnvironmentBlendFactor(0.0f)));
 }
 
-TEST_CASE("EnvBlend: the blend factor is in [0,1), which is why it cannot overshoot",
+TEST_CASE("EnvBlend: the blend factor stays from 0 up to but not including 1, which is why it cannot overshoot",
           "[Audio][EAX][EnvBlend]")
 {
     for (const float dt : {0.0f, 0.001f, 1.0f / 240.0f, 1.0f / 60.0f, 0.1f, 0.25f, 5.0f, 1000.0f})

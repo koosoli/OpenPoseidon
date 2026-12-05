@@ -138,6 +138,52 @@ fn cs_inject(
     }
 }
 
+// FIRE-GHOSTS: the smoke of fire boxes given up to new bursts (fire_ghost.wgsl cs_ghost wrote each
+// as a lattice of puffs). Each frame they are written after the frame's own puffs, carried on by
+// their box's drift, swelling and thinning, so cs_inject draws them like any other puff.
+struct GhostParams {
+    // per slot: (drift x, rise, drift z (m/s), age s), (strength 0..1, swell 1/s, 0, 0)
+    slots: array<vec4<f32>, 48>,
+    // x: the first puff written (the frame's own puff count), y: density scale, z: extinction,
+    // w: puffs per slot
+    info: vec4<f32>,
+};
+@group(2) @binding(0) var<uniform> GP: GhostParams;
+@group(2) @binding(1) var<storage, read> ghostBase: array<vec4<f32>>;
+@group(2) @binding(2) var<storage, read_write> blobsOut: array<vec4<f32>>;
+
+@compute @workgroup_size(64)
+fn cs_ghost_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let per = u32(GP.info.w);
+    let k = gid.x;
+    if (k >= per * 24u) { return; }
+    let slot = k / per;
+    let d = GP.slots[slot * 2u];
+    let e = GP.slots[slot * 2u + 1u];
+    let base = ghostBase[k * 2u];
+    let dn = ghostBase[k * 2u + 1u];
+    let out = (u32(GP.info.x) + k) * 2u;
+    if (e.x <= 0.0 || dn.x <= 0.0) {
+        blobsOut[out] = vec4<f32>(0.0, 0.0, 0.0, 0.05);
+        blobsOut[out + 1u] = vec4<f32>(0.0);
+        return;
+    }
+    let age = d.w;
+    let r = base.w * (1.0 + e.y * age);
+    // GHOST-SCATTER (e.z, 1/s; 0: off): each puff wanders off on its own heading at e.z of its radius a second, so the
+    // handed-over cloud spreads and breaks up as it thins instead of flying on as one rigid set
+    let kh = k * 2654435761u;
+    let wander = (vec3<f32>(f32(kh & 1023u), f32((kh >> 10u) & 1023u), f32((kh >> 20u) & 1023u)) / 1023.0 - 0.5)
+        * vec3<f32>(2.0, 1.0, 2.0) * (e.z * base.w * age);
+    // the extinction the lattice cell had, as cs_inject's per-puff optical density: a lattice of
+    // these kernels (spacing h, radius r) sums to 0.957 r^3 / h^3 of one peak
+    let dnx = dn.x * dn.y / (max(GP.info.y * GP.info.z, 1e-6) * 0.957 * r * r) * e.x;
+    // SMOKE-WIND: d.xyz is how far the puffs have drifted (m), integrated on the CPU against the
+    // wind as it changes (it was a fixed drift times the age)
+    blobsOut[out] = vec4<f32>(base.xyz + d.xyz + wander, r);
+    blobsOut[out + 1u] = vec4<f32>(dnx, 0.0, dn.z, 0.0);
+}
+
 @compute @workgroup_size(4, 4, 4)
 fn cs_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     let d = vec3<u32>(P.dims_steps.xyz);
@@ -314,6 +360,11 @@ fn fs_march(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_composite(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    return composite_at(frag.xy, textureLoad(scene_depth, vec2<i32>(frag.xy), 0));
+}
+
+// The bilateral composite of one full-res pixel against the surface depth `my_depth`.
+fn composite_at(frag_xy: vec2<f32>, my_depth: f32) -> vec4<f32> {
     let low = vec2<i32>(P.sizes.xy);
     let full_size = max(P.sizes.zw, vec2<f32>(1.0, 1.0));
     let ratio = P.sizes.xy / full_size;
@@ -324,8 +375,7 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     // into a 2x2 checkerboard across the whole surface. Weighting the four instead averages
     // the jitter away, which is what the jitter is for, while the depth term still stops
     // smoke that marched past a foreground silhouette bleeding back over it.
-    let my_depth = textureLoad(scene_depth, vec2<i32>(frag.xy), 0);
-    let f = frag.xy * ratio - 0.5;
+    let f = frag_xy * ratio - 0.5;
     let base = floor(f);
     let frac = f - base;
     let bi = vec2<i32>(base);
@@ -355,4 +405,100 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     // Premultiplied: the pipeline blends src * 1 + dst * srcAlpha, so alpha carries the
     // ray's surviving transmittance and rgb the light the volume added.
     return acc / wsum;
+}
+
+// (OP, AA-SMOKE-MS, 2026-11-05) The composite is a full-screen draw over the MSAA scene: one
+// shade per pixel, written to every sample, against the farthest-sample depth. Where smoke stands
+// behind a silhouette (a column of smoke behind a tree or a roof) every edge pixel took the far
+// side's smoke on all its samples, the near object's included, and the edge turned into stairs --
+// the same failure AA-HORIZON fixed for the clouds. Here a pixel's samples are split into a near
+// and a far cluster (geometric mean of the nearest and farthest depth): the main draw shades the
+// far cluster (or the whole pixel when its depths agree), the edge draw the near cluster, each
+// through @builtin(sample_mask). Pixels the smoke does not touch leave after the four low-res
+// march loads, before any multisampled read.
+override ms_count: u32 = 4u;
+@group(1) @binding(4) var scene_depth_ms: texture_depth_multisampled_2d;
+
+struct MsOut {
+    @location(0) color: vec4<f32>,
+    @builtin(sample_mask) mask: u32,
+};
+
+struct MsSplit {
+    near: u32,      // samples of the near cluster (0 = depths agree, shade the pixel once)
+    d_near: f32,    // nearest sample's depth (reversed-Z: larger = nearer)
+    d_far: f32,     // farthest sample's depth (0 = sky)
+};
+
+fn ms_all() -> u32 {
+    return (1u << ms_count) - 1u;
+}
+
+fn ms_split(px: vec2<i32>) -> MsSplit {
+    var r: MsSplit;
+    r.near = 0u;
+    r.d_near = 0.0;
+    r.d_far = 1.0;
+    for (var s = 0u; s < ms_count; s = s + 1u) {
+        let d = textureLoad(scene_depth_ms, px, i32(s));
+        r.d_near = max(r.d_near, d);
+        r.d_far = min(r.d_far, d);
+    }
+    // Depth is ~1/distance, so this compares relative distance: under 8 % apart is one surface.
+    if (r.d_near <= 0.0 || (r.d_near - r.d_far) < 0.08 * r.d_near) {
+        return r;
+    }
+    let mid = sqrt(r.d_near * max(r.d_far, 0.0));
+    for (var s = 0u; s < ms_count; s = s + 1u) {
+        if (textureLoad(scene_depth_ms, px, i32(s)) > mid) {
+            r.near = r.near | (1u << s);
+        }
+    }
+    return r;
+}
+
+// True when none of the four low-res march texels around this pixel carries smoke.
+fn smoke_clear(frag_xy: vec2<f32>) -> bool {
+    let low = vec2<i32>(P.sizes.xy);
+    let full_size = max(P.sizes.zw, vec2<f32>(1.0, 1.0));
+    let bi = vec2<i32>(floor(frag_xy * (P.sizes.xy / full_size) - 0.5));
+    var clear = true;
+    for (var j = 0; j < 4; j = j + 1) {
+        let c = clamp(bi + vec2<i32>(j & 1, j >> 1), vec2<i32>(0, 0), low - vec2<i32>(1, 1));
+        let m = textureLoad(march_result, c, 0);
+        clear = clear && m.a > 0.999 && dot(m.rgb, vec3<f32>(1.0)) < 1.0e-5;
+    }
+    return clear;
+}
+
+@fragment
+fn fs_composite_ms(@builtin(position) frag: vec4<f32>) -> MsOut {
+    var o: MsOut;
+    o.mask = ms_all();
+    if (smoke_clear(frag.xy)) {
+        o.color = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        return o;
+    }
+    let px = vec2<i32>(frag.xy);
+    let k = ms_split(px);
+    o.color = composite_at(frag.xy, k.d_far);
+    if (k.near != 0u) {
+        o.mask = ms_all() & ~k.near;
+    }
+    return o;
+}
+
+@fragment
+fn fs_composite_ms_edge(@builtin(position) frag: vec4<f32>) -> MsOut {
+    if (smoke_clear(frag.xy)) {
+        discard;
+    }
+    let k = ms_split(vec2<i32>(frag.xy));
+    if (k.near == 0u) {
+        discard;
+    }
+    var o: MsOut;
+    o.color = composite_at(frag.xy, k.d_near);
+    o.mask = k.near;
+    return o;
 }

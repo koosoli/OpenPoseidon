@@ -23,12 +23,19 @@
 namespace Poseidon
 {
 class LightPointOnVehicle;
+class LightReflectorOnVehicle;
+class Light;
 
 class ScriptLight : public Object
 {
     typedef Object base;
 
     Ref<LightPointOnVehicle> _light;
+    //! TUNNEL-LIGHT: the same light as a spot when a cone and a direction are set
+    //! (lightAttachObject [obj, "pos", "dirPoint"] + setLightCone). Exactly one of the two is live.
+    Ref<LightReflectorOnVehicle> _spot;
+    Vector3 _dirModel = VZero; //!< model-space beam direction, zero = omnidirectional
+    float _coneHalf = 0;       //!< outer half-angle, radians; 0 = point light
     Color _diffuse;
     Color _ambient;
     float _brightness;
@@ -37,6 +44,7 @@ class ScriptLight : public Object
     float _a3Intensity = -1;   //!< < 0: not set by an Arma 3 script
     float _a3Reach = -1;       //!< hard attenuation limit in metres, < 0: not set
     bool _dayLight = true;     //!< Arma 3 setLightDayLight (kept, lights are not dimmed by day here)
+    float _sourceRadius = 0;   //!< LAMP-CORE: emitter radius in metres, 0 = the core (today's light)
 
     float EffectiveBrightness() const;
     Color EffectiveDiffuse() const;
@@ -54,6 +62,15 @@ class ScriptLight : public Object
     //! 0 or less switches the light off without deleting it.
     void SetBrightness(float brightness);
     void AttachTo(Object* object, Vector3Par modelOffset);
+    //! TUNNEL-LIGHT: attach with a beam direction (model space, need not be normalised).
+    void AttachTo(Object* object, Vector3Par modelOffset, Vector3Par modelDirection);
+    //! TUNNEL-LIGHT: outer half-angle of the beam in DEGREES (Unreal's outer_cone_angle); 0 = point.
+    void SetCone(float halfAngleDeg);
+    //! LAMP-CORE: the emitter's radius in metres (Unreal's source_radius). The brightness keeps
+    //! setting the INTENSITY (irradiance core^2/d^2, core = 50 m * brightness); only the flat cap
+    //! near the lamp shrinks from the core to this radius. 0 or less, or a radius not below the
+    //! core, is today's light (flat out to the core).
+    void SetSourceRadius(float metres);
     void Detach();
     void MoveTo(Vector3Par position);
     void SwitchOff();

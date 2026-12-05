@@ -360,7 +360,13 @@ bool Ship::SimulateTidewater(float deltaT, Frame& moveTrans)
         const Vector3 propLocal = ownHull ? own.propeller : Vector3(comModel.X(), lo.Y() + 0.15f * zScale, lo.Z() + 0.08f * length);
         const Vector3 propW = toWorld(propLocal);
         const float propSub = _tw.waterH[(Along / 2) * Across + 1] * 0 + WaterAt(propW.X(), propW.Z()) - _sink - propW.Y();
-        const float propWet = std::clamp(propSub / 0.3f + 0.5f, 0.0f, 1.0f);
+        // (OP) ...and with water to turn in: over a beach the surface is still above the propeller where the sand
+        // is too, and a PBR at the waterline drove 11.8 m up the beach at full thrust. No thrust in under 0.3 m of
+        // water, full from 0.8 m.
+        const float propDepth =
+            GLandscape ? WaterAt(propW.X(), propW.Z()) - GLandscape->SurfaceY(propW.X(), propW.Z()) : 10.0f;
+        const float propWet =
+            std::clamp(propSub / 0.3f + 0.5f, 0.0f, 1.0f) * std::clamp((propDepth - 0.3f) / 0.5f, 0.0f, 1.0f);
         const float n = _tw.rpm * (driven && std::fabs(_tw.throttle) > 0.02f ? 1.0f : 0.0f);
         float thrust = 0;
         if (_tw.throttle > 0.02f)

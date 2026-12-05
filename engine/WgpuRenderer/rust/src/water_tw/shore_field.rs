@@ -41,6 +41,57 @@ pub const MAX_RES: u32 = 2048;
 /// with kinks at the grid lines; Tidewater's breaking switches sharply across a contour, so the
 /// surf zone's foam ended along those polygons. Stored in the direction texture's z, / this range.
 pub const SMOOTH_DEPTH_RANGE: f32 = 32.0;
+/// (SHORE-LEE, OP) Distance from the nearest land (m), stored in the direction texture's w (/ this
+/// range, saturating): the open sea's fetch toward a lee shore (tw_water.wgsl `twLee`).
+pub const LAND_DIST_RANGE: f32 = 1000.0;
+
+/// Chamfer distance (m) of every cell from the nearest `land` cell, over a row-major rx x rz grid
+/// of `h` m cells; cells with no land in reach read `cap`.
+pub fn land_distance(land: &[bool], rx: usize, rz: usize, h: f32, cap: f32) -> Vec<f32> {
+    let (a, b) = (h, h * std::f32::consts::SQRT_2);
+    let mut d: Vec<f32> = land.iter().map(|&l| if l { 0.0 } else { cap }).collect();
+    for j in 0..rz {
+        for i in 0..rx {
+            let k = j * rx + i;
+            let mut v = d[k];
+            if i > 0 {
+                v = v.min(d[k - 1] + a);
+            }
+            if j > 0 {
+                v = v.min(d[k - rx] + a);
+                if i > 0 {
+                    v = v.min(d[k - rx - 1] + b);
+                }
+                if i + 1 < rx {
+                    v = v.min(d[k - rx + 1] + b);
+                }
+            }
+            d[k] = v;
+        }
+    }
+    for j in (0..rz).rev() {
+        for i in (0..rx).rev() {
+            let k = j * rx + i;
+            let mut v = d[k];
+            if i + 1 < rx {
+                v = v.min(d[k + 1] + a);
+            }
+            if j + 1 < rz {
+                v = v.min(d[k + rx] + a);
+                if i + 1 < rx {
+                    v = v.min(d[k + rx + 1] + b);
+                }
+                if i > 0 {
+                    v = v.min(d[k + rx - 1] + b);
+                }
+            }
+            d[k] = v;
+        }
+    }
+    d.iter_mut().for_each(|v| *v = v.min(cap));
+    d
+}
+
 /// Blur radius (m) of one of the three box passes (~0.6 x it is the resulting gaussian sigma x 2).
 pub const SMOOTH_DEPTH_RADIUS: f32 = 18.0;
 
@@ -284,6 +335,9 @@ pub fn compute(inp: &ShoreFieldInput) -> ShoreField {
             speed[j * rxu + i] = if d > 0.0 { (GRAVITY * d.clamp(min_depth, max_depth)).sqrt() } else { 0.0 };
         }
     }
+    // (SHORE-LEE) distance from land (land: the speed field's dry cells)
+    let land: Vec<bool> = speed.iter().map(|&c| c <= 0.0).collect();
+    let land_d = land_distance(&land, rxu, rzu, h, LAND_DIST_RANGE);
 
     let inf = f32::INFINITY;
     let mut t = vec![inf; n];
@@ -505,7 +559,7 @@ pub fn compute(inp: &ShoreFieldInput) -> ShoreField {
                 if tt.is_finite() { tt } else { 1e5 },
                 if t_shore[k].is_finite() { t_shore[k] } else if tt.is_finite() { tt } else { 1e5 },
             ];
-            dirs[k] = [snorm(dx * exposure), snorm(dz * exposure), snorm(depth_s[k] / SMOOTH_DEPTH_RANGE), 0];
+            dirs[k] = [snorm(dx * exposure), snorm(dz * exposure), snorm(depth_s[k] / SMOOTH_DEPTH_RANGE), snorm(land_d[k] / LAND_DIST_RANGE)];
         }
     }
 
@@ -680,6 +734,25 @@ mod tests {
         assert!(f.times[land * rx + i][0] < 1e5);
         assert!(f.times[land * rx + i][1] < 1e5);
         let _ = rz;
+    }
+
+    #[test]
+    fn land_distance_is_metres_from_the_shore() {
+        // land in the left 10 columns of a 40 x 5 grid of 4 m cells
+        let (rx, rz) = (40usize, 5usize);
+        let land: Vec<bool> = (0..rx * rz).map(|k| k % rx < 10).collect();
+        let d = land_distance(&land, rx, rz, 4.0, 1000.0);
+        assert_eq!(d[2 * rx + 5], 0.0);
+        assert!((d[2 * rx + 10] - 4.0).abs() < 1e-4);
+        assert!((d[2 * rx + 30] - 84.0).abs() < 1e-3);
+        // no land at all: the cap
+        assert!(land_distance(&[false; 8], 4, 2, 4.0, 1000.0).iter().all(|&v| v == 1000.0));
+        // the beach field (sea at z < 400): the w lane grows seaward of the shoreline
+        let f = compute(&beach([0.0, 1.0]));
+        let rx = f.res_x as usize;
+        let i = rx / 2;
+        let w = |j: usize| f.dirs[j * rx + i][3];
+        assert!(w(90) < w(60) && w(60) < w(10), "{} {} {}", w(90), w(60), w(10));
     }
 
     #[test]

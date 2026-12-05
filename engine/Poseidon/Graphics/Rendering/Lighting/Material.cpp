@@ -4,6 +4,7 @@
 #include <Poseidon/IO/Streams/QBStream.hpp>
 
 #include <cctype>
+#include <cstring>
 #include <cstdio>
 #include <string>
 #include <Poseidon/Graphics/Rendering/Lighting/Material.hpp>
@@ -211,6 +212,7 @@ TexMaterialBank::~TexMaterialBank() = default;
 
 Ref<TexMaterial> TexMaterialBank::New(const char* name)
 {
+    const std::lock_guard<std::recursive_mutex> lock(_mutex);
     if (!name)
     {
         return nullptr;
@@ -226,11 +228,15 @@ Ref<TexMaterial> TexMaterialBank::New(const char* name)
 
 void TexMaterialBank::Clear()
 {
+    const std::lock_guard<std::recursive_mutex> lock(_mutex);
     _cache.Clear();
+    _rvByTexture.clear();
+    _rvMaterials.clear();
 }
 
 TexMaterial* TexMaterialBank::TextureToMaterial(Texture* tex)
 {
+    const std::lock_guard<std::recursive_mutex> lock(_mutex);
     if (!tex)
     {
         return nullptr;
@@ -266,6 +272,60 @@ TexMaterial* TexMaterialBank::TextureToMaterial(Texture* tex)
     }
 
     return nullptr;
+}
+
+TexMaterial* TexMaterialBank::TextureToRvMaterial(Texture* tex)
+{
+    const std::lock_guard<std::recursive_mutex> lock(_mutex);
+    if (!tex || !tex->GetName().Data())
+        return nullptr;
+    std::string key(tex->GetName().Data());
+    for (char& c : key)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (const auto it = _rvByTexture.find(key); it != _rvByTexture.end())
+        return it->second.GetRef();
+    Ref<TexMaterial> found;
+    if (const ParamEntry* texmat = Pars.FindEntry("CfgTextureToMaterial"))
+    {
+        for (int i = 0; i < texmat->GetEntryCount() && found.IsNull(); i++)
+        {
+            const ParamEntry& entry = texmat->GetEntry(i);
+            if (!entry.IsClass() || !entry.FindEntry("textures") || !entry.FindEntry("material"))
+                continue;
+            const RStringB& matname = entry >> "material";
+            const char* m = matname.Data();
+            const size_t len = m ? std::strlen(m) : 0;
+            if (len < 6 || strcmpi(m + len - 6, ".rvmat") != 0)
+                continue; // '#' CfgMaterials classes stay with the 2001 behaviour
+            const ParamEntry& texnames = entry >> "textures";
+            for (int t = 0; t < texnames.GetSize(); t++)
+            {
+                const RStringB& texname = texnames[t];
+                const char* tn = texname.Data();
+                if (tn && *tn == '\\')
+                    ++tn;
+                if (tn && !strcmpi(tn, key.c_str()))
+                {
+                    found = New(m);
+                    LOG_INFO(Graphics, "Legacy section material: {} -> {} (CfgTextureToMaterial {})", key, m,
+                             entry.GetName().Data());
+                    break;
+                }
+            }
+        }
+    }
+    if (found.NotNull())
+        _rvMaterials.insert(found.GetRef());
+    _rvByTexture.emplace(std::move(key), found);
+    return found.GetRef();
+}
+
+bool TexMaterialBank::IsTextureRvMaterial(const TexMaterial* material) const
+{
+    if (!material)
+        return false;
+    const std::lock_guard<std::recursive_mutex> lock(_mutex);
+    return _rvMaterials.count(material) != 0;
 }
 
 TexMaterialBank GTexMaterialBank;

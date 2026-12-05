@@ -461,6 +461,21 @@ static const float ObjRoadHardPenalty[] = {1.0, 1.1, 1.2, 1.6};
 static const float ObjHardPenalty[] = {1.0, 1.5, 2.0, 4.0};
 
 const float RoadFaster = 1.2;
+
+// A road path (FillPathCost) priced each segment at the full field cost -- object, hard-object
+// and slope penalties of Arma 2's own dense geography -- so an M1A1 on Chernarus' Elektrozavodsk
+// road asked for 37-65 km/h segment by segment and braked hard at each cheap-to-dear step (elek4:
+// 67 km/h, goal after 42 s; the original 72 / 36). With opRoadPathCost (Arma 2 tanks) a road path
+// costs what a car's does: the road's object penalty only (Car::GetPathCost).
+float TankWithAI::GetPathCost(const GeographyInfo& geogr, float dist) const
+{
+    if (!Type()->_roadPathCost)
+        return base::GetPathCost(geogr, dist);
+    const int nObj = geogr.u.howManyObjects;
+    PoseidonAssert(nObj <= 3);
+    return Type()->GetMinCost() * ObjRoadPenalty2[nObj] * dist;
+}
+
 float TankWithAI::GetFieldCost(const GeographyInfo& info) const
 {
     // road fields are expected to be faster
@@ -727,14 +742,23 @@ TMError TankWithAI::TransferMsg(NetworkMessageContext& ctx)
 
             Matrix3 oldTrans = Orientation();
             Matrix3 oldTurretTrans = Orientation() * TurretTransform().Orientation();
+            // MP: a copy's first update places it (it was made facing north) - keeping the guns'
+            // world direction over that jump turned them all north (VBS1 Remastered 4e4ca8c)
+            const bool legacyTurret = NetLegacyTurrets();
+            const bool placement = !ctx.IsSending() && NetAwaitingPlacement() && !legacyTurret;
             TMCHECK(base::TransferMsg(ctx))
+            // the hull moved: the stabilised guns keep their world direction - before the owner's
+            // turret angles below, which are relative to the new hull
+            if (!legacyTurret && !ctx.IsSending() && !placement)
+                StabilizeTurrets(oldTrans, Orientation(), oldTurretTrans);
             if (Poseidon::ShouldTransferNetworkTankTurretState(ctx.IsSending(),
                                                                GunnerUnit() && GunnerUnit()->GetPerson()->IsLocal()))
                 TMCHECK(ctx.IdxTransferObject(indices->mainTurret, _mainTurret))
             if (Poseidon::ShouldTransferNetworkTankTurretState(
                     ctx.IsSending(), ObserverUnit() && ObserverUnit()->GetPerson()->IsLocal()))
                 TMCHECK(ctx.IdxTransferObject(indices->comTurret, _comTurret))
-            StabilizeTurrets(oldTrans, Orientation(), oldTurretTrans);
+            if (legacyTurret)
+                StabilizeTurrets(oldTrans, Orientation(), oldTurretTrans);
 
             ITRANSF(rpmWanted)
             ITRANSF(thrustLWanted)

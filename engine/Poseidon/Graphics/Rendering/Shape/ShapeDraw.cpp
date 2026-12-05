@@ -1,5 +1,6 @@
 
 #include <Poseidon/Core/Application.hpp>
+#include <Poseidon/Dev/Diag/OpDiag.hpp> // OpDiag hooks (from Open Malprave), empty unless POSEIDON_DIAG
 #include <Poseidon/Core/Config/EngineConfig.hpp>
 #include <Poseidon/Dev/Diag/ScopedTimer.hpp>
 #include <Poseidon/Dev/Diag/StreamingDiag.hpp> // RFG-085 residency levers
@@ -34,6 +35,7 @@
 #include <Poseidon/World/MapTypes.hpp>
 #include <stdio.h>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <Poseidon/Foundation/Containers/Array.hpp>
@@ -60,6 +62,8 @@ extern bool DisableTextures;
 
 namespace Poseidon
 {
+// LOAD-005, defined in ShapeLOD.cpp.
+bool ProbeSp3xOnlyMlod(const char* name);
 
 #ifdef _MSC_VER
 #pragma warning(disable : 4355)
@@ -496,6 +500,7 @@ bool GSkipGpuOwnedSections = false;
 BlendRecordRequest GBlendRecord;
 ConformPlane GCurrentConformPlane;
 bool GCurrentIsVegetation = false;
+ClothPoseDraw GCurrentClothPose;
 float GCurrentFoliageKind = 0.0f;
 bool GGpuTerrainConform = false;
 
@@ -853,7 +858,22 @@ namespace
 // ~128 + 4-char suffix; comfortably fits the asset paths in tree.
 //
 // Shared by New and Find so the two can never disagree about what "resident" means.
-void BuildShapeCacheKey(const char* name, bool reversed, bool shadow, char (&lowName)[128], char (&cacheKey)[160])
+//
+// RFG-HOUSE: the buffers were 128 / 160 bytes, sized for an OFP path. A native Reforger mesh key
+// carries its prefab's material remap (`enfm|slot=emat;...;@lod=...|<xob>`, PrefabResolve.hpp
+// MeshKey) and runs to 868 characters on Everon -- 225 distinct keys over 127. snprintf cut them,
+// with two consequences, both "a house is missing or wrong":
+//   * two different models whose keys share their first 127 characters shared ONE bank entry
+//     (House_Village_E_1I04sf and _1I04t, both `..._walls_red.emat;...`): whichever loaded first
+//     drew for both;
+//   * the synchronous load path handed the CUT name to ModelCache, which no longer ended in
+//     `.xob`, so the external loader never ran and the legacy loader cached an empty shape: the
+//     house drew nothing for the rest of the session while its furniture (short keys) drew.
+//     That path is taken whenever the worker could not prepare the model -- a failed read under
+//     memory pressure, a byte-limited preparer -- which is why it came and went.
+constexpr size_t kShapeNameMax = 2048;
+void BuildShapeCacheKey(const char* name, bool reversed, bool shadow, char (&lowName)[kShapeNameMax],
+                        char (&cacheKey)[kShapeNameMax + 32])
 {
     snprintf(lowName, sizeof(lowName), "%s", (const char*)name);
     strlwr(lowName);
@@ -893,8 +913,8 @@ struct ShapeLoadInFlightScope
 
 LODShapeWithShadow* ShapeBank::Find(const char* name, bool reversed, bool shadow) const
 {
-    char lowName[128];
-    char cacheKey[160];
+    char lowName[kShapeNameMax];
+    char cacheKey[kShapeNameMax + 32];
     BuildShapeCacheKey(name, reversed, shadow, lowName, cacheKey);
     // A dead slot (weak Link auto-nulled) reads as null here exactly as it does in New, which
     // then drops and reloads it. Find never mutates the cache.
@@ -989,8 +1009,8 @@ LODShapeWithShadow* ShapeBank::NewFromModel(const char* name, bool reversed, boo
     // Own transferred worker geometry immediately, including cache-hit and
     // throwing tail/registration paths. Cache links are weak and null on delete.
     std::unique_ptr<LODShapeWithShadow> ownedShape(preadapted);
-    char lowName[128];
-    char cacheKey[160];
+    char lowName[kShapeNameMax];
+    char cacheKey[kShapeNameMax + 32];
     BuildShapeCacheKey(name, reversed, shadow, lowName, cacheKey);
 
     int remNeeded = 0;
@@ -1059,6 +1079,7 @@ LODShapeWithShadow* ShapeBank::NewFromModel(const char* name, bool reversed, boo
     double syncParseMs = 0.0, syncAdaptMs = 0.0; // the main-thread load (not preadapted), for its slow-load row
     std::shared_ptr<const ModelCompressedSourceBirth> parsedSourceBirth;
     bool freshCanonicalAdapter = false;
+    bool uncachedNativeFailure = false; // RFG-HOUSE: a native .xob that did not load
     if (preadapted)
     {
         // Stage 3 of the async admission: a preparer worker already ran the tables-mode
@@ -1086,7 +1107,21 @@ LODShapeWithShadow* ShapeBank::NewFromModel(const char* name, bool reversed, boo
         const auto parseStart = ::Poseidon::Dev::Perf::Now();
         std::shared_ptr<Model::Model> model = std::move(preparsed);
         const bool arrivedPreparsed = model != nullptr;
-        if (!arrivedPreparsed)
+        // LOAD-005: an all-SP3X MLOD goes to the legacy loader below, which reads the file
+        // itself; parsing it here first only to learn that was 0.65 s of a 2.1 s load.
+        static const bool sp3xAdapterRequested = []
+        {
+            const char* v = std::getenv("POSEIDON_SP3X_ADAPTER");
+            return v && *v == '1';
+        }();
+        // The probe opens `lowName` itself, so it must not run for a redirected model: a pack variant
+        // (`<stock>_op<k>`, ModelCache::VariantFor) has no file of its own -- probing it logged an ERRR
+        // "Cache failure loading" per variant (48 per Everon load) -- and for a redirected stock name it read
+        // the stock file only to throw it away. cache.load below parses the redirect target, and the
+        // sp3xOnly check after it routes an SP3X target exactly as the probe would have.
+        const bool legacySp3x = !arrivedPreparsed && !sp3xAdapterRequested &&
+                                !Poseidon::ModelCache::IsRedirected(lowName) && ProbeSp3xOnlyMlod(lowName);
+        if (!arrivedPreparsed && !legacySp3x)
         {
             Poseidon::ModelCache cache;
             model = cache.load(lowName, &parsedSourceBirth);
@@ -1152,10 +1187,31 @@ LODShapeWithShadow* ShapeBank::NewFromModel(const char* name, bool reversed, boo
         }
         else
         {
-            LOG_INFO(Graphics, "Shape loader: legacy path for {} (canonical format={})", lowName,
-                     model ? model->sourceFormat : "<unavailable>");
-            shape = new LODShapeWithShadow(lowName, reversed);
-            ownedShape.reset(shape);
+            // RFG-HOUSE: a native `.xob` has no legacy file to fall back to; the legacy loader
+            // only ever built an EMPTY shape for one, and the bank cached it, so one transient
+            // failure (a read under memory pressure) hid that model for the whole session. The
+            // empty shape is still returned -- every caller is prepared for one -- but it is NOT
+            // cached, so the next request loads again; the object stream sees the miss and
+            // retries the placement (LandSave.cpp, RFG-HOUSE). POSEIDON_XOB_EMPTY_FALLBACK=1 =
+            // the old cached empty shape.
+            static const bool xobEmptyFallback = []
+            {
+                const char* v = std::getenv("POSEIDON_XOB_EMPTY_FALLBACK");
+                return v && v[0] == '1';
+            }();
+            const size_t lowLen = std::strlen(lowName);
+            if (!model && !xobEmptyFallback && lowLen > 4 && std::strcmp(lowName + lowLen - 4, ".xob") == 0)
+            {
+                LOG_WARN(Graphics, "Shape loader: native model {} did not load; an empty shape, NOT cached", lowName);
+                uncachedNativeFailure = true;
+            }
+            else
+            {
+                LOG_INFO(Graphics, "Shape loader: legacy path for {} (canonical format={})", lowName,
+                         model ? model->sourceFormat : (legacySp3x ? "MLOD/SP3X, probed" : "<unavailable>"));
+                shape = new LODShapeWithShadow(lowName, reversed);
+                ownedShape.reset(shape);
+            }
         }
         syncAdaptMs = ::Poseidon::Dev::Perf::ElapsedMs(adaptStart);
         if (timing)
@@ -1188,7 +1244,8 @@ LODShapeWithShadow* ShapeBank::NewFromModel(const char* name, bool reversed, boo
             shape->_compressedModelSourceBirthId = nextCompressedBirthId++;
         }
     }
-    _cache.Insert(cacheKey, Link<LODShapeWithShadow>(shape));
+    if (!uncachedNativeFailure)
+        _cache.Insert(cacheKey, Link<LODShapeWithShadow>(shape));
 
     // A shape loaded after world load missed OptimizeAll's bulk pass, so nothing
     // would ever build its vertex buffers and Shape::Draw's T&L gate would reject
@@ -1237,6 +1294,9 @@ LODShapeWithShadow* ShapeBank::NewFromModel(const char* name, bool reversed, boo
     }
 
     const double _perfShapeLoadMs = ::Poseidon::Dev::Perf::ElapsedMs(_perfShapeLoadStart);
+#if POSEIDON_DIAG
+    ::Poseidon::Dev::OpDiag::NoteLoad("shape", (const char*)lowName, _perfShapeLoadMs); // OpDiag: slow-frame loads
+#endif
     // A whole model loaded on the main thread (a building's furniture proxy, NewObject inside its
     // install tail): what the parse, the conversion and the registration each cost.
     if (!preadapted && _perfShapeLoadMs >= 10.0)

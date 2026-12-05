@@ -17,7 +17,7 @@ struct FsrParams {
     con1: vec4<f32>,
     con2: vec4<f32>,
     con3: vec4<f32>,
-    // x = RCAS sharpness (linear, 2^-stops); y/z/w unused.
+    // x = RCAS sharpness (linear, 2^-stops); y = RCAS denoise (1 = on, WGR_RCAS_DENOISE); z/w unused.
     rcas: vec4<f32>,
 };
 
@@ -230,6 +230,21 @@ fn easu(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 const RCAS_LIMIT: f32 = 0.25 - (1.0 / 16.0);
 
+// FSR_RCAS_DENOISE (AMD's optional noise term): less sharpening where the centre stands out of its
+// cross ring alone, i.e. a 1-px feature or a temporal residue. Without it RCAS amplified the remaining
+// TAA ripple on thin branches and railings up to ~1.75x (AA-FLICKER, 2026-11-08).
+fn rcas_noise(b: vec3<f32>, d: vec3<f32>, e: vec3<f32>, f: vec3<f32>, h: vec3<f32>) -> f32 {
+    let w = vec3<f32>(0.5, 1.0, 0.5);
+    let bl = dot(b, w);
+    let dl = dot(d, w);
+    let el = dot(e, w);
+    let fl = dot(f, w);
+    let hl = dot(h, w);
+    let range = max(max(max(bl, dl), max(el, fl)), hl) - min(min(min(bl, dl), min(el, fl)), hl);
+    let nz = clamp(abs(0.25 * (bl + dl + fl + hl) - el) / max(range, 1e-5), 0.0, 1.0);
+    return 1.0 - 0.5 * nz;
+}
+
 // Sharpen-only variant for the post-DLSS pass: the input is LINEAR HDR (not the
 // EASU intermediate), so every tap is SRTM-tonemapped on load and the result is
 // inverted on store — same maths, different domain wrapper.
@@ -255,7 +270,10 @@ fn rcas_hdr(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hit_min = mn4 / (4.0 * mx4);
     let hit_max = (vec3(1.0) - mx4) / (4.0 * mn4 - 4.0);
     let lobe3 = max(-hit_min, hit_max);
-    let lobe = max(-RCAS_LIMIT, min(max3(lobe3.r, lobe3.g, lobe3.b), 0.0)) * params.rcas.x;
+    var lobe = max(-RCAS_LIMIT, min(max3(lobe3.r, lobe3.g, lobe3.b), 0.0)) * params.rcas.x;
+    if (params.rcas.y > 0.5) {
+        lobe *= rcas_noise(b, d, e, f, h);
+    }
     let rcp_l = prx_med_rcp(4.0 * lobe + 1.0);
     let pix = (lobe * b + lobe * d + lobe * h + lobe * f + e) * vec3(rcp_l);
     textureStore(dst, sp, vec4(srtm_inv(pix), 1.0));
@@ -286,7 +304,10 @@ fn rcas(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hit_min = mn4 / (4.0 * mx4);
     let hit_max = (vec3(1.0) - mx4) / (4.0 * mn4 - 4.0);
     let lobe3 = max(-hit_min, hit_max);
-    let lobe = max(-RCAS_LIMIT, min(max3(lobe3.r, lobe3.g, lobe3.b), 0.0)) * params.rcas.x;
+    var lobe = max(-RCAS_LIMIT, min(max3(lobe3.r, lobe3.g, lobe3.b), 0.0)) * params.rcas.x;
+    if (params.rcas.y > 0.5) {
+        lobe *= rcas_noise(b, d, e, f, h);
+    }
     // Resolve with the medium-precision rcp approximation (tonality-safe).
     let rcp_l = prx_med_rcp(4.0 * lobe + 1.0);
     let pix = (lobe * b + lobe * d + lobe * h + lobe * f + e) * vec3(rcp_l);

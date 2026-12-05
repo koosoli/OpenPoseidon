@@ -34,6 +34,9 @@ class TankOrCarType: public TransportType
 
 	bool _outPilotOnTurret;
 	bool _hasExhaust;
+	// (OP) config opExhaustSmoke: how much the exhaust smokes against the retail plume (1); a big diesel's (the T-72's
+	// V-46: owner, 2026-10-31, "a tank like that creates a lot of smoke just by driving") several times as much
+	float _exhaustSmoke = 1.0f;
 	bool _canFloat; // is able to move in water
 
 	public:

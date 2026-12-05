@@ -1,7 +1,10 @@
+#include <map>
+#include <set>
 #include <Poseidon/Core/Application.hpp>
 
 #include <Poseidon/World/Terrain/Landscape.hpp>
 #include <Poseidon/World/Entities/Weapons/Weapons.hpp>
+#include <Poseidon/World/Entities/Weapons/A3ShotLayers.hpp>
 #include <Poseidon/Game/Compat/Arma1Compat.hpp>
 #include <Poseidon/Core/Global.hpp>
 #include <Poseidon/AI/VehicleAI.hpp>
@@ -16,6 +19,8 @@
 #include <Poseidon/Foundation/Math/Math3DP.hpp>
 #include <Poseidon/Foundation/Memory/FastAlloc.hpp>
 #include <Poseidon/Foundation/platform.hpp>
+#include <cctype>
+#include <string>
 
 using namespace Poseidon;
 void RandomSound::Load(const ParamEntry& entry, const char* name)
@@ -131,6 +136,12 @@ void AmmoType::Load(const ParamEntry& par)
         explosionTime = *fuse;
     }
 
+    a3TypicalSpeed = 0.0f;
+    if (const ParamEntry* typical = par.FindEntry("a3TypicalSpeed"); typical && !typical->IsClass() && !typical->IsArray())
+    {
+        a3TypicalSpeed = std::max(0.0f, (float)*typical);
+    }
+
     const ParamEntry* entry = par.FindEntry("defaultMagazine");
     if (entry)
     {
@@ -153,10 +164,27 @@ void AmmoType::Load(const ParamEntry& par)
     _hitArmor.Load(ParClass(), "hitArmor");
     _hitBuilding.Load(ParClass(), "hitBuilding");
     GetValue(_soundFly, ParClass("soundFly"));
+    if (const ParamEntry* fly = ParClass().FindEntry("a3FlyBy"); fly && fly->IsArray())
+        _a3FlyBy.Load(ParClass(), "a3FlyBy");
+    if (const ParamEntry* hard = ParClass().FindEntry("a3HitGroundHard"); hard && hard->IsArray())
+        _a3HitGroundHard.Load(ParClass(), "a3HitGroundHard");
+    if (const ParamEntry* wood = ParClass().FindEntry("a3HitWood"); wood && wood->IsArray())
+        _a3HitWood.Load(ParClass(), "a3HitWood");
+    if (const ParamEntry* crack = ParClass().FindEntry("a3CrackNear"); crack && crack->IsArray())
+        GetValue(_a3CrackNear, *crack);
+    if (const ParamEntry* crack = ParClass().FindEntry("a3CrackFar"); crack && crack->IsArray())
+        GetValue(_a3CrackFar, *crack);
     GetValue(_soundEngine, ParClass("soundEngine"));
 
     _tracerColor = GetPackedColor(ParClass("tracerColor"));
     _tracerColorR = GetPackedColor(ParClass("tracerColorR"));
+    // tracerEvery (VBS1 Remastered 9419cf2): a mod's ammo may say one round in N is a tracer
+    _tracerEvery = 0;
+    if (const ParamEntry* every = ParClass().FindEntry("tracerEvery"))
+    {
+        const float n = *every;
+        _tracerEvery = n >= 1.0f ? static_cast<int>(n) : 0;
+    }
 
     RString simName = ParClass("simulation");
     _simulation = AmmoNone;
@@ -256,6 +284,28 @@ void WeaponModeType::Init(const ParamEntry& cls)
 
     _useAction = cls >> "useAction";
     _useActionTitle = cls >> "useActionTitle";
+}
+
+void WeaponModeType::InitA3(const WeaponModeType& base, const WeaponModeType& own)
+{
+    _parClass = own._parClass; // its name: Single, FullAuto, Burst ...
+    _ammo = base._ammo;
+    _displayName = own._displayName;
+    _mult = base._mult;
+    _burst = own._burst;
+    _sound = base._sound;
+    _soundContinuous = base._soundContinuous;
+    _reloadTime = own._reloadTime;
+    _dispersion = own._dispersion;
+    _ffCount = base._ffCount;
+    _recoilName = base._recoilName;
+    _autoFire = own._autoFire;
+    // the AI keeps the CWA carrier's rhythm: Arma 3 lets its AI fire automatic modes with
+    // aiRateOfFire 1e-6 and steers it through modes the player never sees
+    _aiRateOfFire = base._aiRateOfFire;
+    _aiRateOfFireDistance = base._aiRateOfFireDistance;
+    _useAction = base._useAction;
+    _useActionTitle = base._useActionTitle;
 }
 
 MagazineType::MagazineType()
@@ -374,7 +424,13 @@ void MagazineType::Init(const char* name)
     _maxLeadSpeed = cls >> "maxLeadSpeed";
     _initSpeed = cls >> "initSpeed";
     _invInitSpeed = 1.0 / _initSpeed;
+    _opRecoil = 0;
+    if (const ParamEntry* recoil = cls.FindEntry("opRecoil"))
+        _opRecoil = *recoil;
     _reloadAction = ManAction(int(cls >> "reloadAction"));
+    _vbs1rReloadMove = RString();
+    if (const ParamEntry* move = cls.FindEntry("vbs1rReloadMove"); move && move->IsTextValue())
+        _vbs1rReloadMove = RString((RStringB)*move);
 
     const ParamEntry* entry = cls.FindEntry("valueMagazine");
     if (entry)
@@ -400,6 +456,16 @@ void MagazineType::Init(const char* name)
         {
             _modes[i]->Init(cls >> mode);
         }
+    }
+    // Arma 3: a generated magazine's own round (opModeAmmo) for every mode. The CWA carrier's
+    // modes may name their own round (the M16's Single, Burst and FullAuto fire BulletSingleW,
+    // BulletBurstW, BulletFullAutoW), which a generated magazine inherits along with the modes.
+    if (const ParamEntry* own = cls.FindEntry("opModeAmmo"); own && !own->IsClass() && !own->IsArray())
+    {
+        const RStringB name = *own;
+        if (AmmoType* ammo = name.GetLength() > 0 ? dynamic_cast<AmmoType*>(VehicleTypes.New(name)) : nullptr)
+            for (int i = 0; i < n; i++)
+                _modes[i]->_ammo = ammo;
     }
     // AI-XRAY-003: mark ammo thrown by hand (see AmmoType::thrown)
     for (int i = 0; i < n; i++)
@@ -463,8 +529,35 @@ void MuzzleType::Init(const ParamEntry& cls, const WeaponType* weapon)
     _displayName.Bind(cls >> "displayName");
     _magazineReloadTime = cls >> "magazineReloadTime";
     GetValue(_sound, cls >> "drySound");
-    if (const ParamEntry* shot = cls.FindEntry("a3SoundShot"); shot && shot->IsArray())
+    // Arma 3: a weapon's other muzzle (its grenade launcher) is a class of the CWA carrier; its own
+    // sounds come from the generated weapon's OpA3Sound<place in muzzles[]> (Arma2WeaponModelClass)
+    const ParamEntry* a3Sound = nullptr;
+    if (weapon && weapon->_parClass && stricmp(cls.GetName(), weapon->GetName()) != 0)
+        if (const ParamEntry* muzzles = weapon->_parClass->FindEntry("muzzles"); muzzles && muzzles->IsArray())
+            for (int i = 1; i < muzzles->GetSize() && !a3Sound; i++)
+                if (stricmp(((RStringB)(*muzzles)[i]).Data(), cls.GetName()) == 0)
+                {
+                    char key[32];
+                    std::snprintf(key, sizeof(key), "OpA3Sound%d", i);
+                    if (const ParamEntry* own = weapon->_parClass->FindEntry(key); own && own->IsClass())
+                        a3Sound = own;
+                }
+    const ParamEntry& soundCls = a3Sound ? *a3Sound : cls;
+    if (a3Sound)
+        if (const ParamEntry* dry = a3Sound->FindEntry("drySound"); dry && dry->IsArray())
+            GetValue(_sound, *dry);
+    if (const ParamEntry* shot = soundCls.FindEntry("a3SoundShot"); shot && shot->IsArray())
+    {
+        // an Arma 2/3 weapon's own shot is one round: each round its own voice, as Arma 1's
         GetValue(_shotSound, *shot);
+        _shotPerRound = _shotSound.name.GetLength() > 0;
+        if (const ParamEntry* quiet = soundCls.FindEntry("a3SoundShotSilenced"); quiet && quiet->IsArray())
+            GetValue(_shotSoundSilenced, *quiet);
+        if (const ParamEntry* layers = soundCls.FindEntry("a3ShotLayers"); layers && layers->IsArray())
+            _a3Layers = ParseA3ShotLayers(*layers);
+        if (const ParamEntry* layers = soundCls.FindEntry("a3ShotLayersSilenced"); layers && layers->IsArray())
+            _a3LayersSilenced = ParseA3ShotLayers(*layers);
+    }
     // --arma1: the Arma 1 weapon's own shot sound, for its main muzzle and its grenade launcher
     else if (weapon)
     {
@@ -476,11 +569,42 @@ void MuzzleType::Init(const ParamEntry& cls, const WeaponType* weapon)
                     if (stricmp(((RStringB)(*muzzles)[i]).Data(), cls.GetName()) == 0)
                         muzzleIndex = i;
         if (const ParamEntry* shot = Arma1Compat::Arma1ShotSound(weapon->GetName(), muzzleIndex))
+        {
             GetValue(_shotSound, *shot);
+            _shotPerRound = true;
+        }
+    }
+    // an Arma 1 vehicle gun (A1v_, generated on a CWA gun) carries its own round's sound
+    if (const ParamEntry* perRound = cls.FindEntry("a1SoundPerRound"); perRound && !perRound->IsArray() && (int)*perRound)
+    {
+        if (const ParamEntry* shot = cls.FindEntry("sound"); shot && shot->IsArray() && _shotSound.name.GetLength() == 0)
+            GetValue(_shotSound, *shot);
+        _shotPerRound = _shotSound.name.GetLength() > 0;
+    }
+    if (const ParamEntry* recoil = cls.FindEntry("a2Recoil"); recoil && recoil->IsArray() && recoil->GetSize() >= 2)
+    {
+        _a2Recoil = (*recoil)[0];
+        _a2RecoilAuto = (*recoil)[1];
     }
     _soundContinuous = cls >> "soundContinuous";
     GetValue(_reloadSound, cls >> "reloadSound");
     GetValue(_reloadMagazineSound, cls >> "reloadMagazineSound");
+    if (a3Sound)
+        if (const ParamEntry* reload = a3Sound->FindEntry("reloadMagazineSound"); reload && reload->IsArray())
+            GetValue(_reloadMagazineSound, *reload);
+    // --arma1: the Arma 1 muzzle's own magazine reload (M16_reload_v1, the M203's flare_reload,
+    // which CWA's carrier muzzle had none of)
+    if (weapon)
+    {
+        int muzzleIndex = stricmp(cls.GetName(), weapon->GetName()) == 0 ? 0 : -1;
+        if (muzzleIndex < 0 && weapon->_parClass)
+            if (const ParamEntry* muzzles = weapon->_parClass->FindEntry("muzzles"); muzzles && muzzles->IsArray())
+                for (int i = 0; i < muzzles->GetSize() && muzzleIndex < 0; i++)
+                    if (stricmp(((RStringB)(*muzzles)[i]).Data(), cls.GetName()) == 0)
+                        muzzleIndex = i;
+        if (const ParamEntry* reload = Arma1Compat::Arma1ReloadMagazineSound(weapon->GetName(), muzzleIndex))
+            GetValue(_reloadMagazineSound, *reload);
+    }
     _reloadSoundDuration = _reloadMagazineSoundDuration = 0;
     if (_reloadSound.name.GetLength() > 0 && GSoundsys)
     {
@@ -520,6 +644,55 @@ void MuzzleType::Init(const ParamEntry& cls, const WeaponType* weapon)
 
     _cartridgeOutPosIndex = -1;
     _cartridgeOutEndIndex = -1;
+
+    // Arma 3: the weapon's own fire modes and muzzle velocity (OpA3Muzzle<index> in the
+    // generated A1x_ class, Arma1Compat::Arma2WeaponModelClass)
+    _a3Modes.Clear();
+    _a3InitSpeed = 0;
+    _a3ModeCache.clear();
+    if (weapon && weapon->_parClass)
+    {
+        int muzzleIndex = stricmp(cls.GetName(), weapon->GetName()) == 0 ? 0 : -1;
+        if (muzzleIndex < 0)
+            if (const ParamEntry* muzzles = weapon->_parClass->FindEntry("muzzles"); muzzles && muzzles->IsArray())
+                for (int i = 0; i < muzzles->GetSize() && muzzleIndex < 0; i++)
+                    if (stricmp(((RStringB)(*muzzles)[i]).Data(), cls.GetName()) == 0)
+                        muzzleIndex = i;
+        char key[32];
+        std::snprintf(key, sizeof(key), "OpA3Muzzle%d", muzzleIndex);
+        const ParamEntry* own = muzzleIndex >= 0 ? weapon->_parClass->FindEntry(key) : nullptr;
+        if (own && own->IsClass())
+        {
+            if (const ParamEntry* speed = own->FindEntry("initSpeed"); speed && !speed->IsClass() && !speed->IsArray())
+                _a3InitSpeed = *speed;
+            // the AI's spread around its aim (Arma 3: MX 4/6, Zafir 19/23; the CWA carrier's otherwise)
+            for (auto [key, coef] : {std::pair{"aiDispersionCoefX", &_aiDispersionCoefX},
+                                     std::pair{"aiDispersionCoefY", &_aiDispersionCoefY}})
+                if (const ParamEntry* e = own->FindEntry(key); e && !e->IsClass() && !e->IsArray() && (float)*e > 0.0f)
+                    *coef = *e;
+            if (const ParamEntry* modes = own->FindEntry("modes"); modes && modes->IsArray())
+                for (int i = 0; i < modes->GetSize(); i++)
+                {
+                    const ParamEntry* m = own->FindEntry(((RStringB)(*modes)[i]).Data());
+                    if (!m || !m->IsClass())
+                        continue;
+                    const auto number = [&](const char* name, float fallback) {
+                        const ParamEntry* e = m->FindEntry(name);
+                        return e && !e->IsClass() && !e->IsArray() ? (float)*e : fallback;
+                    };
+                    Ref<WeaponModeType> mode = new WeaponModeType();
+                    mode->_parClass = m;
+                    mode->_reloadTime = number("reloadTime", 0.1f);
+                    mode->_dispersion = number("dispersion", 0.002f);
+                    mode->_burst = std::max(1, static_cast<int>(number("burst", 1)));
+                    mode->_autoFire = number("autoFire", 0) != 0;
+                    mode->_mult = 1;
+                    if (const ParamEntry* name = m->FindEntry("displayName"); name && !name->IsClass() && !name->IsArray())
+                        mode->_displayName.Bind(*name);
+                    _a3Modes.Add(mode);
+                }
+        }
+    }
 
     int n = (cls >> "magazines").GetSize();
     _magazines.Resize(n);
@@ -563,7 +736,14 @@ void MuzzleType::Init(const ParamEntry& cls, const WeaponType* weapon)
     // --arma1: the main muzzle of a generated A1x_ weapon takes the magazines its Arma 1
     // weapon lists, whatever CWA magazine they ride on (A1x_15Rnd_9x19_M9 on the Beretta,
     // whose muzzle takes BerettaMag). Other muzzles (M203) keep the carrier's list.
-    if (weapon && stricmp(cls.GetName(), weapon->GetName()) == 0)
+    // Arma 3: on a carrier with several muzzles the first one is the rifle (the Katiba GL on
+    // AK74GrenadeLauncher takes its 6.5 mm mags, which ride on M16, through AK74's muzzle).
+    bool mainMuzzle = weapon && stricmp(cls.GetName(), weapon->GetName()) == 0;
+    if (!mainMuzzle && weapon && weapon->_parClass && Arma1Compat::Arma3OwnMagazines())
+        if (const ParamEntry* muzzles = weapon->_parClass->FindEntry("muzzles");
+            muzzles && muzzles->IsArray() && muzzles->GetSize() > 0)
+            mainMuzzle = stricmp(((RStringB)(*muzzles)[0]).Data(), cls.GetName()) == 0;
+    if (mainMuzzle)
     {
         for (const RString& extra : Arma1Compat::ListedGeneratedMagazines(weapon->GetName()))
         {
@@ -579,7 +759,7 @@ void MuzzleType::Init(const ParamEntry& cls, const WeaponType* weapon)
             // a magazine needs a mode for every mode of the muzzle (a magazine on M16
             // rounds has two, CWA's G36a muzzle three): the slot would read none
             Ref<MagazineType> type = MagazineTypes.New(extra);
-            if (type && type->_modes.Size() >= (cls >> "modes").GetSize())
+            if (type && (_a3Modes.Size() > 0 ? type->_modes.Size() > 0 : type->_modes.Size() >= (cls >> "modes").GetSize()))
             {
                 _magazines.Add(type);
             }
@@ -590,7 +770,7 @@ void MuzzleType::Init(const ParamEntry& cls, const WeaponType* weapon)
         _typicalMagazine = _magazines[0];
     }
 
-    _nModes = (cls >> "modes").GetSize();
+    _nModes = _a3Modes.Size() > 0 ? _a3Modes.Size() : (cls >> "modes").GetSize();
 }
 
 void Poseidon::AddMagazineToMuzzlesTaking(const char* baseMagazine, const char* magazine)
@@ -623,7 +803,9 @@ void Poseidon::AddMagazineToMuzzlesTaking(const char* baseMagazine, const char* 
                 takesNew = takesNew || stricmp(type->GetName(), magazine) == 0;
             }
             // the main muzzle of an A1x_ weapon also takes what its Arma 1 weapon lists
-            const bool listed = !takesBase && stricmp(muzzle->GetName(), weapon->GetName()) == 0 &&
+            const bool mainMuzzle = stricmp(muzzle->GetName(), weapon->GetName()) == 0 ||
+                                    (m == 0 && Arma1Compat::Arma3OwnMagazines());
+            const bool listed = !takesBase && mainMuzzle &&
                                 Arma1Compat::WeaponListsGeneratedMagazine(weapon->GetName(), magazine);
             if ((takesBase || listed) && !takesNew && Arma1Compat::GeneratedMagazineFits(weapon->GetName(), magazine))
             {
@@ -631,7 +813,7 @@ void Poseidon::AddMagazineToMuzzlesTaking(const char* baseMagazine, const char* 
                 {
                     added = MagazineTypes.New(magazine);
                 }
-                if (listed && (!added || added->_modes.Size() < muzzle->_nModes))
+                if (listed && (!added || !muzzle->ModesFit(added)))
                 {
                     continue; // no mode for every slot of this muzzle
                 }
@@ -652,6 +834,31 @@ void MuzzleType::InitShape(const WeaponType* weapon)
         _opticsModel->LevelOpaque(0)->MakeCockpit();
         _opticsModel->OrSpecial(BestMipmap | NoDropdown);
         _animFire.Init(_opticsModel, "zasleh", nullptr);
+        // diagnostic (2026-10-28): the Arma 1 TOW/Javelin optic draws as black slabs; record the
+        // faces of each Arma 1 optic once so the 2D fit can be matched to its geometry
+        if (_armaOptics.GetLength() > 0 || strnicmp((const char*)oModelName, "\\ca\\", 4) == 0 ||
+            strnicmp((const char*)oModelName, "ca\\", 3) == 0)
+        {
+            static std::set<std::string> logged;
+            const Shape* o = _opticsModel->Level(0);
+            if (o && logged.insert((const char*)oModelName).second)
+            {
+                for (Offset f = o->BeginFaces(); f < o->EndFaces(); o->NextFace(f))
+                {
+                    const Poly& face = o->Face(f);
+                    std::string pts;
+                    for (int i = 0; i < face.N(); i++)
+                    {
+                        const Vector3 v = o->Pos(face.GetVertex(i));
+                        pts += fmt::format(" ({:.3f},{:.3f},{:.3f} uv {:.2f},{:.2f})", v.X(), v.Y(), v.Z(),
+                                           o->U(face.GetVertex(i)), o->V(face.GetVertex(i)));
+                    }
+                    const Texture* t = face.GetTexture();
+                    LOG_INFO(Graphics, "Arma 1 optic {} face n={} tex={} special={:#x}:{}", (const char*)oModelName,
+                             face.N(), t ? (const char*)t->GetName() : "-", face.Special(), pts);
+                }
+            }
+        }
     }
 
     RStringB cursorName = cls >> "cursor";
@@ -711,6 +918,64 @@ void MuzzleType::DeinitShape()
     _animFire.Deinit();
 }
 
+bool MuzzleType::ModesFit(const MagazineType* type) const
+{
+    if (!type)
+        return false;
+    return _a3Modes.Size() > 0 ? type->_modes.Size() > 0 : type->_modes.Size() >= _nModes;
+}
+
+const WeaponModeType* MuzzleType::Mode(const MagazineType* type, int mode) const
+{
+    if (!type || mode < 0)
+        return nullptr;
+    if (_a3Modes.Size() == 0)
+        return mode < type->_modes.Size() ? type->_modes[mode].GetRef() : nullptr;
+    if (mode >= _a3Modes.Size() || type->_modes.Size() == 0)
+        return nullptr;
+    for (const auto& [cached, modes] : _a3ModeCache)
+        if (cached == type)
+            return modes[mode];
+    // built once per magazine fired from this muzzle: the magazine's mode of the same place
+    // (its last one when it has fewer) carries the ammunition, the muzzle's the rhythm
+    RefArray<WeaponModeType> modes;
+    for (int i = 0; i < _a3Modes.Size(); i++)
+    {
+        const WeaponModeType* base = type->_modes[std::min(i, type->_modes.Size() - 1)];
+        Ref<WeaponModeType> own = new WeaponModeType();
+        own->InitA3(*base, *_a3Modes[i]);
+        modes.Add(own);
+    }
+    _a3ModeCache.emplace_back(type, modes);
+    return _a3ModeCache.back().second[mode];
+}
+
+float MuzzleType::InitSpeed(const MagazineType* type) const
+{
+    const float magazine = type ? type->_initSpeed : 0.0f;
+    if (_a3InitSpeed > 0)
+        return _a3InitSpeed;
+    if (_a3InitSpeed < 0)
+        return magazine * -_a3InitSpeed;
+    return magazine;
+}
+
+const WeaponModeType* Poseidon::SlotMode(const MagazineType* type, const MuzzleType* muzzle, int mode)
+{
+    if (muzzle)
+        return muzzle->Mode(type, mode);
+    if (!type || mode < 0 || mode >= type->_modes.Size())
+        return nullptr;
+    return type->_modes[mode];
+}
+
+float Poseidon::SlotInitSpeed(const MagazineType* type, const MuzzleType* muzzle)
+{
+    if (muzzle)
+        return muzzle->InitSpeed(type);
+    return type ? type->_initSpeed : 0.0f;
+}
+
 bool MuzzleType::CanUse(const MagazineType* type) const
 {
     for (int i = 0; i < _magazines.Size(); i++)
@@ -722,6 +987,8 @@ bool MuzzleType::CanUse(const MagazineType* type) const
     }
     return false;
 }
+
+bool WeaponType::s_anyAnimSet = false;
 
 WeaponType::WeaponType()
 {
@@ -742,6 +1009,21 @@ void WeaponType::InitShape() const
             _model->SetAutoCenter(false);
             _model->CalculateMinMax();
             _animFire.Init(_model, "zasleh", nullptr);
+            _magSection.Init(_model, "magazine", nullptr);
+            _vbs1rMag = nullptr;
+            if (const ParamEntry* mag = _parClass->FindEntry("vbs1rMagModel"))
+            {
+                RStringB magName = *mag;
+                if (magName.GetLength() > 0)
+                {
+                    _vbs1rMag = Shapes.New(GetShapeName(magName), false, true);
+                    if (_vbs1rMag)
+                    {
+                        _vbs1rMag->SetAutoCenter(false);
+                        _vbs1rMag->CalculateMinMax();
+                    }
+                }
+            }
             _hasEyePos = false;
             if (Shape* mem = _model->MemoryLevel(); mem && mem->FindNamedSel("eye") >= 0)
             {
@@ -763,13 +1045,86 @@ void WeaponType::InitShape() const
     {
         _model = nullptr;
     }
+    // Arma 3: its colours (hiddenSelectionsTextures) on a model several classes share. The model's own
+    // texture of each selection is noted the first time any class sets up that model -- before anything
+    // has drawn it in another class's colour -- and given to classes that name no texture for it.
+    _a3Colours.clear();
+    if (_model && Arma1Compat::Generation() == 3)
+    {
+        const std::vector<std::string> names = Arma1Compat::Arma3ModelSelections(wModelName);
+        const ParamEntry* a3 =
+            names.empty() ? nullptr : Arma1Compat::FindConfigClass("CfgWeapons", Arma1Compat::ScriptClassName(GetName()));
+        const ParamEntry* sels = a3 && a3->IsClass() ? a3->FindEntry("hiddenSelections") : nullptr;
+        const ParamEntry* texs = a3 && a3->IsClass() ? a3->FindEntry("hiddenSelectionsTextures") : nullptr;
+        // "model|selection" -> the model's texture; never destroyed, so no texture is released after the
+        // renderer at exit
+        static auto& ownTextures = *new std::map<std::string, Ref<Texture>>();
+        std::string modelKey = (const char*)wModelName;
+        for (char& c : modelKey)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        for (const std::string& name : names)
+        {
+            A3Colour colour;
+            colour.selection.Init(_model, name.c_str(), nullptr);
+            auto [own, first] = ownTextures.try_emplace(modelKey + "|" + name);
+            if (first)
+                own->second = colour.selection.GetTexture(_model);
+            for (int i = 0; sels && sels->IsArray() && texs && texs->IsArray() && i < sels->GetSize() &&
+                            i < texs->GetSize() && !colour.texture;
+                 i++)
+            {
+                if (stricmp(((RStringB)(*sels)[i]).Data(), name.c_str()) != 0)
+                    continue;
+                const RStringB path = (*texs)[i];
+                const char* p = path.Data();
+                if (*p == '\\')
+                    p++;
+                RString lower = p;
+                lower.Lower();
+                if (lower.GetLength() > 0)
+                    colour.texture = GlobLoadTexture(lower);
+            }
+            if (!colour.texture)
+                colour.texture = own->second;
+            if (colour.texture)
+                _a3Colours.push_back(colour);
+        }
+    }
+    // Arma 3: the models of what the weapon wears on its slots (optic, pointer, muzzle, bipod)
+    _a3Attachments.clear();
+    if (const ParamEntry* attachments = _parClass->FindEntry("a3Attachments"); _model && attachments && attachments->IsArray())
+    {
+        for (int i = 0; i + 2 < attachments->GetSize(); i += 3)
+        {
+            std::string proxy = (const char*)(RStringB)(*attachments)[i];
+            const RStringB model = (*attachments)[i + 1];
+            const RStringB item = (*attachments)[i + 2];
+            for (char& c : proxy)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            // keep the last two parts of the name ("weapon_slots\top"): the model's proxy
+            // names may come with or without the leading folders
+            if (const size_t last = proxy.find_last_of('\\'); last != std::string::npos && last > 0)
+                if (const size_t before = proxy.find_last_of('\\', last - 1); before != std::string::npos)
+                    proxy = proxy.substr(before + 1);
+            Ref<LODShapeWithShadow> shape = Shapes.New(GetShapeName(model), false, true);
+            if (!shape || proxy.empty())
+                continue;
+            shape->SetAutoCenter(false);
+            shape->CalculateMinMax();
+            _a3Attachments.push_back({RString(proxy.c_str()), shape, RString(item)});
+        }
+    }
 }
 
 void WeaponType::DeinitShape() const
 {
+    _a3Attachments.clear();
+    _a3Colours.clear();
     _model.Free();
     _animFire.Deinit();
     _revolving.Deinit();
+    _magSection.Deinit();
+    _vbs1rMag.Free();
 }
 
 void WeaponType::ShapeAddRef() const
@@ -852,6 +1207,22 @@ void WeaponType::Init(const char* name)
     _displayName.Bind(cls >> "displayName");
     _weaponType = cls >> "weaponType";
     _picName = cls >> "picture";
+    if (const ParamEntry* set = cls.FindEntry("vbs1rAnimSet"); set && !set->IsClass() && !set->IsArray())
+    {
+        _vbs1rAnimSet = *set;
+        s_anyAnimSet = s_anyAnimSet || _vbs1rAnimSet.GetLength() > 0;
+    }
+    _reloadMove = RString();
+    for (const char* key : {"vbs1rReloadMove", "reloadGesture", "reloadAction"})
+    {
+        // a move NAME: OFP's reloadAction is on the magazine and is a number, Arma 2/3 put a name on the weapon
+        if (const ParamEntry* move = cls.FindEntry(key); move && move->IsTextValue())
+        {
+            _reloadMove = RString((RStringB)*move);
+            if (_reloadMove.GetLength() > 0)
+                break;
+        }
+    }
 
     const ParamEntry* entry = cls.FindEntry("shotFromTurret");
     if (entry)

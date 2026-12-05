@@ -1005,8 +1005,11 @@ static Ref<Texture> Arma1FaceTexture(LODShape* lShape, RString name)
     }();
     if (!on || Arma1Compat::Generation() != 1 || !lShape)
         return nullptr;
+    // Arma 1 models live under ca\ and, for Queen's Gambit (the partisans and mercenaries),
+    // under dbe1\ -- those wore CWA's faces (owner, 2026-10-27)
     const char* shape = lShape->GetName();
-    if (!shape || _strnicmp(shape[0] == '\\' ? shape + 1 : shape, "ca\\", 3) != 0)
+    const char* bare = shape && shape[0] == '\\' ? shape + 1 : shape;
+    if (!bare || (_strnicmp(bare, "ca\\", 3) != 0 && _strnicmp(bare, "dbe1\\", 5) != 0))
         return nullptr;
     const ParamEntry* faces = Arma1Compat::FindConfigClass("CfgFaces", "Man");
     if (!faces || !faces->IsClass())
@@ -1217,6 +1220,27 @@ void Head::SetMimicMode(RStringB modeName)
     else
     {
         _mimicMode = nullptr;
+    }
+}
+
+Vector3 Head::MimicOffset(int which) const
+{
+    const float coefNew = _mimicPhase;
+    const float coefOld = 1.0f - _mimicPhase;
+    switch (which)
+    {
+#define MIMIC_CASE(i, x) \
+    case i: \
+        return coefOld * x##Old + coefNew * x + (const Vector3&)x##Random;
+        MIMIC_CASE(0, _lBrow)
+        MIMIC_CASE(1, _mBrow)
+        MIMIC_CASE(2, _rBrow)
+        MIMIC_CASE(3, _lMouth)
+        MIMIC_CASE(4, _mMouth)
+        MIMIC_CASE(5, _rMouth)
+#undef MIMIC_CASE
+        default:
+            return VZero;
     }
 }
 

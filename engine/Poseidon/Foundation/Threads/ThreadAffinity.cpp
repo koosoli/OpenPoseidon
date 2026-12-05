@@ -40,6 +40,11 @@ bool IsMainThread()
     return owner == std::this_thread::get_id();
 }
 
+bool MainThreadCaptured()
+{
+    return g_mainThread.load(std::memory_order_relaxed) != std::thread::id();
+}
+
 void NoteMainThreadOnly(MainThreadOnlySite& site, const char* what)
 {
     const std::thread::id self = std::this_thread::get_id();
@@ -80,7 +85,11 @@ void SetCurrentThreadName(const char* name)
     char shortName[16] = {}; // Linux limits names to 15 characters
     for (int i = 0; i < 15 && name[i]; ++i)
         shortName[i] = name[i];
+#if defined(__APPLE__)
+    pthread_setname_np(shortName); // macOS names only the calling thread: one argument
+#else
     pthread_setname_np(pthread_self(), shortName);
+#endif
 #endif
 }
 

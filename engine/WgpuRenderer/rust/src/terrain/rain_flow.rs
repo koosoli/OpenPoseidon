@@ -46,6 +46,13 @@ struct RainParams {
     _pad: [u32; 2],
 }
 
+/// The water the flow is fed this frame, 0..1: the liquid rain, or the meltwater of a thaw.
+pub fn melt_source(params: &WgrTerrainParams) -> f32 {
+    let rain = if params._pad2.is_finite() { params._pad2.clamp(0.0, 1.0) } else { 0.0 };
+    let melt = if params.snow_meltwater.is_finite() { params.snow_meltwater.clamp(0.0, 1.0) * 0.5 } else { 0.0 };
+    rain.max(melt)
+}
+
 pub struct RainFlow {
     layout: wgpu::BindGroupLayout,
     validate: wgpu::ComputePipeline,
@@ -219,7 +226,10 @@ impl RainFlow {
         params: &WgrTerrainParams,
         cam_xz: [f32; 2],
     ) {
-        let raining = params._pad2 > 0.0;
+        // VBS1R-THAW: meltwater from a thawing snow cover feeds the same flow as rain (half rate: it
+        // seeps out of the snow rather than falling on it), and keeps it running after the rain
+        let source = melt_source(params);
+        let raining = source > 0.0;
         let dt_seen = match self.last_time {
             Some(t) if params.time >= t => (params.time - t).min(5.0),
             _ => 0.0,
@@ -277,7 +287,7 @@ impl RainFlow {
         let substeps = ((dt_frame / DT).ceil() as u32).clamp(1, MAX_SUBSTEPS);
         let dt = (dt_frame / substeps as f32).min(DT * 1.5);
         // tp.rain_strength is the effective liquid rain (0..1) the puddles already use
-        let rain = params._pad2.clamp(0.0, 1.0) * RAIN_RATE;
+        let rain = source * RAIN_RATE;
         let soak = rain * SOAK_SHARE + SOAK_BASE;
         let groups = N.div_ceil(8);
         encoder.push_debug_group("wgr_rain_flow");

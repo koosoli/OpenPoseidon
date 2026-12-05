@@ -6,6 +6,8 @@
 #include <Poseidon/World/Entities/Vehicles/Plane.hpp>
 #include <Poseidon/Foundation/Math/PolyClip.hpp>
 #include <utility>
+#include <vector>
+#include <cmath>
 #include <Poseidon/Foundation/Common/FltOpts.hpp>
 #include <Poseidon/Foundation/Containers/Array.hpp>
 #include <Poseidon/Foundation/Containers/StaticArray.hpp>
@@ -27,10 +29,108 @@ othewise it should be harmless.
 
 void Shape::SurfaceSplit(const Landscape* land, const Matrix4& toWorld, float y, float useOrigY)
 {
+    // Cut every face along the terrain's cells and triangle diagonals (in world space), then
+    // fit all vertices to the landscape.
+    SplitFacesToGrid(toWorld, TerrainGrid);
+
+    Matrix4 fromWorld(MInverseGeneral, toWorld);
+    for (int i = 0; i < NPos(); i++)
+    {
+        Vector3& pos = SetPos(i);
+        Vector3 wPos(VFastTransform, toWorld, pos);
+        float oy = y + pos.Y() * useOrigY;
+        // Malprave terrainHole6: down in a terrain hole the surface is the hole's roadway under the object
+        wPos[1] = land->DecalSurfaceY(wPos[0], wPos[2], toWorld.Position().Y()) + oy;
+        pos.SetFastTransform(fromWorld, wPos);
+    }
+
+    // unmark all splitting hints
+    for (int ii = 0; ii < NVertex(); ii++)
+    {
+        SetClip(ii, Clip(ii) & ~ClipLandMask);
+    }
+}
+
+// ROAD-LOAD: the face cutting half of SurfaceSplit, on its own. `toWorld` places the shape in the
+// space whose x/z grid lines of spacing `grid` (and the cell diagonals) every face is cut along;
+// with the identity it subdivides a model in its own space. Vertex positions are not moved and the
+// ClipLand hints are kept -- new vertices inherit the hints both ends of their edge share
+// (Interpolate) -- so a ClipLandOn road stays ClipLandOn, now with a vertex at least every `grid`.
+void Shape::SplitFacesToGrid(const Matrix4& toWorld, float grid)
+{
     // selection must be ingored: otherwise they would be invalidated
     _sel.Clear();
-    // start: fit all vertices to landscape
-    Matrix4 fromWorld(MInverseGeneral, toWorld);
+    const float invGrid = 1.0f / grid;
+
+    // ROAD-LOAD (owner, Everon 5108/4001, b470bf4: a black triangle across the road). Interpolate /
+    // AddVertex grow only position, normal, uv and clip. Every other per-vertex table this shape
+    // carries stayed at the old vertex count, so a new vertex read the tangent frame (and the second
+    // uv set) past the end of its array -- garbage, drawn as a black triangle where it came out NaN.
+    // Tables that covered every vertex before the cut cover every vertex after it: tangent, binormal
+    // and uv1 interpolated across the source face, the rest copied from its first vertex.
+    const int firstNew = NPos();
+    const bool hadTangent = _tangent.Size() == firstNew && firstNew > 0;
+    const bool hadBinormal = _binormal.Size() == firstNew && firstNew > 0;
+    const bool hadTex1 = _tex1.Size() == firstNew && firstNew > 0;
+    const bool hadAuthored = _authoredTangentVertices.Size() == firstNew && firstNew > 0;
+    const bool hadV2p = _vertexToPoint.Size() == firstNew && firstNew > 0;
+    std::vector<unsigned char> adopted;
+    auto adopt = [&](const Poly& fragment, const Poly& src)
+    {
+        const int n = NPos();
+        if (n <= firstNew)
+        {
+            return;
+        }
+        if (hadTangent) _tangent.Resize(n);
+        if (hadBinormal) _binormal.Resize(n);
+        if (hadTex1) _tex1.Resize(n);
+        if (hadAuthored) _authoredTangentVertices.Resize(n);
+        if (hadV2p) _vertexToPoint.Resize(n);
+        adopted.resize(static_cast<size_t>(n - firstNew), 0);
+        const int s0 = src.GetVertex(0);
+        const int s1 = src.N() > 1 ? src.GetVertex(1) : s0;
+        const int s2 = src.N() > 2 ? src.GetVertex(2) : s0;
+        for (int k = 0; k < fragment.N(); ++k)
+        {
+            const int v = fragment.GetVertex(k);
+            if (v < firstNew || adopted[v - firstNew])
+            {
+                continue;
+            }
+            adopted[v - firstNew] = 1;
+            // Barycentric weights of the new vertex in the source face's first triangle, in the x/z
+            // plane the cut runs in; a face standing on edge there falls back to its first vertex.
+            float w0 = 1.0f, w1 = 0.0f, w2 = 0.0f;
+            {
+                const Vector3 a = _pos[s0], b = _pos[s1], c = _pos[s2], q = _pos[v];
+                const float d = (b.X() - a.X()) * (c.Z() - a.Z()) - (c.X() - a.X()) * (b.Z() - a.Z());
+                if (std::fabs(d) > 1e-8f)
+                {
+                    w1 = ((q.X() - a.X()) * (c.Z() - a.Z()) - (c.X() - a.X()) * (q.Z() - a.Z())) / d;
+                    w2 = ((b.X() - a.X()) * (q.Z() - a.Z()) - (q.X() - a.X()) * (b.Z() - a.Z())) / d;
+                    w0 = 1.0f - w1 - w2;
+                }
+            }
+            auto blend3 = [&](const Vector3& a, const Vector3& b, const Vector3& c)
+            {
+                Vector3 r = a * w0 + b * w1 + c * w2;
+                const float len = r.Size();
+                return len > 1e-6f ? r * (1.0f / len) : a;
+            };
+            if (hadTangent) _tangent[v] = blend3(_tangent[s0], _tangent[s1], _tangent[s2]);
+            if (hadBinormal) _binormal[v] = blend3(_binormal[s0], _binormal[s1], _binormal[s2]);
+            if (hadTex1)
+            {
+                UVPair uv;
+                uv.u = _tex1[s0].u * w0 + _tex1[s1].u * w1 + _tex1[s2].u * w2;
+                uv.v = _tex1[s0].v * w0 + _tex1[s1].v * w1 + _tex1[s2].v * w2;
+                _tex1[v] = uv;
+            }
+            if (hadAuthored) _authoredTangentVertices[v] = _authoredTangentVertices[s0];
+            if (hadV2p) _vertexToPoint[v] = _vertexToPoint[s0];
+        }
+    };
 
     FaceArray splitFaces(_face.Size() * 3 + 16, false);
 
@@ -122,20 +222,20 @@ void Shape::SurfaceSplit(const Landscape* land, const Matrix4& toWorld, float y,
             zFMax = floatMax(zFMax, pos.Z());
         }
 
-        int xMin = toIntFloor(xFMin * InvTerrainGrid);
-        int zMin = toIntFloor(zFMin * InvTerrainGrid);
-        int xMax = toIntFloor(xFMax * InvTerrainGrid);
-        int zMax = toIntFloor(zFMax * InvTerrainGrid);
+        int xMin = toIntFloor(xFMin * invGrid);
+        int zMin = toIntFloor(zFMin * invGrid);
+        int xMax = toIntFloor(xFMax * invGrid);
+        int zMax = toIntFloor(zFMax * invGrid);
 
         Poly* zRest = &source;
         Poly* zSplit = &zTemp1;
         Poly* zFree = &zTemp2;
         for (int z = zMin; z <= zMax; z++)
         {
-            float zT = z * TerrainGrid;
+            float zT = z * grid;
             if (z < zMax)
             {
-                float zB = (z + 1) * TerrainGrid;
+                float zB = (z + 1) * grid;
                 Vector3 ptB = Vector3(0, 0, zB);
                 Plane bottom(-uNo, ptB);
                 // cut a part from zRest and use it for x-splitting
@@ -154,7 +254,7 @@ void Shape::SurfaceSplit(const Landscape* land, const Matrix4& toWorld, float y,
             for (int x = xMin; x <= xMax; x++)
             {
                 // four clipping planes
-                float xR = (x + 1) * TerrainGrid;
+                float xR = (x + 1) * grid;
                 Vector3 ptRT = Vector3(xR, 0, zT);
                 if (x < xMax)
                 {
@@ -178,25 +278,17 @@ void Shape::SurfaceSplit(const Landscape* land, const Matrix4& toWorld, float y,
                 {
                     splitA.CopyProperties(*xSplit);
                     splitFaces.Add(splitA);
+                    adopt(splitA, Face(i));
                 }
 
                 if (splitB.N() >= 3)
                 {
                     splitB.CopyProperties(*xSplit);
                     splitFaces.Add(splitB);
+                    adopt(splitB, Face(i));
                 }
             }
         }
-    }
-
-    for (int i = 0; i < NPos(); i++)
-    {
-        Vector3& pos = SetPos(i);
-        Vector3 wPos(VFastTransform, toWorld, pos);
-        float oy = y + pos.Y() * useOrigY;
-        // Malprave terrainHole6: down in a terrain hole the surface is the hole's roadway under the object
-        wPos[1] = land->DecalSurfaceY(wPos[0], wPos[2], toWorld.Position().Y()) + oy;
-        pos.SetFastTransform(fromWorld, wPos);
     }
 
     closeSection();
@@ -208,11 +300,6 @@ void Shape::SurfaceSplit(const Landscape* land, const Matrix4& toWorld, float y,
     if (remapSections)
     {
         _face.SetSections(newSections.Data(), newSections.Size());
-    }
-    // unmark all splitting hints
-    for (int ii = 0; ii < NVertex(); ii++)
-    {
-        SetClip(ii, Clip(ii) & ~ClipLandMask);
     }
 }
 } // namespace Poseidon

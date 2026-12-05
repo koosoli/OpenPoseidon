@@ -29,6 +29,7 @@ struct Model {
     lod_count: u32,
     bounding_sphere: f32, // radius at scale 1
     pad: u32,
+    impostor: u32,        // FAR-FOREST-SI (cull.rs ModelGpu::impostor)
 };
 
 @group(1) @binding(0) var<storage, read> instances: array<Instance>;

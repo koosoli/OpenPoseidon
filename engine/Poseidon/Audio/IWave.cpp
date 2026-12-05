@@ -3,16 +3,32 @@
 #include <Poseidon/Foundation/Strings/RString.hpp>
 #include <Poseidon/Foundation/Types/Pointers.hpp>
 
+#include <atomic>
+
 namespace Poseidon
 {
 
+namespace
+{
+std::atomic<int> s_liveWaves{0}; // waves made and not yet destroyed (POSEIDON_SOUND_COUNT_LOG)
+}
+
+int IWave::LiveCount()
+{
+    return s_liveWaves.load(std::memory_order_relaxed);
+}
+
 IWave::IWave(RString name) : _name(name), _sticky(false)
 {
+    s_liveWaves.fetch_add(1, std::memory_order_relaxed);
     _onTerminate = nullptr;
     _onPlay = nullptr;
 }
 
-IWave::~IWave() = default;
+IWave::~IWave()
+{
+    s_liveWaves.fetch_sub(1, std::memory_order_relaxed);
+}
 
 void IWave::OnTerminateOnce()
 {

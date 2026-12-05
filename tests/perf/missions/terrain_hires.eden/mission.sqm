@@ -1,0 +1,43 @@
+version=11;
+class Mission
+{
+	randomSeed=1234;
+	class Intel { year=1985; month=6; day=21; hour=12; minute=0; startWeather=0; forecastWeather=0; startFog=0; forecastFog=0; };
+	class Groups
+	{
+		items=3;
+		class Item0
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0 { position[]={9200.0,0.0,1760.0}; azimut=0.0; id=0; side="WEST"; vehicle="SoldierWB"; player="PLAYER COMMANDER"; leader=1; skill=1.0; };
+			};
+		};
+		class Item1
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=4;
+				class Item0 { position[]={9660.0,0.0,1240.0}; azimut=120.0; id=1; side="WEST"; vehicle="SoldierWB"; leader=1; skill=1.0; text="ai1"; };
+				class Item1 { position[]={9655.0,0.0,1245.0}; azimut=120.0; id=2; side="WEST"; vehicle="SoldierWB"; skill=1.0; text="ai2"; };
+				class Item2 { position[]={9650.0,0.0,1250.0}; azimut=120.0; id=3; side="WEST"; vehicle="SoldierWB"; skill=1.0; text="ai3"; };
+				class Item3 { position[]={9645.0,0.0,1255.0}; azimut=120.0; id=4; side="WEST"; vehicle="SoldierWB"; skill=1.0; text="ai4"; };
+			};
+		};
+		class Item2
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0 { position[]={9615.0,0.0,1325.0}; azimut=90.0; id=5; side="WEST"; vehicle="SoldierWB"; leader=1; skill=1.0; text="drv"; };
+			};
+		};
+	};
+};
+class Intro { randomSeed=1; class Intel { }; };
+class OutroWin { randomSeed=2; class Intel { }; };
+class OutroLoose { randomSeed=3; class Intel { }; };

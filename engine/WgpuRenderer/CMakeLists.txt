@@ -14,9 +14,30 @@ if(NOT DEFINED Rust_CARGO_TARGET)
         else()
             set(Rust_CARGO_TARGET "x86_64-pc-windows-msvc")
         endif()
+    elseif(APPLE)
+        # The macOS presets name their architecture in CMAKE_OSX_ARCHITECTURES (the x64 one builds on
+        # an arm64 runner). The Linux triple used to fall through here and stopped configure:
+        # "Target x86_64-unknown-linux-gnu is not installed for toolchain stable-aarch64-apple-darwin".
+        if(CMAKE_OSX_ARCHITECTURES MATCHES "x86_64" OR
+           (NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64"))
+            set(Rust_CARGO_TARGET "x86_64-apple-darwin")
+        else()
+            set(Rust_CARGO_TARGET "aarch64-apple-darwin")
+        endif()
+        # x86_64 on an arm64 host is a second rustup target; let corrosion add it. A cache entry, not a
+        # normal variable: FindRust.cmake runs under cmake_minimum_required(3.12), where option() ignores
+        # (and drops) a normal variable of the same name (CMP0077 OLD).
+        set(Rust_RUSTUP_INSTALL_MISSING_TARGET ON CACHE BOOL "Install a missing rustup target")
     else()
         set(Rust_CARGO_TARGET "x86_64-unknown-linux-gnu")
     endif()
+endif()
+
+# The macOS toolchain files set CMAKE_SYSTEM_NAME (and CMAKE_CROSSCOMPILING FALSE), so CMake leaves
+# CMAKE_SYSTEM_VERSION empty -- and corrosion compares it ('if(${CMAKE_SYSTEM_VERSION} VERSION_LESS 22)'),
+# which stopped configure with "Unknown arguments specified". It is the host's version on a native build.
+if(APPLE AND NOT CMAKE_SYSTEM_VERSION)
+    set(CMAKE_SYSTEM_VERSION "${CMAKE_HOST_SYSTEM_VERSION}")
 endif()
 
 # FetchContent is corrosion's recommended integration approach
@@ -69,21 +90,40 @@ add_library(WgpuRenderer STATIC
     EngineWgpuRetailWorldInstances.cpp
     EngineWgpuTextInput.cpp
     EngineWgpuReflect.cpp
+    EngineWgpuOfpMaterial.cpp
+    EngineWgpuTunnelGrade.cpp
+    ClusterLodBuild.cpp
+    ClusterLodBuild.hpp
     GraphicsBackendWgpu.cpp
     TerrainWgpu.cpp
     EarthTerrainStream.cpp
     EarthBuildingStream.cpp
     EarthContentSource.cpp
     EarthFeatureStream.cpp
+    EarthRoads2.cpp
+    EarthTraffic.cpp
     EarthWorldgen.cpp
     EarthSurfaceStream.cpp
     EarthIslands.cpp
     EarthImageryTiles.cpp
     EarthHeightCache.cpp
+    EarthOcean.cpp
+    EarthOceanGrid.cpp
     EarthGroundNodes.cpp
+    EarthCities.cpp
+    EarthFacades.cpp
+    EarthHorizonTrees.cpp
+    EarthQueuedMesh.cpp
     EarthLandCover.cpp
+    EarthDem.cpp
+    EarthDemFormat.cpp
     EarthOverture.cpp
+    EarthMvt.cpp
+    EarthVectorTiles.cpp
+    EarthPhoto3D.cpp
     EarthTileCache.cpp
+    EarthBcCache.cpp
+    ForestVoxCache.cpp
     FishSchools.cpp
     BirdFlocks.cpp
     ReefLife.cpp
@@ -93,7 +133,11 @@ add_library(WgpuRenderer STATIC
     EarthTreeDetail.cpp
     TerrainWgpuEnfusionClutter.cpp
     TerrainWgpuNativeClutterMeshes.cpp
+    TerrainWgpuFloorClutter.cpp
+    TerrainWgpuSnowClutter.cpp
     TerrainWgpuTidewaterGround.cpp
+    TerrainWgpuArmaRelief.cpp
+    TerrainWgpuGroundPbr.cpp
     TerrainWgpuTidewaterDetail.cpp
     TerrainWgpuEnfusionSurface.cpp
     WaterWgpu.cpp
@@ -114,7 +158,8 @@ target_include_directories(WgpuRenderer PUBLIC
 # Pinned local CPU library. Only explicit fixture BeginClod calls it;
 # no default initializer, frame bake, worker or paging policy is enabled.
 include("${CMAKE_SOURCE_DIR}/cmake/MeshoptimizerClod.cmake")
-target_link_libraries(WgpuRenderer PUBLIC Poseidon PRIVATE wgpu_renderer OpenPoseidon::MeshoptimizerClod CURL::libcurl)
+find_package(ZLIB REQUIRED)
+target_link_libraries(WgpuRenderer PUBLIC Poseidon PRIVATE wgpu_renderer OpenPoseidon::MeshoptimizerClod OpenPoseidon::MeshletLod CURL::libcurl ZLIB::ZLIB)
 
 set_target_properties(WgpuRenderer PROPERTIES
     CXX_STANDARD 20

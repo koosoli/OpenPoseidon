@@ -1,4 +1,5 @@
 #include <Poseidon/Core/Application.hpp>
+#include <Poseidon/Dev/Diag/OpDiag.hpp> // OpDiag hooks (from Open Malprave), empty unless POSEIDON_DIAG
 #include <Poseidon/Graphics/Rendering/Effects/MuzzleBurst.hpp>
 #include <Poseidon/Graphics/Rendering/Effects/UnderwaterBubbles.hpp>
 #include <Poseidon/World/Weather/SnowField.hpp>
@@ -691,12 +692,12 @@ void Scene::DrawRain()
     // The dev panel's legacy-density override exists so the old overlay can be
     // compared against the particle rain on a clear day; -1 means "follow the weather".
     float density = GRain.LegacyDensityOverride() >= 0.0f ? GRain.LegacyDensityOverride()
-                                                          : GetLandscape()->GetRainDensity();
+                                                          : GetLandscape()->GetLiquidRainDensity();
     // the screen-space rain layer stays above the water too (see RainSystem::UpdateAndDraw)
     if (const Camera* camera = GetCamera())
     {
         const Vector3 eye = camera->Position();
-        if (eye.Y() < SwimWaterSurfaceY(eye.X(), eye.Z()))
+        if (eye.Y() < SwimWaterSurfaceY(eye)) // (the eye's height: a dry zone below the sea is not under water)
             return;
     }
     if (density >= 0.1)
@@ -748,11 +749,15 @@ void Scene::ObjectsDrawn()
         GSnowFlakes.SetParams(flakes);
         GSnowFlakes.UpdateAndDraw();
     }
-    else if (mode == RainLegacy || mode == RainBoth)
+    // WINTER-SNOW: with the precipitation phase on, the drops are drawn beside the flakes -- their
+    // density is the LIQUID part only (GetLiquidRainDensity), so it is nothing in a January storm and
+    // a mix in the sleet weeks at the season's edges.
+    const bool liquidBesideSnow = PrecipitationPhase::Enabled();
+    if ((!GSnow().enabled || liquidBesideSnow) && (mode == RainLegacy || mode == RainBoth))
     {
         DrawRain();
     }
-    if (!GSnow().enabled && (mode == RainParticle || mode == RainBoth))
+    if ((!GSnow().enabled || liquidBesideSnow) && (mode == RainParticle || mode == RainBoth))
     {
         GRain.UpdateAndDraw();
     }
@@ -809,6 +814,25 @@ float Scene::GetObjectDrawDistance() const
     return ResolveObjectDrawRange(ENGINE_CONFIG.objectsZ, _fogMaxRange, scale);
 }
 
+// ARMA-GREY-BOXES (owner, 2026-11-23: grey boxes beside the road on Arma maps that turn into the
+// real model only up close). The framerate governor moves _lodInvWidth over [quality, 16 x quality]
+// to pick coarser LODs, and the sub-pixel test below read the SAME value, so on a slow frame a 4 m
+// wall was declared "sub-pixel" at ~170 m instead of ~2.7 km. The far instance tier accepts exactly
+// what this test drops (its complement rule), so every such object was drawn as its far box. The
+// visibility test now uses the quality setting (_minLodInvWidth, the governor's fine rail): the
+// governor still picks the LOD, an object stays drawn -- at its coarsest LOD -- until it really is
+// sub-pixel. WGR_SUBPIXEL_GOVERNED=1 restores the coupled value (the A/B and kill door).
+float Scene::GetVisibilityInvWidth() const
+{
+    static const bool governed = [] {
+        const char* v = std::getenv("WGR_SUBPIXEL_GOVERNED");
+        return v && v[0] == '1';
+    }();
+    if (governed || !(_minLodInvWidth > 0.0f))
+        return _lodInvWidth;
+    return std::min(_lodInvWidth, _minLodInvWidth);
+}
+
 int Scene::LevelFromDistance2(LODShape* shape, float distance2, float oScale, Vector3Par direction,
                               Vector3Par viewDirection)
 {
@@ -825,7 +849,7 @@ int Scene::LevelFromDistance2(LODShape* shape, float distance2, float oScale, Ve
     float pixelLimit = 0.125;
     float detail2 = distance2 * Square(_lodInvWidth);
 
-    if (Square(diameter) < Square(pixelLimit * scale) * detail2)
+    if (Square(diameter) < Square(pixelLimit * scale) * distance2 * Square(GetVisibilityInvWidth()))
     {
         return LOD_INVISIBLE;
     }
@@ -1368,6 +1392,42 @@ void Scene::AdjustComplexity()
         }
         return retainedComplexity;
     };
+    // FOREST-RELOAD (2026-11-14): THE GOVERNOR MAY NOT REFINE BLIND. Measured at the owner's
+    // Everon forest pose with the Grove pack (POSEIDON_GOVERNOR_TRACE): the loop sat at its
+    // coarsest bound (0.093) on vsync-capped 16.7 ms frames, and every time the 5 s guard below
+    // expired it refined 7x in a handful of frames to 0.013 -- far past the what-if ladder, whose
+    // finest point is 0.5x the detail it was measured at and which retainedAt() then simply clamps
+    // to -- so the estimate said ~21 ms while the cull drew 30 M retained triangles instead of
+    // 1.3 M: 42-52 ms frames for half a second, a slam back to the coarsest bound, repeat. On
+    // screen that is the whole forest re-picking its LODs (and the far trees appearing and
+    // vanishing at the sub-pixel test) every few seconds while the camera is parked, with the
+    // framerate drop on each cycle. Three rules make the refine a measured staircase:
+    //   1. a refine step never leaves the measured ladder (l >= ladder base * its finest scale);
+    //   2. after a refine step the next one waits kRefineHoldFrames, so the ladder and the frame
+    //      time it is judged by were measured AT the new detail (the readback lags 2-3 frames);
+    //   3. a refine that overloaded (a coarsen follows within 2 s) leaves a limit: refinement
+    //      stops at the detail that was fine before it, for 30 s (doubling, up to 4 min, while the
+    //      camera stays within 50 m). Moving away clears it, so a new view is explored again.
+    // Coarsening is untouched (always allowed, as fast as before). WGR_LOD_GOVERNOR_STABLE=0 = old loop.
+    static const bool stableRefine = []
+    {
+        const char* v = std::getenv("WGR_LOD_GOVERNOR_STABLE");
+        return !(v && v[0] == '0');
+    }();
+    constexpr int kRefineHoldFrames = 8;
+    const double govNow = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const Vector3 govCam = _camera ? _camera->Position() : VZero;
+    const bool govLimitActive = stableRefine && _govRefineLimit > 0.0f && govNow < _govRefineLimitUntil &&
+                                govCam.Distance2(_govLimitPos) < Square(50.0f);
+    // Finest detail a refine may reach this frame (0 = no floor beyond _minLodInvWidth).
+    float refineFloor = 0.0f;
+    if (stableRefine)
+    {
+        if (retainedComplexity > 0 && _governorWhatIfBase > 0.0f && _governorWhatIfScale[0] > 0.0f)
+            refineFloor = _governorWhatIfBase * _governorWhatIfScale[0];
+        if (govLimitActive)
+            refineFloor = std::max(refineFloor, _govRefineLimit);
+    }
     for (int iters = 5; --iters >= 0;)
     {
         // calculate complexity
@@ -1488,12 +1548,27 @@ void Scene::AdjustComplexity()
             {
                 break; // fast path - max reached
             }
+            if (stableRefine && (_govRefineHold > 0 || _lodInvWidth <= refineFloor))
+            {
+                break; // FOREST-RELOAD rules 1-3: wait for a measurement / stay inside what is known
+            }
             treshold = 4; // allow smoother change
             // scale - we are too fast
             float change = tDiff * -0.005f; // change is possitive
             saturate(change, -0.2f, +0.2f);
 
             _lodInvWidth /= Square(1 + change);
+
+            if (stableRefine && _lodInvWidth < refineFloor)
+            {
+                // the edge of what is measured (or of what was shown to overload): stop there
+                _lodInvWidth = std::max(refineFloor, _minLodInvWidth);
+                complexity = AdjustComplexity(_drawObjects);
+                complexity += AdjustShadowComplexity(_drawObjects);
+                complexity += retainedAt(_lodInvWidth);
+                complexity += toLargeInt(Square(ENGINE_CONFIG.horizontZ * (1.0f / 50)));
+                break;
+            }
 
             if (_lodInvWidth < _minLodInvWidth)
             {
@@ -1540,6 +1615,31 @@ void Scene::AdjustComplexity()
         _lastScaleWorseTime = Glob.uiTime;
     }
 
+    if (stableRefine)
+    {
+        if (_lodInvWidth < oldLodInvWidth)
+        {
+            _govRefineHold = kRefineHoldFrames;
+            _govLastRefineFrom = oldLodInvWidth;
+            _govLastRefineTime = govNow;
+        }
+        else if (_govRefineHold > 0)
+        {
+            --_govRefineHold;
+        }
+        if (_lodInvWidth > oldLodInvWidth && _govLastRefineFrom > 0.0f && govNow - _govLastRefineTime < 2.0)
+        {
+            // the last refine overloaded: remember the detail that was fine before it
+            const bool samePlace = _govRefineLimit > 0.0f && govNow < _govRefineLimitUntil + 60.0 &&
+                                   govCam.Distance2(_govLimitPos) < Square(50.0f);
+            _govRefineFailures = samePlace ? std::min(_govRefineFailures + 1, 3) : 0;
+            _govRefineLimit = _govLastRefineFrom;
+            _govRefineLimitUntil = govNow + 30.0 * double(1 << _govRefineFailures);
+            _govLimitPos = govCam;
+            _govLastRefineFrom = 0.0f;
+        }
+    }
+
     // store complexity to complexity history
     for (int i = 1; i < NStoreComplexities; i++)
     {
@@ -1553,6 +1653,53 @@ void Scene::AdjustComplexity()
         avgComplexity += _lastComplexity[i];
     }
     avgComplexity *= 1.0f / NStoreComplexities;
+    // POSEIDON_GOVERNOR_TRACE=1: one line per second of what the governor did to _lodInvWidth
+    // (FOREST-RELOAD, 2026-11-14). The capture JSON shows one frame; an oscillation needs the
+    // whole second: how often it moved, which way, and the frame times it moved on.
+    {
+        static const bool govTrace = []
+        {
+            const char* v = std::getenv("POSEIDON_GOVERNOR_TRACE");
+            return v && v[0] == '1';
+        }();
+        if (govTrace)
+        {
+            struct Acc
+            {
+                double start = 0;
+                int frames = 0, finer = 0, coarser = 0;
+                float lMin = 1e30f, lMax = 0, frameSum = 0, frameMax = 0, estMax = 0;
+            };
+            static Acc acc;
+            const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (acc.start == 0)
+                acc.start = now;
+            ++acc.frames;
+            if (_lodInvWidth < oldLodInvWidth)
+                ++acc.finer;
+            else if (_lodInvWidth > oldLodInvWidth)
+                ++acc.coarser;
+            acc.lMin = std::min(acc.lMin, _lodInvWidth);
+            acc.lMax = std::max(acc.lMax, _lodInvWidth);
+            acc.frameSum += _governorTrace.frameMs;
+            acc.frameMax = std::max(acc.frameMax, _governorTrace.frameMs);
+            acc.estMax = std::max(acc.estMax, _governorTrace.estimatedMs);
+            if (now - acc.start >= 1.0)
+            {
+                LOG_INFO(Graphics,
+                         "GOVTRACE frames={} finer={} coarser={} lodInvW last={:.5f} min={:.5f} max={:.5f} "
+                         "(range {:.5f}..{:.5f}) frameMs avg={:.1f} max={:.1f} est max={:.0f} target {:.1f}..{:.1f} "
+                         "complexity={} retained={} | stable={} hold={} floor={:.5f} limit={:.5f} for {:.0f} s",
+                         acc.frames, acc.finer, acc.coarser, _lodInvWidth, acc.lMin, acc.lMax, _minLodInvWidth,
+                         _maxLodInvWidth, acc.frameSum / std::max(1, acc.frames), acc.frameMax, acc.estMax, tMin,
+                         tMax, complexity, retainedComplexity, stableRefine ? 1 : 0, _govRefineHold, refineFloor,
+                         govLimitActive ? _govRefineLimit : 0.0f,
+                         govLimitActive ? _govRefineLimitUntil - govNow : 0.0);
+                acc = Acc{};
+                acc.start = now;
+            }
+        }
+    }
     if (ShadowLodStatsEnabled())
     {
         LOG_INFO(Graphics, "SHADOW_LOD_STATS frame passes={} objectVisits={} propQueries={} drawObjects={}",
@@ -1561,6 +1708,27 @@ void Scene::AdjustComplexity()
         GShadowLodStatObjects = 0;
         GShadowLodStatQueries = 0;
     }
+#if POSEIDON_DIAG
+    // OpDiag diag_missing (from Open Malprave): what is on the draw list this frame and the level it ended with; for
+    // LOD_INVISIBLE, the distance rule that did it when one did. (integration) Only while diag_missing runs: the
+    // walk over the whole draw list is per-frame work a normal dev-build frame must not pay.
+    for (int i = 0; ::Poseidon::Dev::OpDiag::MissingCheckOn() && i < _drawObjects.Size(); i++)
+    {
+        SortObject* so = _drawObjects[i];
+        const char* why = "";
+        if (so->drawLOD == LOD_INVISIBLE && so->object && so->shape)
+        {
+            const float d2 = so->distance2;
+            if (so->forceDrawLOD >= 0)
+                why = "forced invisible";
+            else if (d2 > Square(ENGINE_CONFIG.objectsZ))
+                why = "past objectsZ";
+            else
+                why = "complexity / occlusion";
+        }
+        ::Poseidon::Dev::OpDiag::OnObjectListed(so->object, so->drawLOD, why, so->distance2);
+    }
+#endif
 }
 float Scene::GetSmokeGeneralization() const
 {
@@ -1890,6 +2058,11 @@ float Scene::GetSmokeGeneralization() const
 static void DrawSortObject(SortObject* oi)
 {
     Object* obj = oi->object;
+#if POSEIDON_DIAG
+    ::Poseidon::Dev::OpDiag::OnObjectDrawn(obj, oi->drawLOD); // OpDiag: diag_render (watched objects only)
+    if (::Poseidon::Dev::OpDiag::XrayHidden(obj))
+        return; // diag_xray (drawn as a wireframe by the overlay instead)
+#endif
     // GPU-driven rendering (docs/gpu-culling-and-depth-plan.md §12 / Stage 3b): objects handed
     // to the GPU retained scene are culled + drawn by the compute/indirect path. Full-coverage
     // objects are diverted out of the draw list entirely (Scene::ObjectForDrawing never creates a
@@ -2579,6 +2752,9 @@ void Scene::DrawObjectsAndShadowsPass1()
             {
                 // occluded - do not draw, do not render into occlusion buffer
                 oi->drawLOD = LOD_INVISIBLE;
+#if POSEIDON_DIAG
+                ::Poseidon::Dev::OpDiag::OnObjectOccluded(obj);
+#endif
             }
         }
     }
@@ -3258,6 +3434,10 @@ void Scene::DrawObjectsAndShadowsPass3()
             }
         }
     }
+#endif
+
+#if POSEIDON_DIAG
+    ::Poseidon::Dev::OpDiag::CheckMissingDrawn(); // diag_missing: what sat in view and was not drawn this frame
 #endif
 
 #if DO_STAT

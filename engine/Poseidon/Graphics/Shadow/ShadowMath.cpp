@@ -613,6 +613,19 @@ float QuantizeShadowRadius(float radius, float minRadius, float stepRatio)
     return static_cast<float>(minRadius * std::pow(static_cast<double>(stepRatio), n));
 }
 
+// SHADOW-CACHE (2026-11-07): the world grid the box is snapped to must BE the map's pixel grid.
+// The box spans 2r plus one guard texel a side (ext = 2r + 2*texel) over `res` pixels, so a texel
+// of 2r/res was a pixel of ext/res = texel*(res+2)/res: every snap step moved the image by
+// 0.999 px, not 1, and a cascade re-fitted after the camera moved k texels sat k*2/(res+2) px off
+// the old grid. Invisible frame to frame (0.001 px), but it is exactly what stops a cached layer
+// from matching a fresh one bit for bit. With texel = 2r/(res-2) the box is res*texel wide and a
+// snap step is one whole pixel. The map texel grows by 2/res (0.1% at 2048).
+static double SnapTexel(float radius, int res)
+{
+    const double r2 = 2.0 * static_cast<double>(radius);
+    return res > 2 ? r2 / static_cast<double>(res - 2) : r2 / static_cast<double>(res > 0 ? res : 1);
+}
+
 Mat4 CascadeLightVPStable(const std::array<Vec3, 8>& corners, float t0, float t1, const Vec3& sunDir, const Vec3& up,
                           int resolution, float zPad, const Vec3& camPos)
 {
@@ -624,7 +637,7 @@ Mat4 CascadeLightVPStable(const std::array<Vec3, 8>& corners, float t0, float t1
     // a fixed rung keeps the texel grid from rescaling every zoom frame.
     float radius = QuantizeShadowRadius(bs.radius < 1e-4f ? 1e-4f : bs.radius);
     int res = resolution > 0 ? resolution : 1;
-    double texel = (2.0 * static_cast<double>(radius)) / static_cast<double>(res);
+    double texel = SnapTexel(radius, res);
 
     // Camera's world position in light space, in DOUBLE — this is the only large
     // quantity, and it cancels out of the final (small) min corner, so the snap
@@ -677,6 +690,59 @@ bool CascadeCoversReceivers(const Mat4& carried, const std::array<Vec3, 8>& rece
         }
     }
     return true;
+}
+
+float CascadeTexelDrift(const Mat4& carried, const Mat4& fresh, const std::array<Vec3, 8>& receiverCorners,
+                        const Vec3& sunDir, float zPad, int resolution)
+{
+    // Both boxes are snapped to the same world pixel grid (SnapTexel), so a fresh fit of an
+    // unchanged sun differs from the carried layer by a WHOLE-pixel shift of its window and
+    // nothing else. Anything left over -- a rotated sun, a rescaled box -- is a fractional,
+    // position-dependent offset: that is what a cached layer would get wrong, in pixels.
+    const float half = 0.5f * static_cast<float>(resolution > 0 ? resolution : 1);
+    const Vec3 towardsSun = Normalize(sunDir) * -(zPad > 0.0f ? zPad : 0.0f);
+    bool first = true;
+    float kx = 0.0f, ky = 0.0f, worst = 0.0f;
+    for (const Vec3& corner : receiverCorners)
+    {
+        for (const Vec3& p : {corner, corner + towardsSun})
+        {
+            const Vec4 a = Transform(carried, Vec4{p.x, p.y, p.z, 1.0f});
+            const Vec4 b = Transform(fresh, Vec4{p.x, p.y, p.z, 1.0f});
+            const float aw = a.w != 0.0f ? a.w : 1.0f, bw = b.w != 0.0f ? b.w : 1.0f;
+            const float dx = (a.x / aw - b.x / bw) * half;
+            const float dy = (a.y / aw - b.y / bw) * half;
+            if (first)
+            {
+                kx = std::round(dx);
+                ky = std::round(dy);
+                first = false;
+            }
+            worst = std::max(worst, std::max(std::fabs(dx - kx), std::fabs(dy - ky)));
+        }
+    }
+    return worst;
+}
+
+float CascadeReceiverMargin(const Mat4& vp, const std::array<Vec3, 8>& receiverCorners, const Vec3& sunDir, float zPad,
+                            int resolution)
+{
+    const float half = 0.5f * static_cast<float>(resolution > 0 ? resolution : 1);
+    const Vec3 towardsSun = Normalize(sunDir) * -(zPad > 0.0f ? zPad : 0.0f);
+    float worst = 1e9f;
+    for (const Vec3& corner : receiverCorners)
+    {
+        for (const Vec3& p : {corner, corner + towardsSun})
+        {
+            const Vec4 clip = Transform(vp, Vec4{p.x, p.y, p.z, 1.0f});
+            const float w = clip.w != 0.0f ? clip.w : 1.0f;
+            const float x = clip.x / w, y = clip.y / w, z = clip.z / w;
+            if (!(z >= 0.0f && z <= 1.0f))
+                return -1e9f;
+            worst = std::min(worst, std::min(1.0f - std::fabs(x), 1.0f - std::fabs(y)) * half);
+        }
+    }
+    return worst;
 }
 
 int SelectCascade(float eyeDepth, const float* splitViewDistances, int count)
@@ -757,7 +823,7 @@ Mat4 OmniSphereLightVP(const Vec3& camPos, float radius, const Vec3& sunDir, con
     Vec3 lc = TransformPoint(lv, Vec3{0.0f, 0.0f, 0.0f}); // camera-origin in light space
     float r = radius < 1e-4f ? 1e-4f : radius;
     int res = resolution > 0 ? resolution : 1;
-    double texel = (2.0 * static_cast<double>(r)) / static_cast<double>(res);
+    double texel = SnapTexel(r, res);
 
     double lvCamX = static_cast<double>(lv.at(0, 0)) * camPos.x + static_cast<double>(lv.at(0, 1)) * camPos.y +
                     static_cast<double>(lv.at(0, 2)) * camPos.z + static_cast<double>(lv.at(0, 3));

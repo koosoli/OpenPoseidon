@@ -1,0 +1,14 @@
+[package]
+name = "solstice-asset"
+description = "GPU data layouts and the on-disk scene format shared by the builder and the renderer."
+# Vendored from https://github.com/SamG-Coder/solstice rev c347879d8f6b97a850db004ecfd6a9c5cf29768b (MIT, see LICENSE).
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+glam = { version = "0.30", features = ["bytemuck", "libm"] }
+libm = "0.2"
+miniz_oxide = "0.8"

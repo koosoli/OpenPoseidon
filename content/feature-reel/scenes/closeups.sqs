@@ -1,0 +1,103 @@
+; Showcase: close-ups only, each shot once (generate_showcase.py closeups; owner, 2026-11-02: "this time i only want the
+; close up parts of the tanks and maybe some of the plane from the front while flying" -- and the other scenes, run longer
+; than one round of their camera, showed every shot twice). The T-72 (o1) and the M60 (o2) driving slowly up the
+; runway side by side; an A-10 (c1) flying straight and level. The camera: each tank low from the front, its running
+; gear close, over its turret down the gun, round it close; the A-10 from ahead of its nose, its front quarters, round
+; its nose and canopy. Then black. (Heights over the ground: follow.sqs, orbit.sqs.) First, once, the obstacle course's
+; close-ups (obstacles.sqs; owner: "i did not get by tank obstacles"): the track meeting a block, the running gear over a
+; pipe, the M60 over the second block, the T-72 from ahead over the last pipe; then the obstacles go and the tanks start
+; again for the rest.
+showCinemaBorder false
+[] exec "noborder.sqs"
+enableRadio false
+camUseNVG false
+setViewDistance 2500
+; the obstacles: rows across both lanes (x 4766 the T-72's, 4780 the M60's) at y 11005 (block), 11035 (pipe), 11065
+; (block), 11095 (pipe)
+_obst = []
+{_b = "OP_TestBlock" createVehicle [_x select 0, _x select 1, 0]; _b setDir 0; _b setPos [_x select 0, _x select 1, 0]; _obst set [count _obst, _b]} forEach [[4766, 11005], [4780, 11005], [4766, 11065], [4780, 11065]]
+{_b = "OP_TestPipe" createVehicle [_x select 0, _x select 1, 0]; _b setDir 0; _b setPos [_x select 0, _x select 1, 0]; _obst set [count _obst, _b]} forEach [[4766, 11035], [4780, 11035], [4766, 11095], [4780, 11095]]
+o1 setPos [4766, 10960, 0]
+o2 setPos [4780, 10960, 0]
+[o1, 2.0] exec "drive.sqs"
+[o2, 2.0] exec "drive.sqs"
+c1 flyInHeight 150
+(driver c1) doMove [4780, 12000, 150]
+_cam = "camera" camCreate [4750, 10960, 2]
+_cam cameraEffect ["internal", "back"]
+_cam camSetFov 0.7
+_cam camCommit 0
+titleCut ["", "BLACK IN", 2]
+
+; (a tank's middle is 3.5 m behind its front: the front meets an obstacle at y = obstacle - 3.5)
+; beside the T-72 on the way in, its whole length and both rows of wheels
+[_cam, o1, [-8, 0, 1.8], [0, 0, 1.0], 60] exec "follow.sqs"
+@ ((getPos o1) select 1) > 10998
+; close at the first block as the track meets it and climbs: the camera low on the ground beside the block
+_cam camSetFov 0.55
+_cam camSetPos [4759.5, 11008, 1.0]
+_cam camSetTarget [4764.4, 11004, 0.6]
+_cam camCommit 0
+@ ((getPos o1) select 1) > 11008
+_cam camSetFov 0.7
+; beside the left track over the pipe, close: the links, the road wheels rising on their springs
+@ ((getPos o1) select 1) > 11027
+[_cam, o1, [-3.4, 0.5, 0.8], [-1.6, 1.5, 0.5], 60] exec "follow.sqs"
+@ ((getPos o1) select 1) > 11042
+; the M60 over the second block, from close on its left
+@ ((getPos o2) select 1) > 11054
+[_cam, o2, [-5.5, 1.5, 1.2], [-1.0, 1.0, 0.8], 60] exec "follow.sqs"
+@ ((getPos o2) select 1) > 11071
+; the T-72 from ahead over the last pipe, the camera backing away in front of it, the whole tank in the picture
+@ ((getPos o1) select 1) > 11083
+[_cam, o1, [-4, 14, 1.6], [0, 0, 1.4], 60] exec "follow.sqs"
+@ ((getPos o1) select 1) > 11100
+; the obstacles away, the tanks back at the start (the cut hides it)
+titleCut ["", "BLACK OUT", 0.5]
+~0.6
+{deleteVehicle _x} forEach _obst
+o1 setPos [4766, 10960, 0]
+o2 setPos [4780, 10960, 0]
+~0.5
+titleCut ["", "BLACK IN", 0.8]
+
+; the T-72
+[_cam, o1, [-2.5, 11, 1.2], [0, 0, 1.3], 7] exec "follow.sqs"
+~7
+[_cam, o1, [-3.4, 0.5, 0.8], [-1.6, 1.5, 0.5], 7] exec "follow.sqs"
+~7
+[_cam, o1, [1.4, -4.5, 3.3], [0, 10, 1.6], 6] exec "follow.sqs"
+~6
+[_cam, o1, [10, 8], [1.6, 2.4], -50, 100, 9, 1.3] exec "orbit.sqs"
+~9
+
+; the M60
+[_cam, o2, [-2.5, 12, 1.2], [0, 0, 1.4], 7] exec "follow.sqs"
+~7
+[_cam, o2, [-3.6, 0.5, 0.8], [-1.6, 1.5, 0.5], 7] exec "follow.sqs"
+~7
+[_cam, o2, [-1.4, -4.8, 3.5], [0, 10, 1.8], 6] exec "follow.sqs"
+~6
+[_cam, o2, [10, 8.5], [1.8, 2.6], 50, -110, 9, 1.4] exec "orbit.sqs"
+~9
+
+; the A-10 from the front as it flies, put back south of the airfield first (its centre is the frame: these offsets are
+; round the plane)
+c1 setPos [4780, 8200, 150]
+c1 setDir 0
+c1 setVelocity [0, 100, 0]
+(driver c1) doMove [4780, 12500, 150]
+~0.5
+[_cam, c1, [0, 26, 1.0], [0, 0, 0.5], 6] exec "follow.sqs"
+~6
+[_cam, c1, [-11, 16, 1.5], [0, 2, 0.5], 6] exec "follow.sqs"
+~6
+[_cam, c1, [11, 16, -1.5], [0, 2, 0.5], 6] exec "follow.sqs"
+~6
+[_cam, c1, [14, 9], [2, 0.5], -60, 120, 9, 0.8] exec "orbit.sqs"
+~9
+[_cam, c1, [-3.5, 9, 1.8], [0, 4.3, 1.2], 6] exec "follow.sqs"
+~6
+
+titleCut ["", "BLACK OUT", 2]
+~3

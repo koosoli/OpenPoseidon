@@ -267,6 +267,20 @@ Mat4 CarryCascadeVP(const Mat4& vp, const Vec3& camAt, const Vec3& camNow);
 bool CascadeCoversReceivers(const Mat4& carried, const std::array<Vec3, 8>& receiverCorners, const Vec3& sunDir,
                             float zPad, int resolution, float marginTexels = 2.0f);
 
+// SHADOW-CACHE: how far, in shadow-map pixels, a layer sampled through `carried` is from what a
+// `fresh` fit would draw, once the whole-pixel window shift between the two is taken out. 0 for an
+// unchanged sun and box; grows with the sun's rotation and with a rescaled box. Measured at the
+// same points CascadeCoversReceivers tests (receiver corners and their casters zPad sunwards).
+float CascadeTexelDrift(const Mat4& carried, const Mat4& fresh, const std::array<Vec3, 8>& receiverCorners,
+                        const Vec3& sunDir, float zPad, int resolution);
+
+// SHADOW-CACHE: the smallest distance, in shadow-map pixels, from any of those points to the edge of
+// the box `vp` maps (negative = outside; -1e9 when a point leaves the depth range). A fresh fit
+// leaves 0..1 px on its far side, so "as well covered as a fresh fit" is the exact test, not a
+// fixed margin a fresh fit itself would fail.
+float CascadeReceiverMargin(const Mat4& vp, const std::array<Vec3, 8>& receiverCorners, const Vec3& sunDir, float zPad,
+                            int resolution);
+
 // Camera-centred omnidirectional shadow cascade: fits a snapped ortho around a
 // sphere of `radius` centred on the camera, so it covers ALL directions. A frustum
 // fit misses casters behind/beside the camera whose shadow falls into the view;

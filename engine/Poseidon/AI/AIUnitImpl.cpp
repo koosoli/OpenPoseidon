@@ -1,6 +1,8 @@
 #include <cstdlib>
+#include <cmath>
 #include <Poseidon/Core/Application.hpp>
 #include <Poseidon/AI/AI.hpp>
+#include <Poseidon/AI/Path/CostLog.hpp>
 #include <Poseidon/AI/AICostAccum.hpp> // PERF-019
 #include <Poseidon/AI/AITuning.hpp>    // PERF-020
 #include <Poseidon/AI/AIRadio.hpp>
@@ -171,6 +173,17 @@ void AIUnit::ForceRemoveFromGroup()
 
 void AIUnit::IssueGetOut()
 {
+    {
+        static const bool on = [] {
+            const char* e = std::getenv("OP_A2_GETOUTLOG");
+            return e && *e == '1';
+        }();
+        if (on && _inVehicle)
+        {
+            LOG_INFO(World, "GetOut: {} issued out of {} (group command) t={:.1f}", (const char*)GetDebugName(),
+                     (const char*)_inVehicle->GetDebugName(), Glob.time.toFloat());
+        }
+    }
     if (IsFreeSoldier())
     {
         return;
@@ -722,6 +735,19 @@ bool AIUnit::ProcessGetIn2(Transport* veh, UIActionType pos)
 
 void AIUnit::DoGetOut(Transport* veh, bool parachute)
 {
+    {
+        static const bool on = [] {
+            const char* e = std::getenv("OP_A2_GETOUTLOG");
+            return e && *e == '1';
+        }();
+        if (on)
+        {
+            LOG_INFO(World, "GetOut: {} leaves {} (parachute {}) at height {:.0f} t={:.1f}", (const char*)GetDebugName(),
+                     veh ? (const char*)veh->GetDebugName() : "-", parachute,
+                     veh ? veh->Position().Y() - GLandscape->SurfaceYAboveWater(veh->Position().X(), veh->Position().Z()) : 0.0f,
+                     Glob.time.toFloat());
+        }
+    }
     bool isFocused = (GLOB_WORLD->FocusOn() == this);
 
     Person* person = GetPerson();
@@ -1584,6 +1610,8 @@ void AIUnit::CheckGetInGetOut()
 
 void AIUnit::OnStrategicPathFound()
 {
+    if (CostLogEnabled()) // OP_A2_COSTLOG=1: the plan cell by cell, and the straight line for comparison
+        LogStrategicPlanCosts(*this, *_planner);
     _noPath = false;
     _updatePath = false;
     _lastPlan = false;
@@ -1598,6 +1626,13 @@ void AIUnit::OnStrategicPathFound()
 
 void AIUnit::OnStrategicPathNotFound(bool update)
 {
+    // Editor units saying "Negative" usually reflects a strategic-route
+    // failure. Keep a usable diagnostic when generated roads are active,
+    // so unreachable destinations can be distinguished from AI ordering.
+    if (!update && GRoadNet && GRoadNet->HasWays())
+        LOG_WARN(AI, "AI route rejected for {} from ({:.1f}, {:.1f}) to ({:.1f}, {:.1f}) planningMode={}",
+                 (const char*)GetDebugName(), Position().X(), Position().Z(),
+                 _plannedPosition.X(), _plannedPosition.Z(), static_cast<int>(_planningMode));
     _waitWithPlan = Glob.time + 10.0F;
 
     if (update)
@@ -1815,9 +1850,21 @@ void AIUnit::OperPath(ThinkImportance prec)
 
             saturateMin(planIndex, _planner->GetPlanSize() - 1);
 
+            // DirectNormal / DirectExact copy strategic points as straight
+            // steering legs, bypassing RoadNet::SearchPath. On generated
+            // roads this cuts corners and drives across fields. Even at
+            // strategic think importance, use the normal operative road A*
+            // whenever the strategic target is marked as on-road.
+            // Do not change P3D road AI just because this map also has ways.
+            // Only graph-derived procedural plans use the new steering.
+            // The final waypoint may be just off the road: its field mode
+            // is Move, but the whole route still needs procedural operative
+            // steering until the road exit. Do not revert to DirectExact.
+            const bool followWays = _planner->IsUsingWayRoute();
+
             if (_lastPlan)
             {
-                if (prec <= LevelFastOperative)
+                if (followWays || prec <= LevelFastOperative)
                 {
                     SetMode(AIUnit::Exact);
                 }
@@ -1837,7 +1884,7 @@ void AIUnit::OperPath(ThinkImportance prec)
             }
             else
             {
-                if (prec <= LevelFastOperative)
+                if (followWays || prec <= LevelFastOperative)
                 {
                     SetMode(AIUnit::Normal);
                 }
@@ -1940,7 +1987,16 @@ bool AIUnit::CreateOperativePath()
     else
     {
         float dist2 = (Position() - _expPosition).SquareSizeXZ();
-        if (dist2 < Square(DIST_NOT_SEARCH))
+        // MrDudeX-Ai-Path V5: a man whose target is near on the map but on another level (the floor above, a tunnel
+        // under the street) still needs a way there -- the 5 m "already there" rule looked at X/Z only, so he stood
+        // still. POSEIDON_AI_NEAR_SEARCH_3D=0 restores the X/Z-only rule.
+        static const bool nearSearch3D = [] {
+            const char* e = std::getenv("POSEIDON_AI_NEAR_SEARCH_3D");
+            return !(e && *e == '0');
+        }();
+        const bool otherLevel = nearSearch3D && IsFreeSoldier() &&
+                                std::fabs(Position().Y() - combatHeight - _expPosition.Y()) > 2.0f;
+        if (dist2 < Square(DIST_NOT_SEARCH) && !otherLevel)
         {
             if (_lastPlan)
             {
@@ -2004,7 +2060,13 @@ bool AIUnit::CreateOperativePath()
                 break;
             }
         }
-        if (index >= 0)
+        // A normal P3D strategic plan historically appends its remaining
+        // cells as straight lookahead hints. With a procedural centerline
+        // these are not navigable route points: PathPilot looks ahead along
+        // the appended straight chords and steers across fields. For way
+        // routes keep ONLY the fully connected operative RoadNet result;
+        // replan at the next strategic goal instead.
+        if (index >= 0 && !_planner->IsUsingWayRoute())
         {
             int j = _path.Size() - 1;
             float lastCost = _path[j]._cost;
@@ -2445,6 +2507,12 @@ void AIUnit::AddSuppressionDirect(float amount)
     {
         SetDanger();
     }
+}
+
+void AIUnit::SetSuppressionLevel(float level)
+{
+    _suppression = level;
+    _suppressionTime = Glob.time;
 }
 
 float AIUnit::GetSuppression() const

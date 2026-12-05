@@ -1,0 +1,30 @@
+version=11;
+class Mission
+{
+    randomSeed=4321;
+    class Intel { year=1985; month=6; day=21; hour=16; minute=0; startWeather=0; forecastWeather=0; startFog=0; forecastFog=0; };
+    class Groups
+    {
+        items=1;
+        class Item0
+        {
+            side="WEST";
+            class Vehicles
+            {
+                items=1;
+                class Item0 { position[]={5073,16.33,3979}; azimut=70; id=0; side="WEST"; vehicle="SoldierWB"; player="PLAYER COMMANDER"; leader=1; skill=1; init="this allowDamage false; 0 setOvercast 0; 0 setRain 0; 0 setFog 0; removeAllWeapons this; this addMagazine ""M16""; this addMagazine ""M16""; this addWeapon ""M16""; this addMagazine ""OP_VFX_RocketLauncher""; this addMagazine ""OP_VFX_RocketLauncher""; this addMagazine ""OP_VFX_RocketLauncher""; this addWeapon ""OP_VFX_RocketLauncher""; this selectWeapon ""OP_VFX_RocketLauncher""; op_breakablePillar [5079.5, 3980, 53]; op_breakablePillar [5078, 3984.5, 53]"; };
+            };
+        };
+    };
+    class Vehicles
+    {
+        items=4;
+        class Item0 { position[]={5071.5,16.33,3981.5}; azimut=70; id=1; side="EMPTY"; vehicle="M2StaticMG"; skill=0.6; };
+        class Item1 { position[]={5070,16.33,3977}; azimut=0; id=2; side="EMPTY"; vehicle="HeavyReammoBoxWest"; skill=0.6; init="clearWeaponCargo this; clearMagazineCargo this; {this addWeaponCargo [_x,2]} forEach [""OP_VFX_RocketLauncher"",""M16"",""M16GrenadeLauncher"",""M60"",""XMS"",""M4"",""HK"",""M21"",""Steyr"",""AK74"",""AK74GrenadeLauncher"",""AK47"",""AK47GrenadeLauncher"",""AK47CZ"",""AK74SU"",""PK"",""SVDDragunov"",""Bizon"",""LAWLauncher"",""RPGLauncher"",""CarlGustavLauncher"",""AT4Launcher"",""AALauncher"",""9K32Launcher""]; {this addMagazineCargo [_x,30]} forEach [""OP_VFX_RocketLauncher"",""M16"",""M60"",""M4"",""HK"",""M21"",""Steyr"",""AK74"",""AK47"",""AK47CZ"",""AK74SU"",""PK"",""SVDDragunov"",""Bizon"",""GrenadeLauncher"",""LAWLauncher"",""RPGLauncher"",""CarlGustavLauncher"",""AT4Launcher"",""AALauncher"",""9K32Launcher"",""HandGrenade"",""PipeBomb"",""Mine"",""TimeBomb""]; this addAction [""Ausruestung: VFX-Raketenwerfer"",""werfer.sqs""]; this addAction [""Ausruestung: M60 (legt alles andere ab)"",""m60.sqs""]; this addAction [""Ausruestung: M16 + LAW"",""m16law.sqs""]; this addAction [""Ausruestung: PK"",""pk.sqs""]"; };
+        class Item2 { position[]={5063,16.33,3969}; azimut=70; id=3; side="EMPTY"; vehicle="M1Abrams"; skill=0.6; };
+        class Item3 { position[]={5062,16.33,3989}; azimut=70; id=4; side="EMPTY"; vehicle="ZSU"; skill=0.6; };
+    };
+};
+class Intro { randomSeed=1; class Intel {}; };
+class OutroWin { randomSeed=2; class Intel {}; };
+class OutroLoose { randomSeed=3; class Intel {}; };

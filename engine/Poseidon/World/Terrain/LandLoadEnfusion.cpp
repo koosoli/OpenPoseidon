@@ -58,6 +58,7 @@
 #include <Poseidon/Graphics/Textures/EnfusionTextureName.hpp> // RFG-070 `enft|` layer tint
 #include <Poseidon/Graphics/Textures/Image.hpp>
 #include <Poseidon/Graphics/Textures/PAADecoder.hpp>
+#include <Poseidon/Graphics/Textures/PreparedTextures.hpp> // ROAD-PHASES: store stats around the road batch
 #include <Poseidon/Graphics/Textures/TextureBank.hpp>
 #include <Poseidon/Foundation/Framework/Log.hpp>
 
@@ -70,6 +71,7 @@
 #include <iterator>
 #include <filesystem>
 #include <future>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <string>
@@ -1934,6 +1936,35 @@ PlacementSummary ResolvePlacements(const EnfusionMount& mount, const std::string
         world = Enf::ReadEbin(bytes.data(), bytes.size());
         if (!world.valid())
             entError = world.error;
+        // RFG-WST: since Reforger's 2026-11-05 update the world's trees, bushes and rocks live in a
+        // sibling `.wst` (EbinWorld.hpp AppendWorldStatics); the `.ent` keeps the rest. Without
+        // it Everon has no forest. POSEIDON_REFORGER_WST=0 = the .ent alone.
+        static const bool wstOn = []
+        {
+            const char* v = std::getenv("POSEIDON_REFORGER_WST");
+            return !(v && v[0] == '0');
+        }();
+        if (entError.empty() && wstOn)
+        {
+            const std::string wstPath = entPath.substr(0, entPath.size() - 4) + ".wst";
+            std::vector<uint8_t> wst;
+            const size_t entPlacements = world.placements.size();
+            if (mount.Read(wstPath, wst))
+            {
+                std::string wstError;
+                const size_t added = Enf::AppendWorldStatics(wst.data(), wst.size(), world, wstError);
+                if (!wstError.empty())
+                    LOG_WARN(World, "Enfusion native load: {} not read ({}): the world's trees and rocks are missing",
+                             wstPath, wstError);
+                else
+                    LOG_INFO(World,
+                             "Enfusion native load: RFG-WST {} world statics (trees, bushes, rocks) from {} beside {} "
+                             "placements of the .ent (POSEIDON_REFORGER_WST=0 = off)",
+                             added, wstPath, entPlacements);
+            }
+            else
+                LOG_INFO(World, "Enfusion native load: no {} (a world from before Reforger's .wst split)", wstPath);
+        }
     }
     if (!rdb.get())
     {
@@ -1958,6 +1989,14 @@ PlacementSummary ResolvePlacements(const EnfusionMount& mount, const std::string
     std::unordered_map<std::string, bool> prefabSlopeAlign; // RFG-114, by prefab GUID
     std::unordered_map<std::string, uint32_t> meshIndex;
     std::vector<size_t> meshCounts;
+    // RFG-HOUSE census: prefabs whose mesh the root-only read answers differently from the old
+    // first-match read (a child entity's `Object` taken for the prefab's own), by prefab GUID.
+    struct RootMeshChange
+    {
+        std::string prefab, legacy, now;
+        size_t placements = 0;
+    };
+    std::unordered_map<std::string, RootMeshChange> rootMeshCensus;
     // RFG-064: the attachment side keeps its OWN mesh list. Sharing the main one
     // would put doors and windows into the histogram the model cap ranks, and a
     // door is a rare mesh by construction -- Everon uses hundreds of distinct ones --
@@ -2233,6 +2272,9 @@ PlacementSummary ResolvePlacements(const EnfusionMount& mount, const std::string
                 const Enf::PrefabResolution resolved = PrefabModelOf(workspace, guidHit->second);
                 if (!resolved.xobPath.empty())
                     mesh = resolved.MeshKey(); // RFG-121: a colour variant is its own model
+                if (!resolved.legacyXob.empty())
+                    rootMeshCensus.emplace(placement.prefabGuid,
+                                           RootMeshChange{guidHit->second, resolved.legacyXob, resolved.xobPath, 0});
                 else if (out.firstFailure.empty())
                     out.firstFailure = resolved.reason;
             }
@@ -2264,6 +2306,9 @@ PlacementSummary ResolvePlacements(const EnfusionMount& mount, const std::string
         if (byGuid.count(placement.prefabGuid) != 0)
             ++out.guidResolved;
         ++out.meshResolved;
+        if (!rootMeshCensus.empty())
+            if (const auto changed = rootMeshCensus.find(placement.prefabGuid); changed != rootMeshCensus.end())
+                ++changed->second.placements;
 
         auto slot = meshIndex.find(cached->second);
         if (slot == meshIndex.end())
@@ -2470,6 +2515,26 @@ PlacementSummary ResolvePlacements(const EnfusionMount& mount, const std::string
         }
 
         resolved.push_back(item);
+    }
+    {
+        // RFG-HOUSE: one line for the census, then the commonest changed prefabs by name.
+        std::vector<const RootMeshChange*> changed;
+        size_t changedPlacements = 0;
+        for (const auto& [guid, change] : rootMeshCensus)
+        {
+            changed.push_back(&change);
+            changedPlacements += change.placements;
+        }
+        std::sort(changed.begin(), changed.end(), [](const RootMeshChange* a, const RootMeshChange* b)
+                  { return a->placements > b->placements || (a->placements == b->placements && a->prefab < b->prefab); });
+        LOG_INFO(World,
+                 "Enfusion native load: RFG-HOUSE root-entity mesh read changes {} placed prefabs ({} placements) from "
+                 "the first-match read, which took a child entity's mesh for the prefab's own "
+                 "(POSEIDON_PREFAB_ROOT_MESH=0 = old read)",
+                 changed.size(), changedPlacements);
+        for (size_t i = 0; i < changed.size() && i < 40; ++i)
+            LOG_INFO(World, "RFG-HOUSE root mesh: {}x '{}': was '{}', now '{}'", changed[i]->placements,
+                     changed[i]->prefab, changed[i]->legacy, changed[i]->now);
     }
     attachMeshes.resize(workspace.counts.size());
     for (const auto& [path, index] : workspace.index)
@@ -3254,10 +3319,21 @@ LODShapeWithShadow* BuildShapeFromXob(const EnfusionMount& mount, const std::str
 //! no proxies and stays inside it), so the shape the bank adopts is the one it would have
 //! built. Entries the pool cannot convert stay null and convert in place.
 //! POSEIDON_PART_POOL_ADAPT=0 converts every part and road in place.
+//! ROAD-PHASES: where a call's time went -- the serial bank tables vs the pool conversion
+//! (wall, and the summed work of the workers).
+struct PoolConvertTiming
+{
+    double tablesMs = 0.0;
+    double poolMs = 0.0;
+    double workMs = 0.0;
+};
+
 std::vector<std::unique_ptr<LODShapeWithShadow>>
 ConvertModelsOnPool(const std::vector<std::string>& names,
-                    const std::vector<std::shared_ptr<Poseidon::Model::Model>>& models)
+                    const std::vector<std::shared_ptr<Poseidon::Model::Model>>& models,
+                    PoolConvertTiming* timing = nullptr)
 {
+    const auto tStart = std::chrono::steady_clock::now();
     namespace Adapter = Poseidon::Model::ShapeAdapter;
     std::vector<std::unique_ptr<LODShapeWithShadow>> out(models.size());
     static const bool enabled = []
@@ -3290,9 +3366,12 @@ ConvertModelsOnPool(const std::vector<std::string>& names,
         Adapter::BuildAdapterBankTables(*model, tables[i]);
         wanted[i] = 1;
     }
+    const auto tTables = std::chrono::steady_clock::now();
+    std::atomic<int64_t> workUs{0};
     pool->ParallelFor(static_cast<uint32_t>(models.size()),
                       [&](uint32_t start, uint32_t end)
                       {
+                          const auto t0 = std::chrono::steady_clock::now();
                           for (uint32_t i = start; i < end; ++i)
                           {
                               if (!wanted[i])
@@ -3307,7 +3386,18 @@ ConvertModelsOnPool(const std::vector<std::string>& names,
                                   out[i].reset();
                               }
                           }
+                          workUs.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(
+                                               std::chrono::steady_clock::now() - t0)
+                                               .count(),
+                                           std::memory_order_relaxed);
                       });
+    if (timing)
+    {
+        const auto tEnd = std::chrono::steady_clock::now();
+        timing->tablesMs = std::chrono::duration<double, std::milli>(tTables - tStart).count();
+        timing->poolMs = std::chrono::duration<double, std::milli>(tEnd - tTables).count();
+        timing->workMs = double(workUs.load()) / 1000.0;
+    }
     return out;
 }
 } // namespace
@@ -3717,6 +3807,44 @@ bool Landscape::LoadEnfusionNative(const char* addonsDir, const char* worldDirec
             LOG_INFO(World, "Enfusion native load: RFG-194 {} terrain decals (DecalEntity, TerrainOnly) as strips "
                             "(POSEIDON_ENFUSION_DECALS=0 = off)",
                      summary.decals);
+            {
+                // RFG-HOUSE census: ShapeBank keyed models by their name cut to 127 characters
+                // (ShapeDraw.cpp BuildShapeCacheKey). Every mesh key over that, and every group of
+                // DIFFERENT keys the cut made identical -- each group drew as whichever loaded first.
+                std::unordered_map<std::string, std::vector<const std::string*>> byCut;
+                size_t longKeys = 0;
+                const auto note = [&](const std::string& key)
+                {
+                    if (key.size() <= 127)
+                        return;
+                    ++longKeys;
+                    byCut[LowerCopy(key.substr(0, 127))].push_back(&key);
+                };
+                for (const auto& mesh : meshes)
+                    note(mesh.first);
+                for (const auto& mesh : attachMeshes)
+                    note(mesh.first);
+                size_t groups = 0, collided = 0;
+                std::vector<const std::vector<const std::string*>*> named;
+                for (const auto& [cut, keys] : byCut)
+                    if (keys.size() > 1)
+                    {
+                        ++groups;
+                        collided += keys.size();
+                        named.push_back(&keys);
+                    }
+                LOG_INFO(World,
+                         "Enfusion native load: RFG-HOUSE {} of {} mesh keys are longer than the 127 characters "
+                         "ShapeBank used to keep; {} keys in {} groups were indistinguishable under that cut",
+                         longKeys, meshes.size() + attachMeshes.size(), collided, groups);
+                for (size_t g = 0; g < named.size() && g < 30; ++g)
+                {
+                    std::string models;
+                    for (const std::string* key : *named[g])
+                        models += (models.empty() ? "" : " | ") + Enf::SplitRemappedMeshKey(*key);
+                    LOG_INFO(World, "RFG-HOUSE key collision: {}", models);
+                }
+            }
 
             // RFG-013: build the meshes and put their placements in the world.
             //
@@ -4110,6 +4238,7 @@ bool Landscape::LoadEnfusionNative(const char* addonsDir, const char* worldDirec
                 _modernRequiredObjects.clear();
                 _modernLogicalOnlyObjects.clear();
                 _modernObjectPlacements.clear();
+                _modernPlacementsFollowTerrain = false;
                 _modernObjectPlacements.reserve(placed.size() * 2);
                 _modernObjectCells.assign(static_cast<size_t>(_landRange) * _landRange, {});
                 _modernObjectCellActive.assign(_modernObjectCells.size(), 0);
@@ -4708,6 +4837,14 @@ bool Landscape::LoadEnfusionNative(const char* addonsDir, const char* worldDirec
                 }
                 // RFG-162: rivers go to the renderer as water when it can draw them, instead of
                 // becoming opaque ribbon objects (WGR_RIVERS=0 keeps the ribbons).
+                // ROAD-PHASES: where the road step's seconds go, in the summary line below.
+                using RoadClock = std::chrono::steady_clock;
+                const auto roadMs = [](RoadClock::time_point a, RoadClock::time_point b)
+                { return std::chrono::duration<double, std::milli>(b - a).count(); };
+                const RoadClock::time_point tRoadPrepared = RoadClock::now();
+                RoadClock::time_point tRoadBuilt, tRoadTextures, tRoadConverted;
+                double roadInstallMs = 0.0, roadAddMs = 0.0, roadCellMs = 0.0;
+                PoolConvertTiming roadConvertTiming;
                 const bool riversAsWater = Poseidon::GEngine != nullptr && Poseidon::GEngine->SupportsRiverSurfaces();
                 std::vector<float> riverVertices;
                 std::vector<uint32_t> riverIndices;
@@ -4817,34 +4954,87 @@ bool Landscape::LoadEnfusionNative(const char* addonsDir, const char* worldDirec
                         for (size_t r = 0; r < roads.size(); ++r)
                             buildRoad(r);
                 }
-                // Their textures first, on the pool, as for the part shapes above.
+                tRoadBuilt = RoadClock::now();
+                // Their textures first, on the pool, then the conversion -- IN CHUNKS (ROAD-PHASES,
+                // 2026-11-18). Prepared on the pool in one batch, Everon's 96 road textures did not fit
+                // the prepared-texture store's byte budget (512 MB; an `enfa|` alpha composite decodes
+                // to RGBA): half were refused ("53 fell back") and were then decoded one by one on this
+                // thread inside the bank tables -- 3.9-4.3 s of the road step. A chunk's textures are
+                // taken by that chunk's bank tables before the next chunk is prepared, so the store
+                // never holds more than one chunk's. POSEIDON_ROAD_PREP_CHUNK=0 = one batch, as before.
                 std::optional<Poseidon::NativeInstallTextureScope> roadTextures;
+                std::vector<std::unique_ptr<LODShapeWithShadow>> roadShapes(roads.size());
                 {
-                    std::vector<const Poseidon::Model::Model*> batch;
-                    batch.reserve(roadModels.size());
-                    for (const auto& model : roadModels)
-                        if (model)
-                            batch.push_back(model.get());
+                    static const size_t chunkSize = []
+                    {
+                        const char* v = std::getenv("POSEIDON_ROAD_PREP_CHUNK");
+                        const long n = v ? std::strtol(v, nullptr, 10) : 512;
+                        return n <= 0 ? std::numeric_limits<size_t>::max() : static_cast<size_t>(n);
+                    }();
                     std::unordered_set<std::string> roadTextureClaims;
-                    const auto prep =
-                        Poseidon::PrepareNativeInstallTextures(batch, Poseidon::GetGlobalTaskPool(), roadTextureClaims);
-                    LOG_INFO(World, "Enfusion native load: road textures prepared {} of {} ({} fell back) in {:.0f} ms",
-                             prep.prepared, prep.names, prep.failed, prep.ms);
-                    roadTextures.emplace();
-                }
-                // Converted on the pool and adopted below, as the part shapes are.
-                std::vector<std::unique_ptr<LODShapeWithShadow>> roadShapes;
-                {
-                    std::vector<std::string> names(roads.size());
-                    std::vector<std::shared_ptr<Poseidon::Model::Model>> models(roads.size());
-                    for (size_t r = 0; r < roads.size(); ++r)
-                        if (roadReady[r] && roadModels[r])
+                    const auto storeBefore = Poseidon::render::PreparedTextureStore::Instance().SnapshotStats();
+                    Poseidon::NativeInstallTexturePrep prepTotal;
+                    double prepMs = 0.0;
+                    size_t chunks = 0;
+                    for (size_t first = 0; first < roads.size();)
+                    {
+                        // a chunk counts roads that have a model, so a run of lakes and rivers does not
+                        // make a near-empty chunk
+                        std::vector<size_t> members;
+                        size_t r = first;
+                        for (; r < roads.size() && members.size() < chunkSize; ++r)
+                            if (roadReady[r] && roadModels[r])
+                                members.push_back(r);
+                        first = r;
+                        if (members.empty())
+                            continue;
+                        ++chunks;
+                        const auto tPrep = RoadClock::now();
+                        std::vector<const Poseidon::Model::Model*> batch;
+                        batch.reserve(members.size());
+                        for (const size_t m : members)
+                            batch.push_back(roadModels[m].get());
+                        const auto prep = Poseidon::PrepareNativeInstallTextures(batch, Poseidon::GetGlobalTaskPool(),
+                                                                                 roadTextureClaims);
+                        prepTotal.prepared += prep.prepared;
+                        prepTotal.names += prep.names;
+                        prepTotal.failed += prep.failed;
+                        prepMs += roadMs(tPrep, RoadClock::now());
+                        if (!roadTextures)
+                            roadTextures.emplace();
+                        std::vector<std::string> names;
+                        std::vector<std::shared_ptr<Poseidon::Model::Model>> models;
+                        names.reserve(members.size());
+                        models.reserve(members.size());
+                        for (const size_t m : members)
                         {
-                            names[r] = "enfusion_road_" + std::to_string(r);
-                            models[r] = roadModels[r];
+                            names.push_back("enfusion_road_" + std::to_string(m));
+                            models.push_back(roadModels[m]);
                         }
-                    roadShapes = ConvertModelsOnPool(names, models);
+                        PoolConvertTiming chunkTiming;
+                        auto shapes = ConvertModelsOnPool(names, models, &chunkTiming);
+                        roadConvertTiming.tablesMs += chunkTiming.tablesMs;
+                        roadConvertTiming.poolMs += chunkTiming.poolMs;
+                        roadConvertTiming.workMs += chunkTiming.workMs;
+                        for (size_t k = 0; k < members.size(); ++k)
+                            roadShapes[members[k]] = std::move(shapes[k]);
+                    }
+                    if (!roadTextures)
+                        roadTextures.emplace();
+                    const auto storeAfter = Poseidon::render::PreparedTextureStore::Instance().SnapshotStats();
+                    LOG_INFO(World,
+                             "Enfusion native load: road textures prepared {} of {} ({} fell back) in {:.0f} ms over {} "
+                             "chunk(s) (POSEIDON_ROAD_PREP_CHUNK); store: {} refused full, {} dup, {} taken, {} misses, "
+                             "{:.0f} of {:.0f} MB held",
+                             prepTotal.prepared, prepTotal.names, prepTotal.failed, prepMs, chunks,
+                             storeAfter.rejectedFull - storeBefore.rejectedFull,
+                             storeAfter.rejectedDup - storeBefore.rejectedDup,
+                             storeAfter.ddsPreparedTakes - storeBefore.ddsPreparedTakes,
+                             storeAfter.misses - storeBefore.misses, double(storeAfter.bytes) / 1048576.0,
+                             double(Poseidon::render::PreparedTextureStore::ByteBudget()) / 1048576.0);
                 }
+                tRoadTextures = RoadClock::now();
+                tRoadConverted = tRoadTextures;
                 for (size_t r = 0; r < roads.size(); ++r)
                 {
                     if (!roadReady[r])
@@ -4866,11 +5056,13 @@ bool Landscape::LoadEnfusionNative(const char* addonsDir, const char* worldDirec
                     LODShapeWithShadow* shape = nullptr;
                     if (!asWater)
                     {
+                        const auto tInstall = RoadClock::now();
                         const std::string name = "enfusion_road_" + std::to_string(r);
                         shape = roadModels[r] ? Poseidon::Shapes.NewFromModel(name.c_str(), false, true,
                                                                               std::move(roadModels[r]), nullptr,
                                                                               roadShapes[r].release())
                                               : nullptr;
+                        roadInstallMs += roadMs(tInstall, RoadClock::now());
                         if (shape == nullptr)
                         {
                             ++roadsFailed;
@@ -4888,6 +5080,7 @@ bool Landscape::LoadEnfusionNative(const char* addonsDir, const char* worldDirec
                     // corner is cleared too, which is what actually keeps grass off the
                     // tarmac at this grid. The same default width BuildRoadModel uses.
                     // RFG-194: not for decals -- a dirt patch or footprints lie IN the grass.
+                    const auto tCells = RoadClock::now();
                     if (!road.decal)
                     {
                         const float reach = 0.5f * ((road.width > 0.1f) ? road.width : 6.0f) + 1.0f;
@@ -4936,6 +5129,7 @@ bool Landscape::LoadEnfusionNative(const char* addonsDir, const char* worldDirec
                             }
                         }
                     }
+                    roadCellMs += roadMs(tCells, RoadClock::now());
                     if (asWater)
                     {
                         AppendRiverWater(road, riverVertices, riverIndices);
@@ -4945,7 +5139,9 @@ bool Landscape::LoadEnfusionNative(const char* addonsDir, const char* worldDirec
                     }
                     // The vertices are already local to `origin`, and a road carries
                     // no rotation of its own -- the spline is authored in world axes.
+                    const auto tAdd = RoadClock::now();
                     AddObject(Vector3(road.origin[0], road.origin[1], road.origin[2]), road.yawDeg, shape);
+                    roadAddMs += roadMs(tAdd, RoadClock::now());
                     ++roadsBuilt;
                 }
                 if (riversAsWater)
@@ -4959,6 +5155,15 @@ bool Landscape::LoadEnfusionNative(const char* addonsDir, const char* worldDirec
                              riversAsWaterCount, lakesAsWater, riverVertices.size() / 8);
                 }
                 roadTextures.reset();
+                LOG_INFO(World,
+                         "Enfusion native load: ROAD-PHASES prepare {:.0f} ms, models {:.0f} ms (pool), textures {:.0f} "
+                         "ms (textures + conversion, chunked), convert {:.0f} ms (bank tables {:.0f} ms serial, pool {:.0f} ms wall / {:.0f} ms work), "
+                         "install {:.0f} ms, AddObject {:.0f} ms, road cells {:.0f} ms, rest of the loop {:.0f} ms",
+                         roadMs(RoadClock::now() - std::chrono::milliseconds(Poseidon::Foundation::GlobalTickCount() - roadStart), tRoadPrepared),
+                         roadMs(tRoadPrepared, tRoadBuilt), roadMs(tRoadBuilt, tRoadTextures),
+                         roadMs(tRoadTextures, tRoadConverted), roadConvertTiming.tablesMs, roadConvertTiming.poolMs,
+                         roadConvertTiming.workMs, roadInstallMs, roadAddMs, roadCellMs,
+                         roadMs(tRoadConverted, RoadClock::now()) - roadInstallMs - roadAddMs - roadCellMs);
                 for (const auto& [path, count] : textureUse)
                     LOG_INFO(World, "Enfusion native load: road surface {}x '{}'", count,
                              path.empty() ? "(none)" : path);

@@ -1,9 +1,14 @@
+// Portions ported from SmartImposter (c) 2026 SamG-Coder, MIT; see THIRD_PARTY_NOTICES.md
 #include "WaterWgpu.hpp"
 #include <Poseidon/Dev/Diag/PhaseSplit.hpp>
 #include <Poseidon/World/Terrain/EarthStreamingMode.hpp>
 #include "EarthCoordinates.hpp"
+#include "EarthLandCover.hpp"
+#include "EarthOcean.hpp"
+#include <Poseidon/World/Terrain/EarthFrame.hpp>
 #include <Poseidon/World/Terrain/EarthMoonFrame.hpp>
 #include <Poseidon/World/Terrain/WaterBodies.hpp>
+#include <Poseidon/World/Terrain/WaterZones.hpp>
 #include <Poseidon/World/Terrain/WaterSurfaceQuery.hpp>
 #include <sstream>
 
@@ -813,7 +818,7 @@ void WaterWgpu::QueueRainWater(bool enabled)
     WgrRainWaterParams p{};
     p.domain = {field.OriginX(), field.OriginZ(), field.Spacing(), Glob.time.toFloat()};
     const bool active = featureEnabled && enabled && field.Width() >= 2 && field.Height() >= 2;
-    const float rain = UniformWettingDensity(GLandscape->GetRainDensity(), GRain.EffectiveDensity(), GRain.Params().snowflakes);
+    const float rain = UniformWettingDensity(GLandscape->GetLiquidRainDensity(), GRain.EffectiveDensity(), GRain.Params().snowflakes);
     p.control = {float(field.Width()), float(field.Height()), rain, active ? 1.0f : 0.0f};
     p.generation = field.Generation();
     const std::string world = GLandscape->GetName();
@@ -885,6 +890,51 @@ void WaterWgpu::QueueRainWater(bool enabled)
 // It was 8 km, and the imagery that showed from there drew rings round the camera on the sea.
 static constexpr float EarthSeaCeiling = 40000.0f;
 
+// EARTH-BAYS (WGR_EARTH_BAYS=1, read every frame; after SmartImposter's globe/scene.rs open_water / sea_state, MIT,
+// commit c77d740): the Earth sea's state takes the fetch -- how far the wind has blown over open water before it
+// reaches the water in view -- from the land cover, and the swell comes in only as far as the open ocean does.
+// A bay or a lagoon gets short chop; behind barrier islands there is no swell. Without it every bay had the open
+// sea's fully risen waves and the land beside them looked like a model. Measured again every 400 m the camera moves.
+namespace
+{
+bool EarthBaysOn()
+{
+    const char* v = std::getenv("WGR_EARTH_BAYS");
+    return v && v[0] == '1';
+}
+// Is (latitude, longitude) land, for a march `along` metres from its start: the 10 m WorldCover map from what is on
+// disk near (never waiting; fetched in the background for the next time), else the 5' ETOPO ocean mask.
+bool BayLand(double latitude, double longitude, double along)
+{
+    if (along < 20000.0)
+        if (EarthLandCover* cover = EarthLandCover::Get())
+            if (const auto c = cover->Peek(latitude, longitude); c != EarthLandCover::Unknown)
+                return c != EarthLandCover::Water;
+    if (const EarthOcean* ocean = EarthOcean::Peek())
+        return !ocean->Ocean(latitude, longitude);
+    return false;
+}
+// Open water (m) from a point towards the bearing (east, north), up to `max`: 25 m steps near, growing to 4 km.
+double BayOpenWater(double latitude, double longitude, double east, double north, double max)
+{
+    const double len = std::hypot(east, north);
+    if (len < 1e-6)
+        return max;
+    east /= len, north /= len;
+    double s = 25.0, step = 25.0;
+    while (s < max)
+    {
+        const double la = latitude + north * s / Earth::Radius * 180.0 / Earth::Pi;
+        const double lo = longitude + east * s / (Earth::Radius * std::max(std::cos(latitude * Earth::Pi / 180.0), 0.05)) * 180.0 / Earth::Pi;
+        if (BayLand(la, lo, s))
+            return s;
+        s += step;
+        step = std::min(step * 1.25, 4000.0);
+    }
+    return max;
+}
+} // namespace
+
 void WaterWgpu::DrawEarthWater(Scene& scene, float originX, float originZ, float grid, uint32_t samples)
 {
     Camera* camera = scene.GetCamera();
@@ -897,6 +947,9 @@ void WaterWgpu::DrawEarthWater(Scene& scene, float originX, float originZ, float
         return value && std::strcmp(value, "0") == 0;
     }();
     if (forceCurrentOp) return; // This preview adapter requires Tidewater's bounded material.
+    // WGR_EARTH_SEA_DRAW=0, read every frame: the Earth sea not drawn (a same-launch A/B by triSetEnv: is a patch of
+    // water on the land this sea, or the ground's own colour?)
+    if (const char* draw = std::getenv("WGR_EARTH_SEA_DRAW"); draw && draw[0] == '0') return;
 
     // Tidewater owns its camera-centred CDLOD mesh. This marker submits that path;
     // its shader follows the spherical sea datum and keeps opaque scene land.
@@ -925,7 +978,64 @@ void WaterWgpu::DrawEarthWater(Scene& scene, float originX, float originZ, float
                       std::max(t.sss, 0.0f), std::clamp(t.backscatter, 0.0f, 1.0f)};
     p.tidewater[3] = {std::max(t.gust, 0.0f), std::max(t.slick, 0.0f), std::max(t.windrow, 0.0f), float(t.debugView)};
     p.tidewater_fx.z = std::clamp(t.waterGlow, 0.0f, 2.0f);
+    // look switches: bits 0-2 turn SEA-GLINTS, SEA-HYDRO, SEA-SMEAR off (zero keeps the defaults: all on);
+    // bits 3-4 turn ULTRA-WATER planar and f90 ON
+    p.water_backend_pad[0] = (t.sunGlitter ? 0u : 1u) | (t.seaHydro ? 0u : 2u) | (t.seaSmear ? 0u : 4u) |
+                             (t.ultraWater ? 8u | 16u : 0u);
     p.tidewater_sea = {7.0f, 120.0f, std::clamp(t.whitecaps, 0.0f, 1.0f), 0.0f};
+    if (EarthBaysOn())
+    {
+        const auto origin = EarthStreaming::GetLocation();
+        Earth::Coordinate at{origin.latitude, origin.longitude};
+        try { at = Earth::FromLocal(origin.latitude, origin.longitude, camera->Position().X(), camera->Position().Z()); }
+        catch (const std::out_of_range&) {}
+        const double kmLat = 111.2, kmLon = 111.2 * std::max(std::cos(at.latitude * Earth::Pi / 180.0), 0.05);
+        if (!_bayValid || std::hypot((at.latitude - _bayLatitude) * kmLat, (at.longitude - _bayLongitude) * kmLon) > 0.4)
+        {
+            _bayValid = true;
+            _bayLatitude = at.latitude;
+            _bayLongitude = at.longitude;
+            // the water in view: under the camera or, over land, the nearest of a ring round it
+            double wla = at.latitude, wlo = at.longitude;
+            if (BayLand(wla, wlo, 0.0))
+            {
+                bool found = false;
+                for (double r : {300.0, 800.0, 2000.0})
+                {
+                    for (int k = 0; k < 8 && !found; ++k)
+                    {
+                        const double a = k * Earth::Pi / 4.0;
+                        const double la = at.latitude + std::sin(a) * r / Earth::Radius * 180.0 / Earth::Pi;
+                        const double lo = at.longitude + std::cos(a) * r / (Earth::Radius * std::max(std::cos(at.latitude * Earth::Pi / 180.0), 0.05)) * 180.0 / Earth::Pi;
+                        if (!BayLand(la, lo, r))
+                            wla = la, wlo = lo, found = true;
+                    }
+                    if (found)
+                        break;
+                }
+            }
+            // upwind: the wind lane is the wind's velocity in the frame's x (east), z (north); the swell heading is
+            // where it travels to, in the same frame, so it comes from the opposite bearing
+            const double fetch = BayOpenWater(wla, wlo, -p.fft_wind_sea.x, -p.fft_wind_sea.y, 300000.0);
+            const double heading = t.swellHeadingDeg * Earth::Pi / 180.0;
+            const double exposed = BayOpenWater(wla, wlo, -std::cos(heading), -std::sin(heading), 200000.0);
+            const float fetchKm = float(std::clamp(fetch / 1000.0, 1.5, 120.0));
+            // (the spectrum is rebuilt only when the fetch changes by more than 15 %)
+            if (std::fabs(std::log(fetchKm / _bayFetchKm)) > 0.15f)
+                _bayFetchKm = fetchKm;
+            const float e = float(std::clamp((exposed - 3000.0) / (60000.0 - 3000.0), 0.0, 1.0));
+            _bayExposure = std::round(e * e * (3.0f - 2.0f * e) * 20.0f) / 20.0f;
+            static double nextLog = 0;
+            if (p.time >= nextLog)
+            {
+                nextLog = p.time + 10.0;
+                LOG_INFO(Graphics, "Earth bays at {:.4f} {:.4f}: fetch {:.1f} km (sea state {:.1f} km), open to the swell {:.1f} km, swell x{:.2f}",
+                         wla, wlo, fetch / 1000.0, _bayFetchKm, exposed / 1000.0, _bayExposure);
+            }
+        }
+        p.tidewater_sea.y = _bayFetchKm;
+        p.tidewater[0].z *= _bayExposure;
+    }
     // .z: the sea under the camera, which the renderer's underwater gate reads -- the spherical datum there,
     // not the flat 0 m: 13.6 km from the origin the sea is 14.5 m lower, and a camera 3 m over it was
     // composited as under water (owner, 2026-10-24).
@@ -1141,6 +1251,17 @@ void WaterWgpu::DrawWater(Scene& scene, int xBeg, int zBeg, int xEnd, int zEnd)
     {
         cameraBodyLevel = cameraBody->SurfaceLevelAt(cameraPos.X(), cameraPos.Z());
         cameraBodyWave = cameraBody->waveScale;
+    }
+    // WASSER-ZONEN (MrDudeX, 2026-12-02): an eye inside a sealed dry zone is in the zone's water (flat),
+    // whatever sea or lake lies over the room. CPU side only: the Tidewater compositor decides the medium
+    // per pixel from the surface it draws and still needs the zone (renderer step, not done here).
+    {
+        float zoneLevel;
+        if (ZoneWaterAt(cameraPos.X(), cameraPos.Y(), cameraPos.Z(), zoneLevel))
+        {
+            cameraBodyLevel = zoneLevel;
+            cameraBodyWave = 0.0f;
+        }
     }
     float localSurface = cameraBodyLevel;
     // TW-WATER W9a: Current OP's reference waves are its own surface, not Tidewater's. In the
@@ -1456,6 +1577,10 @@ void WaterWgpu::DrawWater(Scene& scene, int xBeg, int zBeg, int xEnd, int zEnd)
         // w: the sea's choppiness before the fold cap, which the whitecap foam is computed with
         _params.tidewater_fx = {std::clamp(t.spray, 0.0f, 3.0f), std::clamp(t.sprayIntensity, 0.0f, 3.0f),
                                 std::clamp(t.waterGlow, 0.0f, 2.0f), seaChoppiness};
+        // look switches: bits 0-2 turn SEA-GLINTS, SEA-HYDRO, SEA-SMEAR off (zero keeps the defaults: all on);
+        // bits 3-4 turn ULTRA-WATER planar and f90 ON
+        _params.water_backend_pad[0] = (t.sunGlitter ? 0u : 1u) | (t.seaHydro ? 0u : 2u) | (t.seaSmear ? 0u : 4u) |
+                                       (t.ultraWater ? 8u | 16u : 0u);
     }
     // TW-WATER W6 — the boats for the Tidewater wake simulation, from the frame's captured block
     // (the two nearest the camera; lanes in wgpu_renderer.hpp). Current OP ignores them.
@@ -1480,6 +1605,52 @@ void WaterWgpu::DrawWater(Scene& scene, int xBeg, int zBeg, int xEnd, int zEnd)
             lanes[5] = {b.upX, b.upY, b.upZ, b.maskBow};
             lanes[6] = {b.hwContact[0], b.hwContact[1], b.hwContact[2], b.hwContact[3]};
             lanes[7] = {b.hwContact[4], b.hwContact[5], b.maskSheerAft, b.maskSheerBow};
+        }
+    }
+    // WASSER-ZONEN (MrDudeX, 2026-12-02) — the dry zones for the water shader: no sea surface inside
+    // them (tw_water.wgsl insideZone). The WGR_WATER_MAX_ZONES sealed zones nearest the camera, two
+    // lanes each (wgpu_renderer.hpp). With the switch off or no zone registered every lane is zero.
+    {
+        for (WgrVec4& lane : _params.water_zones)
+        {
+            lane = {0.0f, 0.0f, 0.0f, 0.0f};
+        }
+        if (WaterZonesEnabled() && !GetWaterZones().Empty())
+        {
+            struct Near
+            {
+                const WaterZone* zone;
+                float distance2;
+            };
+            std::vector<Near> nearest;
+            for (const WaterZone& zone : GetWaterZones().Zones())
+            {
+                if (!zone.sealed)
+                {
+                    continue; // flooded: the sea is drawn in it like anywhere else
+                }
+                const float dx = zone.centreX - cameraPos.X();
+                const float dy = zone.centreY - cameraPos.Y();
+                const float dz = zone.centreZ - cameraPos.Z();
+                nearest.push_back({&zone, dx * dx + dy * dy + dz * dz});
+            }
+            std::sort(nearest.begin(), nearest.end(), [](const Near& a, const Near& b)
+                      { return a.distance2 < b.distance2 || (a.distance2 == b.distance2 && a.zone->id < b.zone->id); });
+            const size_t count = std::min<size_t>(nearest.size(), WGR_WATER_MAX_ZONES);
+            for (size_t i = 0; i < count; ++i)
+            {
+                const WaterZone& zone = *nearest[i].zone;
+                _params.water_zones[i * 2] = {zone.centreX, zone.centreY, zone.centreZ, zone.halfY};
+                _params.water_zones[i * 2 + 1] = {zone.halfX, zone.halfZ, std::cos(zone.rotation), std::sin(zone.rotation)};
+            }
+        }
+        // The underwater compositor decides the medium from the SEA it draws. An eye in a dry zone, above
+        // the zone's own water, is in air whatever the sea level over the room says: the pass is off for
+        // this frame. (An eye in the zone's water is under the sea level too, and stays under water.)
+        float zoneLevel;
+        if (ZoneWaterAt(cameraPos.X(), cameraPos.Y(), cameraPos.Z(), zoneLevel) && cameraPos.Y() > zoneLevel)
+        {
+            _params.underwater_gate.x = 0.0f;
         }
     }
     _params.sea_params = {look.seaStateCoupling ? 1.0f : 0.0f,

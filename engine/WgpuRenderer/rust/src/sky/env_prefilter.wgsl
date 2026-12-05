@@ -12,7 +12,7 @@ struct Params {
     alpha: f32,      // incremental GGX alpha for this level (roughness^2 space)
     width: f32,      // target level size in texels
     height: f32,
-    _pad: f32,
+    samples: f32,    // TJS bit 8: sample count; 0 = SAMPLES (the path before TJS)
 };
 
 @group(0) @binding(0) var src: texture_2d<f32>;
@@ -62,10 +62,11 @@ fn fs_prefilter(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let t = normalize(cross(up, n));
     let b = cross(n, t);
     let a2 = params.alpha * params.alpha;
+    let count = select(SAMPLES, u32(params.samples + 0.5), params.samples > 0.5);
     var acc = vec3<f32>(0.0);
     var weight = 0.0;
-    for (var i = 0u; i < SAMPLES; i = i + 1u) {
-        let xi = hammersley(i, SAMPLES);
+    for (var i = 0u; i < count; i = i + 1u) {
+        let xi = hammersley(i, count);
         let phi = 2.0 * PI * xi.x;
         let cos_t = sqrt((1.0 - xi.y) / (1.0 + (a2 - 1.0) * xi.y));
         let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));

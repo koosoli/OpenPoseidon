@@ -635,7 +635,10 @@ void DrawTab()
                 checkedOnce = true;
                 CheckStt();
             }
-            dirty |= AddressRow("##sttaddr", s.sttBaseUrl, DefaultSttBaseUrl(s.stt), !keyless);
+            dirty |= AddressRow("##sttaddr", s.sttBaseUrl, DefaultSttBaseUrl(s.stt), !keyless && s.stt != SttProvider::Azure);
+            if (s.stt == SttProvider::Azure)
+                ImGui::TextDisabled("Address: your Speech resource's region (westeurope, eastus, ...) or the endpoint the portal shows. "
+                                    "Key: KEY 1 from the resource's Keys and Endpoint page.");
             if (keyless && LocalPresetRow("stt", s.sttBaseUrl, kSttPresets, std::size(kSttPresets)))
             {
                 dirty = true;
@@ -657,7 +660,8 @@ void DrawTab()
                     ImGui::TextColored(ImVec4(0.6f, 0.9f, 1.0f, 1.0f), "%s", it->text.c_str());
                     break;
                 }
-            dirty |= SpeechModelPicker("Model##stt", s.sttModel, DefaultSttModel(s.stt), SttModels());
+            if (s.stt != SttProvider::Azure)
+                dirty |= SpeechModelPicker("Model##stt", s.sttModel, DefaultSttModel(s.stt), SttModels());
             dirty |= EditString("Language##stt", s.sttLanguage, "en");
             if (IsTalking())
                 ImGui::ProgressBar(std::clamp(MicLevel(), 0.0f, 1.0f), ImVec2(200, 0), "mic");
@@ -680,12 +684,14 @@ void DrawTab()
         }
         if (s.tts != TtsProvider::Off)
         {
-            const bool keyless = s.tts == TtsProvider::WindowsSapi || s.tts == TtsProvider::Custom;
-            if (s.tts != TtsProvider::WindowsSapi)
+            const bool keyless = s.tts == TtsProvider::WindowsSapi || s.tts == TtsProvider::Custom ||
+                                 s.tts == TtsProvider::LocalParadee;
+            if (s.tts != TtsProvider::WindowsSapi && s.tts != TtsProvider::LocalParadee)
             {
                 if (KeyRow(TtsKeySlot(s.tts), "voices"))
                     CheckTts();
-                dirty |= AddressRow("##ttsaddr", s.ttsBaseUrl, DefaultTtsBaseUrl(s.tts), s.tts != TtsProvider::Custom);
+                dirty |= AddressRow("##ttsaddr", s.ttsBaseUrl, DefaultTtsBaseUrl(s.tts),
+                                    s.tts != TtsProvider::Custom && s.tts != TtsProvider::Azure);
                 if (s.tts == TtsProvider::Custom &&
                     LocalPresetRow("tts", s.ttsBaseUrl, kTtsPresets, std::size(kTtsPresets)))
                 {
@@ -694,7 +700,7 @@ void DrawTab()
                     s.ttsVoices.clear();
                     CheckTts();
                 }
-                if (s.tts != TtsProvider::Google)
+                if (s.tts != TtsProvider::Google && s.tts != TtsProvider::Azure)
                     dirty |= SpeechModelPicker("Model##tts", s.ttsModel, DefaultTtsModel(s.tts), TtsModels());
             }
             if (!checkedOnce && (keyless || !GetKey(TtsKeySlot(s.tts)).empty()))
@@ -706,6 +712,11 @@ void DrawTab()
                 ImGui::TextDisabled("Uses the same AI Studio key as the Gemini model (aistudio.google.com/apikey). "
                                     "The free tier allows only a few voice lines a minute; past that a Windows "
                                     "voice speaks the line.");
+            else if (s.tts == TtsProvider::Azure)
+                ImGui::TextDisabled("Microsoft Azure AI Speech: a Speech resource (the free F0 tier gives half a million "
+                                    "characters a month). Address: its region (westeurope, eastus, ...) or the endpoint the portal shows; "
+                                    "key: KEY 1 from its Keys and Endpoint page. The neural voices are listed once it is "
+                                    "checked.");
             else if (s.tts == TtsProvider::Google)
                 ImGui::TextDisabled("Google Cloud TTS needs the Text-to-Speech API enabled on a Cloud project. For a "
                                     "free AI Studio key, choose \"Google Gemini voices\" instead.");

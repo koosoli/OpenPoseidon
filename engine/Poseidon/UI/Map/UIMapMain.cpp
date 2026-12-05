@@ -1,3 +1,4 @@
+#include <Poseidon/Game/Conquest/ConquestReferee.hpp>
 #include <Poseidon/Game/Compat/ArmaOriginalUi.hpp>
 #include <Poseidon/UI/Map/UIMap.hpp>
 #include <Poseidon/UI/Map/UIMapCommon.hpp>
@@ -1393,6 +1394,13 @@ void CStaticMapMain::DrawExt(float alpha)
                 {
                     continue;
                 }
+                // In a Conquest war the map shows no enemy: what the side knows of them is the commander's (owner,
+                // 2026-10-27: "make sure enemy assets are not visible in the 2D map").
+                if (Poseidon::Conquest::PlayerSide() != Poseidon::Conquest::NoSide && myGroup->GetCenter() &&
+                    myGroup->GetCenter()->IsEnemy(target->side))
+                {
+                    continue;
+                }
 
                 const VehicleType* type = target->type;
                 if (!type->IsKindOf(GWorld->Preloaded(VTypeAllVehicles)) &&
@@ -1857,6 +1865,13 @@ SignInfo CStaticMapMain::FindSign(float x, float y)
                 {
                     continue;
                 }
+                // In a Conquest war the map shows no enemy: what the side knows of them is the commander's (owner,
+                // 2026-10-27: "make sure enemy assets are not visible in the 2D map").
+                if (Poseidon::Conquest::PlayerSide() != Poseidon::Conquest::NoSide && myGroup->GetCenter() &&
+                    myGroup->GetCenter()->IsEnemy(target->side))
+                {
+                    continue;
+                }
 
                 // visibility
                 float visible = target->FadingSpotability();
@@ -2064,6 +2079,8 @@ void CStaticMapMain::ProcessCheats()
 
 void CStaticMapMain::OnLButtonDown(float x, float y)
 {
+    if (s_scriptMouseHook && s_scriptMouseHook(this, 0, true, x, y))
+        return;
     _infoClick = FindSign(x, y);
     switch (_infoClick._type)
     {
@@ -2202,6 +2219,8 @@ void CStaticMapMain::OnLButtonDblClick(float x, float y)
 
 void CStaticMapMain::OnLButtonUp(float x, float y)
 {
+    if (s_scriptMouseHook && s_scriptMouseHook(this, 0, false, x, y) && !_dragging)
+        return;
     if (_dragging)
     {
         _dragging = false;

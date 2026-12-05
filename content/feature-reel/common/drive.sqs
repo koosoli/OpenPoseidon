@@ -1,0 +1,21 @@
+; The showcase's obstacle course: a crewed tank held at a walking pace along its heading -- its height and pitch left to
+; the physics, so it climbs what lies in its way -- and put back at the start when it runs off the end.
+; [tank, m/s] exec "drive.sqs"
+_t = _this select 0
+_v = _this select 1
+_x0 = (getPos _t) select 0
+_y0 = (getPos _t) select 1
+(driver _t) disableAI "MOVE"
+#drive
+? !(alive _t) : exit
+_d = getDir _t
+_u = velocity _t
+_t setVelocity [_v * (sin _d), _v * (cos _d), _u select 2]
+? ((getPos _t) select 1) > _y0 + 150 : goto "back"
+~0.02
+goto "drive"
+#back
+_t setDir 0
+_t setPos [_x0, _y0, 0]
+~1
+goto "drive"

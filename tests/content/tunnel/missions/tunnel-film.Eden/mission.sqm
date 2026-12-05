@@ -1,0 +1,255 @@
+version=11;
+class Mission
+{
+	addOns[]={"op_tunfab"};
+	addOnsAuto[]={"op_tunfab"};
+	randomSeed=1311;
+	class Intel
+	{
+		startWeather=0.25;
+		forecastWeather=0.25;
+		startFog=0.05;
+		forecastFog=0.05;
+		year=1985;
+		month=6;
+		day=21;
+		hour=18;
+		minute=40;
+	};
+	class Groups
+	{
+		items=10;
+		class Item0
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={6607.2,0,5760};
+					azimut=0;
+					id=0;
+					side="WEST";
+					vehicle="SoldierWB";
+					player="PLAYER COMMANDER";
+					leader=1;
+					skill=0.6;
+					text="pl";
+				};
+			};
+		};
+		class Item1
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={6726.2,0,5466};
+					azimut=292;
+					id=1;
+					side="WEST";
+					vehicle="UH60";
+					special="FLY";
+					leader=1;
+					skill=0.6;
+					text="heli";
+				};
+			};
+		};
+		class Item2
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={6417.2,0,5430};
+					azimut=0;
+					id=2;
+					side="WEST";
+					vehicle="Truck5t";
+					leader=1;
+					skill=0.6;
+					text="tr";
+				};
+			};
+		};
+		class Item3
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={6410.2,0,5452};
+					azimut=0;
+					id=3;
+					side="WEST";
+					vehicle="Jeep";
+					leader=1;
+					skill=0.6;
+					text="jp";
+				};
+			};
+		};
+		class Item4
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=3;
+				class Item0
+				{
+					position[]={6427.2,0,5420};
+					azimut=0;
+					id=4;
+					side="WEST";
+					vehicle="OfficerW";
+					leader=1;
+					skill=0.6;
+					text="s1";
+				};
+				class Item1
+				{
+					position[]={6425.2,0,5420};
+					azimut=0;
+					id=5;
+					side="WEST";
+					vehicle="SoldierWB";
+					skill=0.6;
+					text="s2";
+				};
+				class Item2
+				{
+					position[]={6423.2,0,5420};
+					azimut=0;
+					id=6;
+					side="WEST";
+					vehicle="SoldierWMG";
+					skill=0.6;
+					text="s3";
+				};
+			};
+		};
+		class Item5
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=2;
+				class Item0
+				{
+					position[]={6587.2,0,5760};
+					azimut=0;
+					id=7;
+					side="WEST";
+					vehicle="OfficerW";
+					leader=1;
+					skill=0.6;
+					text="e1";
+				};
+				class Item1
+				{
+					position[]={6589.2,0,5760};
+					azimut=0;
+					id=8;
+					side="WEST";
+					vehicle="SoldierWB";
+					skill=0.6;
+					text="e2";
+				};
+			};
+		};
+		class Item6
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={6587.2,0,5764};
+					azimut=0;
+					id=9;
+					side="WEST";
+					vehicle="Civilian3";
+					leader=1;
+					skill=0.6;
+					text="h1";
+				};
+			};
+		};
+		class Item7
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=2;
+				class Item0
+				{
+					position[]={6587.2,0,5768};
+					azimut=0;
+					id=10;
+					side="WEST";
+					vehicle="SoldierWB";
+					leader=1;
+					skill=0.6;
+					text="p1";
+				};
+				class Item1
+				{
+					position[]={6589.2,0,5768};
+					azimut=0;
+					id=11;
+					side="WEST";
+					vehicle="SoldierWB";
+					skill=0.6;
+					text="p2";
+				};
+			};
+		};
+		class Item8
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={6591.2,0,5768};
+					azimut=0;
+					id=12;
+					side="WEST";
+					vehicle="SoldierWB";
+					leader=1;
+					skill=0.6;
+					text="c1";
+				};
+			};
+		};
+		class Item9
+		{
+			side="WEST";
+			class Vehicles
+			{
+				items=1;
+				class Item0
+				{
+					position[]={6587.2,0,5772};
+					azimut=0;
+					id=13;
+					side="WEST";
+					vehicle="SoldierWB";
+					leader=1;
+					skill=0.6;
+					text="w1";
+				};
+			};
+		};
+	};
+};

@@ -35,6 +35,7 @@ namespace OpenALRuntime
     X(alGetSourcef)                                                                                                     \
     X(alGetSource3f)                                                                                                    \
     X(alGetSourcei)                                                                                                     \
+    X(alIsExtensionPresent)                                                                                             \
     X(alListener3f)                                                                                                     \
     X(alListenerf)                                                                                                      \
     X(alListenerfv)                                                                                                     \
@@ -239,6 +240,7 @@ inline const Api& GetApi()
 #define alGetSourcef OpenALRuntime::GetApi().alGetSourcef
 #define alGetSource3f OpenALRuntime::GetApi().alGetSource3f
 #define alGetSourcei OpenALRuntime::GetApi().alGetSourcei
+#define alIsExtensionPresent OpenALRuntime::GetApi().alIsExtensionPresent
 #define alListener3f OpenALRuntime::GetApi().alListener3f
 #define alListenerf OpenALRuntime::GetApi().alListenerf
 #define alListenerfv OpenALRuntime::GetApi().alListenerfv

@@ -1,0 +1,13 @@
+# GROVE-REEDS: common reed (Phragmites australis) clump for OFP's `data3d\ker rakosi.p3d` (Everon, Malden,
+# Kolgujev: 7,714 placements). Read by grove-gen's reed generator (src/reed.rs), not by the Solstice tree model.
+# footprint = the stock model's visual box (x z, m); height = its top above the foot (m).
+footprint = 4.4 3.0
+height = 2.67
+density = 32
+clumps = 4
+plumes = 0.4
+lean = 0.07
+dry = 0.32
+blades = 7 11
+blade_length = 0.28 0.46
+blade_width = 0.03

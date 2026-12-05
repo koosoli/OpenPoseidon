@@ -1,0 +1,13 @@
+; VFX-Testmission: Ausruestung PK
+_u = _this select 1
+removeAllWeapons _u
+_u addMagazine "PK"
+_u addMagazine "PK"
+_u addMagazine "PK"
+_u addMagazine "PK"
+_u addMagazine "PK"
+_u addWeapon "PK"
+_u addMagazine "HandGrenade"
+_u addMagazine "HandGrenade"
+_u selectWeapon "PK"
+exit
