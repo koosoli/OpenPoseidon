@@ -1520,18 +1520,26 @@ const ERR_NGX_SPECULATION: &str = "speculative DLSS start-up did not hold; rebui
 #[cfg(feature = "dlss")]
 static NGX_FORCE_SYNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Set at renderer creation when the adapter's driver crashes compiling fragment shaders that
-/// write @builtin(sample_mask) (the MSAA cloud / smoke / fire composites): AMD's Windows Vulkan
-/// driver, RX 7800 XT on 26.11.1, 2026-12-06 -- an access violation in amdvlk64 at pipeline
-/// creation, start-up never got past Sky::new. 1x MSAA, or those composites off, ran clean.
-static SAMPLE_MASK_MS_UNSAFE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set at renderer creation on AMD's Windows Vulkan driver (amdvlk64), whose shader compiler
+/// faults (access violation at pipeline creation) on some of this renderer's shaders. RX 7800 XT,
+/// driver 26.11.1, 2026-12-06:
+/// - fragment shaders writing @builtin(sample_mask) (the MSAA cloud / smoke / fire composites):
+///   start-up never got past Sky::new; 1x MSAA, or those composites off, ran clean;
+/// - the ray-traced GI trace (rt_gi.wgsl, RtGi::new, built on the first in-world frame): the
+///   campaign crashed on load; with it off, RT shadows (rt_shadow.wgsl) traced for minutes.
+static AMDVLK_SHADER_FAULTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Default for the sample-mask MSAA composites (WGR_CLOUD_COMPOSITE_MS, WGR_SMOKE_COMPOSITE_MS)
-/// when their variable is unset: on, except on an adapter flagged in SAMPLE_MASK_MS_UNSAFE.
-/// Off, MSAA keeps working; only the cloud/smoke/fire edges against geometry take the older
-/// single-draw composite.
+/// when their variable is unset: on, except on AMDVLK_SHADER_FAULTS. Off, MSAA keeps working;
+/// only the cloud/smoke/fire edges against geometry take the older single-draw composite.
 pub(crate) fn sample_mask_ms_default() -> bool {
-    !SAMPLE_MASK_MS_UNSAFE.load(std::sync::atomic::Ordering::Relaxed)
+    !AMDVLK_SHADER_FAULTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Default for the ray-traced GI trace (WGR_RT_GI) when unset: on, except on AMDVLK_SHADER_FAULTS.
+/// Off, SSGI's screen-space march runs instead, as on hardware without ray tracing.
+pub(crate) fn rt_gi_default() -> bool {
+    !AMDVLK_SHADER_FAULTS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether the NGX probe may run on a thread while the renderer builds as if DLSS will be up.
@@ -1851,14 +1859,14 @@ impl Renderer {
             &format!("wgpu driver: {} ({})", info.driver, info.driver_info),
         );
         // Before any pipeline exists (Sky::new runs on its own thread further down).
-        let sample_mask_unsafe =
+        let amdvlk_faults =
             cfg!(windows) && info.vendor == 0x1002 && info.backend == wgpu::Backend::Vulkan;
-        SAMPLE_MASK_MS_UNSAFE.store(sample_mask_unsafe, std::sync::atomic::Ordering::Relaxed);
-        if sample_mask_unsafe {
+        AMDVLK_SHADER_FAULTS.store(amdvlk_faults, std::sync::atomic::Ordering::Relaxed);
+        if amdvlk_faults {
             log.log(
                 log_level::INFO,
-                "AMD Vulkan: sample-mask MSAA composites off by default (the driver crashes compiling them); \
-                 WGR_CLOUD_COMPOSITE_MS=1 / WGR_SMOKE_COMPOSITE_MS=1 turn them on",
+                "AMD Vulkan: sample-mask MSAA composites and ray-traced GI off by default (the driver crashes \
+                 compiling them); WGR_CLOUD_COMPOSITE_MS=1 / WGR_SMOKE_COMPOSITE_MS=1 / WGR_RT_GI=1 turn them on",
             );
         }
         // The adapter is chosen with PowerPreference::HighPerformance, so a laptop's
