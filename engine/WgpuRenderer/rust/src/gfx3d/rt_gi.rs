@@ -32,7 +32,8 @@ struct RtGiParams {
 /// Asked for at launch (the scene and the module are only made when this is true and RT is active).
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("WGR_RT_GI").map_or(true, |v| v.trim() != "0") /* default on since 2026-11-29 */) && crate::rt::active()
+    // Default on since 2026-11-29, except where the driver cannot compile the trace (crate::rt_gi_default).
+    *ON.get_or_init(|| std::env::var("WGR_RT_GI").map_or_else(|_| crate::rt_gi_default(), |v| v.trim() != "0")) && crate::rt::active()
 }
 
 /// This frame traces with rays (else the SSGI march runs, as without the switch).
