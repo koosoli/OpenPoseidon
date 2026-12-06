@@ -1520,6 +1520,20 @@ const ERR_NGX_SPECULATION: &str = "speculative DLSS start-up did not hold; rebui
 #[cfg(feature = "dlss")]
 static NGX_FORCE_SYNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Set at renderer creation when the adapter's driver crashes compiling fragment shaders that
+/// write @builtin(sample_mask) (the MSAA cloud / smoke / fire composites): AMD's Windows Vulkan
+/// driver, RX 7800 XT on 26.11.1, 2026-12-06 -- an access violation in amdvlk64 at pipeline
+/// creation, start-up never got past Sky::new. 1x MSAA, or those composites off, ran clean.
+static SAMPLE_MASK_MS_UNSAFE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Default for the sample-mask MSAA composites (WGR_CLOUD_COMPOSITE_MS, WGR_SMOKE_COMPOSITE_MS)
+/// when their variable is unset: on, except on an adapter flagged in SAMPLE_MASK_MS_UNSAFE.
+/// Off, MSAA keeps working; only the cloud/smoke/fire edges against geometry take the older
+/// single-draw composite.
+pub(crate) fn sample_mask_ms_default() -> bool {
+    !SAMPLE_MASK_MS_UNSAFE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether the NGX probe may run on a thread while the renderer builds as if DLSS will be up.
 /// Only where the answer is near-certain -- an NVIDIA RTX adapter (every DLSS-capable GeForce,
 /// Quadro and workstation part carries "RTX"; GTX 16xx and older do not) -- because a wrong
@@ -1727,16 +1741,19 @@ impl Renderer {
                 }
             }
         };
-        // AMD on Windows: the Vulkan driver (amdvlk64) crashes inside its shader compiler while
+        // AMD on Windows: the Vulkan driver (amdvlk64) crashed inside its shader compiler while
         // building the GPU-driven pipelines (gpu_driven.wgsl) at start-up -- two testers, RX 6600 and
-        // RX 6700 XT, identical fault offset, 2026-10-09. Prefer DX12 there unless the backend was
-        // chosen explicitly (WGPU_BACKEND) or WGR_AMD_VULKAN=1 asks for Vulkan anyway.
+        // RX 6700 XT, identical fault offset, 2026-10-09 -- so this used to prefer DX12 on AMD.
+        // 2026-12-06, RX 7800 XT on driver 26.11.1: the DX12 compiler (amdxc64) now crashes on that
+        // same gpu_driven pipeline at every MSAA setting, while Vulkan builds it and only falls over
+        // on the sample-mask MSAA composites (sample_mask_ms_default turns those off). Vulkan is the
+        // default again; WGR_AMD_DX12=1 asks for the DX12 rebuild (ignored when WGPU_BACKEND chooses).
         // (PERF, 2026-10-14) Decided from the adapter actually chosen, rebuilding on DX12 only on an
         // AMD Vulkan adapter. It was a separate probe instance + adapter before: ~170 ms of every
         // start on every GPU, to change something only on AMD.
         #[cfg(windows)]
         let amd_dx12_allowed = std::env::var_os("WGPU_BACKEND").is_none()
-            && std::env::var("WGR_AMD_VULKAN").map(|v| v == "0").unwrap_or(true);
+            && std::env::var("WGR_AMD_DX12").is_ok_and(|v| v == "1");
         let instance_flags = instance_desc.flags;
         let mut amd_dx12 = false;
         let mut instance_desc = Some(instance_desc);
@@ -1802,7 +1819,7 @@ impl Renderer {
                 if !amd_dx12 && amd_dx12_allowed && chosen.vendor == 0x1002 && chosen.backend == wgpu::Backend::Vulkan {
                     log.log(
                         log_level::WARN,
-                        "AMD GPU: using DX12 instead of Vulkan (the AMD Vulkan driver crashes compiling the                          GPU-driven pipelines). WGR_AMD_VULKAN=1 or WGPU_BACKEND=vulkan forces Vulkan.",
+                        "AMD GPU: using DX12 instead of Vulkan (WGR_AMD_DX12=1).",
                     );
                     amd_dx12 = true;
                     #[cfg(feature = "dlss")]
@@ -1833,6 +1850,17 @@ impl Renderer {
             log_level::INFO,
             &format!("wgpu driver: {} ({})", info.driver, info.driver_info),
         );
+        // Before any pipeline exists (Sky::new runs on its own thread further down).
+        let sample_mask_unsafe =
+            cfg!(windows) && info.vendor == 0x1002 && info.backend == wgpu::Backend::Vulkan;
+        SAMPLE_MASK_MS_UNSAFE.store(sample_mask_unsafe, std::sync::atomic::Ordering::Relaxed);
+        if sample_mask_unsafe {
+            log.log(
+                log_level::INFO,
+                "AMD Vulkan: sample-mask MSAA composites off by default (the driver crashes compiling them); \
+                 WGR_CLOUD_COMPOSITE_MS=1 / WGR_SMOKE_COMPOSITE_MS=1 turn them on",
+            );
+        }
         // The adapter is chosen with PowerPreference::HighPerformance, so a laptop's
         // discrete GPU wins when the driver exposes it. When it does not (iGPU only,
         // or the DX12 fallback), say so BEFORE building a device for NGX.

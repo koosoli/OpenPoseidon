@@ -1012,9 +1012,10 @@ impl SmokeVolume {
 }
 
 /// WGR_SMOKE_COMPOSITE_MS=0 restores the single-draw MSAA smoke composite and fire/smoke froxel
-/// apply (A/B; read once at pipeline creation). Default on.
+/// apply (A/B; read once at pipeline creation). Default on, except where the driver cannot
+/// compile it (crate::sample_mask_ms_default).
 pub(crate) fn smoke_composite_ms_enabled() -> bool {
-    std::env::var("WGR_SMOKE_COMPOSITE_MS").map(|v| v != "0").unwrap_or(true)
+    std::env::var("WGR_SMOKE_COMPOSITE_MS").map(|v| v != "0").unwrap_or_else(|_| crate::sample_mask_ms_default())
 }
 
 #[cfg(test)]
