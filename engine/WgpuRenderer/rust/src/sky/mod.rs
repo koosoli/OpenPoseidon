@@ -4607,9 +4607,10 @@ struct CloudCompositeMs {
 }
 
 /// WGR_CLOUD_COMPOSITE_MS=0 restores the single-draw MSAA cloud composite (A/B; read once at
-/// pipeline creation). Default on.
+/// pipeline creation). Default on, except where the driver cannot compile it
+/// (crate::sample_mask_ms_default).
 fn cloud_composite_ms_enabled() -> bool {
-    std::env::var("WGR_CLOUD_COMPOSITE_MS").map(|v| v != "0").unwrap_or(true)
+    std::env::var("WGR_CLOUD_COMPOSITE_MS").map(|v| v != "0").unwrap_or_else(|_| crate::sample_mask_ms_default())
 }
 
 // CLOUD-DRAINE (SI-DEEP-AUDIT WP4a): Jendersie and d'Eon's droplet phase function.
