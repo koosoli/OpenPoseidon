@@ -17,6 +17,8 @@ Bohemia Interactive product.
 [![Sponsor on GitHub](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/koosoli)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-ffdd00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/koosoli)
 
+**Website:** <https://koosoli.github.io/OpenPoseidon/> (features, videos, gallery)
+
 > [!TIP]
 > **Don't want to compile? Ready-to-play Windows builds are waiting for you.**
 > Sponsors get access to our private builds repository,
@@ -26,6 +28,28 @@ Bohemia Interactive product.
 > contribution: you get the builds and directly help fund the project's
 > development, testing and build distribution. Building from source stays free,
 > and your rights under the software licences are the same either way.
+
+**Open Poseidon Engine** is a modernization-focused fork of the classic Poseidon engine
+behind *Arma: Cold War Assault* / *Operation Flashpoint: Cold War Crisis*.
+Its goal is simple: make this landmark 2001 game feel as modern as possible
+while preserving compatibility with the original assets, data formats, missions,
+and gameplay.
+
+> This is an independent community project and is not an official Bohemia
+> Interactive product.
+
+## Videos
+
+The [OpenPoseidonEngine playlist on YouTube](https://www.youtube.com/playlist?list=PLLTD3UF6q-F8) (9 videos): new assets, Conquest mode, whole-world rendering, Tidewater, physics and snow, NPC chat and more.
+
+<p align="center">
+  <a href="https://www.youtube.com/watch?v=F8TvtaL1yws&list=PLLTD3UF6q-F8"><img src="https://img.youtube.com/vi/F8TvtaL1yws/hqdefault.jpg" alt="Open Poseidon - New Assets" width="32%"></a>
+  <a href="https://www.youtube.com/watch?v=KjLibv8S9OI&list=PLLTD3UF6q-F8"><img src="https://img.youtube.com/vi/KjLibv8S9OI/hqdefault.jpg" alt="Open Poseidon - Conquest Mode" width="32%"></a>
+  <a href="https://www.youtube.com/watch?v=3t8yJT155cw&list=PLLTD3UF6q-F8"><img src="https://img.youtube.com/vi/3t8yJT155cw/hqdefault.jpg" alt="Open Poseidon - Whole World Rendering" width="32%"></a>
+  <a href="https://www.youtube.com/watch?v=ztxHAaOBrno&list=PLLTD3UF6q-F8"><img src="https://img.youtube.com/vi/ztxHAaOBrno/hqdefault.jpg" alt="Open Poseidon - Whole World Rendering v2" width="32%"></a>
+  <a href="https://www.youtube.com/watch?v=4_CRKipe2aY&list=PLLTD3UF6q-F8"><img src="https://img.youtube.com/vi/4_CRKipe2aY/hqdefault.jpg" alt="Open Poseidon - Tidewater boat and whales" width="32%"></a>
+  <a href="https://www.youtube.com/watch?v=WYRXWZ7GCT4&list=PLLTD3UF6q-F8"><img src="https://img.youtube.com/vi/WYRXWZ7GCT4/hqdefault.jpg" alt="Open Poseidon - NPC Chat" width="32%"></a>
+</p>
 
 ## Playing a precompiled build
 
@@ -47,9 +71,11 @@ Bohemia Interactive product.
 To play Arma 1, 2, 3, DayZ or Reforger content you also need those games
 installed; their files are loaded in place from their own folders.
 
-## Engine features
+## What Open Poseidon Engine adds
 
-The screenshots below are development captures using locally installed game content; imported maps and assets are not included with the engine.
+Open Poseidon Engine develops a modern [wgpu](https://wgpu.rs/)-based renderer alongside
+the legacy OpenGL renderer, while retaining original OFP content and gameplay.
+The current engine includes:
 
 **Highlights at a glance**
 
@@ -67,12 +93,24 @@ The screenshots below are development captures using locally installed game cont
 - **Depth of field** for optics, menus and cinematic views.
 - **A new mission editor** in the style of VBS1 Remastered, with undo/redo, compositions
   and a mission check; the classic editor is still there.
-- **Ray-traced shadows and lighting** on GPUs that support it, volumetric clouds and fog,
+- **Ray tracing (new):** on GPUs with hardware ray queries (Vulkan ray query or Direct3D 12
+  DXR 1.1: RTX 20 series and newer, Radeon RX 6000 and newer, Intel Arc) the sun shadow near the
+  camera and the diffuse global illumination are ray traced, so sunlight bouncing through a window
+  lights a room and bounce light takes the colour of the surfaces. Automatic where supported;
+  `WGR_RAYTRACING=0` turns it off. Other GPUs keep the screen-space and probe paths.
+- **Ray-traced lighting is part of a wider look:** volumetric clouds and fog,
   a Tidewater ocean, and the Earth as a whole world you can fly around.
 - **Arma 1, 2, 3, Reforger and DayZ content** loads from the original game folders,
   including Arma 3 gear, ammunition, sounds and an arsenal.
 
-### Worlds and content
+<p align="center">
+  <img src="screenshots/conquest-1.jpg" alt="Conquest mode: a tank advancing through a field with the strategy HUD" width="49%"> <img src="screenshots/raytraced-interior.jpg" alt="Ray-traced indirect light: sunlight through a doorway lighting a room" width="49%">
+  <br><em>Conquest mode · Ray-traced indirect light indoors</em>
+</p>
+
+The screenshots below are development captures using locally installed game content; imported maps and assets are not included with the engine.
+
+#### Worlds and content
 
 > **No conversion, no copying.** Arma 1, 2, 3, DayZ and Reforger content loads
 > straight from the original game's own installation folder. Point the engine at
@@ -113,6 +151,11 @@ The screenshots below are development captures using locally installed game cont
 - **Open Poseidon Arsenal:** a Virtual Arsenal screen for building a loadout from the
   installed Arma 1, 2 and 3 equipment, with weapons and magazines, uniforms, vests,
   backpacks, headgear and the Face and Voice tabs, shown on a live soldier.
+<p align="center">
+  <img src="screenshots/conquest-2.jpg" alt="Conquest mode: a warship offshore and the deploy panel" width="49%"> <img src="screenshots/conquest-3.jpg" alt="Conquest mode: tanks advancing through fields and a flower meadow" width="49%">
+  <br><em>Conquest mode: deploy panel and warship · tanks in the meadow</em>
+</p>
+
 - **Conquest mode (new, default content pack):** a full war on Everon that mixes a
   real-time strategy commander with the first-person soldier, started from the main
   menu. Two sides fight over the island's villages with base building, production
@@ -121,7 +164,7 @@ The screenshots below are development captures using locally installed game cont
     an assets list, orders by map or push-to-talk radio, and at any moment you can drop
     into any of your soldiers and play him yourself; when you leave him he rejoins his
     squad under the AI.
-  - *Support:* air strikes, close air support that holds a point low with its gun,
+  - *Support:* air strikes, A-10 air cover that holds a point low with its gun,
     paradrops and helicopter pickups, and the guns of a walkable battleship (USS New
     Jersey for BLUFOR, Kirov for OPFOR) whose helm you can take.
   - *Commanders:* the built-in AI plans for both sides; an optional language-model
@@ -140,7 +183,7 @@ The screenshots below are development captures using locally installed game cont
   <br><em>The Moon, with the Earth in its sky · Arma Reforger terrain</em>
 </p>
 
-### Rendering
+#### Rendering
 
 <p align="center">
   <img src="screenshots/GTAO.png" alt="Ambient occlusion and directional light inside a building" width="49%"> <img src="screenshots/newshadowsystem.png" alt="Village lights and shadows in rainy night conditions" width="49%">
@@ -165,8 +208,6 @@ The screenshots below are development captures using locally installed game cont
 - **Layered volumetric fog:** adjustable lower/upper heights, density, patchiness,
   valley/mountain presets, live controls, reset and a legacy-fog option. Local
   light scattering supports night lights and the player's torch.
-- **GPU-driven trees:** dense forests, including Arma 3 and DayZ vegetation, are
-  culled and drawn on the GPU.
 - **Grove trees and forests:** every Operation Flashpoint tree and bush is replaced by a
   procedurally grown tree from the bundled Grove generator, with mixed stands by
   region, seasonal leaves (autumn litter, bare winter crowns), wind-driven leaf flutter
@@ -178,6 +219,11 @@ The screenshots below are development captures using locally installed game cont
 
   <img src="screenshots/grove-forest.jpg" alt="Looking up through a dense Grove forest, light falling between tall trunks over undergrowth" width="70%">
 
+<p align="center">
+  <img src="screenshots/parallax-mapping.jpg" alt="Parallax-mapped desert sand ripples" width="70%">
+  <br><em>Parallax mapping: desert sand ripples</em>
+</p>
+
 - **Ground and surface materials:** photo-based ground for the classic islands with
   parallax relief on every ground type, boot prints and vehicle ruts that press into
   it, parallax road surfaces with wear and patches, and scanned building, rock and
@@ -186,6 +232,8 @@ The screenshots below are development captures using locally installed game cont
   ray queries the sun shadow near the camera and indirect light are traced; reflections
   fall back to the voxel GI scene instead of the sky. Other GPUs use the screen-space
   and cascade paths unchanged.
+- **GPU-driven trees:** dense forests, including Arma 3 and DayZ vegetation, are
+  culled and drawn on the GPU.
 - **Upscaling:** AMD FSR 1 and an optional local NVIDIA DLSS integration.
   The proprietary NGX SDK/runtime is not bundled; distributable builds disable
   DLSS. Its availability depends on build configuration and compatible hardware.
@@ -195,7 +243,7 @@ The screenshots below are development captures using locally installed game cont
   <br><em>Layered volumetric fog</em>
 </p>
 
-### Fire, smoke and destruction
+#### Fire, smoke and destruction
 
 <p align="center">
   <img src="screenshots/volumetric-crators-newfire-smoke.png" alt="A burning wreck under a black smoke column beside a fresh impact crater" width="70%">
@@ -208,30 +256,30 @@ The screenshots below are development captures using locally installed game cont
   response, self-shadowing and scene shadows, and room/portal-aware containment
   against walls, floors and ceilings, with flow through doorways. Containment
   depends on the building geometry/topology available to the engine.
+- **Volumetric impact craters:** explosions dig real craters into the terrain,
+  with thrown-out earth around the rim.
 - **Explosions:** fireballs that break into fingers of fire, soot-grey smoke and
   dust ropes, shock waves that bend the picture, push parachutes and light objects,
   and screen shake. Falling pillars and walls shed splinters, sparks and dust.
-- **Volumetric impact craters:** explosions dig real craters into the terrain,
-  with thrown-out earth around the rim.
 - **Holes in walls:** bullets and explosions break physical holes into walls.
 - **Destructible terrain and editor:** brush deformation, small cuts,
   horizontal caves/tunnels, sinkholes, straight and tank trenches, and excavation
   selection/rotation/deletion. This extends terrain holes; it is not a general
   voxel-world simulation.
-- **Combat effects:** muzzle flashes that light the shooter and the surroundings,
-  ground explosions, snow bullet tracks and helicopter ground downwash particles.
 - **Trees fall:** a tree hit by a vehicle or a blast breaks and falls, taking its crown
   and shadow with it (ported from VBS1 Remastered).
 - **Vehicles:** dust ruts in dry soil and a dust film on vehicles, smoke launchers and
   infrared decoy flares, thermal imaging with a material heat model, snow melt
   and meltwater, and missiles that stay visible at speed.
+- **Combat effects:** muzzle flashes that light the shooter and the surroundings,
+  ground explosions, snow bullet tracks and helicopter ground downwash particles.
 
 <p align="center">
   <img src="screenshots/destrucableterrain.jpg" alt="Deep terrain deformation near a village road" width="70%">
   <br><em>Destructible terrain</em>
 </p>
 
-### Water, weather and wildlife
+#### Water, weather and wildlife
 
 <p align="center">
   <img src="screenshots/wildlife.jpg" alt="Schools of fish over a rocky sea floor below the wave surface" width="49%"> <img src="screenshots/newocean.png" alt="Tidewater ocean waves and shoreline" width="49%">
@@ -242,16 +290,15 @@ The screenshots below are development captures using locally installed game cont
   spray, underwater rendering and caustics; projectile/explosion and helicopter
   interactions. Boats are rigid bodies that float at a real draft on the drawn
   waves and leave ripples.
-- **Water zones:** rooms and shafts can be dry, sealed or flooded with their own water
-  level (script commands such as `addWaterZone`, `setWaterZoneLevel`): no sea in dry
-  rooms, correct swimming and an underwater view inside.
 - **Procedurally generated wildlife and coastline:** schools of fish gather around
   you under water. The sea floor has real depth, rocks and corals, and beaches
   get rippled sand, stones and driftwood. Surf, gulls, terns and whales are heard
   around the coast.
+- **Water zones:** rooms and shafts can be dry, sealed or flooded with their own water
+  level (script commands such as `addWaterZone`, `setWaterZoneLevel`): no sea in dry
+  rooms, correct swimming and an underwater view inside.
 - **Procedural grass:** travelling gust fronts, spatial wind variation,
-  meadow plants and flowers in the near ring, configurable coverage and
-  player/vehicle/explosion/downwash interactions.
+  meadow plants and flowers in the near ring, configurable coverage and player/vehicle/explosion/downwash interactions.
 - **Weather and puddles:** rain collects in puddles with ripples and drains away
   again, with wet ground and clothing, surface snow and terrain contact depressions.
 - **Snow depth and deformation:** compressed foot/vehicle tracks and projectile
@@ -264,7 +311,7 @@ The screenshots below are development captures using locally installed game cont
   <br><em>Rain puddles, beach sand and driftwood · Snow depth and vehicle tracks · Wind-driven procedural grass</em>
 </p>
 
-### Soldiers, AI and gameplay
+#### Soldiers, AI and gameplay
 
 <p align="center">
   <img src="screenshots/box3d.png" alt="Box3D wall and rigid-body test scene" width="70%">
@@ -281,15 +328,15 @@ The screenshots below are development captures using locally installed game cont
   keys stay on your computer.
 - **New infantry animations:** seamless reloading while walking, leaning around
   corners (Q/E), jumping with a soft landing, swimming, and diving and surfacing.
+- **AI senses:** soldiers see through a field-of-view model that counts grass, snow,
+  foliage and bushes between them and a target, and stock missions keep the 2001 view
+  distance. A field-of-view fan tool in the developer panel shows what an AI sees.
 - **Improved AI:** gunfire hearing/reporting, immediate orders and near-miss
   suppression. Soldiers remember where danger came from and search there, turn
   on whoever is shooting at them, look out from cover, avoid cover where a
   squad mate was hit and run from live grenades. Optional gradual spotting and
   cover/flank/search behavior. Behavior switches are configuration-dependent;
   this is not a universal new navigation system or complete replacement AI.
-- **AI senses:** soldiers see through a field-of-view model that counts grass, snow,
-  foliage and bushes between them and a target, and stock missions keep the 2001 view
-  distance. A field-of-view fan tool in the developer panel shows what an AI sees.
 - **Physical inventory (single player):** open with **Tab ↹** on foot (**O** in vehicle control seats) for vicinity cargo,
   drag/drop, equipped slots and weight/volume budgets; **K** opens inventory
   settings, including optional bearing callouts, a bearing readout and
@@ -310,7 +357,7 @@ The screenshots below are development captures using locally installed game cont
   wave, gulls, terns, whales and boat engines. The classic OpenAL backend
   remains available.
 
-### Engine and tools
+#### Engine and tools
 
 - **Satellite terrain textures (satmaps):** authored satellite layers and an
   automatic classic-world far-colour bake incorporating static roofs/vegetation.
@@ -320,25 +367,22 @@ The screenshots below are development captures using locally installed game cont
   bridges.
 - **Streaming and developer tools:** geometry/residency work, GPU timings,
   debug views, test harnesses and Zeus freefly/unit placement.
-- **Multithreading:** enkiTS worker jobs for selected terrain/cache, texture
-  conversion and audio work, plus asynchronous streaming and pipeline builds.
-  This does not imply that every simulation/rendering operation runs on its own thread.
 - **Mission editor:** the VBS1 Remastered style mission editor (undo/redo, composition
   templates, mission check, NATO tactical symbols and trigger zones) is the default;
   the classic editor stays selectable.
 - **Load times and streaming:** the world's models are parsed and converted on worker
   threads, shader pipelines are cached on disk and warmed behind the loading screen,
   and the far-forest atlases are block-compressed with a disk cache.
+- **Multithreading:** enkiTS worker jobs for selected terrain/cache, texture
+  conversion and audio work, plus asynchronous streaming and pipeline builds.
+  This does not imply that every simulation/rendering operation runs on its own thread.
 
-## Current limitations
-
-Features are at different stages of acceptance. Dense/aerial fog can still show
-patterns. Ragdoll tests cover
-37 locally present stock models; two Camel pilot models retain post-hit settling
-issues. Posture, saved-corpse reactivation, network ownership and physics budgets
-also limit ragdoll admission. Arbitrary addon rigs are not universally supported.
-Weather materials and modern-game material/LOD conversion still need refinement.
-Soft-ground prototypes do not provide general soft-body vehicle physics.
+These features are at different stages of acceptance. Dense/aerial fog can still
+show visible patterns; strong torch shafts are not visually accepted. Ragdoll
+tests cover 37 locally present stock models, with two Camel pilot post-hit
+settlement failures and remaining posture/save/network/budget limits. Weather
+materials and modern-game material/LOD conversion still need visual refinement.
+There is no claim of universal addon-rig support or complete modern-game import.
 Arma 1, 2 and 3 missions are experimental: some still stop at missing script
 commands or content, and they need your own Arma installations. Whole-world
 rendering streams public elevation and imagery data and needs an internet
@@ -359,25 +403,150 @@ the VBS1 Remastered fork of the Poseidon engine (editor, thermal imaging, snow m
 dust ruts, job system and render techniques), SmartImposter and SmartImposter-WebGPU
 (Whole World ground, cities, roads, impostors, canopy shading, lawn), Tidewater
 (ocean, whale and sea sounds), Grove Studio and Solstice (procedural trees), and the
-Jendersie and d'Eon cloud phase function. Models and textures from Poly Haven, Fab and
-Sketchfab authors are credited in [CREDITS.md](CREDITS.md) and
+Jendersie and d'Eon cloud phase function. Models and textures from Poly Haven, Fab
+and Sketchfab authors are credited in [CREDITS.md](CREDITS.md) and
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-## Content and building
+### Step-by-step Guides
 
-To play Cold War Assault, use your own legally acquired installation. Game
-archives, maps, models, textures, sounds and animation addons are not supplied
-by this source release. Included project artwork and omitted binary test fixtures
-are documented in [ASSETS.md](ASSETS.md). Original-game and modern-game compatibility remains
-subject to the limitations in [COMPATIBILITY.md](COMPATIBILITY.md).
+See [BUILDING.md](BUILDING.md) for building this repository. The upstream project also has step-by-step guides for
+[Linux](https://github.com/ofpisnotdead-com/CWR-CE/blob/main/docs/build/linux.md) and
+[Windows](https://github.com/ofpisnotdead-com/CWR-CE/blob/main/docs/build/win.md).
 
-See [BUILDING.md](BUILDING.md) for the Windows build procedure and
-[CONTRIBUTING.md](CONTRIBUTING.md) for contributions. The current Windows WGPU
-path is the primary development target. Other platform presets exist but are
-not a promise of equivalent runtime support.
+### Development Builds
 
-The source is governed by [LICENSE](LICENSE), including its additional terms.
-Third-party components retain their own licenses and notices. See
-[CREDITS.md](CREDITS.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and
-the notices shipped with individual components. Source availability does not
-grant rights to proprietary game content or trademarks.
+Precompiled Windows builds are available to sponsors in
+[OpenPoseidon-Builds](https://github.com/OpenPoseidon/OpenPoseidon-Builds/releases);
+become a member through [GitHub Sponsors](https://github.com/sponsors/koosoli) to get access.
+
+## Support the project
+
+Much of this work involves long-running renderer development, testing on legacy
+assets, and AI-assisted code exploration. If you would like to support the work,
+funds go toward API usage and direct development costs for Open Poseidon Engine.
+
+Use the GitHub Sponsors or Buy Me a Coffee buttons above to support the project.
+
+## Quick start
+
+### Requirements
+
+- [Clang](https://clang.llvm.org/)
+- [CMake](https://cmake.org/)
+- [Ninja](https://ninja-build.org/)
+- [vcpkg](https://vcpkg.io/)
+
+On Windows:
+On Windows, run the following commands:
+
+```
+winget install Ccache.Ccache Kitware.CMake LLVM.LLVM Ninja-build.Ninja PolarGoose.ClangFormat
+winget install Microsoft.VisualStudio.BuildTools --custom '"--add Microsoft.VisualStudio.Workload.VCTools;includeRecommended"'
+```
+
+Then follow the instructions for [setting up
+vcpkg](https://learn.microsoft.com/en-us/vcpkg/get_started/get-started?pivots=shell-powershell)
+to get the required software.
+
+```powershell
+winget install Kitware.CMake LLVM.LLVM Ninja-build.Ninja
+```
+
+Then install and configure vcpkg following the
+[official guide](https://learn.microsoft.com/en-us/vcpkg/get_started/get-started?pivots=shell-powershell).
+
+Windows also needs the Windows SDK's `mt.exe` on `PATH`. Configuring from a
+plain shell without it fails at the compiler check with `CMAKE_MT-NOTFOUND`,
+which reads like a broken toolchain rather than a missing tool. Either build
+from a Developer PowerShell, or add the SDK's bin directory yourself:
+
+```powershell
+$env:PATH = "C:\Program Files (x86)\Windows Kits\10\bin\<sdk-version>\x64;" + $env:PATH
+```
+On macOS, use the matching `macos-arm64-clang-rwdi` or `macos-x64-clang-rwdi` preset.
+
+### Testing
+
+Copy game binaries from `dist/` into the [Steam](https://store.steampowered.com/app/65790/Arma_Cold_War_Assault_Remastered/)
+or [GOG](https://www.gog.com/en/game/arma_cold_war_assault) game's Remastered folder,
+or the [Steam demo folder](https://store.steampowered.com/app/4819000/Arma_Cold_War_Assault_Remastered_Demo/), and start.
+
+An existing `build/` directory hides this, because the cache already recorded
+`mt.exe` — so the failure only shows up on a fresh clone.
+
+### Build
+
+```powershell
+cmake --preset win-x64-clang-rwdi
+cmake --build build/win-x64-clang-rwdi --target PoseidonGame
+```
+- [Apps](apps/README.md) - executable targets
+- [Engine](engine/README.md) - engine libraries and Rust Trident tooling
+- [Master server tools](mserver/README.md) - Rust service and CLI crates
+- [Tests](tests/README.md) - test source trees; CI currently compiles them only
+- `cmake/` - presets, toolchains, vcpkg triplets, and overlay ports
+- `docs/` - auxiliary documentation
+- `docker/` - container support for service and runtime environments
+- `packages/` - ignored local game data staging area
+- `resources/` - application icon resources
+- `thirdparty/` - vendored third-party headers and sources
+
+For Linux, use the matching `linux-x64-clang-rwdi` preset.
+
+### Run with the WGPU renderer
+
+Copy both the executable and `wgpu_renderer.dll` from the build output to a local
+game installation, then launch from that installation directory:
+
+```powershell
+.\OpenPoseidon.exe --render wgpu --window --dev
+```
+
+Both binaries must come from the same build. Game data is separate from this
+repository; the free
+[*Arma: Cold War Assault Remastered* Demo](https://store.steampowered.com/app/4819000/Arma_Cold_War_Assault_Remastered_Demo/)
+is suitable for local testing.
+
+## Repository layout
+
+- [apps](apps/README.md) — executable targets
+- [engine](engine/README.md) — engine libraries and rendering backends
+- [mserver](mserver/README.md) — master-server tools
+- [tests](tests/README.md) — test source trees
+- `cmake/` — presets, toolchains, and vcpkg configuration
+- `resources/` — application resources
+- `thirdparty/` — vendored third-party sources and headers
+
+## Source, brand, and game data
+
+The source code in this repository is licensed under the
+[GNU GPL v3.0 or later](LICENSE), with additional terms under Section 7.
+
+`ARMA`, `Operation Flashpoint`, their logos, and related marks are not granted by
+this repository and remain the property of their respective owners. Models,
+textures, sounds, missions, voices, and other game data are separate from this
+repository and are distributed under the
+[Arma Public License Share Alike](https://www.bohemia.net/community/licenses/arma-public-license-share-alike).
+
+See [CREDITS.md](CREDITS.md), [CONTRIBUTING.md](CONTRIBUTING.md), and
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for more information.
+The compiled binaries need game data to run. You can obtain the **free demo game
+data** or the paid full game on Steam or GOG:
+
+- *Arma: Cold War Assault Remastered* demo on Steam: <https://store.steampowered.com/app/4819000>
+- *Arma: Cold War Assault Remastered* full game on Steam: <https://store.steampowered.com/app/65790>
+- *Arma: Cold War Assault Remastered* full game on GOG: <https://www.gog.com/en/game/arma_cold_war_assault>
+
+The full game data ships with the retail game. Whatever you do with assets is
+governed by the APL-SA linked above; whatever you do with this source is governed by
+the GPL with additional terms per Section 7 in [`LICENSE`](LICENSE).
+
+## Contributing
+
+This is the community continuation of the official source release. Pull requests,
+bug reports, ports, tooling improvements, documentation updates, and development
+ideas are welcome here.
+
+Please use issues for bugs and proposals, and open pull requests for source,
+build, test, or documentation changes. See [`CONTRIBUTING.md`](CONTRIBUTING.md)
+for contribution guidelines.
