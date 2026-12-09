@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Open Poseidon Engine - modern renderer for the classic Poseidon engine</title>
+<meta name="description" content="Open Poseidon Engine is an independent, GPL-licensed community fork of the Poseidon engine (Arma: Cold War Assault / Operation Flashpoint) with a modern wgpu renderer, volumetric effects, ray tracing, ray tracing, Grove forests, Tidewater ocean and Conquest mode.">
+<meta property="og:title" content="Open Poseidon Engine">
+<meta property="og:description" content="A modernization-focused community fork of the classic Poseidon engine.">
+<meta property="og:image" content="assets/grove-forest.webp">
+<link rel="icon" href="assets/favicon.png" type="image/png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="nav"><div class="wrap">
+  <a class="brand" href="#top"><img src="assets/favicon.png" alt="">Open Poseidon</a>
+  <nav>
+    <a href="#features">Features</a><a href="#videos">Videos</a><a href="#gallery">Gallery</a><a href="#play">How to play</a><a href="#compat">Compatibility</a><a href="#status">Status</a><a href="#support">Support</a>
+  </nav>
+</div></header>
+
+<main id="top">
+<div class="hero"><div class="sweep"></div><div class="bg" style="background-image:url(assets/grove-forest.webp)"></div><div class="wrap">
+  <img class="logo" src="assets/logo.webp" alt="Open Poseidon Engine logo" width="150" height="156">
+  <div class="eyebrow">Community engine fork &middot; GPL-3.0-or-later</div>
+  <h1>Open Poseidon <span>Engine</span></h1>
+  <p class="tag">A 2001 classic, rebuilt for today: ray tracing, Grove forests, Tidewater ocean, a whole Earth to fly over and a new Conquest mode, still compatible with the original assets, missions and gameplay.</p>
+  <div class="btns">
+    <a class="btn primary" href="https://github.com/OpenPoseidon/OpenPoseidon-Builds/releases">Download builds</a>
+    <a class="btn" href="#videos">Watch videos</a>
+    <a class="btn" href="https://github.com/koosoli/OpenPoseidon">GitHub</a>
+    <a class="btn spons" href="https://github.com/sponsors/koosoli">&hearts; Sponsor</a>
+  </div>
+  <p class="disc">Independent community project. Not an official Bohemia Interactive product. Game data is not included: you need your own copy of the game.</p>
+</div></div>
+<div class="stats"><div class="wrap">
+  <div><b data-n="25">0</b><small>years of Poseidon lineage</small></div>
+  <div><b data-n="6">0</b><small>games&rsquo; content loaded in place</small></div>
+  <div><b data-n="400" data-suf=" k">0</b><small>triangles in every Grove tree</small></div>
+  <div><b data-n="2">0</b><small>modern APIs: Vulkan and Direct3D 12</small></div>
+</div></div>
+<section id="features" class="intro"><div class="wrap">
+  <span class="kicker">What it adds</span><h2>A modern engine under a classic game</h2>
+  <p class="lead">A wgpu-based renderer (Vulkan, Direct3D 12) next to the legacy OpenGL one, with original content and gameplay retained. Here is what that means in practice.</p>
+</div></section>
+<div class="strip" aria-label="Screenshot strip"><div class="track"><figure><img src="assets/conquest-2.webp" alt="Conquest: warship and deploy panel" loading="lazy"><figcaption>Conquest: warship and deploy panel</figcaption></figure><figure><img src="assets/wholeworldrendering.webp" alt="Earth from orbit" loading="lazy"><figcaption>Earth from orbit</figcaption></figure><figure><img src="assets/newocean.webp" alt="Tidewater ocean" loading="lazy"><figcaption>Tidewater ocean</figcaption></figure><figure><img src="assets/moon.webp" alt="The Moon" loading="lazy"><figcaption>The Moon</figcaption></figure><figure><img src="assets/newshadowsystem.webp" alt="Night lighting" loading="lazy"><figcaption>Night lighting</figcaption></figure><figure><img src="assets/volumetricfog.webp" alt="Layered fog" loading="lazy"><figcaption>Layered fog</figcaption></figure><figure><img src="assets/puddles.webp" alt="Rain puddles on sand" loading="lazy"><figcaption>Rain puddles on sand</figcaption></figure><figure><img src="assets/parallax-mapping.webp" alt="Parallax sand ripples" loading="lazy"><figcaption>Parallax sand ripples</figcaption></figure><figure><img src="assets/reforger.webp" alt="Reforger terrain" loading="lazy"><figcaption>Reforger terrain</figcaption></figure><figure><img src="assets/conquest-3.webp" alt="Conquest: tanks in the meadow" loading="lazy"><figcaption>Conquest: tanks in the meadow</figcaption></figure><figure aria-hidden="true"><img src="assets/conquest-2.webp" alt="" loading="lazy"><figcaption>Conquest: warship and deploy panel</figcaption></figure><figure aria-hidden="true"><img src="assets/wholeworldrendering.webp" alt="" loading="lazy"><figcaption>Earth from orbit</figcaption></figure><figure aria-hidden="true"><img src="assets/newocean.webp" alt="" loading="lazy"><figcaption>Tidewater ocean</figcaption></figure><figure aria-hidden="true"><img src="assets/moon.webp" alt="" loading="lazy"><figcaption>The Moon</figcaption></figure><figure aria-hidden="true"><img src="assets/newshadowsystem.webp" alt="" loading="lazy"><figcaption>Night lighting</figcaption></figure><figure aria-hidden="true"><img src="assets/volumetricfog.webp" alt="" loading="lazy"><figcaption>Layered fog</figcaption></figure><figure aria-hidden="true"><img src="assets/puddles.webp" alt="" loading="lazy"><figcaption>Rain puddles on sand</figcaption></figure><figure aria-hidden="true"><img src="assets/parallax-mapping.webp" alt="" loading="lazy"><figcaption>Parallax sand ripples</figcaption></figure><figure aria-hidden="true"><img src="assets/reforger.webp" alt="" loading="lazy"><figcaption>Reforger terrain</figcaption></figure><figure aria-hidden="true"><img src="assets/conquest-3.webp" alt="" loading="lazy"><figcaption>Conquest: tanks in the meadow</figcaption></figure></div></div>
+<section class="show right"><div class="media"><img src="assets/raytraced-interior.webp" alt="Sunlight through a doorway lighting a room interior" loading="lazy"></div><div class="wrap"><div class="glass reveal"><span class="kicker">New: hardware ray tracing</span><h2>Ray tracing</h2><p>On GPUs that support hardware ray queries the renderer traces rays against the scene instead of guessing. Sunlight that enters through a window or a door really bounces: it lights the room and the bounce picks up the colour of the surfaces it hits, which screen-space tricks cannot do for light that comes from off screen.</p><p>It switches on by itself where the hardware allows it. Every other GPU keeps the screen-space and probe-based lighting unchanged.</p><ul class="bul"><li>Ray-traced sun shadows near the camera and ray-traced diffuse global illumination</li><li>Runs through Vulkan ray queries or Direct3D 12 DXR 1.1: RTX 20 series and newer, Radeon RX 6000 and newer, Intel Arc</li><li>Indoor sunlight, coloured bounce light, volume reflections that fall back to the voxel GI scene instead of the sky</li><li>Automatic when supported; <code>WGR_RAYTRACING=0</code> turns it off</li></ul></div></div></section>
+<section class="show left"><div class="media"><img src="assets/conquest-xl.webp" alt="Conquest mode strategy HUD with a tank in a field" loading="lazy"></div><div class="wrap"><div class="glass reveal"><span class="kicker">New game mode</span><h2>Conquest mode</h2><p>A full war on Everon that mixes a real-time strategy commander with the first-person soldier, started from the main menu. Two sides fight over the island's villages with base building, production queues and supply lines, while Resistance and civilians are caught in between.</p><p>Command from the strategy camera with squad cards and an assets list, then drop into any of your soldiers or tanks and play him yourself; when you leave he rejoins his squad under the AI.</p><ul class="bul"><li>Air strikes, A-10 air cover, paradrops and helicopter pickups</li><li>Walkable battleships (USS New Jersey, Kirov) whose helm you can take</li><li>Built-in AI commanders for both sides, plus an optional language-model commander</li><li>Saved games carry the whole war, and it runs in multiplayer</li></ul></div></div></section>
+<section class="show right"><div class="media"><img src="assets/wholeworld-xl.webp" alt="The Earth seen from orbit" loading="lazy"></div><div class="wrap"><div class="glass reveal"><span class="kicker">Scale</span><h2>Whole-world rendering</h2><p>Fly from the ground all the way to orbit over the real Earth. Terrain is built from real elevation and imagery streamed at runtime, mountains cast shadows across the ground, valleys fill with fog and snowlines follow the season.</p><p>A real-time Moon has its own relief and craters, with the Earth hanging in its sky. A scripted ICBM can even be flown across the globe with a follow camera.</p><ul class="bul"><li>30 m GLO-30 elevation, coastlines, roads with car traffic and building facades from real data</li><li>Near ground from Creative Commons material scans picked by land cover, with parallax relief</li><li>Jets leave contrails; ground snow and the prevailing wind follow real data</li><li>Streams public data, so it needs an internet connection</li></ul></div></div></section>
+<section class="show left"><div class="media"><img src="assets/grove-xl.webp" alt="Looking up through a dense Grove forest" loading="lazy"></div><div class="wrap"><div class="glass reveal"><span class="kicker">Nature</span><h2>Grove forests</h2><p>Every Operation Flashpoint tree and bush is replaced by a procedurally grown tree of about 400,000 triangles, in mixed stands by region. The renderer was rebuilt to carry whole forests of them with Nanite-like clustered level of detail and GPU-driven culling.</p><p>Underneath sits a forest floor of real material scans with parallax relief, undergrowth and mossy rocks, and trees break and fall when hit.</p><ul class="bul"><li>Seasonal leaves: autumn litter, bare winter crowns; wind-driven leaf flutter and falling leaves</li><li>A baked crown shadow, and far forests drawn as voxel and impostor layers</li><li>Dense Arma 3 and DayZ vegetation is culled and drawn on the GPU too</li></ul></div></div></section>
+<section class="more"><div class="wrap">
+  <div class="frows">
+<div class="frow reveal flip"><figure><img src="assets/newocean.webp" alt="Tidewater ocean waves and shoreline" loading="lazy"></figure><div class="txt"><span class="kicker">Sea</span><h3>Tidewater ocean</h3><p>An FFT wave ocean with foam, wakes, spray, caustics and full underwater rendering, drawn out to the horizon.</p><p>Boats float at a real draft on the waves you actually see, and there is a procedural sea soundscape and schools of fish to go with it.</p></div></div>
+<div class="frow reveal flip"><figure><img src="assets/volumetric-crators-newfire-smoke.webp" alt="Burning wreck, black smoke and an impact crater" loading="lazy"></figure><div class="txt"><span class="kicker">Impact</span><h3>Fire, smoke and destruction</h3><p>Explosions start with a fireball, wrecks burn with flames that lean in the wind, and black smoke columns rise, drift and linger. Smoke self-shadows and is contained by walls, floors and ceilings, flowing through doorways.</p><p>Shells dig real craters with thrown-out earth around the rim, walls take holes, terrain deforms and trees fall, so a fight leaves a lasting mark.</p></div></div>
+<div class="frow reveal"><figure><img src="assets/newshadowsystem.webp" alt="Village lights and shadows in rainy night" loading="lazy"></figure><div class="txt"><span class="kicker">Light</span><h3>Lighting, shadows and GI</h3><p>Dynamic sun and local-light shadows, contact shadows, GTAO ambient occlusion and an irradiance-probe global illumination grid that carries coloured sunlight bounced from nearby surfaces.</p><p>Volumetric clouds, layered fog that scatters night lights and the player's torch, and muzzle flashes that really light the scene complete the picture.</p></div></div>
+<div class="frow reveal flip"><figure><img src="assets/volumetricsnow.webp" alt="Snow with compressed vehicle tracks" loading="lazy"></figure><div class="txt"><span class="kicker">Ground</span><h3>Weather, snow and tracks</h3><p>Snow depth that compresses under boots and wheels, mud, rain that wets streets, vehicles and windows, puddles and wind-driven grass.</p><p>Wheels and tracks leave ruts and dust trails in dry soil and deep ruts in mud, so the ground records what drove across it.</p></div></div>
+<div class="frow reveal"><figure><img src="assets/parallax-mapping.webp" alt="Parallax-mapped desert sand ripples" loading="lazy"></figure><div class="txt"><span class="kicker">Detail</span><h3>Parallax terrain</h3><p>Every ground texture, road and forest floor has real relief through parallax mapping: sand ripples, gravel and soil gain depth that shifts correctly as the camera moves.</p><p>Boot prints and vehicle ruts press into that surface, and roads gain wear and patches instead of reading as flat paint.</p></div></div>
+  </div>
+  <h3 class="sub reveal">And more</h3>
+  <div class="minis">
+<article class="mini reveal"><h4>AI that respects cover</h4><p>Trees, bushes, tall grass and snow hide a soldier from the AI the way they hide him from a player, through a field-of-view model. Soldiers also search where fire came from and take cover.</p></article>
+<article class="mini reveal"><h4>Arma and Reforger content</h4><p>Arma 1, 2, 3, DayZ and Reforger terrains and content load in place from your own installed games. Nothing is converted into a copy first.</p></article>
+<article class="mini reveal"><h4>Modern menus and editor</h4><p>A new mission editor in the style of VBS1 Remastered with undo/redo and mission check, a modern main and options menu, and an Arsenal loadout screen.</p></article>
+<article class="mini reveal"><h4>Upscaling and speed</h4><p>AMD FSR 1 and an optional local NVIDIA DLSS (distributable builds disable DLSS), GPU-driven culling, worker-thread loading and an on-disk shader cache.</p></article>
+<article class="mini reveal"><h4>NPC chat (experimental)</h4><p>Talk to your squad by typing or voice. A language model of your choice, hosted or local, answers in character; model output is never run as script.</p></article>
+<article class="mini reveal"><h4>Physics and animation</h4><p>Box3D physics with articulated ragdolls, seamless reloading while walking, leaning, jumping, swimming and diving.</p></article>
+<article class="mini reveal"><h4>Steam Audio</h4><p>Binaural 3D sound with occlusion by terrain and buildings, reverb and a full sea soundscape.</p></article>
+<article class="mini reveal"><h4>Vulkan and Direct3D 12</h4><p>A wgpu renderer on Vulkan or Direct3D 12 sits next to the legacy OpenGL one, while original content and gameplay stay intact.</p></article>
+  </div>
+</div></section>
+
+<section id="videos"><div class="wrap">
+  <span class="kicker">Watch</span><h2>Videos</h2>
+  <p class="lead">Development videos from the project playlist. Nothing is loaded from YouTube until you click a video; it then plays from youtube-nocookie.com.</p>
+  <div class="featured"><button class="vid big" data-vid="F8TvtaL1yws" data-title="Open Poseidon - New Assets" aria-label="Play video: Open Poseidon - New Assets"><img src="assets/vid-F8TvtaL1yws.webp" alt="" width="480" height="270" loading="lazy"><i class="play" aria-hidden="true"></i><span>Open Poseidon - New Assets</span></button></div>
+  <div class="vgrid">
+    <button class="vid" data-vid="KjLibv8S9OI" data-title="Open Poseidon - Conquest Mode" aria-label="Play video: Open Poseidon - Conquest Mode"><img src="assets/vid-KjLibv8S9OI.webp" alt="" width="480" height="270" loading="lazy"><i class="play" aria-hidden="true"></i><span>Open Poseidon - Conquest Mode</span></button>
+    <button class="vid" data-vid="ztxHAaOBrno" data-title="Open Poseidon - Whole World Rendering v2" aria-label="Play video: Open Poseidon - Whole World Rendering v2"><img src="assets/vid-ztxHAaOBrno.webp" alt="" width="480" height="270" loading="lazy"><i class="play" aria-hidden="true"></i><span>Open Poseidon - Whole World Rendering v2</span></button>
+    <button class="vid" data-vid="3t8yJT155cw" data-title="Open Poseidon - Whole World Rendering" aria-label="Play video: Open Poseidon - Whole World Rendering"><img src="assets/vid-3t8yJT155cw.webp" alt="" width="480" height="270" loading="lazy"><i class="play" aria-hidden="true"></i><span>Open Poseidon - Whole World Rendering</span></button>
+    <button class="vid" data-vid="4_CRKipe2aY" data-title="Open Poseidon - Tidewater boat and whales" aria-label="Play video: Open Poseidon - Tidewater boat and whales"><img src="assets/vid-4_CRKipe2aY.webp" alt="" width="480" height="270" loading="lazy"><i class="play" aria-hidden="true"></i><span>Open Poseidon - Tidewater boat and whales</span></button>
+    <button class="vid" data-vid="6_xP3MiwSCk" data-title="Open Poseidon (old demo)" aria-label="Play video: Open Poseidon (old demo)"><img src="assets/vid-6_xP3MiwSCk.webp" alt="" width="480" height="270" loading="lazy"><i class="play" aria-hidden="true"></i><span>Open Poseidon (old demo)</span></button>
+    <button class="vid" data-vid="EJYk2ke3MGk" data-title="OpenPoseidonEngine - Physics &amp; Snow" aria-label="Play video: OpenPoseidonEngine - Physics &amp; Snow"><img src="assets/vid-EJYk2ke3MGk.webp" alt="" width="480" height="270" loading="lazy"><i class="play" aria-hidden="true"></i><span>OpenPoseidonEngine - Physics &amp; Snow</span></button>
+    <button class="vid" data-vid="WYRXWZ7GCT4" data-title="Open Poseidon - NPC Chat" aria-label="Play video: Open Poseidon - NPC Chat"><img src="assets/vid-WYRXWZ7GCT4.webp" alt="" width="480" height="270" loading="lazy"><i class="play" aria-hidden="true"></i><span>Open Poseidon - NPC Chat</span></button>
+    <button class="vid" data-vid="fOKlF3x4Z88" data-title="Open Poseidon - Diving Demo" aria-label="Play video: Open Poseidon - Diving Demo"><img src="assets/vid-fOKlF3x4Z88.webp" alt="" width="480" height="270" loading="lazy"><i class="play" aria-hidden="true"></i><span>Open Poseidon - Diving Demo</span></button>
+  </div>
+  <p class="note"><a class="btn" href="https://www.youtube.com/watch?v=F8TvtaL1yws&amp;list=PLLTD3UF6q-F8" rel="noopener">Watch the full playlist on YouTube</a></p>
+</div></section>
+
+<section id="gallery" class="alt"><div class="wrap">
+  <span class="kicker">See it</span><h2>Gallery</h2>
+  <p class="lead">Development captures using locally installed game content. Click to enlarge.</p>
+  <div class="gallery">
+    <button data-full="assets/arma3-mission.webp" data-cap="An Arma 3 mission paused on its native menu"><img src="assets/arma3-mission.webp" alt="An Arma 3 mission paused on its native menu, with a vehicle and base" loading="lazy"><span>Arma 3 mission, native pause menu</span></button>
+    <button data-full="assets/wholeworldrendering.webp" data-cap="The Earth from orbit with the day/night line over Europe"><img src="assets/wholeworldrendering.webp" alt="The Earth from orbit with the day/night line across Europe" loading="lazy"><span>Whole-world rendering</span></button>
+    <button data-full="assets/moon.webp" data-cap="Cratered lunar ground with the Earth above the horizon"><img src="assets/moon.webp" alt="Cratered lunar ground with the Earth above the horizon" loading="lazy"><span>The Moon</span></button>
+    <button data-full="assets/reforger.webp" data-cap="A Reforger landscape from the air"><img src="assets/reforger.webp" alt="A Reforger landscape of fields, forests and coast from the air" loading="lazy"><span>Arma Reforger terrain</span></button>
+    <button data-full="assets/gtao.webp" data-cap="Ambient occlusion and directional light inside a building"><img src="assets/gtao.webp" alt="Ambient occlusion and directional light inside a building" loading="lazy"><span>GTAO and interior shading</span></button>
+    <button data-full="assets/newshadowsystem.webp" data-cap="Village lights and shadows in rainy night conditions"><img src="assets/newshadowsystem.webp" alt="Village lights and shadows in rainy night conditions" loading="lazy"><span>Night lighting and shadows</span></button>
+    <button data-full="assets/grove-forest.webp" data-cap="Light falling between tall trunks in a Grove forest"><img src="assets/grove-forest.webp" alt="Light falling between tall trunks in a dense forest" loading="lazy"><span>Grove forest</span></button>
+    <button data-full="assets/volumetricfog.webp" data-cap="Low fog layers across island valleys"><img src="assets/volumetricfog.webp" alt="Low fog layers across island valleys" loading="lazy"><span>Layered volumetric fog</span></button>
+    <button data-full="assets/volumetric-crators-newfire-smoke.webp" data-cap="A burning wreck under a black smoke column beside a fresh crater"><img src="assets/volumetric-crators-newfire-smoke.webp" alt="A burning wreck under a black smoke column beside an impact crater" loading="lazy"><span>Volumetric fire, smoke and crater</span></button>
+    <button data-full="assets/destrucableterrain.webp" data-cap="Deep terrain deformation near a village road"><img src="assets/destrucableterrain.webp" alt="Deep terrain deformation near a village road" loading="lazy"><span>Destructible terrain</span></button>
+    <button data-full="assets/wildlife.webp" data-cap="Schools of fish over a rocky sea floor"><img src="assets/wildlife.webp" alt="Schools of fish over a rocky sea floor" loading="lazy"><span>Procedural fish schools</span></button>
+    <button data-full="assets/newocean.webp" data-cap="Tidewater ocean waves and shoreline"><img src="assets/newocean.webp" alt="Tidewater ocean waves and shoreline" loading="lazy"><span>Tidewater ocean</span></button>
+    <button data-full="assets/puddles.webp" data-cap="A rain puddle on rippled beach sand with stones and driftwood"><img src="assets/puddles.webp" alt="A rain puddle on rippled beach sand" loading="lazy"><span>Rain puddles and beach sand</span></button>
+    <button data-full="assets/volumetricsnow.webp" data-cap="Snow cover with compressed vehicle tracks"><img src="assets/volumetricsnow.webp" alt="Snow cover with compressed vehicle tracks" loading="lazy"><span>Snow depth and vehicle tracks</span></button>
+    <button data-full="assets/newgrass.webp" data-cap="Procedural grass across a rolling meadow"><img src="assets/newgrass.webp" alt="Procedural grass across a rolling meadow" loading="lazy"><span>Wind-driven grass</span></button>
+    <button data-full="assets/box3d.webp" data-cap="Box3D wall and rigid-body test scene"><img src="assets/box3d.webp" alt="Box3D wall and rigid-body test scene" loading="lazy"><span>Box3D physics</span></button>
+    <button data-full="assets/conquest-1.webp" data-cap="Conquest mode strategy HUD and deploy panel"><img src="assets/conquest-1.webp" alt="Conquest mode strategy HUD and deploy panel" loading="lazy"><span>Conquest mode: strategy HUD</span></button>
+    <button data-full="assets/conquest-2.webp" data-cap="Conquest mode with a warship offshore"><img src="assets/conquest-2.webp" alt="Conquest mode with a warship offshore" loading="lazy"><span>Conquest mode: warship</span></button>
+    <button data-full="assets/conquest-3.webp" data-cap="Conquest mode: tanks in fields and a flower meadow"><img src="assets/conquest-3.webp" alt="Conquest mode: tanks in fields and a flower meadow" loading="lazy"><span>Conquest mode: tanks in the meadow</span></button>
+    <button data-full="assets/parallax-mapping.webp" data-cap="Parallax-mapped desert sand ripples"><img src="assets/parallax-mapping.webp" alt="Parallax-mapped desert sand ripples" loading="lazy"><span>Parallax mapping: sand ripples</span></button>
+    <button data-full="assets/raytraced-interior.webp" data-cap="Ray-traced indirect light: sunlight through a doorway lights a room"><img src="assets/raytraced-interior.webp" alt="Sunlight through a doorway lighting a room interior" loading="lazy"><span>Ray-traced interior light</span></button>
+  </div>
+</div></section>
+
+<section id="play"><div class="wrap">
+  <span class="kicker">Get started</span><h2>How to play</h2>
+  <p class="lead">Open Poseidon runs on top of your own copy of the game. Nothing of the original is overwritten.</p>
+  <ol class="steps">
+    <li><b>Own the game.</b> You need <em>Arma: Cold War Assault</em> (Steam or GOG) or <em>Operation Flashpoint</em> installed. The engine does not include game data.</li>
+    <li><b>Copy the build.</b> Unpack the download and drag <code>OpenPoseidon.exe</code>, <code>wgpu_renderer.dll</code> and the <code>assets</code> folder into the game's installation folder, next to its own <code>.exe</code>.</li>
+    <li><b>Start it.</b> Run <code>OpenPoseidon.exe</code>. If Windows reports a missing <code>MSVCP140</code> or <code>VCRUNTIME140</code>, install the <a href="https://aka.ms/vs/17/release/vc_redist.x64.exe">Visual C++ Redistributable (x64)</a>.</li>
+    <li><b>Optional modern menus.</b> Install the free <em>Cold War Assault Remastered Demo</em> from Steam, then run <code>assets\Install-Menus.cmd</code> once. Without it the classic menus are used.</li>
+  </ol>
+  <p class="note">Need game data? <a href="https://store.steampowered.com/app/4819000">Free demo (Steam)</a> &middot; <a href="https://store.steampowered.com/app/65790">Full game (Steam)</a> &middot; <a href="https://www.gog.com/en/game/arma_cold_war_assault">Full game (GOG)</a>. Prefer to compile? Building from source is free; see the <a href="https://github.com/koosoli/OpenPoseidon#quick-start">quick start</a>.</p>
+  <div class="callout"><b>Don't want to compile?</b> Ready-to-play Windows builds are available to sponsors in the private <a href="https://github.com/OpenPoseidon/OpenPoseidon-Builds/releases">OpenPoseidon-Builds</a> repository. See <a href="#support">Support</a>.</div>
+</div></section>
+
+<section id="compat" class="alt"><div class="wrap">
+  <span class="kicker">Content</span><h2>Compatibility</h2>
+  <p class="lead">Original Operation Flashpoint / Cold War Assault content is the primary target. Other games' content loads <b>in place</b> from their own installation folders: nothing is converted into a copy beforehand and none of those games' files ship with the engine.</p>
+  <div class="compat">
+    <div class="pri"><b>OFP / Cold War Assault</b><small>Primary target</small></div>
+    <div><b>Arma 1</b><small>Furthest along, experimental missions</small></div>
+    <div><b>Arma 2</b><small>Experimental missions</small></div>
+    <div><b>Arma 3</b><small>Missions, gear, arsenal (experimental)</small></div>
+    <div><b>DayZ</b><small>Terrains and vegetation</small></div>
+    <div><b>Arma Reforger</b><small>Terrains stream natively</small></div>
+  </div>
+  <p class="note">Imported terrain opens in the native mission editor with OFP units. An imported map is not a port of that game's simulation, missions or configs. Some missions still stop at missing script commands or content, and you must supply legally acquired local game content.</p>
+</div></section>
+
+<section id="status"><div class="wrap">
+  <span class="kicker">Honest limits</span><h2>Status and honest limits</h2>
+  <p class="lead">Features are at different stages of acceptance. Work in progress, as the project README states it:</p>
+  <ul class="limits">
+    <li>Dense or aerial fog can still show visible patterns; strong torch shafts are not visually accepted.</li>
+    <li>Weather materials and modern-game material and LOD conversion need more visual refinement.</li>
+    <li>No claim of universal addon-rig support or complete modern-game import.</li>
+    <li>Arma 1, 2 and 3 missions are experimental and need your own installations.</li>
+    <li>Whole-world rendering streams public elevation and imagery data and needs an internet connection.</li>
+    <li>NPC chat needs a language-model provider or local model server of your choice.</li>
+  </ul>
+  <p class="note">The project follows a public task roadmap in the repository. See the <a href="https://github.com/koosoli/OpenPoseidon">GitHub repository</a> for current development.</p>
+</div></section>
+
+<section id="support" class="alt"><div class="wrap">
+  <span class="kicker">Help it grow</span><h2>Support the project</h2>
+  <p class="lead">Much of this work involves long-running renderer development, testing on legacy assets and AI-assisted code exploration. Funds go toward API usage and direct development costs.</p>
+  <div class="support">
+    <div class="box">
+      <h3>Sponsors get tested builds</h3>
+      <p>Sponsors get access to our private builds repository, <a href="https://github.com/OpenPoseidon/OpenPoseidon-Builds/releases">OpenPoseidon-Builds</a>, with tested, precompiled Windows releases. Become a member through GitHub Sponsors for a small monthly contribution: you get the builds and directly help fund development, testing and build distribution.</p>
+      <p><b>Building from source stays free</b>, and your rights under the software licences are the same either way.</p>
+      <div class="badges">
+        <a class="btn spons" href="https://github.com/sponsors/koosoli">&hearts; GitHub Sponsors</a>
+        <a class="btn primary" href="https://github.com/OpenPoseidon/OpenPoseidon-Builds/releases">OpenPoseidon-Builds</a>
+      </div>
+    </div>
+    <div class="box">
+      <h3>One-off support</h3>
+      <p>Prefer a single contribution? Buy Me a Coffee works too. It funds the same things: API usage and direct development costs for Open Poseidon Engine.</p>
+      <div class="badges">
+        <a class="btn coffee" href="https://buymeacoffee.com/koosoli">&#9749; Buy me a coffee</a>
+        <a class="btn" href="https://github.com/koosoli/OpenPoseidon/blob/HEAD/CONTRIBUTING.md">Contribute code</a>
+      </div>
+      <h3 style="margin-top:22px">Support MrDudeX, co-developer</h3>
+      <p>MrDudeX is a co-developer of the project. You can support his work separately.</p>
+      <div class="badges"><a class="btn coffee" href="https://buymeacoffee.com/oliverzimaa">&#9749; Buy MrDudeX a coffee</a></div>
+      <p class="note">Pull requests, bug reports, ports, tooling and documentation are welcome on GitHub.</p>
+    </div>
+  </div>
+</div></section>
+</main>
+
+<footer><div class="wrap"><div class="row">
+  <div>
+    <p><b>Independent community project.</b> Open Poseidon Engine is not an official Bohemia Interactive product and is not affiliated with or endorsed by Bohemia Interactive.</p>
+    <p>The engine source is licensed under the <a href="https://github.com/koosoli/OpenPoseidon/blob/HEAD/LICENSE">GNU GPL v3.0 or later</a> with additional terms under Section 7. <em>ARMA</em>, <em>Operation Flashpoint</em>, their logos and related marks remain the property of their respective owners and are not granted by the source licence. They are mentioned here only to describe compatibility.</p>
+    <p>Game data (models, textures, sounds, missions) is not included and is distributed separately under the <a href="https://www.bohemia.net/community/licenses/arma-public-license-share-alike">Arma Public License Share Alike</a>. Third-party credits: <a href="https://github.com/koosoli/OpenPoseidon/blob/HEAD/CREDITS.md">CREDITS</a>, <a href="https://github.com/koosoli/OpenPoseidon/blob/HEAD/THIRD_PARTY_NOTICES.md">third-party notices</a>.</p>
+    <p>Fork of <a href="https://github.com/paavohuhtala/CWR-CE">paavohuhtala/CWR-CE</a> and <a href="https://github.com/ofpisnotdead-com/CWR-CE">ofpisnotdead-com/CWR-CE</a>. This site sets no cookies and loads nothing from third parties until you click a video; then that video loads from YouTube (youtube-nocookie.com).</p>
+  </div>
+  <div class="links">
+    <a href="https://github.com/koosoli/OpenPoseidon">GitHub</a>
+    <a href="https://github.com/OpenPoseidon/OpenPoseidon-Builds/releases">Builds</a>
+    <a href="https://github.com/sponsors/koosoli">&hearts; GitHub Sponsors</a>
+    <a href="https://buymeacoffee.com/koosoli">Buy me a coffee</a>
+    <a href="https://buymeacoffee.com/oliverzimaa">Support MrDudeX (co-developer)</a>
+  </div>
+</div></div></footer>
+
+<dialog id="lb"><button class="x" aria-label="Close">&times;</button><img alt=""><p></p></dialog>
+<script>
+(function(){
+  var rm=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var d=document.getElementById('lb'),i=d.querySelector('img'),p=d.querySelector('p');
+  function open(src,cap,alt){i.src=src;i.alt=alt||cap||'';p.textContent=cap||'';d.showModal();}
+  document.querySelectorAll('.gallery button').forEach(function(b){
+    b.addEventListener('click',function(){open(b.dataset.full,b.dataset.cap,b.querySelector('img').alt);});
+  });
+  document.querySelectorAll('.frow img').forEach(function(m){
+    m.addEventListener('click',function(){open(m.src,m.alt,m.alt);});
+  });
+  d.addEventListener('click',function(){d.close();});
+  document.querySelectorAll('button.vid').forEach(function(b){
+    b.addEventListener('click',function(){
+      var f=document.createElement('iframe');
+      f.src='https://www.youtube-nocookie.com/embed/'+b.dataset.vid+'?autoplay=1&rel=0';
+      f.title=b.dataset.title;f.allow='autoplay; encrypted-media; picture-in-picture; fullscreen';f.allowFullscreen=true;
+      f.referrerPolicy='strict-origin-when-cross-origin';
+      var w=document.createElement('div');w.className='vid '+(b.classList.contains('big')?'big ':'')+'live';w.appendChild(f);
+      b.replaceWith(w);
+    });
+  });
+  var nav=document.querySelector('header.nav');
+  var shows=[].slice.call(document.querySelectorAll('.show .media img'));
+  function par(){if(rm)return;var h=innerHeight;shows.forEach(function(im){var r=im.parentNode.getBoundingClientRect();if(r.bottom<0||r.top>h)return;var k=(r.top+r.height/2-h/2)/h;im.style.setProperty('--ty',(k*-60).toFixed(1)+'px');});}
+  window.addEventListener('scroll',function(){requestAnimationFrame(par)},{passive:true});par();
+  function sc(){nav.classList.toggle('solid',window.scrollY>40);
+    if(!rm){var bg=document.querySelector('.hero .bg');if(bg&&window.scrollY<900)bg.style.setProperty('--py',(window.scrollY*0.25)+'px');}}
+  window.addEventListener('scroll',sc,{passive:true});sc();
+  function count(el){var n=+el.dataset.n,s=el.dataset.suf||'';
+    if(rm){el.textContent=n+s;return;}
+    var t0=performance.now();(function f(t){var k=Math.min(1,(t-t0)/1400);k=1-Math.pow(1-k,3);el.textContent=Math.round(n*k)+s;if(k<1)requestAnimationFrame(f);})(t0);}
+  if('IntersectionObserver' in window&&!rm){
+    var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target);}});},{threshold:0.12});
+    document.querySelectorAll('.reveal').forEach(function(el,k){el.style.transitionDelay=((k%4)*70)+'ms';io.observe(el);});
+    document.querySelectorAll('.show .media').forEach(function(el){io.observe(el);});
+    var co=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){count(e.target);co.unobserve(e.target);}});},{threshold:0.5});
+    document.querySelectorAll('[data-n]').forEach(function(el){co.observe(el);});
+  }else{
+    document.querySelectorAll('.reveal,.show .media').forEach(function(el){el.classList.add('in');});
+    document.querySelectorAll('[data-n]').forEach(count);
+  }
+})();
+</script>
+</body>
+</html>
