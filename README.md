@@ -4,6 +4,9 @@
   <img src="screenshots/OpenPoseidonEngine.png" alt="Open Poseidon Engine logo" width="360">
 </p>
 
+**Open Poseidon Engine is an open-source Arma engine: a fork of the open-source
+*Arma: Cold War Assault* (*Operation Flashpoint*, 2001) engine, modernised for today.**
+
 Open Poseidon Engine brings modern engine features to Operation Flashpoint / Arma:
 Cold War Assault: WGPU/Vulkan rendering, a whole-Earth world you can fly from the
 ground into space, volumetric fire, smoke, fog and clouds, an FFT ocean with
