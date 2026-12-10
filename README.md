@@ -22,6 +22,8 @@ Bohemia Interactive product.
 
 **Website:** <https://koosoli.github.io/OpenPoseidon/> (features, videos, gallery)
 
+**Community:** [Facebook group](https://www.facebook.com/groups/1570865414587379/)
+
 > [!TIP]
 > **Don't want to compile? Ready-to-play Windows builds are waiting for you.**
 > Sponsors get access to our private builds repository,
@@ -109,6 +111,12 @@ The current engine includes:
 <p align="center">
   <img src="screenshots/conquest-1.jpg" alt="Conquest mode: a tank advancing through a field with the strategy HUD" width="49%"> <img src="screenshots/raytraced-interior.jpg" alt="Ray-traced indirect light: sunlight through a doorway lighting a room" width="49%">
   <br><em>Conquest mode · Ray-traced indirect light indoors</em>
+</p>
+
+<p align="center">
+  <img src="screenshots/raytraced-cafe.jpg" alt="Ray tracing: low evening sun through the windows of a village pub" width="100%">
+  <img src="screenshots/raytraced-bedroom.jpg" alt="Ray tracing: daylight enters a village house only through its windows and door" width="100%">
+  <br><em>Ray tracing: evening sun through the windows of a village pub · daylight enters only through windows and doors</em>
 </p>
 
 The screenshots below are development captures using locally installed game content; imported maps and assets are not included with the engine.
