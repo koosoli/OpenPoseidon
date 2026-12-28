@@ -97,6 +97,26 @@
         "VCPKG_TARGET_TRIPLET": "x64-linux-clang",
         "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/cmake/toolchains/linux-x64-clang.cmake"
       }
+    },
+    {
+      "name": "linux-x64-clang-system",
+      "displayName": "Linux x64 Clang Debug (system libraries, no vcpkg)",
+      "inherits": "base-system",
+      "binaryDir": "${sourceDir}/build/linux-x64-clang-system",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/linux-x64-clang.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "linux-x64-clang-system-rel",
+      "displayName": "Linux x64 Clang Release (system libraries, no vcpkg)",
+      "inherits": "base-system",
+      "binaryDir": "${sourceDir}/build/linux-x64-clang-system-rel",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/linux-x64-clang.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
     }
   ]
 }

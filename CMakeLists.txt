@@ -226,6 +226,19 @@ configure_file(
 )
 include_directories(${CMAKE_BINARY_DIR}/generated)
 
+# Without the vcpkg toolchain, take dependencies from the system and build the few that
+# distros don't ship at the pinned revisions (see cmake/SystemDependencies.cmake).
+if(VCPKG_TOOLCHAIN)
+    set(_poseidon_system_deps_default OFF)
+else()
+    set(_poseidon_system_deps_default ON)
+endif()
+option(POSEIDON_USE_SYSTEM_DEPS "Resolve dependencies from the system instead of vcpkg"
+       ${_poseidon_system_deps_default})
+if(POSEIDON_USE_SYSTEM_DEPS)
+    include(${CMAKE_SOURCE_DIR}/cmake/SystemDependencies.cmake)
+endif()
+
 find_package(Catch2 CONFIG REQUIRED)
 find_package(enkiTS CONFIG REQUIRED)
 

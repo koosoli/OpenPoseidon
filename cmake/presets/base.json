@@ -12,6 +12,16 @@
         "CMAKE_C_COMPILER_LAUNCHER": "ccache",
         "CMAKE_CXX_COMPILER_LAUNCHER": "ccache"
       }
+    },
+    {
+      "name": "base-system",
+      "hidden": true,
+      "generator": "Ninja",
+      "cacheVariables": {
+        "POSEIDON_USE_SYSTEM_DEPS": "ON",
+        "CMAKE_C_COMPILER_LAUNCHER": "ccache",
+        "CMAKE_CXX_COMPILER_LAUNCHER": "ccache"
+      }
     }
   ]
 }
