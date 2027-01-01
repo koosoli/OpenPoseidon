@@ -447,50 +447,79 @@ Use the GitHub Sponsors or Buy Me a Coffee buttons above to support the project.
 - [Ninja](https://ninja-build.org/)
 - [vcpkg](https://vcpkg.io/)
 
-On Windows:
-On Windows, run the following commands:
+### Build the Windows client with default content
 
-```
+Install the original game first. Use a full checkout of the repository and run
+the following commands in PowerShell from the repository root.
+
+```powershell
 winget install Ccache.Ccache Kitware.CMake LLVM.LLVM Ninja-build.Ninja PolarGoose.ClangFormat
 winget install Microsoft.VisualStudio.BuildTools --custom '"--add Microsoft.VisualStudio.Workload.VCTools;includeRecommended"'
 ```
 
-Then follow the instructions for [setting up
-vcpkg](https://learn.microsoft.com/en-us/vcpkg/get_started/get-started?pivots=shell-powershell)
-to get the required software.
+Set up [vcpkg](https://learn.microsoft.com/en-us/vcpkg/get_started/get-started?pivots=shell-powershell)
+and set `VCPKG_ROOT` to your vcpkg checkout. Install [Rust with Cargo](https://rustup.rs/)
+and [Python 3](https://www.python.org/downloads/windows/). Open a fresh Developer
+PowerShell so the Windows SDK tools, including `mt.exe`, are on your path.
 
 ```powershell
-winget install Kitware.CMake LLVM.LLVM Ninja-build.Ninja
+python -m pip install numpy pillow scipy
+.\scripts\Build.ps1 -Preset win-x64-clang-rwdi -Target PoseidonGame
 ```
 
-Then install and configure vcpkg following the
-[official guide](https://learn.microsoft.com/en-us/vcpkg/get_started/get-started?pivots=shell-powershell).
+[Build.ps1](scripts/Build.ps1) builds the game and PoseidonTools, then runs
+[Build-DefaultContent.ps1](scripts/Build-DefaultContent.ps1). Let packaging finish.
+Building only the CMake target `PoseidonGame` skips the generated packs. The game
+can still start without the grass and forest floor materials that provide
+parallax relief.
 
-Windows also needs the Windows SDK's `mt.exe` on `PATH`. Configuring from a
-plain shell without it fails at the compiler check with `CMAKE_MT-NOTFOUND`,
-which reads like a broken toolchain rather than a missing tool. Either build
-from a Developer PowerShell, or add the SDK's bin directory yourself:
+### Check the build and install it
+
+For the preset above, check these files before copying. The checks cover the
+renderer, a grass blade texture, the ground material pack and the Grove tree generator.
 
 ```powershell
-$env:PATH = "C:\Program Files (x86)\Windows Kits\10\bin\<sdk-version>\x64;" + $env:PATH
+$dist = '.\dist\x64-win-rwdi'
+foreach ($file in @(
+    'OpenPoseidon.exe'
+    'wgpu_renderer.dll'
+    'assets\grass\meadow-grass-blade-0.png'
+    'assets\Mods\@OP_VisualUpgrade\AddOns\op_ground_materials.pbo'
+    'assets\grove\grove-gen.exe'
+)) {
+    $path = Join-Path $dist $file
+    if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing $path" }
+}
 ```
-On macOS, use the matching `macos-arm64-clang-rwdi` or `macos-x64-clang-rwdi` preset.
 
-### Testing
+1. Close the game. Back up any existing Open Poseidon installation or custom assets.
+2. From `dist/x64-win-rwdi/`, copy `OpenPoseidon.exe`, the runtime DLLs
+   (including `wgpu_renderer.dll`) and the **entire `assets` folder** into the
+   game directory next to the original game executable. Preserve subfolders.
+   For an update, replace the matching Open Poseidon files together.
+3. Launch `OpenPoseidon.exe`. Allow time for Grove to generate trees on first
+   use. If the terrain looks flat, check that the material pack above exists
+   under the installed game's `assets` folder too.
 
-Copy game binaries from `dist/` into the [Steam](https://store.steampowered.com/app/65790/Arma_Cold_War_Assault_Remastered/)
-or [GOG](https://www.gog.com/en/game/arma_cold_war_assault) game's Remastered folder,
-or the [Steam demo folder](https://store.steampowered.com/app/4819000/Arma_Cold_War_Assault_Remastered_Demo/), and start.
+The [default packs](content/default-packs/README.md) include textures, models
+and other enhancements. Some packs require separately installed game data or
+explicit activation. See the [packaging script](scripts/Build-DefaultContent.ps1)
+for these conditions. A source build does not include the original game or
+content from other Arma titles.
 
-An existing `build/` directory hides this, because the cache already recorded
-`mt.exe` — so the failure only shows up on a fresh clone.
+### CMake only (development)
 
-### Build
+Use this shorter build when you already have the content or only need the
+binaries. For an SDK error such as `CMAKE_MT-NOTFOUND`, check that `mt.exe`
+is available in your Developer PowerShell.
 
 ```powershell
 cmake --preset win-x64-clang-rwdi
 cmake --build build/win-x64-clang-rwdi --target PoseidonGame
 ```
+
+On macOS, use the matching `macos-arm64-clang-rwdi` or `macos-x64-clang-rwdi` preset.
+
 - [Apps](apps/README.md) - executable targets
 - [Engine](engine/README.md) - engine libraries and Rust Trident tooling
 - [Master server tools](mserver/README.md) - Rust service and CLI crates
